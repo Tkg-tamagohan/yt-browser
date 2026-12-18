@@ -1,4 +1,6 @@
 use std::any::Any;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, ThreadId};
@@ -123,7 +125,25 @@ impl ReentrantDeviceLock {
             pool.slot_available.notify_all();
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn ring_waiter_count(&self) -> usize {
+        let pools = self
+            .ring_pools
+            .lock()
+            .expect("d3d11 ring pool registry poisoned");
+        pools
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|pool| pool.waiters.load(Ordering::Acquire))
+            .sum()
+    }
 }
+
+/// デバイスロスト復旧後に新世代の `D3d11SharedDeviceContext` を取得するプロバイダ。
+/// 引数は `(失効した旧世代番号, キャンセルフラグ)`。
+pub type D3d11DeviceProvider =
+    Arc<dyn Fn(u64, &AtomicBool) -> Option<D3d11SharedDeviceContext> + Send + Sync>;
 
 /// FFmpeg D3D11VA と描画器の間で共有する単一 `ID3D11Device` コンテキスト。
 #[derive(Clone)]
@@ -134,6 +154,8 @@ pub struct D3d11SharedDeviceContext {
     pub(super) adapter_luid: LUID,
     pub(super) is_warp: bool,
     pub(super) supports_zero_copy: bool,
+    pub(super) device_generation: u64,
+    pub(super) device_invalidated: Arc<AtomicBool>,
 }
 
 // SAFETY: `ID3D11Device` は `ID3D11Multithread::SetMultithreadProtected(TRUE)` 下でスレッド安全、
@@ -167,6 +189,23 @@ impl D3d11SharedDeviceContext {
         self.supports_zero_copy
     }
 
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.device_invalidated.load(Ordering::Acquire)
+    }
+
+    pub fn mark_invalidated(&self) {
+        self.device_invalidated.store(true, Ordering::Release);
+        self.device_lock.wake_ring_waiters();
+    }
+
+    pub fn device_removed_reason(&self) -> Result<(), u32> {
+        unsafe { self.device.GetDeviceRemovedReason() }.map_err(|e| e.code().0 as u32)
+    }
+
     /// 与えられた `Texture2DArray` の指定スライスに対して `D3D11_SRV_DIMENSION_TEXTURE2DARRAY`
     /// (`FirstArraySlice = array_slice, ArraySize = 1`) で NV12/P010 の Y/UV SRV を直接生成する（B-2 直接 SRV 経路）。
     pub fn create_direct_array_srvs(
@@ -175,6 +214,11 @@ impl D3d11SharedDeviceContext {
         array_slice: u32,
         is_10bit: bool,
     ) -> Result<Arc<DirectArraySrvs>, YtbError> {
+        if self.is_invalidated() {
+            return Err(YtbError::Render(
+                "D3D11 デバイスが失効済みのため DirectArray SRV を作成できません".into(),
+            ));
+        }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
@@ -211,6 +255,8 @@ pub(super) struct RingPoolInner {
     pub(super) slots: Vec<RingSlotEntry>,
     free_indices: Mutex<Vec<usize>>,
     slot_available: Condvar,
+    #[cfg(test)]
+    waiters: AtomicUsize,
 }
 
 // SAFETY: `ID3D11Texture2D` / `ID3D11ShaderResourceView` は不変生成後の共有参照のみで扱う。
@@ -240,6 +286,11 @@ impl D3d11ZeroCopyRing {
         is_10bit: bool,
         cancel: &AtomicBool,
     ) -> Result<Option<Arc<D3d11ZeroCopyFrame>>, YtbError> {
+        if self.shared.is_invalidated() {
+            return Err(YtbError::Render(
+                "D3D11 デバイスが失効済みのためリングコピーを中断しました".into(),
+            ));
+        }
         let aligned_w = visible_width.next_multiple_of(2).max(2);
         let aligned_h = visible_height.next_multiple_of(2).max(2);
         let needs_rebuild = self.pool.as_ref().is_none_or(|p| {
@@ -256,9 +307,26 @@ impl D3d11ZeroCopyRing {
             self.pool = Some(new_pool);
         }
         let pool = Arc::clone(self.pool.as_ref().expect("ring pool initialized"));
-        let Some(slot_index) = acquire_ring_slot(&pool, cancel) else {
+        let Some(slot_index) = acquire_ring_slot(&pool, cancel, &self.shared.device_invalidated)
+        else {
+            if self.shared.is_invalidated() && !cancel.load(Ordering::Acquire) {
+                return Err(YtbError::Render(
+                    "D3D11 デバイスが失効済みのためリング待機を中断しました".into(),
+                ));
+            }
             return Ok(None);
         };
+        if self.shared.is_invalidated() {
+            let mut free = pool
+                .free_indices
+                .lock()
+                .expect("d3d11 ring free list poisoned");
+            free.push(slot_index);
+            pool.slot_available.notify_one();
+            return Err(YtbError::Render(
+                "D3D11 デバイスが失効済みのためリングコピーを中断しました".into(),
+            ));
+        }
         let slot = &pool.slots[slot_index];
         let src_box = D3D11_BOX {
             left: 0,
@@ -292,6 +360,7 @@ impl D3d11ZeroCopyRing {
             tex_width: aligned_w,
             tex_height: aligned_h,
             is_10bit,
+            device_generation: self.shared.device_generation,
         })))
     }
 }
@@ -331,6 +400,7 @@ pub struct D3d11ZeroCopyFrame {
     pub(super) tex_width: u32,
     pub(super) tex_height: u32,
     is_10bit: bool,
+    pub(super) device_generation: u64,
 }
 
 // SAFETY: 内部の `ID3D11Texture2D` と `Arc` はスレッド安全に共有・解放できる。
@@ -343,6 +413,7 @@ impl std::fmt::Debug for D3d11ZeroCopyFrame {
             .field("tex_width", &self.tex_width)
             .field("tex_height", &self.tex_height)
             .field("is_10bit", &self.is_10bit)
+            .field("device_generation", &self.device_generation)
             .finish()
     }
 }
@@ -355,6 +426,7 @@ impl D3d11ZeroCopyFrame {
         srvs: Arc<DirectArraySrvs>,
         is_10bit: bool,
         owner: Arc<dyn Any + Send + Sync>,
+        device_generation: u64,
     ) -> Self {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
@@ -366,7 +438,12 @@ impl D3d11ZeroCopyFrame {
             tex_width: desc.Width.max(1),
             tex_height: desc.Height.max(1),
             is_10bit,
+            device_generation,
         }
+    }
+
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
     }
 }
 
@@ -495,24 +572,34 @@ fn create_ring_pool(
         slots,
         free_indices: Mutex::new(free_indices),
         slot_available: Condvar::new(),
+        #[cfg(test)]
+        waiters: AtomicUsize::new(0),
     })
 }
 
-fn acquire_ring_slot(pool: &RingPoolInner, cancel: &AtomicBool) -> Option<usize> {
+fn acquire_ring_slot(
+    pool: &RingPoolInner,
+    cancel: &AtomicBool,
+    invalidated: &AtomicBool,
+) -> Option<usize> {
     let mut free = pool
         .free_indices
         .lock()
         .expect("d3d11 ring free list poisoned");
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || invalidated.load(Ordering::Acquire) {
             return None;
         }
         if let Some(index) = free.pop() {
             return Some(index);
         }
+        #[cfg(test)]
+        pool.waiters.fetch_add(1, Ordering::Release);
         free = pool
             .slot_available
             .wait(free)
             .expect("d3d11 ring free list poisoned");
+        #[cfg(test)]
+        pool.waiters.fetch_sub(1, Ordering::Release);
     }
 }

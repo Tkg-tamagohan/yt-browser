@@ -8,7 +8,7 @@ use crate::error::YtbError;
 fn default_shared_zero_copy_device() -> SharedZeroCopyDevice {
     #[cfg(windows)]
     {
-        None
+        SharedZeroCopyDevice::default()
     }
     #[cfg(not(windows))]
     {
@@ -4556,5 +4556,64 @@ async fn w2b_2_ui_ontop_and_fullscreen_wake_paused_session_observers() {
     .expect("一時停止中でも set_fullscreen_from_ui が state_notify を起床させること");
     assert_eq!(fs_ev.get("data"), Some(&Value::Bool(true)));
 
+    session.request_shutdown();
+}
+
+#[tokio::test]
+async fn devlost_08_render_failure_transitions_active_stream_to_fail_without_demux_retry() {
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let spec = crate::model::AudioSpec::null_default();
+    let buffer = Arc::new(crate::model::StreamingPcmBuffer::new(spec, 1.0));
+    let track = AudioTrack {
+        spec,
+        samples: Vec::new(),
+        duration: 10.0,
+        title: "stream".to_string(),
+    };
+    let playback =
+        PlaybackShared::new_streaming(track, PlaybackControl::new(false, 100.0), 0.0, buffer);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation = 7;
+        core.playback = Some(playback);
+        core.source_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+    }
+
+    // 描画エラーを報告すると ytdl リトライ可能 URL でも RetryFailedStream にはならず
+    // StreamErrorStage::Render で FailActiveStream へ遷移すること。
+    session.window_link().report_render_failure(
+        "[stage: render, reason: 0x887A0005] D3D11 デバイスロスト復旧の上限回数に到達しました"
+            .to_string(),
+    );
+    let action = session
+        .step_position_notifier()
+        .expect("render_failure により FailActiveStream が返ること");
+    match action {
+        super::playback_loop::PositionNotifierAction::FailActiveStream {
+            generation,
+            failure,
+        } => {
+            assert_eq!(generation, 7);
+            assert_eq!(failure.source, "render");
+            assert_eq!(failure.stage, StreamErrorStage::Render);
+            assert!(failure.message.contains("stage: render"));
+            assert!(!failure.message.contains('='));
+        }
+        _ => panic!("FailActiveStream を期待したが別アクションだった"),
+    }
+
+    // アクティブストリームが無くなった後は render_failure が残っていても再発火しない。
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.playback = None;
+        core.video = None;
+    }
+    assert!(session.step_position_notifier().is_none());
     session.request_shutdown();
 }

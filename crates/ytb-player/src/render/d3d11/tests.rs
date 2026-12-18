@@ -170,3 +170,179 @@ fn p12_d3d_001_waitable_slot_try_acquire_avoids_double_wait_and_preserves_token_
         let _ = CloseHandle(sem);
     }
 }
+
+fn create_test_nv12_or_p010_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    is_10bit: bool,
+) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+    use windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: if is_10bit {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+        .expect("テスト用 NV12/P010 テクスチャ作成に成功すること");
+    texture.expect("texture non-null")
+}
+
+#[test]
+fn devlost_04_stale_gpu_frame_is_rejected_by_new_renderer_in_compat_draw_and_peak() {
+    use crate::hdr::{VideoColorMetadata, VideoColorRange, YuvColorSpace};
+
+    let renderer_old = GpuYuvRenderer::new_headless_warp().expect("old warp renderer");
+    let renderer_new = GpuYuvRenderer::new_headless_warp().expect("new warp renderer");
+    assert!(
+        renderer_new.device_generation() > renderer_old.device_generation(),
+        "新規描画器ごとにデバイス世代が単調増加すること"
+    );
+
+    let old_ctx = renderer_old.shared_device_context();
+    let tex_nv12 = create_test_nv12_or_p010_texture(old_ctx.device(), 16, 16, false);
+    let mut ring_old = D3d11ZeroCopyRing::new(old_ctx.clone());
+    let cancel = AtomicBool::new(false);
+    let gpu_nv12 = ring_old
+        .copy_from_array_slice(&tex_nv12, 0, 16, 16, false, &cancel)
+        .expect("旧デバイス上のリングコピーに成功すること")
+        .expect("キャンセルされていないためフレームを返すこと");
+    assert_eq!(
+        gpu_nv12.device_generation(),
+        renderer_old.device_generation()
+    );
+
+    let stale_sdr_frame = Yuv420Frame::new_gpu(16, 16, 8, 1, 1, false, gpu_nv12);
+    let cpu_frame = Yuv420Frame::new_planar(
+        16,
+        16,
+        8,
+        1,
+        1,
+        false,
+        vec![16; 256],
+        vec![128; 64],
+        vec![128; 64],
+    );
+
+    // 互換性検査: 旧デバイスには互換、新デバイスには非互換、CPU フレームは常に互換。
+    assert!(renderer_old.is_frame_compatible(&stale_sdr_frame));
+    assert!(!renderer_new.is_frame_compatible(&stale_sdr_frame));
+    assert!(renderer_new.is_frame_compatible(&cpu_frame));
+
+    // 新デバイスで旧 GPU フレームを描画しようとしても SRV をバインドせず StaleGpuFrame エラーで遮断する。
+    let err = renderer_new
+        .render_offscreen(&stale_sdr_frame)
+        .expect_err("旧世代 GPU フレームは新デバイス描画で拒否されること");
+    assert!(
+        is_stale_gpu_frame_error(&err),
+        "StaleGpuFrame エラー種別で返ること: {err}"
+    );
+    assert!(
+        !err.to_string().contains('='),
+        "エラー文字列に `=` を含めないこと: {err}"
+    );
+
+    // HDR 同期・非同期ピーク輝度計測でも旧世代 GPU フレームを先頭で遮断すること。
+    let tex_p010 = create_test_nv12_or_p010_texture(old_ctx.device(), 16, 16, true);
+    let mut ring_p010 = D3d11ZeroCopyRing::new(old_ctx);
+    let gpu_p010 = ring_p010
+        .copy_from_array_slice(&tex_p010, 0, 16, 16, true, &cancel)
+        .expect("旧デバイス上の P010 リングコピーに成功すること")
+        .expect("P010 フレームを返すこと");
+    let stale_hdr_frame = Yuv420Frame::new_gpu(16, 16, 10, 1, 1, true, gpu_p010);
+    let hdr_meta = VideoColorMetadata {
+        color_space: YuvColorSpace::Bt2020,
+        range: VideoColorRange::Limited,
+        transfer: HdrTransfer::Pq,
+        bt2020_primaries: true,
+        ..VideoColorMetadata::default()
+    };
+    assert_eq!(
+        renderer_new.measure_gpu_peak_nits(&stale_hdr_frame, &hdr_meta),
+        None
+    );
+    assert_eq!(
+        renderer_new.measure_gpu_peak_nits_async(&stale_hdr_frame, &hdr_meta, 1, (1, 1, 1), true),
+        AsyncPeakMeasurement::default()
+    );
+}
+
+#[test]
+fn devlost_05_invalidate_device_unblocks_ring_waiter_without_cancel_and_blocks_srvs() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let renderer = Arc::new(GpuYuvRenderer::new_headless_warp().expect("warp renderer"));
+    let shared_ctx = renderer.shared_device_context();
+    let tex = create_test_nv12_or_p010_texture(shared_ctx.device(), 16, 16, false);
+    let mut ring = D3d11ZeroCopyRing::new(shared_ctx.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 全スロットを占有して次の copy_from_array_slice が Condvar 待機に入る状況を作る。
+    let mut held_leases = Vec::with_capacity(zero_copy::ZERO_COPY_RING_SLOTS);
+    for _ in 0..zero_copy::ZERO_COPY_RING_SLOTS {
+        let frame = ring
+            .copy_from_array_slice(&tex, 0, 16, 16, false, &cancel)
+            .expect("リングスロット確保に成功すること")
+            .expect("スロットフレームを返すこと");
+        held_leases.push(frame);
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let cancel_worker = Arc::clone(&cancel);
+    let tex_worker = tex.clone();
+    let worker = std::thread::spawn(move || {
+        let res = ring.copy_from_array_slice(&tex_worker, 0, 16, 16, false, &cancel_worker);
+        let _ = done_tx.send(res.map(|opt| opt.is_some()));
+    });
+
+    // ワーカーが acquire_ring_slot の Condvar::wait に到達したことを決定論的に確定する。
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while shared_ctx.device_lock().ring_waiter_count() == 0
+        && std::time::Instant::now() < wait_deadline
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        shared_ctx.device_lock().ring_waiter_count(),
+        1,
+        "ワーカーが B-1 リング待機へ入った状態で失効通知を送ること"
+    );
+
+    // cancel == false のまま invalidate_device() を呼ぶとデッドロックせず即脱出すること。
+    assert!(!cancel.load(Ordering::Acquire));
+    renderer.invalidate_device();
+
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("invalidate_device でリング待機ワーカーが 2 秒以内に脱出すること");
+    assert!(
+        result.is_err(),
+        "cancel=false でのデバイス失効脱出は Err を返すこと: {result:?}"
+    );
+    worker.join().expect("worker join");
+    drop(held_leases);
+
+    // 失効後は create_direct_array_srvs も即 Err で拒否されること。
+    assert!(shared_ctx.is_invalidated());
+    assert!(renderer.is_device_lost());
+    assert!(shared_ctx.create_direct_array_srvs(&tex, 0, false).is_err());
+}

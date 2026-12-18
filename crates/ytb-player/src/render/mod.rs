@@ -67,8 +67,8 @@ pub fn surface_output_kind(format: RenderTargetFormat, color_space: SurfaceColor
 mod d3d11;
 #[cfg(windows)]
 pub use d3d11::{
-    AsyncPeakMeasurement, D3d11SharedDeviceContext, D3d11WindowSurface, D3d11ZeroCopyFrame,
-    D3d11ZeroCopyRing, DirectArraySrvs, GpuYuvRenderer, ReentrantDeviceLock,
+    AsyncPeakMeasurement, D3d11DeviceProvider, D3d11SharedDeviceContext, D3d11WindowSurface,
+    D3d11ZeroCopyFrame, D3d11ZeroCopyRing, DirectArraySrvs, GpuYuvRenderer, ReentrantDeviceLock,
 };
 
 #[cfg(not(windows))]
@@ -552,6 +552,9 @@ pub enum SurfaceDrawResult {
     Skipped,
     Outdated,
     Lost,
+    /// D3D11 デバイス喪失（`DXGI_ERROR_DEVICE_REMOVED` / `RESET` 等）。
+    /// `ResizeBuffers` だけでは復旧できないためデバイスとスワップチェーンの完全再生成が必要。
+    DeviceLost,
     Failed(String),
 }
 

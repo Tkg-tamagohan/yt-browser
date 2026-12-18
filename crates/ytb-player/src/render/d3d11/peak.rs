@@ -63,6 +63,9 @@ impl GpuYuvRenderer {
             .gpu_frame
             .as_ref()
             .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())?;
+        if gpu.device_generation != self.device_generation {
+            return None;
+        }
         let peak_started = crate::model::perf_stages::start();
         let _guard = self.device_lock.lock();
         self.dispatch_peak_compute_locked(frame, gpu, &self.peak_staging_buf)?;
@@ -116,6 +119,9 @@ impl GpuYuvRenderer {
         else {
             return AsyncPeakMeasurement::default();
         };
+        if gpu.device_generation != self.device_generation {
+            return AsyncPeakMeasurement::default();
+        }
         let peak_started = crate::model::perf_stages::start();
         let _guard = self.device_lock.lock();
         let mut state = self

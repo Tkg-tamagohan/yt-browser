@@ -13,7 +13,7 @@ use crate::demux::{
 use crate::error::YtbError;
 use crate::model::{HwDecodeMode, MediaInput, VideoParams};
 #[cfg(windows)]
-use crate::render::{D3d11SharedDeviceContext, ReentrantDeviceLock};
+use crate::render::{D3d11DeviceProvider, D3d11SharedDeviceContext, ReentrantDeviceLock};
 
 use super::decoder::{run_video_decoder, PreparedVideoDecoder};
 use super::frame_cache::VideoPlaybackShared;
@@ -50,7 +50,7 @@ pub struct VideoPlaybackHandle {
     operation: Mutex<()>,
     stopped: AtomicBool,
     #[cfg(windows)]
-    zero_copy_device_lock: Option<Arc<ReentrantDeviceLock>>,
+    zero_copy_device_lock: Arc<Mutex<Option<Arc<ReentrantDeviceLock>>>>,
     pub(super) hardware_copy: bool,
 }
 
@@ -179,17 +179,43 @@ impl VideoPlaybackHandle {
         pts_origin_seconds: Option<f64>,
         shared_d3d11: Option<D3d11SharedDeviceContext>,
     ) -> Result<Self, YtbError> {
+        Self::start_shared_with_d3d11_and_provider(
+            demuxer,
+            stream,
+            start_seconds,
+            hwdec,
+            cache_capacity_bytes,
+            forward_capacity_bytes,
+            pts_origin_seconds,
+            shared_d3d11,
+            None,
+        )
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_shared_with_d3d11_and_provider(
+        demuxer: Arc<SharedPacketDemuxer>,
+        stream: DemuxStreamInfo,
+        start_seconds: f64,
+        hwdec: HwDecodeMode,
+        cache_capacity_bytes: usize,
+        forward_capacity_bytes: usize,
+        pts_origin_seconds: Option<f64>,
+        shared_d3d11: Option<D3d11SharedDeviceContext>,
+        device_provider: Option<D3d11DeviceProvider>,
+    ) -> Result<Self, YtbError> {
         let packet_stream = demuxer
             .video_stream()
             .ok_or(ffmpeg::Error::StreamNotFound)?;
         let mut zero_copy_state = None;
-        let mut zero_copy_device_lock = None;
+        let mut initial_device_lock = None;
         let (decoder, hardware_copy) = if hwdec.prefers_d3d11_zero_copy() {
             if let Some(d3d11) = shared_d3d11.filter(|ctx| ctx.supports_zero_copy()) {
                 match open_d3d11_zero_copy_decoder(stream.parameters.clone(), &d3d11) {
                     Ok(decoder) => {
                         tracing::info!("d3d11va single-device zero-copy backend enabled");
-                        zero_copy_device_lock = Some(Arc::clone(d3d11.device_lock()));
+                        initial_device_lock = Some(Arc::clone(d3d11.device_lock()));
                         zero_copy_state = Some(D3d11ZeroCopyState::new(d3d11));
                         (decoder, true)
                     }
@@ -207,6 +233,7 @@ impl VideoPlaybackHandle {
         } else {
             open_video_decoder(stream.parameters.clone(), hwdec)?
         };
+        let zero_copy_device_lock = Arc::new(Mutex::new(initial_device_lock));
         let fps = resolve_video_fps(
             stream.avg_frame_rate,
             stream.frame_rate,
@@ -230,10 +257,12 @@ impl VideoPlaybackHandle {
         };
         let live_pts_anchor = demuxer.live_pts_anchor();
         let prepared = PreparedVideoDecoder {
-            decoder,
+            decoder: Some(decoder),
             hardware_copy,
             hwdec_mode: hwdec,
             zero_copy: zero_copy_state,
+            device_provider,
+            zero_copy_device_lock: Arc::clone(&zero_copy_device_lock),
             parameters: stream.parameters.clone(),
             time_base: stream.time_base,
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
@@ -302,7 +331,7 @@ impl VideoPlaybackHandle {
         let initial_pixel_format = yuv420_output_format(decoder.format()).pixel_format_name();
         let live_pts_anchor = demuxer.live_pts_anchor();
         let prepared = PreparedVideoDecoder {
-            decoder,
+            decoder: Some(decoder),
             hardware_copy,
             hwdec_mode: hwdec,
             parameters: stream.parameters.clone(),
@@ -435,7 +464,12 @@ impl VideoPlaybackHandle {
         }
         self.shared.wake_queue_waiters();
         #[cfg(windows)]
-        if let Some(lock) = &self.zero_copy_device_lock {
+        if let Some(lock) = self
+            .zero_copy_device_lock
+            .lock()
+            .expect("zero copy device lock poisoned")
+            .clone()
+        {
             lock.wake_ring_waiters();
         }
         self.packet_stream.close();
@@ -486,7 +520,12 @@ impl VideoPlaybackHandle {
             }
             self.shared.wake_queue_waiters();
             #[cfg(windows)]
-            if let Some(lock) = &self.zero_copy_device_lock {
+            if let Some(lock) = self
+                .zero_copy_device_lock
+                .lock()
+                .expect("zero copy device lock poisoned")
+                .clone()
+            {
                 lock.wake_ring_waiters();
             }
             self.packet_stream.close();

@@ -43,7 +43,7 @@ pub use link::{
 
 #[cfg(windows)]
 use borderless_win32::ActiveWindowDrag;
-use borderless_win32::PlaybackTimerResolution;
+use borderless_win32::{PlaybackExecutionState, PlaybackTimerResolution};
 #[cfg(windows)]
 use geometry::DragCoalescer;
 use geometry::{
@@ -51,6 +51,13 @@ use geometry::{
     WindowWakeSchedule, OVERLAY_AUTO_HIDE_DELAY,
 };
 use input::ActiveControlDrag;
+#[cfg(any(windows, test))]
+use present::{device_recovery_wake_override, DeviceRecoveryState};
+#[cfg(test)]
+use present::{
+    DeviceRecoveryDecision, DEVICE_RECOVERY_BASE_BACKOFF, DEVICE_RECOVERY_MAX_BACKOFF,
+    DEVICE_RECOVERY_MAX_RETRIES,
+};
 
 #[cfg(test)]
 use crate::overlay::ResizeEdge;
@@ -112,6 +119,9 @@ struct PlayerWindowApp {
     initial_placement_done: bool,
     modifiers: ModifiersState,
     timer_resolution: PlaybackTimerResolution,
+    execution_state: PlaybackExecutionState,
+    #[cfg(any(windows, test))]
+    device_recovery: DeviceRecoveryState,
     pending_resize: Option<(u32, u32)>,
     #[cfg(windows)]
     pending_resize_since: Option<Instant>,
@@ -190,6 +200,9 @@ impl PlayerWindowApp {
             initial_placement_done: false,
             modifiers: ModifiersState::empty(),
             timer_resolution: PlaybackTimerResolution::default(),
+            execution_state: PlaybackExecutionState::default(),
+            #[cfg(any(windows, test))]
+            device_recovery: DeviceRecoveryState::default(),
             pending_resize: None,
             #[cfg(windows)]
             pending_resize_since: None,
@@ -232,6 +245,17 @@ impl PlayerWindowApp {
             last_inner_size: None,
             #[cfg(not(windows))]
             pending_dar_correction: None,
+        }
+    }
+
+    fn is_device_recovery_healthy(&self) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            self.device_recovery.is_healthy()
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            true
         }
     }
 
@@ -623,6 +647,16 @@ impl PlayerWindowApp {
 enum WindowUserEvent {
     Wake,
     FrameArrived,
+    StateChanged,
+}
+
+pub(super) fn should_keep_display_awake(
+    has_media: bool,
+    paused: bool,
+    paused_for_cache: bool,
+    eof_reached: bool,
+) -> bool {
+    has_media && !paused && !paused_for_cache && !eof_reached
 }
 
 fn window_wake_schedule(
@@ -664,9 +698,11 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: WindowUserEvent) {
         match event {
             WindowUserEvent::Wake => {
-                self.force_repaint = true;
-                if let Some(window) = &self.window {
-                    window.request_redraw();
+                if self.is_device_recovery_healthy() {
+                    self.force_repaint = true;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowUserEvent::FrameArrived => {
@@ -674,7 +710,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 // 期限未到達フレームに対する旧フレームの重複 Present を防ぐ。
                 // 一時停止中または新世代の第 1 フレーム未提示状態（current_frame.is_none）かつ
                 // 可視状態のときのみシーク後・初期フレーム到着を即時反映させる。
-                if (self.link.playback_paused() || self.current_frame.is_none())
+                if self.is_device_recovery_healthy()
+                    && (self.link.playback_paused() || self.current_frame.is_none())
                     && !self.is_window_hidden()
                 {
                     self.scheduled_frame_redraw = true;
@@ -682,6 +719,10 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                         window.request_redraw();
                     }
                 }
+            }
+            WindowUserEvent::StateChanged => {
+                // スリープ抑止等の非描画状態変化のみを about_to_wait で再評価させる。
+                // force_repaint や request_redraw は立てない。
             }
         }
     }
@@ -740,13 +781,32 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.link.is_shutdown() {
             self.timer_resolution.set_playing(false);
+            self.execution_state.set_active(false);
             event_loop.exit();
             return;
         }
         self.apply_window_state(event_loop);
         self.flush_pending_drag(false);
         let (video, audio, generation) = self.link.playback();
-        let playing = video.is_some() && !self.link.playback_paused();
+        let has_media = video.is_some() || audio.is_some();
+        #[cfg(windows)]
+        if self.renderer.is_none()
+            && self
+                .device_recovery
+                .should_retry_after_exhausted(has_media, generation)
+        {
+            self.device_recovery.reset_for_new_session();
+            self.link.set_renderer_recovering();
+            self.attempt_device_recovery(Instant::now());
+        }
+        let paused = self.link.playback_paused();
+        self.execution_state.set_active(should_keep_display_awake(
+            has_media,
+            paused,
+            self.link.session_paused_for_cache(),
+            self.link.session_eof_reached(),
+        ));
+        let playing = video.is_some() && !paused;
         let speed = audio
             .as_ref()
             .map(|playback| playback.control().speed)
@@ -812,6 +872,24 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .map(|video| video.params().frame_interval())
             .unwrap_or(1.0 / 30.0);
         let next_pts = video.and_then(|video| video.front_pts_seconds());
+        #[cfg(windows)]
+        if let Some(next_retry_at) = self.device_recovery.next_retry_at() {
+            let now = Instant::now();
+            if now >= next_retry_at {
+                self.attempt_device_recovery(now);
+            }
+        }
+        #[cfg(any(windows, test))]
+        if let Some(recovery_schedule) = device_recovery_wake_override(&self.device_recovery) {
+            self.timer_resolution.set_playing(false);
+            match recovery_schedule {
+                WindowWakeSchedule::Wait => event_loop.set_control_flow(ControlFlow::Wait),
+                WindowWakeSchedule::WakeAt(deadline) => {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                }
+            }
+            return;
+        }
         let now = Instant::now();
         let base_schedule = window_wake_schedule(
             now,
@@ -890,6 +968,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
 
 impl Drop for PlayerWindowApp {
     fn drop(&mut self) {
+        self.execution_state.set_active(false);
         self.end_active_drag(false);
         self.release_button_capture();
     }
@@ -922,11 +1001,16 @@ pub fn run_player_window(
     link.set_frame_wake_notify(Some(Arc::new(move || {
         let _ = frame_proxy.send_event(WindowUserEvent::FrameArrived);
     })));
+    let state_proxy = event_loop.create_proxy();
+    link.set_state_wake_notify(Some(Arc::new(move || {
+        let _ = state_proxy.send_event(WindowUserEvent::StateChanged);
+    })));
     let mut app = PlayerWindowApp::new(Arc::clone(&link), title, screen_index);
     let run_result = event_loop.run_app(&mut app);
     link.set_renderer_unavailable();
     link.set_wake_notify(None);
     link.set_frame_wake_notify(None);
+    link.set_state_wake_notify(None);
     run_result
         .map_err(|error| YtbError::Render(format!("winit event loop を実行できません: {error}")))?;
     if let Some(error) = app.init_error.take() {

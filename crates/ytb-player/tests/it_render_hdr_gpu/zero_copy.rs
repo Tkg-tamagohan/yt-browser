@@ -480,6 +480,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
             nv12_srvs,
             false,
             Arc::new(()),
+            shared_ctx.device_generation(),
         ));
         let gpu_nv12_frame = Yuv420Frame::new_gpu(tex_w, vis_h, 8, 1, 1, false, direct_nv12);
         let rgba = renderer.render_offscreen(&gpu_nv12_frame).unwrap();
@@ -590,6 +591,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
         p010_srvs,
         true,
         Arc::new(()),
+        shared_ctx.device_generation(),
     ));
     let gpu_p010_direct = Yuv420Frame::new_gpu(tex_w, vis_h, 10, 1, 1, true, direct_p010);
     let direct_peak = renderer
@@ -981,6 +983,7 @@ fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
             srvs,
             true,
             Arc::new(()),
+            shared_ctx.device_generation(),
         ));
         let gpu_direct = Yuv420Frame::new_gpu(vis_w, vis_h, 10, 1, 1, true, direct);
 

@@ -273,6 +273,88 @@ impl Drop for PlaybackTimerResolution {
     }
 }
 
+fn apply_win32_execution_state(keep_awake: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+        };
+        let flags = if keep_awake {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: 呼び出し元スレッドの実行状態フラグを更新するだけでメモリ安全性へ影響しない。
+        unsafe { SetThreadExecutionState(flags) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = keep_awake;
+        true
+    }
+}
+
+/// 再生中のみ Windows の画面消灯・システムスリープを抑止し、
+/// 一時停止・バッファ待機・EOF・終了時に即時解除する RAII ガード。
+/// `SetThreadExecutionState` はスレッド親和性を持つため、窓スレッド専用で保持する。
+pub(super) struct PlaybackExecutionState<F = fn(bool) -> bool>
+where
+    F: FnMut(bool) -> bool,
+{
+    active: bool,
+    applier: F,
+}
+
+impl Default for PlaybackExecutionState<fn(bool) -> bool> {
+    fn default() -> Self {
+        Self {
+            active: false,
+            applier: apply_win32_execution_state,
+        }
+    }
+}
+
+impl<F> PlaybackExecutionState<F>
+where
+    F: FnMut(bool) -> bool,
+{
+    #[cfg(test)]
+    pub(super) fn with_applier(applier: F) -> Self {
+        Self {
+            active: false,
+            applier,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(super) fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        if (self.applier)(active) {
+            self.active = active;
+        } else if active {
+            tracing::warn!("SetThreadExecutionState によるスリープ抑止の有効化に失敗しました");
+        } else {
+            tracing::warn!("SetThreadExecutionState によるスリープ抑止の解除に失敗しました");
+            self.active = false;
+        }
+    }
+}
+
+impl<F> Drop for PlaybackExecutionState<F>
+where
+    F: FnMut(bool) -> bool,
+{
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
+
 impl PlayerWindowApp {
     pub(super) fn current_work_area(&self, window: &Window) -> Option<PixelRect> {
         #[cfg(windows)]

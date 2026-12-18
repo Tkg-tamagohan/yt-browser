@@ -183,6 +183,8 @@ pub enum StreamErrorStage {
     Demux,
     /// デコード・リサンプル・フレーム変換段階のエラー。
     Decode,
+    /// GPU 描画・デバイス復旧段階のエラー。
+    Render,
 }
 
 impl StreamErrorStage {
@@ -190,6 +192,7 @@ impl StreamErrorStage {
         match self {
             Self::Demux => "demux",
             Self::Decode => "decode",
+            Self::Render => "render",
         }
     }
 }

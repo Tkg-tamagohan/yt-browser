@@ -1,6 +1,6 @@
 use std::sync::Arc;
-#[cfg(windows)]
-use std::time::Instant;
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -18,6 +18,8 @@ use crate::render::{
     GpuYuvRenderer, OverlayQuad, OverlaySlot, RenderColorOptions, SurfaceDrawResult,
 };
 
+#[cfg(any(windows, test))]
+use super::geometry::WindowWakeSchedule;
 #[cfg(windows)]
 use super::geometry::{decide_resize_waitable_step, ResizeWaitableDecision};
 use super::geometry::{
@@ -26,6 +28,126 @@ use super::geometry::{
 };
 use super::link::{parse_geometry, GeometrySpec, WindowControlState};
 use super::PlayerWindowApp;
+
+#[cfg(any(windows, test))]
+pub(super) const DEVICE_RECOVERY_BASE_BACKOFF: Duration = Duration::from_millis(100);
+#[cfg(any(windows, test))]
+pub(super) const DEVICE_RECOVERY_MAX_BACKOFF: Duration = Duration::from_millis(1600);
+#[cfg(any(windows, test))]
+pub(super) const DEVICE_RECOVERY_MAX_RETRIES: u32 = 5;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DeviceRecoveryDecision {
+    RetryAt(Instant),
+    Exhausted(String),
+}
+
+/// D3D11 デバイスロスト復旧の指数バックオフと上限打ち切りを管理する純粋状態機械。
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum DeviceRecoveryState {
+    #[default]
+    Healthy,
+    PendingRetry {
+        consecutive_failures: u32,
+        next_retry_at: Instant,
+    },
+    Exhausted {
+        reason: String,
+        exhausted_generation: u64,
+    },
+}
+
+#[cfg(any(windows, test))]
+impl DeviceRecoveryState {
+    pub(super) fn is_healthy(&self) -> bool {
+        matches!(self, Self::Healthy)
+    }
+
+    pub(super) fn next_retry_at(&self) -> Option<Instant> {
+        match self {
+            Self::PendingRetry { next_retry_at, .. } => Some(*next_retry_at),
+            Self::Healthy | Self::Exhausted { .. } => None,
+        }
+    }
+
+    pub(super) fn backoff_for_failure(consecutive_failures: u32) -> Duration {
+        let shift = consecutive_failures.saturating_sub(1).min(16);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        DEVICE_RECOVERY_BASE_BACKOFF
+            .saturating_mul(factor)
+            .min(DEVICE_RECOVERY_MAX_BACKOFF)
+    }
+
+    pub(super) fn record_success(&mut self) {
+        *self = Self::Healthy;
+    }
+
+    /// `Exhausted` 到達後に別世代の新規再生が開始された場合のみ再試行可能と判定する。
+    pub(super) fn should_retry_after_exhausted(&self, has_media: bool, generation: u64) -> bool {
+        matches!(
+            self,
+            Self::Exhausted {
+                exhausted_generation,
+                ..
+            } if has_media && generation != *exhausted_generation
+        )
+    }
+
+    pub(super) fn reset_for_new_session(&mut self) {
+        *self = Self::Healthy;
+    }
+
+    pub(super) fn record_failure(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        reason: impl Into<String>,
+    ) -> DeviceRecoveryDecision {
+        let reason = reason.into();
+        let next_failures = match self {
+            Self::Healthy => 1,
+            Self::PendingRetry {
+                consecutive_failures,
+                ..
+            } => consecutive_failures.saturating_add(1),
+            Self::Exhausted {
+                reason: existing_reason,
+                ..
+            } => return DeviceRecoveryDecision::Exhausted(existing_reason.clone()),
+        };
+        if next_failures > DEVICE_RECOVERY_MAX_RETRIES {
+            *self = Self::Exhausted {
+                reason: reason.clone(),
+                exhausted_generation: generation,
+            };
+            return DeviceRecoveryDecision::Exhausted(reason);
+        }
+        let delay = Self::backoff_for_failure(next_failures);
+        let next_retry_at = now + delay;
+        *self = Self::PendingRetry {
+            consecutive_failures: next_failures,
+            next_retry_at,
+        };
+        DeviceRecoveryDecision::RetryAt(next_retry_at)
+    }
+}
+
+/// デバイスロスト復旧中・上限超過時の `about_to_wait` 起床スケジュール上書きを返す。
+/// `Healthy` 時は `None` を返し通常のフレーム・リサイズ・オーバーレイ起床へ委ねる。
+#[cfg(any(windows, test))]
+pub(super) fn device_recovery_wake_override(
+    recovery: &DeviceRecoveryState,
+) -> Option<WindowWakeSchedule> {
+    match recovery {
+        DeviceRecoveryState::Healthy => None,
+        DeviceRecoveryState::PendingRetry { next_retry_at, .. } => {
+            Some(WindowWakeSchedule::WakeAt(*next_retry_at))
+        }
+        DeviceRecoveryState::Exhausted { .. } => Some(WindowWakeSchedule::Wait),
+    }
+}
 
 pub(super) fn should_log_video_decode_error(
     last_logged: &mut Option<(u64, String)>,
@@ -250,17 +372,135 @@ impl PlayerWindowApp {
     pub(super) fn reconfigure_surface(&mut self) {
         self.current_frame_presented = false;
         self.surface_cleared = false;
-        let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
-        else {
-            return;
+        let device_lost = {
+            let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
+            else {
+                return;
+            };
+            let width = surface.width();
+            let height = surface.height();
+            let format = surface.format();
+            let color_space = surface.color_space();
+            if let Err(error) = surface.reconfigure(renderer, width, height, format, color_space) {
+                tracing::warn!(%error, "D3D11 surface の再構成に失敗");
+                renderer.is_device_lost()
+            } else {
+                false
+            }
         };
-        let width = surface.width();
-        let height = surface.height();
-        let format = surface.format();
-        let color_space = surface.color_space();
-        if let Err(error) = surface.reconfigure(renderer, width, height, format, color_space) {
-            tracing::warn!(%error, "D3D11 surface の再構成に失敗");
+        if device_lost {
+            self.handle_device_lost();
         }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn apply_device_recovery_failure(&mut self, now: Instant, reason: String) {
+        self.force_repaint = false;
+        self.scheduled_frame_redraw = false;
+        let (_, _, generation) = self.link.playback();
+        match self.device_recovery.record_failure(now, generation, reason) {
+            DeviceRecoveryDecision::RetryAt(next_retry_at) => {
+                let wait_ms = next_retry_at.saturating_duration_since(now).as_millis();
+                tracing::warn!(
+                    wait_ms,
+                    "D3D11 デバイス再構築に失敗したためバックオフ後に再試行します"
+                );
+            }
+            DeviceRecoveryDecision::Exhausted(exhausted_reason) => {
+                let sanitized = exhausted_reason.replace('=', ": ");
+                tracing::error!(
+                    reason = %sanitized,
+                    "D3D11 デバイスロスト復旧の上限回数に到達しました"
+                );
+                self.link.set_renderer_unavailable();
+                self.link.report_render_failure(format!(
+                    "[stage: render, reason: {sanitized}] D3D11 デバイスロスト復旧の上限回数に到達しました"
+                ));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn recreate_d3d11_device_and_surface(
+        &self,
+    ) -> Result<(GpuYuvRenderer, crate::render::D3d11WindowSurface), YtbError> {
+        let Some(window) = self.window.as_ref() else {
+            return Err(YtbError::Render(
+                "ウィンドウが存在しないため再構築できません".into(),
+            ));
+        };
+        let hwnd = match window
+            .window_handle()
+            .map_err(|error| YtbError::Render(format!("window handle 取得失敗: {error}")))?
+            .as_raw()
+        {
+            RawWindowHandle::Win32(handle) => handle.hwnd.get(),
+            _ => return Err(YtbError::Render("Win32 HWND を取得できませんでした".into())),
+        };
+        let size = window.inner_size();
+        GpuYuvRenderer::new_for_hwnd(hwnd, size.width, size.height)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn attempt_device_recovery(&mut self, now: Instant) {
+        match self.recreate_d3d11_device_and_surface() {
+            Ok((renderer, surface)) => {
+                let renderer = Arc::new(renderer);
+                self.link.set_renderer_ready(Arc::clone(&renderer));
+                self.surface = Some(surface);
+                self.renderer = Some(renderer);
+                self.device_recovery.record_success();
+                self.current_frame_presented = false;
+                self.surface_cleared = false;
+                self.force_repaint = true;
+                tracing::info!("D3D11 デバイスとスワップチェーンの再構築に成功しました");
+                if !self.is_window_hidden() {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            Err(error) => {
+                let raw_reason = error.to_string().replace('=', ": ");
+                self.apply_device_recovery_failure(now, raw_reason);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn handle_device_lost(&mut self) {
+        let reason_hresult = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.device_removed_reason().err());
+        if let Some(hr) = reason_hresult {
+            tracing::warn!(
+                reason_hresult = format_args!("0x{:08X}", hr),
+                "D3D11 デバイスロストを検知したため再構築を開始します"
+            );
+        } else {
+            tracing::warn!("D3D11 デバイスロストを検知したため再構築を開始します");
+        }
+
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.invalidate_device();
+        }
+        self.link.set_renderer_recovering();
+        self.current_frame = None;
+        self.current_frame_presented = false;
+        self.surface_cleared = false;
+        self.force_repaint = false;
+        self.scheduled_frame_redraw = false;
+        self.last_drawn_visual_keys = crate::overlay::OverlayFrameVisualKeys::default();
+        if let (Some(video), _, _) = self.link.playback() {
+            video.evict_gpu_frames_on_device_lost();
+        }
+        // 同一 HWND へ新しいスワップチェーンを生成する前に旧 swapchain を必ず先に Drop し、
+        // 続けて旧 renderer（ID3D11Device / Context / シェーダ・オーバーレイ GPU リソース）を破棄する。
+        self.surface = None;
+        self.renderer = None;
+
+        self.attempt_device_recovery(Instant::now());
     }
 
     #[cfg(not(windows))]
@@ -283,6 +523,11 @@ impl PlayerWindowApp {
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
                 self.surface_cleared = false;
                 self.reconfigure_surface();
+            }
+            SurfaceDrawResult::DeviceLost => {
+                self.surface_cleared = false;
+                #[cfg(windows)]
+                self.handle_device_lost();
             }
             SurfaceDrawResult::Skipped => self.surface_cleared = false,
             SurfaceDrawResult::Failed(error) => {
@@ -386,55 +631,73 @@ impl PlayerWindowApp {
         &mut self,
         metadata: crate::hdr::VideoColorMetadata,
     ) -> Option<HdrSurfaceOutput> {
-        let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
-        else {
-            return None;
-        };
-        let width = surface.width();
-        let height = surface.height();
-        if metadata.is_hdr() {
-            while let Some(selection) =
-                select_hdr_surface(surface.capabilities(), metadata.transfer)
-            {
-                if surface.format() == selection.format
-                    && surface.color_space() == selection.color_space
+        let mut device_lost = false;
+        let output = 'configure: {
+            let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
+            else {
+                break 'configure None;
+            };
+            let width = surface.width();
+            let height = surface.height();
+            if metadata.is_hdr() {
+                while let Some(selection) =
+                    select_hdr_surface(surface.capabilities(), metadata.transfer)
                 {
-                    return Some(selection.output);
+                    if surface.format() == selection.format
+                        && surface.color_space() == selection.color_space
+                    {
+                        break 'configure Some(selection.output);
+                    }
+                    match surface.reconfigure(
+                        renderer,
+                        width,
+                        height,
+                        selection.format,
+                        selection.color_space,
+                    ) {
+                        Ok(()) => {
+                            self.current_frame_presented = false;
+                            break 'configure Some(selection.output);
+                        }
+                        Err(error) => {
+                            if renderer.is_device_lost() {
+                                tracing::warn!(%error, "HDR surface 切替中に D3D11 デバイスロストを検知");
+                                device_lost = true;
+                                break 'configure None;
+                            }
+                            // 失敗した候補は reconfigure 内で capabilities から除外済みのため、
+                            // 残余の別 HDR 候補（例: Rgba16Float）があれば続けて試行し、なければ SDR へ退避する。
+                            tracing::warn!(%error, "HDR surface 切替に失敗したため次候補または SDR 変換へ退避");
+                        }
+                    }
                 }
-                match surface.reconfigure(
+            }
+            if surface.format() != RenderTargetFormat::Bgra8Unorm
+                || surface.color_space() != SurfaceColorSpaceKind::Srgb
+            {
+                self.current_frame_presented = false;
+                if let Err(error) = surface.reconfigure(
                     renderer,
                     width,
                     height,
-                    selection.format,
-                    selection.color_space,
+                    RenderTargetFormat::Bgra8Unorm,
+                    SurfaceColorSpaceKind::Srgb,
                 ) {
-                    Ok(()) => {
-                        self.current_frame_presented = false;
-                        return Some(selection.output);
-                    }
-                    Err(error) => {
-                        // 失敗した候補は reconfigure 内で capabilities から除外済みのため、
-                        // 残余の別 HDR 候補（例: Rgba16Float）があれば続けて試行し、なければ SDR へ退避する。
-                        tracing::warn!(%error, "HDR surface 切替に失敗したため次候補または SDR 変換へ退避");
+                    if renderer.is_device_lost() {
+                        tracing::warn!(%error, "SDR surface 復帰中に D3D11 デバイスロストを検知");
+                        device_lost = true;
+                    } else {
+                        tracing::warn!(%error, "SDR surface 復帰に失敗");
                     }
                 }
             }
+            None
+        };
+        if device_lost {
+            self.handle_device_lost();
+            return None;
         }
-        if surface.format() != RenderTargetFormat::Bgra8Unorm
-            || surface.color_space() != SurfaceColorSpaceKind::Srgb
-        {
-            self.current_frame_presented = false;
-            if let Err(error) = surface.reconfigure(
-                renderer,
-                width,
-                height,
-                RenderTargetFormat::Bgra8Unorm,
-                SurfaceColorSpaceKind::Srgb,
-            ) {
-                tracing::warn!(%error, "SDR surface 復帰に失敗");
-            }
-        }
-        None
+        output
     }
 
     #[cfg(not(windows))]
@@ -634,11 +897,16 @@ impl PlayerWindowApp {
         self.surface_cleared = false;
         #[cfg(windows)]
         {
+            let mut device_lost = false;
             if let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
             {
                 if let Err(error) = surface.resize(renderer, width, height) {
                     tracing::warn!(%error, "D3D11 surface リサイズに失敗");
+                    device_lost = renderer.is_device_lost();
                 }
+            }
+            if device_lost {
+                self.handle_device_lost();
             }
         }
         #[cfg(not(windows))]
@@ -656,6 +924,32 @@ impl PlayerWindowApp {
                     surface.configure(renderer.device(), config);
                 }
             }
+        }
+    }
+
+    pub(super) fn accept_due_frame(&mut self, frame: crate::model::TimedYuv420Frame) -> bool {
+        #[cfg(windows)]
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| !renderer.is_frame_compatible(&frame.frame))
+        {
+            return false;
+        }
+        self.current_frame = Some(frame);
+        self.current_frame_presented = false;
+        true
+    }
+
+    pub(super) fn prune_incompatible_current_frame(&mut self) {
+        #[cfg(windows)]
+        if self.current_frame.as_ref().is_some_and(|frame| {
+            self.renderer
+                .as_ref()
+                .is_some_and(|renderer| !renderer.is_frame_compatible(&frame.frame))
+        }) {
+            self.current_frame = None;
+            self.current_frame_presented = false;
         }
     }
 
@@ -697,6 +991,9 @@ impl PlayerWindowApp {
             }
             self.resize_retry_deadline = None;
             self.resize_surface(width, height);
+            if !self.is_surface_ready() {
+                return;
+            }
             resized = true;
         }
         let sync_interval = if resized && !is_fullscreen { 0 } else { 1 };
@@ -731,10 +1028,9 @@ impl PlayerWindowApp {
             .unwrap_or_else(|| self.link.fallback_seconds());
         let mut has_new_frame = false;
         if let Some(frame) = video.take_due_frame(master_seconds) {
-            self.current_frame = Some(frame);
-            self.current_frame_presented = false;
-            has_new_frame = true;
+            has_new_frame = self.accept_due_frame(frame);
         }
+        self.prune_incompatible_current_frame();
         if should_skip_redundant_present(
             scheduled_only && !resized && !generation_changed,
             has_new_frame,
@@ -773,6 +1069,9 @@ impl PlayerWindowApp {
         }
         let metadata = video.color_metadata();
         let surface_output = self.configure_color_output(metadata);
+        if !self.is_surface_ready() || self.current_frame.is_none() {
+            return;
+        }
         let (tone_mapping, hdr_compute_peak) = self.link.hdr_options();
         let measured_peak_nits = {
             #[cfg(windows)]
@@ -851,7 +1150,14 @@ impl PlayerWindowApp {
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
                 self.current_frame_presented = false;
                 self.reconfigure_surface();
-                self.force_repaint = true;
+                if self.is_device_recovery_healthy() {
+                    self.force_repaint = true;
+                }
+            }
+            SurfaceDrawResult::DeviceLost => {
+                self.current_frame_presented = false;
+                #[cfg(windows)]
+                self.handle_device_lost();
             }
             SurfaceDrawResult::Failed(error) => {
                 self.current_frame_presented = false;
