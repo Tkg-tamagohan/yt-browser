@@ -151,9 +151,10 @@ mod win_impl {
             )
         };
         if set_ok == 0 {
-            // SAFETY: 直前の `SetInformationJobObject` 失敗のエラーコードを先に取得し、
-            // その後でローカル所有の `handle` を 1 回だけ閉じる。
+            // SAFETY: 直前の `SetInformationJobObject` 失敗のエラーコード取得のみで副作用はない。
             let err = unsafe { GetLastError() };
+            // SAFETY: `handle` は直前の `CreateJobObjectW` で取得したローカル所有の有効な
+            // Job Object ハンドルであり、失敗経路で 1 回だけ閉じて解放する。
             unsafe {
                 CloseHandle(handle);
             }

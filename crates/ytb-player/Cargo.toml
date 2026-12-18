@@ -88,3 +88,6 @@ tempfile = "3"
 [[example]]
 name = "player_microbench"
 path = "examples/microbench.rs"
+
+[lints]
+workspace = true

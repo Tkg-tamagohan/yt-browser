@@ -130,6 +130,8 @@ fn p12_d3d_001_waitable_slot_try_acquire_avoids_double_wait_and_preserves_token_
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
 
+    // SAFETY: テスト用無名セマフォ（初期値 1・最大値 1）の生成。直後に非 null 検証し、
+    // テスト末尾で必ず 1 回 `CloseHandle` して解放する。
     let raw_sem = unsafe { CreateSemaphoreW(std::ptr::null(), 1, 1, std::ptr::null()) };
     assert!(!raw_sem.is_null(), "テスト用セマフォ作成に成功すること");
     let sem = HANDLE(raw_sem);
@@ -153,6 +155,7 @@ fn p12_d3d_001_waitable_slot_try_acquire_avoids_double_wait_and_preserves_token_
     assert!(!acquired.get());
 
     // 5) GPU 完了（セマフォ解放）後は再び取得成功する
+    // SAFETY: `raw_sem` は直前に作成した有効なセマフォハンドル。
     let released = unsafe { ReleaseSemaphore(raw_sem, 1, std::ptr::null_mut()) };
     assert_ne!(released, 0, "セマフォ解放に成功すること");
     assert!(try_acquire_waitable_handle(sem, &acquired));
@@ -166,6 +169,7 @@ fn p12_d3d_001_waitable_slot_try_acquire_avoids_double_wait_and_preserves_token_
     ));
     assert!(!invalid_acquired.get());
 
+    // SAFETY: テスト所有の有効なセマフォハンドルを終了時に 1 回だけ閉じる。
     unsafe {
         let _ = CloseHandle(sem);
     }
@@ -200,6 +204,8 @@ fn create_test_nv12_or_p010_texture(
         MiscFlags: 0,
     };
     let mut texture = None;
+    // SAFETY: `device` は有効なテスト用 D3D11 デバイス、`desc` は有効な NV12/P010 記述子であり、
+    // 生成された COM テクスチャ所有権は `Option<ID3D11Texture2D>` が管理する。
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
         .expect("テスト用 NV12/P010 テクスチャ作成に成功すること");
     texture.expect("texture non-null")

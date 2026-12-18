@@ -37,7 +37,7 @@ struct PreparedAudioDecoder {
     core: AudioDecoderCore,
 }
 
-// PreparedAudioDecoder は生成スレッドから decode スレッドへ一度だけ所有権を移し、
+// SAFETY: PreparedAudioDecoder は生成スレッドから decode スレッドへ一度だけ所有権を移し、
 // 以後は単一スレッドだけが FFmpeg context へ触れる。ChannelLayout が内部に持つ
 // raw pointer 起因で自動 Send にならないため、移譲用途へ限定して Send を明示する。
 unsafe impl Send for PreparedAudioDecoder {}
@@ -312,6 +312,9 @@ fn extract_front_channel_frame(decoded: &Audio) -> Result<Audio, YtbError> {
     extracted.set_rate(decoded.rate());
     extracted.set_pts(decoded.timestamp().or_else(|| decoded.pts()));
 
+    // SAFETY: `decoded.as_ptr()`・`extended_data`・各 plane ポインタの非 null をすべて検証し、
+    // 実フレームの `ch_layout.nb_channels` と `linesize[0]` でバイト境界を確認したうえで
+    // 寿命が `decoded` に束縛される読み取り専用スライスを `from_raw_parts` で参照する。
     unsafe {
         let source_frame = decoded.as_ptr();
         if source_frame.is_null() {
@@ -1080,6 +1083,8 @@ mod tests {
     }
 
     fn unspecified_layout(channels: i32) -> ChannelLayout {
+        // SAFETY: `AVChannelLayout` は C POD 構造体であり全ビット 0 初期化後に
+        // `order` と `nb_channels` を設定して `ChannelLayout::from` へ渡すため有効。
         unsafe {
             let mut layout: ffmpeg::ffi::AVChannelLayout = std::mem::zeroed();
             layout.order = ffmpeg::ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC;
@@ -1139,6 +1144,8 @@ mod tests {
     fn p9e_dec_007_short_packed_linesize_is_rejected_before_slice_creation() {
         let layout = unspecified_layout(2);
         let mut frame = Audio::new(Sample::F32(SampleType::Packed), 2, layout);
+        // SAFETY: `frame` は直前に生成したローカル独占所有の有効な `AVFrame` であり、
+        // 境界異常を再現するためテスト用に `linesize[0]` のみ書き換える。
         unsafe {
             (*frame.as_mut_ptr()).linesize[0] = 4;
         }
@@ -1149,6 +1156,8 @@ mod tests {
     fn p9e_dec_008_best_effort_timestamp_is_preserved() {
         let layout = unspecified_layout(2);
         let mut frame = Audio::new(Sample::F32(SampleType::Packed), 1, layout);
+        // SAFETY: `frame` は直前に生成したローカル独占所有の有効な `AVFrame` であり、
+        // テスト用にスカラーフィールド `best_effort_timestamp` のみ書き換える。
         unsafe {
             (*frame.as_mut_ptr()).best_effort_timestamp = 12_345;
         }

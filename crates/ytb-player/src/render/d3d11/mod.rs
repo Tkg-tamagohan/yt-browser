@@ -133,14 +133,17 @@ pub struct GpuYuvRenderer {
     plane_resources: Mutex<HashMap<PlaneResourceKey, PlaneResources>>,
 }
 
-// SAFETY: D3D11 は `ID3D10Multithread::SetMultithreadProtected(TRUE)` を有効化したうえで、
-// すべての `ID3D11DeviceContext` 操作を `device_lock` で保護しているためスレッド間共有できる。
+// SAFETY: D3D11 は `ID3D11Multithread::SetMultithreadProtected(TRUE)` を有効化したうえで、
+// すべての `ID3D11DeviceContext` 操作を `device_lock` で保護しているため別スレッドへの移動は安全。
 unsafe impl Send for GpuYuvRenderer {}
+// SAFETY: 同上。不変シェーダ・`SetMultithreadProtected(TRUE)` 下の `ID3D11Device`・`device_lock` 保護下の
+// `ID3D11DeviceContext` および各 `Mutex` 状態により、複数スレッドからの共有参照は安全。
 unsafe impl Sync for GpuYuvRenderer {}
 
 impl GpuYuvRenderer {
     /// ヘッドレス描画器を作成する（非ソフトウェア GPU 優先、無ければ WARP へフォールバック）。
     pub fn new_headless() -> Result<Self, YtbError> {
+        // SAFETY: 引数なしの DXGI ファクトリ生成。返却 COM 所有権は `IDXGIFactory2` が管理する。
         let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }
             .map_err(|e| YtbError::Render(format!("CreateDXGIFactory1 失敗: {e}")))?;
         let selected = pick_hardware_adapter(&factory);
@@ -154,8 +157,10 @@ impl GpuYuvRenderer {
         height: u32,
     ) -> Result<(Self, D3d11WindowSurface), YtbError> {
         let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        // SAFETY: 引数なしの DXGI ファクトリ生成。返却 COM 所有権は `IDXGIFactory2` が管理する。
         let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1() }
             .map_err(|e| YtbError::Render(format!("CreateDXGIFactory1 失敗: {e}")))?;
+        // SAFETY: `hwnd` は呼び出し元から渡されたウィンドウハンドル。戻り値 `HMONITOR` は OS 共有ハンドルで解放不要。
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let selected =
             pick_adapter_for_monitor(&factory, monitor).or_else(|| pick_hardware_adapter(&factory));
@@ -179,19 +184,25 @@ impl GpuYuvRenderer {
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
+        // SAFETY: `factory`・`renderer.device` は有効な COM 参照、`hwnd` は対象ウィンドウ、`desc` は有効な
+        // Flip-Model 記述子。生成された `IDXGISwapChain1` の COM 所有権は戻り値が管理する。
         let swap_chain1 =
             unsafe { factory.CreateSwapChainForHwnd(&renderer.device, hwnd, &desc, None, None) }
                 .map_err(|e| YtbError::Render(format!("CreateSwapChainForHwnd 失敗: {e}")))?;
+        // SAFETY: 有効な `factory` と `hwnd` に対し Alt+Enter 全画面自動切替の抑止のみ設定する。
         unsafe {
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
         }
         let swap_chain: IDXGISwapChain3 = swap_chain1
             .cast()
             .map_err(|e| YtbError::Render(format!("IDXGISwapChain3 取得失敗: {e}")))?;
+        // SAFETY: `swap_chain` は `FRAME_LATENCY_WAITABLE_OBJECT` 付きで作成した有効な `IDXGISwapChain3`。
         unsafe {
             let _ = swap_chain.SetMaximumFrameLatency(1);
         }
+        // SAFETY: 同上、返却 Win32 ハンドルの所有権は `D3d11WindowSurface` へ格納して `Drop` で必ず `CloseHandle` する。
         let waitable_object = unsafe { swap_chain.GetFrameLatencyWaitableObject() };
+        // SAFETY: `renderer.device` と `swap_chain` は同一 D3D11 デバイス上の有効な COM 参照。
         let rtv = unsafe { create_back_buffer_rtv(&renderer.device, &swap_chain)? };
         let capabilities = probe_surface_capabilities(&renderer.device, &swap_chain);
 
@@ -242,17 +253,22 @@ impl GpuYuvRenderer {
         supports_zero_copy: bool,
     ) -> Result<Self, YtbError> {
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            // SAFETY: `device` から取得した有効な `ID3D11Multithread` に対しスレッド保護を有効化する。
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
             }
         }
         let mut vs = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`YUV_VS_DXBC` はビルド時生成済み DXBC バイトコード。
+        // 生成されたシェーダの COM 所有権は `Option` が管理する。
         unsafe { device.CreateVertexShader(YUV_VS_DXBC, None, Some(&mut vs)) }
             .map_err(|e| YtbError::Render(format!("CreateVertexShader 失敗: {e}")))?;
         let vs = vs.ok_or_else(|| YtbError::Render("VertexShader が null です".into()))?;
 
         let create_ps = |dxbc: &[u8], label: &str| -> Result<ID3D11PixelShader, YtbError> {
             let mut shader = None;
+            // SAFETY: `device` は有効な `ID3D11Device`、`dxbc` はビルド時生成済み DXBC バイトコード。
+            // 生成されたシェーダの COM 所有権は `Option` が管理する。
             unsafe { device.CreatePixelShader(dxbc, None, Some(&mut shader)) }
                 .map_err(|e| YtbError::Render(format!("CreatePixelShader({label}) 失敗: {e}")))?;
             shader.ok_or_else(|| YtbError::Render(format!("PixelShader({label}) が null です")))
@@ -266,12 +282,14 @@ impl GpuYuvRenderer {
         let ps_hdr_tonemap_array = create_ps(YUV_PS_HDR_TONEMAP_ARRAY_DXBC, "hdr_tonemap_array")?;
 
         let mut cs_peak = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`HDR_PEAK_CS_DXBC` はビルド時生成済み DXBC。
         unsafe { device.CreateComputeShader(HDR_PEAK_CS_DXBC, None, Some(&mut cs_peak)) }
             .map_err(|e| YtbError::Render(format!("CreateComputeShader(peak) 失敗: {e}")))?;
         let cs_peak =
             cs_peak.ok_or_else(|| YtbError::Render("ComputeShader(peak) が null です".into()))?;
 
         let mut cs_peak_array = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`HDR_PEAK_ARRAY_CS_DXBC` はビルド時生成済み DXBC。
         unsafe {
             device.CreateComputeShader(HDR_PEAK_ARRAY_CS_DXBC, None, Some(&mut cs_peak_array))
         }
@@ -280,12 +298,14 @@ impl GpuYuvRenderer {
             .ok_or_else(|| YtbError::Render("ComputeShader(peak_array) が null です".into()))?;
 
         let mut overlay_vs = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`OVERLAY_VS_DXBC` はビルド時生成済み DXBC。
         unsafe { device.CreateVertexShader(OVERLAY_VS_DXBC, None, Some(&mut overlay_vs)) }
             .map_err(|e| YtbError::Render(format!("CreateVertexShader(overlay) 失敗: {e}")))?;
         let overlay_vs = overlay_vs
             .ok_or_else(|| YtbError::Render("VertexShader(overlay) が null です".into()))?;
 
         let mut overlay_ps = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`OVERLAY_PS_DXBC` はビルド時生成済み DXBC。
         unsafe { device.CreatePixelShader(OVERLAY_PS_DXBC, None, Some(&mut overlay_ps)) }
             .map_err(|e| YtbError::Render(format!("CreatePixelShader(overlay) 失敗: {e}")))?;
         let overlay_ps = overlay_ps
@@ -303,6 +323,7 @@ impl GpuYuvRenderer {
             RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
         };
         let mut overlay_blend_state = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`blend_desc` は有効な記述子。COM 所有権は `Option` が管理する。
         unsafe { device.CreateBlendState(&blend_desc, Some(&mut overlay_blend_state)) }
             .map_err(|e| YtbError::Render(format!("CreateBlendState(overlay) 失敗: {e}")))?;
         let overlay_blend_state = overlay_blend_state
@@ -321,6 +342,7 @@ impl GpuYuvRenderer {
             MaxLOD: f32::MAX,
         };
         let mut sampler = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`sampler_desc` は有効な記述子。COM 所有権は `Option` が管理する。
         unsafe { device.CreateSamplerState(&sampler_desc, Some(&mut sampler)) }
             .map_err(|e| YtbError::Render(format!("CreateSamplerState 失敗: {e}")))?;
         let sampler =
@@ -334,6 +356,7 @@ impl GpuYuvRenderer {
 
         // 全描画パスで不変な IA / Sampler / 定数バッファバインドを初期化時に 1 回だけ設定し、
         // 毎フレームの重複 D3D11 ステート設定と COM 参照カウント更新を削減する。
+        // SAFETY: 構築中で他スレッドへ未公開の独占 `context` に対し、同一デバイス上の有効な COM リソースを初期バインドする。
         unsafe {
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.IASetInputLayout(None);
@@ -408,6 +431,7 @@ impl GpuYuvRenderer {
     /// `ID3D11Device::GetDeviceRemovedReason()` の結果を返す。
     /// 正常なら `Ok(())`、デバイス喪失時は `Err(HRESULT)` を返す。
     pub fn device_removed_reason(&self) -> Result<(), u32> {
+        // SAFETY: `self.device` は `SetMultithreadProtected(TRUE)` 下の有効な `ID3D11Device` COM 参照（読み取り照会のみ）。
         unsafe { self.device.GetDeviceRemovedReason() }.map_err(|e| e.code().0 as u32)
     }
 
@@ -523,6 +547,7 @@ impl GpuYuvRenderer {
             MiscFlags: 0,
         };
         let mut rt_tex = None;
+        // SAFETY: `self.device` は `SetMultithreadProtected(TRUE)` 下の有効な `ID3D11Device`、`rt_desc` は有効な記述子。
         unsafe {
             self.device
                 .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
@@ -530,6 +555,7 @@ impl GpuYuvRenderer {
         .map_err(|e| YtbError::Render(format!("offscreen RT 作成失敗: {e}")))?;
         let rt_tex = rt_tex.ok_or_else(|| YtbError::Render("offscreen RT が null です".into()))?;
         let mut rtv = None;
+        // SAFETY: `self.device` と `rt_tex` は同一デバイス上の有効な COM 参照であり RTV 所有権は `Option` が管理する。
         unsafe {
             self.device
                 .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
@@ -544,6 +570,7 @@ impl GpuYuvRenderer {
             ..rt_desc
         };
         let mut staging_tex = None;
+        // SAFETY: `self.device` は有効な `ID3D11Device`、`staging_desc` は読み取り用ステージング記述子。
         unsafe {
             self.device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
@@ -562,6 +589,9 @@ impl GpuYuvRenderer {
             viewport,
             false,
         )?;
+        // SAFETY: 直前で `device_lock` 獲得済み。`staging_tex` は `output_width × output_height × bytes_per_pixel` の
+        // `D3D11_USAGE_STAGING` テクスチャであり、`Map` 成功時の `mapped.pData` は各行 `row_pitch >= row_bytes` で
+        // `output_height` 行分読み取り可能。全行コピー後に必ず `Unmap` する。
         unsafe {
             self.context.CopyResource(&staging_tex, &rt_tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -608,6 +638,7 @@ impl GpuYuvRenderer {
         surface.ensure_frame_latency_slot();
         let draw_result = {
             let _guard = self.device_lock.lock();
+            // SAFETY: 直前で `device_lock` 獲得済み、`rtv` は同一デバイス上の有効な RTV COM 参照。
             unsafe {
                 self.context
                     .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
@@ -758,6 +789,7 @@ impl GpuYuvRenderer {
             MiscFlags: 0,
         };
         let mut rt_tex = None;
+        // SAFETY: `self.device` は有効な `ID3D11Device`、`rt_desc` は有効な RT テクスチャ記述子。
         unsafe {
             self.device
                 .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
@@ -766,6 +798,7 @@ impl GpuYuvRenderer {
         let rt_tex =
             rt_tex.ok_or_else(|| YtbError::Render("overlay test RT が null です".into()))?;
         let mut rtv = None;
+        // SAFETY: `self.device` と `rt_tex` は同一デバイス上の有効な COM 参照であり RTV 所有権は `Option` が管理する。
         unsafe {
             self.device
                 .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
@@ -780,6 +813,7 @@ impl GpuYuvRenderer {
             ..rt_desc
         };
         let mut staging_tex = None;
+        // SAFETY: `self.device` は有効な `ID3D11Device`、`staging_desc` は読み取り用ステージング記述子。
         unsafe {
             self.device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
@@ -802,6 +836,7 @@ impl GpuYuvRenderer {
             )?;
             has_overlays
         } else {
+            // SAFETY: 直前で `device_lock` 獲得済み、`&rtv` は有効な RTV COM 参照。
             unsafe {
                 self.context
                     .ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
@@ -818,6 +853,9 @@ impl GpuYuvRenderer {
                 rtv_already_bound,
             )?;
         }
+        // SAFETY: `device_lock` 獲得済み。`staging_tex` は `output_width × output_height × bytes_per_pixel` の
+        // `D3D11_USAGE_STAGING` テクスチャであり、`Map` 成功時の `mapped.pData` は各行 `row_pitch >= row_bytes` で
+        // `output_height` 行分読み取り可能。全行コピー後に必ず `Unmap` する。
         unsafe {
             self.context.CopyResource(&staging_tex, &rt_tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -846,11 +884,14 @@ fn pick_adapter_for_monitor(
         return None;
     }
     let mut index = 0_u32;
+    // SAFETY: `factory` は有効な `IDXGIFactory2` COM 参照。列挙終了時は `DXGI_ERROR_NOT_FOUND` を返し安全に抜ける。
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
         index += 1;
         let mut out_index = 0_u32;
+        // SAFETY: `adapter` は直前の列挙で取得した有効な `IDXGIAdapter1` COM 参照。
         while let Ok(output) = unsafe { adapter.EnumOutputs(out_index) } {
             out_index += 1;
+            // SAFETY: `output` は直前の列挙で取得した有効な `IDXGIOutput` COM 参照（読み取り専用記述子取得）。
             if let Ok(desc) = unsafe { output.GetDesc() } {
                 if desc.Monitor == target_monitor {
                     return Some(adapter);
@@ -869,8 +910,10 @@ fn is_software_adapter(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1
 
 fn pick_hardware_adapter(factory: &IDXGIFactory2) -> Option<IDXGIAdapter1> {
     let mut index = 0_u32;
+    // SAFETY: `factory` は有効な `IDXGIFactory2` COM 参照。列挙終了時はエラーで安全に抜ける。
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
         index += 1;
+        // SAFETY: `adapter` は有効な `IDXGIAdapter1` COM 参照（読み取り専用記述子取得）。
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             if !is_software_adapter(&desc) {
                 return Some(adapter);
@@ -888,6 +931,7 @@ fn device_supports_zero_copy(device: &ID3D11Device, is_warp: bool, has_video_fla
         return false;
     }
     let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    // SAFETY: `device` は有効な `ID3D11Device` COM 参照（NV12 フォーマット対応の読み取り照会のみ）。
     unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
         .map(|flags| (flags & required) == required)
         .unwrap_or(false)
@@ -900,6 +944,7 @@ fn create_d3d11_device(
     let flags_with_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 
     if let Some(adapter) = adapter {
+        // SAFETY: `adapter` は有効な `IDXGIAdapter1` COM 参照（記述子読み取りのみ）。
         let desc = unsafe { adapter.GetDesc1() }.ok();
         let luid = desc.as_ref().map(|d| d.AdapterLuid).unwrap_or_default();
         let is_software = desc.as_ref().is_some_and(is_software_adapter);
@@ -952,8 +997,10 @@ fn create_d3d11_device(
 
 fn inspect_device_adapter(device: &ID3D11Device) -> Option<(LUID, bool)> {
     let dxgi_device: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: `dxgi_device` は `device.cast()` 成功済みの有効な `IDXGIDevice` COM 参照。
     let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
     let adapter1: IDXGIAdapter1 = adapter.cast().ok()?;
+    // SAFETY: `adapter1` は有効な `IDXGIAdapter1` COM 参照（記述子読み取りのみ）。
     let desc = unsafe { adapter1.GetDesc1() }.ok()?;
     let is_software = is_software_adapter(&desc);
     Some((desc.AdapterLuid, is_software))
@@ -967,6 +1014,8 @@ fn try_create_device(
 ) -> Result<(ID3D11Device, ID3D11DeviceContext), windows::core::Error> {
     let mut device = None;
     let mut context = None;
+    // SAFETY: `adapter`（存在時は有効な COM 参照）および `feature_levels` スライスは呼び出し中生存し、
+    // 生成された `device` / `context` の COM 所有権は各 `Option` が管理する。
     unsafe {
         D3D11CreateDevice(
             adapter.map(|a| a as &windows::Win32::Graphics::Dxgi::IDXGIAdapter),

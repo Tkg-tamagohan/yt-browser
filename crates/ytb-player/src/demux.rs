@@ -325,6 +325,8 @@ impl DemuxStreamInfo {
             fps_hint: None,
             parameters: stream.parameters(),
             sample_aspect_ratio: {
+                // SAFETY: `stream` は `ffmpeg-next` が借用保証する有効な `AVStream` 参照であり、
+                // `as_ptr()` は非 null かつ初期化済み構造体を指す（読み取り専用フィールド参照のみ）。
                 let stream_sar = unsafe { (*stream.as_ptr()).sample_aspect_ratio };
                 let stream_sar = normalized_sample_aspect_ratio(
                     u32::try_from(stream_sar.num).unwrap_or(0),
@@ -334,6 +336,8 @@ impl DemuxStreamInfo {
                     stream_sar
                 } else {
                     let parameters = stream.parameters();
+                    // SAFETY: `parameters` は直前に取得した所有済みの有効な `AVCodecParameters` であり、
+                    // `as_ptr()` は非 null かつ初期化済み構造体を指す（読み取り専用フィールド参照のみ）。
                     let codec_sar = unsafe { (*parameters.as_ptr()).sample_aspect_ratio };
                     normalized_sample_aspect_ratio(
                         u32::try_from(codec_sar.num).unwrap_or(0),

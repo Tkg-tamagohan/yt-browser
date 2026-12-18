@@ -25,6 +25,9 @@ mod windows_shader_compile {
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
 
     fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+        // SAFETY: `blob` は `D3DCompile` が返した有効な COM `ID3DBlob` 参照であり、
+        // `GetBufferPointer()` は `GetBufferSize()` バイト分の連続バッファを指す。
+        // 戻り値スライスの寿命は `&ID3DBlob` に束縛されるため解放後参照は起きない。
         unsafe {
             let ptr = blob.GetBufferPointer() as *const u8;
             let len = blob.GetBufferSize();
@@ -38,6 +41,9 @@ mod windows_shader_compile {
         let target_c = CString::new(target).unwrap();
         let mut code_blob: Option<ID3DBlob> = None;
         let mut error_blob: Option<ID3DBlob> = None;
+        // SAFETY: `source` は有効なスライスのポインタ・長さであり、`source_name`・`entry_c`・
+        // `target_c` は NUL 終端済み `CString` として呼び出し完了まで生存する。
+        // 出力 `code_blob`・`error_blob` は COM 所有権を `Option<ID3DBlob>` へ受け取り Drop で解放される。
         let result = unsafe {
             D3DCompile(
                 source.as_ptr().cast(),

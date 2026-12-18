@@ -89,6 +89,8 @@ pub(super) fn configure_software_decoder_threading(context: &mut ffmpeg::codec::
         kind: ffmpeg::codec::threading::Type::Frame,
         count: software_decoder_thread_count(),
     });
+    // SAFETY: `context.as_mut_ptr()` は独占可変借用中の未オープン `AVCodecContext*` であり、
+    // スカラーフィールド `thread_type` のビットフラグ設定のみ行う。
     unsafe {
         // ffmpeg-next の threading::Type は単一種別だけを表現できるため、
         // Frame 並列を設定した後に Slice 並列ビットを直接追加する。
@@ -97,10 +99,20 @@ pub(super) fn configure_software_decoder_threading(context: &mut ffmpeg::codec::
     }
 }
 
+/// FFmpeg の `AVCodecContext::get_format` コールバック。希望する HW ピクセルフォーマットが
+/// 候補一覧にあればそれを選択し、無ければ FFmpeg 既定選択へフォールバックする。
+///
+/// # Safety
+///
+/// FFmpeg の `get_format` コールバック規約に従い、`context` は呼び出し中生存する有効な
+/// `AVCodecContext*`（または NULL）、`formats` は `AV_PIX_FMT_NONE` 終端の有効な配列ポインタ
+/// （または NULL）であること。`(*context).opaque` は `pixel_format as usize + 1` または NULL を格納する。
 pub(super) unsafe extern "C" fn hardware_get_format(
     context: *mut ffmpeg::ffi::AVCodecContext,
     formats: *const ffmpeg::ffi::AVPixelFormat,
 ) -> ffmpeg::ffi::AVPixelFormat {
+    // SAFETY: `context`・`formats` の非 null を確認したうえで、`AV_PIX_FMT_NONE` 終端の
+    // 候補配列を走査し、一致が無ければ `avcodec_default_get_format` へ委譲する。
     unsafe {
         if context.is_null() || formats.is_null() {
             return ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE;
@@ -130,6 +142,8 @@ pub(super) fn hardware_pixel_format(
     codec: ffmpeg::Codec,
     device_type: ffmpeg::ffi::AVHWDeviceType,
 ) -> Option<ffmpeg::ffi::AVPixelFormat> {
+    // SAFETY: `codec.as_ptr()` は有効な静的 `AVCodec*` であり、`avcodec_get_hw_config` は
+    // 読み取り専用の静的設定構造体ポインタまたは NULL を返す（解放不要）。
     unsafe {
         let mut index = 0;
         loop {
@@ -152,6 +166,8 @@ pub(super) fn find_hardware_decoder(
     codec_id: ffmpeg::codec::Id,
     device_type: ffmpeg::ffi::AVHWDeviceType,
 ) -> Option<(ffmpeg::Codec, ffmpeg::ffi::AVPixelFormat)> {
+    // SAFETY: `opaque` を NULL 初期化して `av_codec_iterate` で FFmpeg の静的コーデック表を走査し、
+    // NULL で終了する。返却される `AVCodec*` はプロセス寿命の不変データであり解放不要。
     unsafe {
         let wanted_id: ffmpeg::ffi::AVCodecID = codec_id.into();
         let mut opaque = std::ptr::null_mut();
@@ -213,6 +229,9 @@ fn open_hardware_decoder(
             backend.name()
         )));
     };
+    // SAFETY: `context.as_mut_ptr()` は独占所有の未オープン `AVCodecContext*`。
+    // `av_hwdevice_ctx_create` 成功時に得た `AVBufferRef*` 所有権を `hw_device_ctx` へ移譲する
+    // （`Context::drop` 時の `avcodec_free_context` で解放される）。`opaque` は整数値のため解放不要。
     unsafe {
         let context_ptr = context.as_mut_ptr();
         let mut device_context = std::ptr::null_mut();
@@ -240,6 +259,9 @@ fn open_hardware_decoder(
         .map_err(Into::into)
 }
 
+// SAFETY: FFmpeg `AVD3D11VADeviceContext::lock` コールバック。`lock_ctx` は
+// `open_d3d11_zero_copy_decoder` が `Arc::into_raw` で登録した `ReentrantDeviceLock` であり、
+// `d3d11_ffmpeg_free_lock` 実行まで生存し共有参照からの再入可能ロック操作はスレッド安全。
 #[cfg(windows)]
 unsafe extern "C" fn d3d11_ffmpeg_lock(lock_ctx: *mut std::ffi::c_void) {
     if !lock_ctx.is_null() {
@@ -248,6 +270,8 @@ unsafe extern "C" fn d3d11_ffmpeg_lock(lock_ctx: *mut std::ffi::c_void) {
     }
 }
 
+// SAFETY: FFmpeg `AVD3D11VADeviceContext::unlock` コールバック。`d3d11_ffmpeg_lock` と対で呼ばれ、
+// `lock_ctx` は `d3d11_ffmpeg_free_lock` 実行まで生存する有効な `ReentrantDeviceLock` である。
 #[cfg(windows)]
 unsafe extern "C" fn d3d11_ffmpeg_unlock(lock_ctx: *mut std::ffi::c_void) {
     if !lock_ctx.is_null() {
@@ -256,6 +280,8 @@ unsafe extern "C" fn d3d11_ffmpeg_unlock(lock_ctx: *mut std::ffi::c_void) {
     }
 }
 
+// SAFETY: FFmpeg `AVHWDeviceContext::free` コールバック。デバイスコンテキスト破棄時に 1 回だけ
+// 呼ばれ、`user_opaque` の `Arc::into_raw` 由来ポインタを `Arc::from_raw` で回収後 NULL クリアする。
 #[cfg(windows)]
 unsafe extern "C" fn d3d11_ffmpeg_free_lock(ctx: *mut ffmpeg::ffi::AVHWDeviceContext) {
     if !ctx.is_null() && !(*ctx).user_opaque.is_null() {
@@ -272,6 +298,7 @@ struct OwnedVideoFrame(#[allow(dead_code)] Video);
 // 所有後は一切書き換えず `Drop` 時の `av_frame_free` のみを行う。
 #[cfg(windows)]
 unsafe impl Send for OwnedVideoFrame {}
+// SAFETY: 同上。`&OwnedVideoFrame` 経由での可変操作は存在せず、参照カウント解放のみ行うため Sync は安全。
 #[cfg(windows)]
 unsafe impl Sync for OwnedVideoFrame {}
 
@@ -336,6 +363,9 @@ impl D3d11ZeroCopyState {
         let width = decoded.width();
         let height = decoded.height();
         let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(&decoded, fallback_sar);
+        // SAFETY: `decoded` は有効な D3D11VA `AVFrame`。FFmpeg D3D11VA 規約に従い `data[0]` に
+        // `ID3D11Texture2D*`、`data[1]` に配列スライス番号が格納される。`hw_frames_ctx` と `data` は
+        // 非 null 確認のうえで `sw_format` のみ読み取る。
         let (raw_tex, array_slice, is_10bit) = unsafe {
             let ptr = decoded.as_ptr();
             let raw_tex = (*ptr).data[0] as *mut std::ffi::c_void;
@@ -359,6 +389,9 @@ impl D3d11ZeroCopyState {
                 "D3D11VA フレームの ID3D11Texture2D ポインタが null です".into(),
             ));
         }
+        // SAFETY: `raw_tex` は直前で非 null 確認済みの `AVFrame::data[0]` 由来 `ID3D11Texture2D*`
+        // （`decoded` 生存中有効）であり、`from_raw_borrowed` で借用直後に `clone()` して
+        // COM 参照カウントを増やした独立所有ハンドルを得る。
         let texture = unsafe {
             ID3D11Texture2D::from_raw_borrowed(&raw_tex)
                 .ok_or_else(|| YtbError::Ffmpeg("ID3D11Texture2D の借用に失敗しました".into()))?
@@ -370,6 +403,8 @@ impl D3d11ZeroCopyState {
         // 一次経路 (B-2): デコーダ Texture2DArray スライスを GPU コピー 0 回で直接 SRV サンプル。
         if !self.use_ring_fallback {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: `texture` は COM 参照カウントで生存保証された有効な `ID3D11Texture2D`、
+            // `&mut desc` は有効な書き込み先（読み取り専用メタデータ照会）。
             unsafe { texture.GetDesc(&mut desc) };
             let tex_key = raw_tex as usize;
             let array_size = desc.ArraySize.max(1);
@@ -500,6 +535,10 @@ pub(super) fn open_d3d11_zero_copy_decoder(
             "d3d11va ゼロコピーに対応する decoder hwaccel が見つかりません".into(),
         ));
     };
+    // SAFETY: `av_hwdevice_ctx_alloc` で確保した D3D11VA `AVHWDeviceContext` へ、
+    // COM 参照カウントを加算した `device` / `device_context`（`clone().into_raw()`、FFmpeg 破棄時に Release）と
+    // `Arc::into_raw` の `ReentrantDeviceLock`（`d3d11_ffmpeg_free_lock` で必ず回収）を設定する。
+    // `av_hwdevice_ctx_init` 失敗時は `av_buffer_unref` で解放し、成功時は `(*context_ptr).hw_device_ctx` へ所有権移転する。
     unsafe {
         let mut device_ctx_buf = ffmpeg::ffi::av_hwdevice_ctx_alloc(
             ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,

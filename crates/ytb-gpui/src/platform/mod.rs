@@ -244,6 +244,9 @@ pub fn enumerate_monitor_names() -> Option<Vec<Option<String>>> {
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
     };
 
+    // SAFETY: `EnumDisplayMonitors` から同一スレッド上で同期呼び出しされる `MONITORENUMPROC`。
+    // `lparam` は呼び出し元の `&mut names`（非 null・適切アライン・列挙完了まで生存）を指し、
+    // 逐次実行のため可変参照の競合は起きない。
     unsafe extern "system" fn enum_proc(
         hmonitor: HMONITOR,
         _hdc: HDC,
@@ -271,6 +274,8 @@ pub fn enumerate_monitor_names() -> Option<Vec<Option<String>>> {
     }
 
     let mut names: Vec<Option<String>> = Vec::new();
+    // SAFETY: `enum_proc` は `MONITORENUMPROC` 規約を満たし、`&mut names` は
+    // `EnumDisplayMonitors` が同期的に返るまでスタック上で有効かつ他から参照されない。
     let ok = unsafe {
         EnumDisplayMonitors(
             std::ptr::null_mut(),
@@ -304,6 +309,9 @@ pub fn enumerate_monitors() -> Vec<ytb_core::model::MonitorInfo> {
 
     const MONITORINFOF_PRIMARY: u32 = 1;
 
+    // SAFETY: `EnumDisplayMonitors` から同一スレッド上で同期呼び出しされる `MONITORENUMPROC`。
+    // `lparam` は呼び出し元の `&mut list`（非 null・適切アライン・列挙完了まで生存）を指し、
+    // 逐次実行のため可変参照の競合は起きない。
     unsafe extern "system" fn enum_proc(
         hmonitor: HMONITOR,
         _hdc: HDC,
@@ -341,6 +349,8 @@ pub fn enumerate_monitors() -> Vec<ytb_core::model::MonitorInfo> {
     }
 
     let mut list: Vec<ytb_core::model::MonitorInfo> = Vec::new();
+    // SAFETY: `enum_proc` は `MONITORENUMPROC` 規約を満たし、`&mut list` は
+    // `EnumDisplayMonitors` が同期的に返るまでスタック上で有効かつ他から参照されない。
     let _ = unsafe {
         EnumDisplayMonitors(
             std::ptr::null_mut(),
@@ -378,27 +388,37 @@ pub fn monitor_for_window_id(window_id: u64) -> Option<ytb_core::model::MonitorI
         return None;
     }
     let hwnd = window_id as usize as HWND;
+    // SAFETY: `hwnd` は非 null 確認済みであり、`IsWindow` は無効ハンドルに対しても安全に 0 を返す読み取り専用 API。
     if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
         return None;
     }
 
+    // SAFETY: `hwnd` は直前の `IsWindow` で存在確認済みのウィンドウハンドル。
     let hmonitor = if unsafe { IsIconic(hwnd) } != 0 {
+        // SAFETY: `WINDOWPLACEMENT` は Win32 の POD C 構造体であり全ビット 0 初期化が有効。
         let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
         wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        // SAFETY: `hwnd` は有効確認済み、`&mut wp` は `length` 設定済みの有効な書き込み先。
         if unsafe { GetWindowPlacement(hwnd, &mut wp) } != 0 {
+            // SAFETY: `&wp.rcNormalPosition` は直前で初期化された有効な `RECT` 参照。戻り値 `HMONITOR` は解放不要。
             unsafe { MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST) }
         } else {
+            // SAFETY: `hwnd` は存在確認済み。戻り値 `HMONITOR` は OS 共有ハンドルで解放不要。
             unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
         }
     } else {
+        // SAFETY: `hwnd` は存在確認済み。戻り値 `HMONITOR` は OS 共有ハンドルで解放不要。
         unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
     };
     if hmonitor.is_null() {
         return None;
     }
 
+    // SAFETY: `MONITORINFOEXW` は Win32 の POD C 構造体であり全ビット 0 初期化が有効。
     let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `hmonitor` は非 null 確認済み、`&mut info.monitorInfo` は `cbSize` に
+    // `MONITORINFOEXW` サイズを設定した先頭フィールドへの有効な可変ポインタ。
     if unsafe { GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut _) } == 0 {
         return None;
     }
@@ -450,6 +470,9 @@ pub fn find_current_process_window_by_title(expected_title: &str) -> Option<isiz
         found: Option<isize>,
     }
 
+    // SAFETY: `EnumWindows` から同一スレッド上で同期呼び出しされる `WNDENUMPROC`。
+    // `lparam` は呼び出し元の `&mut state`（非 null・適切アライン・列挙完了まで生存）を指し、
+    // 逐次実行のため可変参照の競合は起きない。
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let state = &mut *(lparam as *mut Search<'_>);
         let mut pid: u32 = 0;
@@ -483,6 +506,8 @@ pub fn find_current_process_window_by_title(expected_title: &str) -> Option<isiz
         expected: expected_title,
         found: None,
     };
+    // SAFETY: `enum_proc` は `WNDENUMPROC` 規約を満たし、`&mut state` は
+    // `EnumWindows` が同期的に返るまでスタック上で有効かつ他から参照されない。
     unsafe {
         EnumWindows(Some(enum_proc), &mut state as *mut Search<'_> as LPARAM);
     }
@@ -506,6 +531,8 @@ pub fn set_window_always_on_top(hwnd: isize, ontop: bool) -> Result<(), String> 
         return Err("対象ウィンドウハンドルが無効です".to_string());
     }
     let insert_after = if ontop { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    // SAFETY: `hwnd` は非 0 確認済みのウィンドウハンドル。`SetWindowPos` は無効ハンドルに対しても
+    // 0 を返して安全に失敗し、ハンドル所有権や呼び出し側メモリを変更しない。
     let ok = unsafe {
         SetWindowPos(
             hwnd as HWND,
@@ -543,6 +570,8 @@ pub fn bring_hwnd_to_front(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    // SAFETY: `hwnd` は非 0 確認済みのウィンドウハンドル。`IsIconic` / `ShowWindow` /
+    // `SetForegroundWindow` はハンドル所有権を変更せず、無効ハンドルでも安全に失敗する。
     unsafe {
         let h = hwnd as HWND;
         if IsIconic(h) != 0 {
@@ -573,6 +602,9 @@ pub fn apply_app_icon_to_hwnd(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    // SAFETY: `GetModuleHandleW(NULL)` は現モジュールの不変ハンドル（解放不要）を返し、
+    // `LoadImageW(..., LR_SHARED)` は OS 共有のアイコンハンドルを返すため `DestroyIcon` 不要。
+    // `SendMessageW(WM_SETICON)` は非 0 確認済みの `hwnd` へアイコン参照を渡すのみで安全。
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         if hinst.is_null() {

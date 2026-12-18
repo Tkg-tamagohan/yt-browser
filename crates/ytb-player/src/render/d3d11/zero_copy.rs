@@ -159,8 +159,10 @@ pub struct D3d11SharedDeviceContext {
 }
 
 // SAFETY: `ID3D11Device` は `ID3D11Multithread::SetMultithreadProtected(TRUE)` 下でスレッド安全、
-// `ID3D11DeviceContext` は `device_lock` で直列化される。
+// `ID3D11DeviceContext` は `device_lock` で直列化されるため別スレッドへの移動は安全。
 unsafe impl Send for D3d11SharedDeviceContext {}
+// SAFETY: 同上。`ID3D11Device` への読み取り・生成は `SetMultithreadProtected(TRUE)` で保護され、
+// `ID3D11DeviceContext` 操作は `device_lock`（`ReentrantDeviceLock`）で直列化されるため共有参照も安全。
 unsafe impl Sync for D3d11SharedDeviceContext {}
 
 impl D3d11SharedDeviceContext {
@@ -203,6 +205,8 @@ impl D3d11SharedDeviceContext {
     }
 
     pub fn device_removed_reason(&self) -> Result<(), u32> {
+        // SAFETY: `self.device` は `SetMultithreadProtected(TRUE)` 下の有効な `ID3D11Device` COM 参照であり、
+        // デバイスロスト理由の読み取り照会のみでスレッド安全。
         unsafe { self.device.GetDeviceRemovedReason() }.map_err(|e| e.code().0 as u32)
     }
 
@@ -220,6 +224,7 @@ impl D3d11SharedDeviceContext {
             ));
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `texture` は有効な `ID3D11Texture2D` COM 参照、`&mut desc` は有効な出力先。
         unsafe { texture.GetDesc(&mut desc) };
         if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
             return Err(YtbError::Render(
@@ -259,8 +264,11 @@ pub(super) struct RingPoolInner {
     waiters: AtomicUsize,
 }
 
-// SAFETY: `ID3D11Texture2D` / `ID3D11ShaderResourceView` は不変生成後の共有参照のみで扱う。
+// SAFETY: `ID3D11Texture2D` / `ID3D11ShaderResourceView` は生成後不変であり、
+// COM 参照カウントはスレッド安全のため別スレッドへの移動・解放は安全。
 unsafe impl Send for RingPoolInner {}
+// SAFETY: 同上。各スロットの可変利用権は `free_indices`（`Mutex`）による排他貸出で制御され、
+// 保持する COM ビュー自体は共有読み取りのみのため Sync は安全。
 unsafe impl Sync for RingPoolInner {}
 
 /// B-1 自動退避用: 同一 `ID3D11Device` 上の独立 `NV12` / `P010` テクスチャリング（`K = 4`）。
@@ -338,6 +346,8 @@ impl D3d11ZeroCopyRing {
         };
         {
             let _guard = self.shared.device_lock().lock();
+            // SAFETY: 直前で `device_lock` を獲得済みのため `ID3D11DeviceContext` への操作は直列化されている。
+            // `slot.texture` と `src_texture` は同一 `ID3D11Device` 上の有効な COM テクスチャ、`&src_box` は有効な参照。
             unsafe {
                 self.shared.context().CopySubresourceRegion(
                     &slot.texture,
@@ -403,8 +413,10 @@ pub struct D3d11ZeroCopyFrame {
     pub(super) device_generation: u64,
 }
 
-// SAFETY: 内部の `ID3D11Texture2D` と `Arc` はスレッド安全に共有・解放できる。
+// SAFETY: 内部の COM ビュー（`DirectArraySrvs`）・`Arc`・`D3d11RingSlotLease` は
+// スレッド安全に所有権移動・参照カウント解放できる。
 unsafe impl Send for D3d11ZeroCopyFrame {}
+// SAFETY: 同上。生成後に内部リソースを書き換える操作はなく、共有参照は読み取りのみのため Sync は安全。
 unsafe impl Sync for D3d11ZeroCopyFrame {}
 
 impl std::fmt::Debug for D3d11ZeroCopyFrame {
@@ -429,6 +441,7 @@ impl D3d11ZeroCopyFrame {
         device_generation: u64,
     ) -> Self {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `texture` は有効な `ID3D11Texture2D` COM 参照、`&mut desc` は有効な出力先。
         unsafe { texture.GetDesc(&mut desc) };
         Self {
             inner: D3d11ZeroCopyInner::DirectArraySlice {
@@ -485,9 +498,12 @@ pub(super) fn create_array_nv12_p010_srvs(
         ..y_desc
     };
     let mut y_srv = None;
+    // SAFETY: `device` は `SetMultithreadProtected(TRUE)` 下の有効な `ID3D11Device`、`texture` は同デバイス上の
+    // 有効な `ID3D11Texture2D`、`y_desc` は有効な SRV 記述子。生成された COM 所有権は `Option` が管理する。
     unsafe { device.CreateShaderResourceView(texture, Some(&y_desc), Some(&mut y_srv)) }
         .map_err(|e| YtbError::Render(format!("DirectArray Y SRV 作成失敗: {e}")))?;
     let mut uv_srv = None;
+    // SAFETY: 同上、`uv_desc` で UV プレーン用 SRV を生成し COM 所有権を `Option` へ受け取る。
     unsafe { device.CreateShaderResourceView(texture, Some(&uv_desc), Some(&mut uv_srv)) }
         .map_err(|e| YtbError::Render(format!("DirectArray UV SRV 作成失敗: {e}")))?;
     Ok((
@@ -547,14 +563,19 @@ fn create_ring_pool(
     let mut slots = Vec::with_capacity(ZERO_COPY_RING_SLOTS);
     for _ in 0..ZERO_COPY_RING_SLOTS {
         let mut texture = None;
+        // SAFETY: `device` は有効な `ID3D11Device`、`desc` は 2 の倍数整合済みの NV12/P010 記述子。
+        // 生成された COM テクスチャ所有権は `Option<ID3D11Texture2D>` が管理する。
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
             .map_err(|e| YtbError::Render(format!("ZeroCopy Ring Texture2D 作成失敗: {e}")))?;
         let texture =
             texture.ok_or_else(|| YtbError::Render("ZeroCopy Ring Texture2D が null".into()))?;
         let mut y_srv = None;
+        // SAFETY: `device` と直前で生成した `texture` は同一デバイス上の有効な COM 参照であり、
+        // `y_srv_desc` で Y プレーン用 SRV を生成して所有権を `Option` へ受け取る。
         unsafe { device.CreateShaderResourceView(&texture, Some(&y_srv_desc), Some(&mut y_srv)) }
             .map_err(|e| YtbError::Render(format!("ZeroCopy Ring Y SRV 作成失敗: {e}")))?;
         let mut uv_srv = None;
+        // SAFETY: 同上、`uv_srv_desc` で UV プレーン用 SRV を生成して所有権を `Option` へ受け取る。
         unsafe { device.CreateShaderResourceView(&texture, Some(&uv_srv_desc), Some(&mut uv_srv)) }
             .map_err(|e| YtbError::Render(format!("ZeroCopy Ring UV SRV 作成失敗: {e}")))?;
         slots.push(RingSlotEntry {

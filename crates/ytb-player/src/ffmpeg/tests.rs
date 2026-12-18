@@ -238,6 +238,8 @@ fn p8_hw_009_stale_decode_generation_cannot_write_shared_state() {
 #[test]
 fn p8_hw_006_format_negotiation_falls_back_to_software_format() {
     ffmpeg::init().expect("ffmpeg を初期化できること");
+    // SAFETY: テスト用 `AVCodecContext` を確保・非 null 検証し、`AV_PIX_FMT_NONE` 終端配列を
+    // `hardware_get_format` へ渡したうえで直後に `avcodec_free_context` で解放する。
     unsafe {
         let codec = ffmpeg::ffi::avcodec_find_decoder(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264);
         assert!(!codec.is_null());
@@ -352,6 +354,7 @@ fn p9f_thread_001_software_decoder_threading_uses_frame_and_slice_bits() {
     assert_eq!(software_decoder_thread_count(), expected);
     let mut context = ffmpeg::codec::context::Context::new();
     configure_software_decoder_threading(&mut context);
+    // SAFETY: `context` はローカル所有の有効な `AVCodecContext` であり、スカラー設定値の読み取りのみ行う。
     unsafe {
         assert_eq!((*context.as_ptr()).thread_count as usize, expected);
         assert_eq!(
@@ -410,6 +413,8 @@ fn v42_zc_007_reused_transfer_scalar_props_does_not_accumulate_side_data() {
     ffmpeg::init().expect("ffmpeg init");
     let mut src = Video::new(Pixel::NV12, 16, 16);
     let mut dst = Video::new(Pixel::NV12, 16, 16);
+    // SAFETY: `src`・`dst` はローカル独占所有の有効かつ非エイリアスな `AVFrame` であり、
+    // side_data 追加および `copy_reused_transfer_scalar_props` の `# Safety` 前提を満たす。
     unsafe {
         let src_ptr = src.as_mut_ptr();
         let dst_ptr = dst.as_mut_ptr();
@@ -477,6 +482,8 @@ fn v42_zc_010_skipped_seek_frame_propagates_hdr_metadata_to_shared() {
 
     // シーク先行フレーム（表示時刻より前）のみに MaxCLL=4000 / MaxFALL=1000 が付いている場合
     let mut leading = Video::new(Pixel::YUV420P, 64, 64);
+    // SAFETY: `leading` はローカル独占所有の有効な `AVFrame`。`av_frame_new_side_data(..., 8)` が
+    // 返した非 null `AVFrameSideData` の `data` は 8 バイト確保済みのため `from_raw_parts_mut` は境界内。
     unsafe {
         let sd = ffmpeg::ffi::av_frame_new_side_data(
             leading.as_mut_ptr(),
@@ -1424,6 +1431,7 @@ fn open_single_thread_test_decoder(
 ) -> ffmpeg::decoder::Video {
     let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters.clone())
         .expect("codec context from params");
+    // SAFETY: `ctx` はローカル独占所有の未オープン `AVCodecContext` であり、`thread_count` のみ設定する。
     unsafe {
         (*ctx.as_mut_ptr()).thread_count = 1;
     }
@@ -1811,6 +1819,7 @@ fn i482_vid_05_eof_drain_invalid_data_latches_without_transient_recovery() {
     // 即座に終端ラッチへ遷移することを検証する。
     let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters.clone())
         .expect("codec context from params");
+    // SAFETY: `ctx` はローカル独占所有の未オープン `AVCodecContext` であり、`thread_count` のみ設定する。
     unsafe {
         (*ctx.as_mut_ptr()).thread_count = 4;
     }
@@ -2281,6 +2290,8 @@ fn devlost_10_evict_gpu_frames_on_device_lost_preserves_eof_and_error() {
             MiscFlags: 0,
         };
         let mut tex = None;
+        // SAFETY: `ctx.device()` は有効な D3D11 デバイス COM 参照、`desc` は有効な NV12 記述子であり、
+        // 生成された COM テクスチャ所有権は `Option<ID3D11Texture2D>` へ受け取り Drop で解放される。
         unsafe { ctx.device().CreateTexture2D(&desc, None, Some(&mut tex)) }
             .expect("create nv12 tex");
         let tex = tex.expect("nv12 tex");

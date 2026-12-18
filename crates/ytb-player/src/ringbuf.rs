@@ -17,9 +17,12 @@ struct StickyWakeEvent {
     handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
-// SAFETY: Win32 Event HANDLE は複数スレッドからの SetEvent / WaitForSingleObject で安全に共有できる。
+// SAFETY: Win32 Event カーネルハンドルはプロセス共通テーブル上の値であり、別スレッドへ移動して
+// `Drop` で 1 回だけ `CloseHandle` できる。
 #[cfg(windows)]
 unsafe impl Send for StickyWakeEvent {}
+// SAFETY: Win32 Event カーネルハンドルへの `SetEvent` / `WaitForSingleObject` は
+// OS カーネル側で同期されるため複数スレッドから共有参照で安全に使用できる。
 #[cfg(windows)]
 unsafe impl Sync for StickyWakeEvent {}
 
@@ -28,6 +31,8 @@ impl StickyWakeEvent {
     fn new() -> Self {
         use windows_sys::Win32::System::Threading::CreateEventW;
         // bManualReset = 0 (auto-reset), bInitialState = 0 (non-signaled)
+        // SAFETY: NULL セキュリティ属性（既定）・無名 auto-reset Event の生成。
+        // 直後に非 null 検証し、所有権は `Self` へ保持して `Drop` で 1 回だけ `CloseHandle` する。
         let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         assert!(!handle.is_null(), "CreateEventW に失敗しました");
         Self { handle }
@@ -36,12 +41,14 @@ impl StickyWakeEvent {
     #[inline]
     fn signal(&self) {
         use windows_sys::Win32::System::Threading::SetEvent;
+        // SAFETY: `self.handle` は `new()` で非 null 確認済みの有効な Event ハンドルであり、`Drop` まで生存する。
         let _ = unsafe { SetEvent(self.handle) };
     }
 
     #[inline]
     fn wait(&self) {
         use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        // SAFETY: `self.handle` は `new()` で非 null 確認済みの有効な Event ハンドルであり、`Drop` まで生存する。
         let _ = unsafe { WaitForSingleObject(self.handle, INFINITE) };
     }
 }
@@ -50,6 +57,7 @@ impl StickyWakeEvent {
 impl Drop for StickyWakeEvent {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: `self.handle` は本構造体が独占所有する有効な Event ハンドルであり、`Drop` で 1 回だけ閉じる。
         let _ = unsafe { CloseHandle(self.handle) };
     }
 }
