@@ -25,9 +25,7 @@ use crate::logic::playback_error::{
 use crate::logic::queue::should_emit_player_ended_toast;
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{ui_confirm_unsaved_enabled, SETTING_UI_CONFIRM_UNSAVED};
-use crate::logic::shell_notify::{
-    plan_core_event_ui_effect, CoreEventKind, EventToastPolicy, ShellTab,
-};
+use crate::logic::shell_notify::{plan_core_event_ui_effect, CoreEventKind, EventToastPolicy};
 use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 use crate::theme::{
     Density, ThemeMode, UiFontFamily, SETTING_UI_DENSITY, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME,
@@ -102,16 +100,6 @@ pub(super) fn coalesce_event_batch(batch: Vec<Arc<AppEvent>>) -> Vec<Arc<AppEven
     }
 
     out
-}
-
-fn to_shell_tab(tab: NavTab) -> ShellTab {
-    match tab {
-        NavTab::Play => ShellTab::Play,
-        NavTab::Feed => ShellTab::Feed,
-        NavTab::Search => ShellTab::Search,
-        NavTab::Library => ShellTab::Library,
-        NavTab::Settings => ShellTab::Settings,
-    }
 }
 
 fn to_nav_tab(tab: OpenUrlTargetTab) -> NavTab {
@@ -244,7 +232,7 @@ impl ShellView {
             AppEvent::FeedNewItems(ev) => {
                 let fx = plan_core_event_ui_effect(
                     CoreEventKind::FeedNewItems,
-                    to_shell_tab(self.active_tab),
+                    self.active_tab.to_shell_tab(),
                 );
                 if fx.toast == EventToastPolicy::Always {
                     let count_str = ev.count.to_string();
@@ -262,7 +250,7 @@ impl ShellView {
             AppEvent::FeedStatus(ev) => {
                 let fx = plan_core_event_ui_effect(
                     CoreEventKind::FeedStatus,
-                    to_shell_tab(self.active_tab),
+                    self.active_tab.to_shell_tab(),
                 );
                 if fx.toast == EventToastPolicy::Always {
                     let kind = match ev.level.as_str() {
@@ -281,7 +269,7 @@ impl ShellView {
             AppEvent::FeedKindUpdated(_) => {
                 let fx = plan_core_event_ui_effect(
                     CoreEventKind::FeedKindUpdated,
-                    to_shell_tab(self.active_tab),
+                    self.active_tab.to_shell_tab(),
                 );
                 if fx.reload_feed {
                     self.feed_load_items(cx);
@@ -291,7 +279,7 @@ impl ShellView {
             AppEvent::FeedReadUpdated(_) => {
                 let fx = plan_core_event_ui_effect(
                     CoreEventKind::FeedReadUpdated,
-                    to_shell_tab(self.active_tab),
+                    self.active_tab.to_shell_tab(),
                 );
                 if fx.reload_feed {
                     self.feed_load_items(cx);
@@ -352,7 +340,7 @@ impl ShellView {
             AppEvent::ChatStatus(st) => {
                 let fx = plan_core_event_ui_effect(
                     CoreEventKind::ChatStatus,
-                    to_shell_tab(self.active_tab),
+                    self.active_tab.to_shell_tab(),
                 );
                 self.handle_chat_status(st.clone(), cx);
                 fx.notify_shell

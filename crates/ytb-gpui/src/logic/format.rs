@@ -248,6 +248,15 @@ pub fn fmt_views(lang: Language, views: Option<i64>) -> String {
     }
 }
 
+/// 現在再生速度に一致するプリセット値文字列を返す（該当なし時は空文字）。
+pub fn selected_speed_preset(speed: f64) -> String {
+    SPEED_PRESETS
+        .iter()
+        .find(|&&spd| (speed - spd).abs() < 0.01)
+        .map(|spd| format!("{spd}"))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +441,21 @@ mod tests {
             resolve_saved_custom_quality(Some("bv*[height<=720]+ba"), Some("bv*[height<=1440]+ba")),
             Some("bv*[height<=1440]+ba".to_string())
         );
+    }
+
+    /// PL-05: 速度プリセット一致時は値文字列、非一致時は空文字を返すこと。
+    #[test]
+    fn pl_05_selected_speed_preset_matching_and_non_matching() {
+        for &spd in SPEED_PRESETS {
+            assert_eq!(selected_speed_preset(spd), format!("{spd}"));
+        }
+        // 0.01 未満の誤差は最も近いプリセットへ一致する
+        assert_eq!(selected_speed_preset(1.004), "1");
+        assert_eq!(selected_speed_preset(1.249), "1.25");
+        // プリセット外・NaN は空文字を返す
+        assert_eq!(selected_speed_preset(0.9), "");
+        assert_eq!(selected_speed_preset(1.1), "");
+        assert_eq!(selected_speed_preset(3.0), "");
+        assert_eq!(selected_speed_preset(f64::NAN), "");
     }
 }

@@ -16,6 +16,7 @@ pub mod livewait;
 pub mod overlays;
 pub mod pip_tile;
 pub mod playback_error;
+pub mod player;
 pub mod playlist;
 pub mod queue;
 pub mod scrollbar;

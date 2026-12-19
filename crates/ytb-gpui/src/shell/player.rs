@@ -25,11 +25,17 @@ use crate::logic::deeplink::parse_time_param_from_str;
 use crate::logic::desc::{parse_description, DescSegment};
 use crate::logic::format::{
     fmt_duration, link_copy_text, quality_label, sanitize_media_title, selected_audio_device_label,
-    selected_sub_label, SPEED_PRESETS,
+    selected_speed_preset, selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::pip_tile::{pip_tile_monitor, plan_tile_geometries};
 use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
-use crate::logic::queue::LoopMode;
+use crate::logic::player::{
+    is_ytdlp_ready, player_card_display_changed, player_dropdown_max_widths,
+    player_is_narrow_layout, player_state_unchanged, should_expand_play_diag,
+    should_show_jump_to_live_button,
+};
+use crate::logic::queue::{apply_player_media_title_to_queue, LoopMode};
+use crate::logic::shell_notify::{should_notify_shell_on_player_state, PlayerStateNotifyInput};
 use crate::platform;
 
 use super::overlays::PlayDropdownKind;
@@ -185,18 +191,27 @@ impl ShellView {
         let video_id = state.video_id.clone();
         let theme = self.theme;
         let show_segments = self.sponsor_show_segments;
+        let active_tab = self.active_tab.to_shell_tab();
         let on_play_tab = self.active_tab == NavTab::Play;
 
         let mut need_channel_fetch = false;
         let mut need_desc_fetch = false;
         let mut prev_video_for_chat: Option<String> = None;
 
-        let mut should_notify_shell = if let Some(entry) = self.cards.get_mut(&instance_id) {
+        let (is_new_card, display_changed) = if let Some(entry) = self.cards.get_mut(&instance_id) {
             if player_state_unchanged(&entry.state, &state) {
                 let had_panel = self.chat_panels.contains_key(&instance_id);
                 self.reconcile_chat_panel_on_player_state(instance_id, None, &video_id, cx);
                 let panel_changed = had_panel != self.chat_panels.contains_key(&instance_id);
-                return on_play_tab && panel_changed;
+                return should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                    active_tab,
+                    queue_surface: self.queue_panel_surface(),
+                    is_new_card: false,
+                    state_unchanged: true,
+                    display_changed: false,
+                    chat_panel_changed: panel_changed,
+                    queue_title_changed: false,
+                });
             }
             let video_changed = entry.state.video_id != video_id;
             let display_changed = player_card_display_changed(&entry.state, &state);
@@ -240,7 +255,7 @@ impl ShellView {
             if entry.desc_open && entry.desc_video_id != video_id {
                 need_desc_fetch = true;
             }
-            on_play_tab && display_changed
+            (false, display_changed)
         } else {
             let cached_segments = self
                 .sponsor_segments
@@ -300,7 +315,7 @@ impl ShellView {
             if !self.audio_devices_loaded && !self.audio_devices_loading {
                 self.refresh_audio_devices(cx);
             }
-            on_play_tab
+            (true, true)
         };
 
         let had_panel = self.chat_panels.contains_key(&instance_id);
@@ -310,9 +325,7 @@ impl ShellView {
             &video_id,
             cx,
         );
-        if on_play_tab && had_panel != self.chat_panels.contains_key(&instance_id) {
-            should_notify_shell = true;
-        }
+        let chat_panel_changed = had_panel != self.chat_panels.contains_key(&instance_id);
         if prev_video_for_chat.is_some() {
             self.close_play_dropdown_for_instance(instance_id, cx);
         }
@@ -325,18 +338,26 @@ impl ShellView {
         }
 
         // フォールバック表示のキュー項目を、再生で届いた実タイトルで補完する（仕様決定 BD）
+        let queue_surface = self.queue_panel_surface();
+        let mut queue_title_changed = false;
         if let Some(entry) = self.cards.get(&instance_id) {
             let vid = entry.state.video_id.clone();
             let title = entry.state.media_title.clone();
             let (q_fx, queue_panel_title_updated) =
                 apply_player_media_title_to_queue(&mut self.queue_store, &vid, &title);
-            if queue_panel_title_updated {
-                should_notify_shell = true;
-            }
+            queue_title_changed = queue_panel_title_updated;
             self.apply_queue_effects(q_fx, cx);
         }
 
-        should_notify_shell
+        should_notify_shell_on_player_state(PlayerStateNotifyInput {
+            active_tab,
+            queue_surface,
+            is_new_card,
+            state_unchanged: false,
+            display_changed,
+            chat_panel_changed,
+            queue_title_changed,
+        })
     }
 
     /// 再生開始エラー（`WorkflowError`）をトースト通知する。
@@ -2032,58 +2053,6 @@ impl ShellView {
     }
 }
 
-/// `PlayerState` がビット単位で完全同値か判定する（`GPUI-OPT-14`）。
-fn player_state_unchanged(prev: &PlayerState, next: &PlayerState) -> bool {
-    prev.instance_id == next.instance_id
-        && prev.video_id == next.video_id
-        && prev.pause == next.pause
-        && prev.position.to_bits() == next.position.to_bits()
-        && prev.duration.to_bits() == next.duration.to_bits()
-        && prev.fps.to_bits() == next.fps.to_bits()
-        && prev.state == next.state
-        && prev.volume.to_bits() == next.volume.to_bits()
-        && prev.mute == next.mute
-        && prev.speed.to_bits() == next.speed.to_bits()
-        && prev.media_title == next.media_title
-        && prev.format == next.format
-        && prev.audio_device == next.audio_device
-        && (Arc::ptr_eq(&prev.sub_tracks, &next.sub_tracks) || prev.sub_tracks == next.sub_tracks)
-        && prev.sid == next.sid
-        && prev.is_live == next.is_live
-}
-
-/// プレイヤーカード本体の描画項目（整数秒・再生状態・タイトル・音量・速度・画質/字幕/音声先・ライブ判定等）が
-/// 変化したかを判定する（`GPUI-OPT-04 第 1 段`: 4 Hz の小数秒更新でカード全体を再描画しない）。
-fn player_card_display_changed(prev: &PlayerState, next: &PlayerState) -> bool {
-    let prev_sec = prev
-        .position
-        .is_finite()
-        .then(|| prev.position.floor() as i64);
-    let next_sec = next
-        .position
-        .is_finite()
-        .then(|| next.position.floor() as i64);
-    prev_sec != next_sec
-        || prev.video_id != next.video_id
-        || prev.pause != next.pause
-        || prev.duration.to_bits() != next.duration.to_bits()
-        || prev.fps.to_bits() != next.fps.to_bits()
-        || prev.state != next.state
-        || prev.volume.to_bits() != next.volume.to_bits()
-        || prev.mute != next.mute
-        || prev.speed.to_bits() != next.speed.to_bits()
-        || prev.media_title != next.media_title
-        || prev.format != next.format
-        || prev.audio_device != next.audio_device
-        || (!Arc::ptr_eq(&prev.sub_tracks, &next.sub_tracks) && prev.sub_tracks != next.sub_tracks)
-        || prev.sid != next.sid
-        || prev.is_live != next.is_live
-}
-
-fn should_show_jump_to_live_button(state: &PlayerState) -> bool {
-    state.is_live
-}
-
 fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
     text.split('\n')
         .map(|raw_line| {
@@ -2111,339 +2080,135 @@ fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
         .collect()
 }
 
-/// `yt-dlp` のパス解決と `--version` 応答取得の双方が成功しているか判定する。
-fn is_ytdlp_ready(path: Option<&str>, version: Option<&str>) -> bool {
-    path.is_some_and(|p| !p.trim().is_empty()) && version.is_some_and(|v| !v.trim().is_empty())
-}
-
-/// 再生入力カード下部診断行を詳細前面表示へ展開すべきか判定する。
-///
-/// DB スキーマ初期化済み・DB エラーなし・`yt-dlp` 確認/更新中でない・`yt-dlp` 実行確認済み
-/// （パス解決かつバージョン応答取得済み）をすべて満たす正常時のみ `false`（コンパクト 1 行表示）を返す。
-fn should_expand_play_diag(
-    db_schema_version: Option<u32>,
-    db_error: Option<&str>,
-    ytdlp_checking: bool,
-    ytdlp_updating: bool,
-    ytdlp_ready: bool,
-) -> bool {
-    !(db_schema_version.is_some()
-        && db_error.is_none()
-        && !ytdlp_checking
-        && !ytdlp_updating
-        && ytdlp_ready)
-}
-
-/// 現在再生速度に一致するプリセット値文字列を返す（該当なし時は空文字）。
-fn selected_speed_preset(speed: f64) -> String {
-    SPEED_PRESETS
-        .iter()
-        .find(|&&spd| (speed - spd).abs() < 0.01)
-        .map(|spd| format!("{spd}"))
-        .unwrap_or_default()
-}
-
-/// 再生タブの実効幅計算で差し引くキューパネル幅（px）。
-const PLAYER_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
-
-/// 再生カード内ドロップダウントリガーを狭幅上限へ切り替える実効幅閾値（px）。
-const PLAYER_NARROW_CONTROLS_BREAKPOINT_PX: f32 = 420.0;
-
-/// ビューポート幅とキューパネル開閉状態から再生タブの実効幅（px）を算出する。
-fn player_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
-    if queue_open {
-        (viewport_width - PLAYER_QUEUE_PANEL_WIDTH_PX).max(0.0)
-    } else {
-        viewport_width.max(0.0)
-    }
-}
-
-/// 再生タブ内の各カードヘッダ・診断フッタ・関連パネルを狭幅レイアウトで描画すべきか判定する。
-///
-/// 最小幅 `600px` かつ `QueuePanel` 展開時（実効幅 `260px`）の横溢れ・極小潰れを防ぐため、
-/// 実効幅 `420px` 未満を狭幅と判定する。
-fn player_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
-    player_effective_width(viewport_width, queue_open) < PLAYER_NARROW_CONTROLS_BREAKPOINT_PX
-}
-
-/// 再生カードの画質／字幕および音声出力先ドロップダウントリガーの最大ラベル幅（px）を返す。
-///
-/// 最小幅 `600px` かつ `QueuePanel` 展開時（実効幅 `260px`）でも横溢れしないよう、
-/// 実効幅 `420px` 未満では `(120.0, 140.0)` へ縮小する。
-fn player_dropdown_max_widths(viewport_width: f32, queue_open: bool) -> (f32, f32) {
-    if player_is_narrow_layout(viewport_width, queue_open) {
-        (120.0, 140.0)
-    } else {
-        (160.0, 200.0)
-    }
-}
-
-/// 再生で届いた `media_title` をキューのフォールバック項目へ補完し、
-/// 統合 `QueuePanel` のキュー一覧が開口中でタイトルが実際に更新された場合は `true` を返す。
-fn apply_player_media_title_to_queue(
-    queue_store: &mut crate::logic::queue::QueueStore,
-    video_id: &str,
-    media_title: &str,
-) -> (crate::logic::queue::QueueEffects, bool) {
-    let queue_list_visible = queue_store.panel_open && queue_store.panel_side_tab.is_none();
-    let prev_title = queue_list_visible.then(|| queue_store.meta_of(video_id).title);
-    let fx = queue_store.on_player_media_title(video_id, media_title);
-    let title_updated = prev_title
-        .as_deref()
-        .is_some_and(|prev| queue_store.meta_of(video_id).title != prev);
-    (fx, title_updated)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::queue_panel_surface_of;
     use super::*;
-    use crate::logic::format::SPEED_PRESETS;
+    use crate::logic::queue::{QueuePanelSideTab, QueueStore};
+    use crate::logic::shell_notify::{QueuePanelSurface, ShellTab};
+    use ytb_core::model::VideoRef;
 
-    fn sample_player_state(is_live: bool, state: PlayStatus) -> PlayerState {
-        PlayerState {
-            instance_id: 1,
-            video_id: "dQw4w9WgXcQ".to_string(),
-            pause: false,
-            position: 42.0,
-            duration: 0.0,
-            fps: 60.0,
-            state,
-            volume: 100.0,
-            mute: false,
-            speed: 1.0,
-            media_title: "Live Stream".to_string(),
-            format: "best".to_string(),
-            audio_device: "auto".to_string(),
-            sub_tracks: Arc::from([]),
-            sid: "no".to_string(),
-            is_live,
+    fn seed_fallback_video(store: &mut QueueStore, video_id: &str) {
+        let _ = store.remember_meta(&VideoRef {
+            video_id: video_id.to_string(),
+            title: video_id.to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        });
+    }
+
+    /// PL-09: `apply_player_media_title_to_queue` と `should_notify_shell_on_player_state` の
+    /// 実結合契約を `NavTab` 変換 × 全 `QueuePanelSurface` × 経路別（新規/不変/変化）で検証する。
+    #[test]
+    fn pl_09_queue_title_enrichment_and_player_state_notify_contract() {
+        for nav_tab in NavTab::ALL {
+            let active_tab = nav_tab.to_shell_tab();
+            let on_play = nav_tab == NavTab::Play;
+            assert_eq!(active_tab == ShellTab::Play, on_play);
+
+            for (idx, (open, side_tab, expected_surface)) in [
+                (false, None, QueuePanelSurface::Closed),
+                (true, None, QueuePanelSurface::QueueList),
+                (
+                    true,
+                    Some(QueuePanelSideTab::Waits),
+                    QueuePanelSurface::Waits,
+                ),
+                (
+                    true,
+                    Some(QueuePanelSideTab::Bookmarks),
+                    QueuePanelSurface::Bookmarks,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut store = QueueStore::new();
+                store.panel_open = open;
+                store.panel_side_tab = side_tab;
+                let queue_surface = queue_panel_surface_of(&store);
+                assert_eq!(queue_surface, expected_surface);
+
+                // 1) フォールバック項目の初回実タイトル補完
+                let vid = format!("vidPl09_{idx:03}");
+                seed_fallback_video(&mut store, &vid);
+                let (_fx, queue_title_changed) =
+                    apply_player_media_title_to_queue(&mut store, &vid, "Resolved Title");
+                assert_eq!(
+                    queue_title_changed,
+                    expected_surface == QueuePanelSurface::QueueList
+                );
+
+                // 既存カード・表示変化なし: 非 Play タブでもキュー一覧表示中の実更新なら通知必須
+                assert_eq!(
+                    should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: false,
+                        display_changed: false,
+                        chat_panel_changed: false,
+                        queue_title_changed,
+                    }),
+                    expected_surface == QueuePanelSurface::QueueList
+                );
+
+                // 新規カード: Play タブまたはキュー一覧表示中の実更新なら通知必須
+                assert_eq!(
+                    should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: true,
+                        state_unchanged: false,
+                        display_changed: true,
+                        chat_panel_changed: false,
+                        queue_title_changed,
+                    }),
+                    on_play || expected_surface == QueuePanelSurface::QueueList
+                );
+
+                // 2) 同一タイトルの 2 回目は更新なし（非 Play タブでは通知されない）
+                let (_fx2, queue_title_changed_again) =
+                    apply_player_media_title_to_queue(&mut store, &vid, "Resolved Title");
+                assert!(!queue_title_changed_again);
+                assert!(!should_notify_shell_on_player_state(
+                    PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: false,
+                        display_changed: false,
+                        chat_panel_changed: false,
+                        queue_title_changed: queue_title_changed_again,
+                    }
+                ));
+
+                // 3) 早期復帰経路（state_unchanged）は Play タブかつチャットパネル変化時のみ通知
+                assert!(!should_notify_shell_on_player_state(
+                    PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: true,
+                        display_changed: false,
+                        chat_panel_changed: false,
+                        queue_title_changed: false,
+                    }
+                ));
+                assert_eq!(
+                    should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: true,
+                        display_changed: false,
+                        chat_panel_changed: true,
+                        queue_title_changed: false,
+                    }),
+                    on_play
+                );
+            }
         }
-    }
-
-    #[test]
-    fn jtl_ui_01_should_show_jump_to_live_button_only_when_live() {
-        assert!(should_show_jump_to_live_button(&sample_player_state(
-            true,
-            PlayStatus::Playing
-        )));
-        assert!(should_show_jump_to_live_button(&sample_player_state(
-            true,
-            PlayStatus::Paused
-        )));
-        assert!(!should_show_jump_to_live_button(&sample_player_state(
-            false,
-            PlayStatus::Playing
-        )));
-        assert!(!should_show_jump_to_live_button(&sample_player_state(
-            false,
-            PlayStatus::Idle
-        )));
-    }
-
-    /// PL-01: 正常時は診断行をコンパクト表示（`false`）にすること。
-    #[test]
-    fn pl_01_should_expand_play_diag_ready_is_compact() {
-        assert!(!should_expand_play_diag(Some(10), None, false, false, true));
-    }
-
-    /// PL-02: DB エラー時および DB スキーマ未取得時は詳細展開（`true`）すること。
-    #[test]
-    fn pl_02_should_expand_play_diag_db_error_or_unready() {
-        assert!(should_expand_play_diag(
-            None,
-            Some("sqlite open error"),
-            false,
-            false,
-            true
-        ));
-        assert!(should_expand_play_diag(
-            Some(10),
-            Some("migration warning"),
-            false,
-            false,
-            true
-        ));
-        assert!(should_expand_play_diag(None, None, false, false, true));
-    }
-
-    /// PL-03: `yt-dlp` 未検出時は詳細展開（`true`）すること。
-    #[test]
-    fn pl_03_should_expand_play_diag_ytdlp_missing() {
-        assert!(should_expand_play_diag(Some(10), None, false, false, false));
-    }
-
-    /// PL-04: `yt-dlp` 確認中および更新中は詳細展開（`true`）すること。
-    #[test]
-    fn pl_04_should_expand_play_diag_ytdlp_busy() {
-        assert!(should_expand_play_diag(Some(10), None, true, false, true));
-        assert!(should_expand_play_diag(Some(10), None, false, true, true));
-    }
-
-    /// PL-05: 速度プリセット一致時は値文字列、非一致時は空文字を返すこと。
-    #[test]
-    fn pl_05_selected_speed_preset_matching_and_non_matching() {
-        for &spd in SPEED_PRESETS {
-            assert_eq!(selected_speed_preset(spd), format!("{spd}"));
-        }
-        // 0.01 未満の誤差は最も近いプリセットへ一致する
-        assert_eq!(selected_speed_preset(1.004), "1");
-        assert_eq!(selected_speed_preset(1.249), "1.25");
-        // プリセット外・NaN は空文字を返す
-        assert_eq!(selected_speed_preset(0.9), "");
-        assert_eq!(selected_speed_preset(1.1), "");
-        assert_eq!(selected_speed_preset(3.0), "");
-        assert_eq!(selected_speed_preset(f64::NAN), "");
-    }
-
-    /// PL-06: `ytdlp.path` に不正パスや起動不能バイナリ（`path: Some`, `version: None`/空）がある場合は正常縮約せず展開すること。
-    #[test]
-    fn pl_06_invalid_ytdlp_path_without_version_is_not_ready_and_expands() {
-        assert!(!is_ytdlp_ready(Some("/invalid/yt-dlp"), None));
-        assert!(!is_ytdlp_ready(Some("/invalid/yt-dlp"), Some("")));
-        assert!(!is_ytdlp_ready(Some("/invalid/yt-dlp"), Some("   ")));
-        assert!(!is_ytdlp_ready(Some(""), Some("2025.01.01")));
-        assert!(!is_ytdlp_ready(None, Some("2025.01.01")));
-        assert!(should_expand_play_diag(
-            Some(10),
-            None,
-            false,
-            false,
-            is_ytdlp_ready(Some("/invalid/yt-dlp"), None)
-        ));
-
-        let ready = is_ytdlp_ready(Some("/usr/bin/yt-dlp"), Some("2025.01.01"));
-        assert!(ready);
-        assert!(!should_expand_play_diag(
-            Some(10),
-            None,
-            false,
-            false,
-            ready
-        ));
-    }
-
-    /// PL-07: 最小幅 600px × キュー開閉で狭幅縦積み判定とプレイヤーカード内プルダウン最大幅が切り替わること。
-    #[test]
-    fn pl_07_player_dropdown_max_widths_handle_min_window_and_queue_panel() {
-        assert_eq!(player_effective_width(600.0, false), 600.0);
-        assert_eq!(player_effective_width(600.0, true), 260.0);
-        assert_eq!(player_effective_width(200.0, true), 0.0);
-
-        // 狭幅レイアウト判定（カードヘッダ 2 段化・診断フッタ折り返し・関連動画アクション配置）
-        assert!(!player_is_narrow_layout(600.0, false));
-        assert!(player_is_narrow_layout(600.0, true));
-        assert!(player_is_narrow_layout(419.9, false));
-        assert!(!player_is_narrow_layout(420.0, false));
-        assert!(player_is_narrow_layout(759.9, true));
-        assert!(!player_is_narrow_layout(760.0, true));
-
-        // 最小幅 600px + キュー閉（実効 600px >= 420px）は通常上限
-        assert_eq!(player_dropdown_max_widths(600.0, false), (160.0, 200.0));
-        // 最小幅 600px + キュー開（実効 260px < 420px）は狭幅上限
-        assert_eq!(player_dropdown_max_widths(600.0, true), (120.0, 140.0));
-        // 境界 420px（キュー開時は 760px）
-        assert_eq!(player_dropdown_max_widths(759.9, true), (120.0, 140.0));
-        assert_eq!(player_dropdown_max_widths(760.0, true), (160.0, 200.0));
-        assert_eq!(player_dropdown_max_widths(1280.0, true), (160.0, 200.0));
-    }
-
-    /// GPUI-OPT-04 / GPUI-OPT-14: `PlayerState` 同値ガードおよび整数秒カード描画ガードを検証する。
-    #[test]
-    fn gpui_opt_04_and_14_player_state_equality_and_card_display_guard() {
-        let base = sample_player_state(false, PlayStatus::Playing);
-        assert!(player_state_unchanged(&base, &base));
-        assert!(!player_card_display_changed(&base, &base));
-
-        // 同一整数秒内の小数秒更新（12.0 -> 12.25 -> 12.75）は state 変化あり・カード表示変化なし
-        let mut tick_subsec = base.clone();
-        tick_subsec.position = base.position.floor() + 0.25;
-        let mut tick_subsec2 = base.clone();
-        tick_subsec2.position = base.position.floor() + 0.75;
-        assert!(!player_state_unchanged(&tick_subsec, &tick_subsec2));
-        assert!(!player_card_display_changed(&tick_subsec, &tick_subsec2));
-
-        // 整数秒が跨いだ瞬間（12.75 -> 13.0）はカード表示変化あり
-        let mut next_sec = tick_subsec2.clone();
-        next_sec.position = base.position.floor() + 1.0;
-        assert!(player_card_display_changed(&tick_subsec2, &next_sec));
-
-        // paused / title / volume / speed / is_live 変化時は同一秒でもカード表示変化あり
-        let mut paused = tick_subsec.clone();
-        paused.pause = !paused.pause;
-        assert!(player_card_display_changed(&tick_subsec, &paused));
-
-        let mut titled = tick_subsec.clone();
-        titled.media_title = "別のタイトル".to_string();
-        assert!(player_card_display_changed(&tick_subsec, &titled));
-
-        let mut vol = tick_subsec.clone();
-        vol.volume += 5.0;
-        assert!(player_card_display_changed(&tick_subsec, &vol));
-
-        let mut spd = tick_subsec.clone();
-        spd.speed = 1.5;
-        assert!(player_card_display_changed(&tick_subsec, &spd));
-
-        let mut live = tick_subsec.clone();
-        live.is_live = true;
-        assert!(player_card_display_changed(&tick_subsec, &live));
-    }
-
-    /// GPUI-OPT-04 回帰: 非 `NavTab::Play` タブで統合 `QueuePanel` 開口中に
-    /// `on_player_media_title` がフォールバックタイトルを実タイトルへ補完したときは
-    /// 再描画通知フラグ `true` を返し、パネル閉鎖・他サイドタブ・既補完時は `false` を返す。
-    #[test]
-    fn gpui_opt_04_queue_panel_title_enrichment_notifies_off_play_tab() {
-        use crate::logic::queue::{QueuePanelSideTab, QueueStore};
-        use ytb_core::model::VideoRef;
-
-        let mut store = QueueStore::new();
-        let _ = store.remember_meta(&VideoRef {
-            video_id: "dQw4w9WgXcQ".to_string(),
-            title: "dQw4w9WgXcQ".to_string(),
-            channel_id: None,
-            channel_title: None,
-            thumbnail_url: None,
-        });
-
-        // 1) パネル閉鎖中は補完が起きてもシェル再描画不要
-        store.panel_open = false;
-        let (_fx, notify) =
-            apply_player_media_title_to_queue(&mut store, "dQw4w9WgXcQ", "Real Title 1");
-        assert!(!notify);
-        assert_eq!(store.meta_of("dQw4w9WgXcQ").title, "Real Title 1");
-
-        // 2) パネル開口かつキュー一覧表示中にフォールバック項目が実タイトル補完されたら通知必須
-        let _ = store.remember_meta(&VideoRef {
-            video_id: "aqz-KE-bpKQ".to_string(),
-            title: "aqz-KE-bpKQ".to_string(),
-            channel_id: None,
-            channel_title: None,
-            thumbnail_url: None,
-        });
-        store.panel_open = true;
-        store.panel_side_tab = None;
-        let (_fx, notify) =
-            apply_player_media_title_to_queue(&mut store, "aqz-KE-bpKQ", "Big Buck Bunny");
-        assert!(notify);
-        assert_eq!(store.meta_of("aqz-KE-bpKQ").title, "Big Buck Bunny");
-
-        // 3) 既に実タイトル補完済みの 2 回目以降は再描画不要
-        let (_fx, notify_again) =
-            apply_player_media_title_to_queue(&mut store, "aqz-KE-bpKQ", "Big Buck Bunny");
-        assert!(!notify_again);
-
-        // 4) 他サイドタブ表示中（キュー一覧非表示）は再描画不要
-        let _ = store.remember_meta(&VideoRef {
-            video_id: "LXb3EKWsInQ".to_string(),
-            title: "LXb3EKWsInQ".to_string(),
-            channel_id: None,
-            channel_title: None,
-            thumbnail_url: None,
-        });
-        store.panel_side_tab = Some(QueuePanelSideTab::Waits);
-        let (_fx, notify_other_tab) =
-            apply_player_media_title_to_queue(&mut store, "LXb3EKWsInQ", "Costa Rica 4K");
-        assert!(!notify_other_tab);
     }
 }
