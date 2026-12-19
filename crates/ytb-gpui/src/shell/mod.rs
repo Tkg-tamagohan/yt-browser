@@ -74,11 +74,13 @@ use crate::logic::deeplink::{OpenTarget, SeqDeduper};
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::library::LibraryTab;
 use crate::logic::queue::{
-    ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueueStore, SavePlaylistInputState,
+    ArmTarget, PendingQueueAdd, PersistJob, QueueKey, QueuePanelSideTab, QueueStore,
+    SavePlaylistInputState,
 };
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::UnsavedLeaveModalFocusState;
 use crate::logic::settings_mgmt::{NoticeHistoryStore, OpsConfirmAction};
+use crate::logic::shell_notify::{QueuePanelSurface, ShellTab};
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
 use crate::logic::updater::{UpdateModalFocusState, UpdateState};
 use crate::logic::video_actions::{fallback_thumbnail_url, initial_thumbnail_url};
@@ -136,6 +138,16 @@ impl NavTab {
             (NavTab::Library, true) => nav_icons::LIBRARY_FILLED,
             (NavTab::Settings, false) => nav_icons::SETTINGS,
             (NavTab::Settings, true) => nav_icons::SETTINGS_FILLED,
+        }
+    }
+
+    pub(super) const fn to_shell_tab(self) -> ShellTab {
+        match self {
+            NavTab::Play => ShellTab::Play,
+            NavTab::Feed => ShellTab::Feed,
+            NavTab::Search => ShellTab::Search,
+            NavTab::Library => ShellTab::Library,
+            NavTab::Settings => ShellTab::Settings,
         }
     }
 }
@@ -504,6 +516,26 @@ pub(crate) const NAV_BAR_COMPACT_BREAKPOINT_PX: f32 = 720.0;
 /// 上部ナビバーを狭幅コンパクト配置で描画すべきか判定する。
 pub(crate) fn nav_bar_is_compact(viewport_width: f32) -> bool {
     viewport_width < NAV_BAR_COMPACT_BREAKPOINT_PX
+}
+
+/// 統合 `QueuePanel` の状態を通知判定用の表示面へ写像する。
+pub(super) const fn queue_panel_surface_of(store: &QueueStore) -> QueuePanelSurface {
+    if !store.panel_open {
+        QueuePanelSurface::Closed
+    } else {
+        match store.panel_side_tab {
+            None => QueuePanelSurface::QueueList,
+            Some(QueuePanelSideTab::Waits) => QueuePanelSurface::Waits,
+            Some(QueuePanelSideTab::Bookmarks) => QueuePanelSurface::Bookmarks,
+        }
+    }
+}
+
+impl ShellView {
+    /// 統合 `QueuePanel` の現在の表示面を通知判定用の値へ写像する。
+    pub(super) const fn queue_panel_surface(&self) -> QueuePanelSurface {
+        queue_panel_surface_of(&self.queue_store)
+    }
 }
 
 impl Render for ShellView {

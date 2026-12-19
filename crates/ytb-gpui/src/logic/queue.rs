@@ -1639,6 +1639,22 @@ impl QueueStore {
     }
 }
 
+/// 再生で届いた `media_title` をキューのフォールバック項目へ補完し、
+/// 統合 `QueuePanel` のキュー一覧が開口中でタイトルが実際に更新された場合は `true` を返す。
+pub fn apply_player_media_title_to_queue(
+    queue_store: &mut QueueStore,
+    video_id: &str,
+    media_title: &str,
+) -> (QueueEffects, bool) {
+    let queue_list_visible = queue_store.panel_open && queue_store.panel_side_tab.is_none();
+    let prev_title = queue_list_visible.then(|| queue_store.meta_of(video_id).title);
+    let fx = queue_store.on_player_media_title(video_id, media_title);
+    let title_updated = prev_title
+        .as_deref()
+        .is_some_and(|prev| queue_store.meta_of(video_id).title != prev);
+    (fx, title_updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2337,5 +2353,60 @@ mod tests {
         assert_eq!(store.selected_panel(), None);
         assert!(store.reconcile_selected_panel());
         assert!(!store.reconcile_selected_panel());
+    }
+
+    /// GPUI-OPT-04 回帰: 非 `NavTab::Play` タブで統合 `QueuePanel` 開口中に
+    /// `on_player_media_title` がフォールバックタイトルを実タイトルへ補完したときは
+    /// 再描画通知フラグ `true` を返し、パネル閉鎖・他サイドタブ・既補完時は `false` を返す。
+    #[test]
+    fn gpui_opt_04_queue_panel_title_enrichment_notifies_off_play_tab() {
+        let mut store = QueueStore::new();
+        let _ = store.remember_meta(&VideoRef {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "dQw4w9WgXcQ".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        });
+
+        // 1) パネル閉鎖中は補完が起きてもシェル再描画不要
+        store.panel_open = false;
+        let (_fx, notify) =
+            apply_player_media_title_to_queue(&mut store, "dQw4w9WgXcQ", "Real Title 1");
+        assert!(!notify);
+        assert_eq!(store.meta_of("dQw4w9WgXcQ").title, "Real Title 1");
+
+        // 2) パネル開口かつキュー一覧表示中にフォールバック項目が実タイトル補完されたら通知必須
+        let _ = store.remember_meta(&VideoRef {
+            video_id: "aqz-KE-bpKQ".to_string(),
+            title: "aqz-KE-bpKQ".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        });
+        store.panel_open = true;
+        store.panel_side_tab = None;
+        let (_fx, notify) =
+            apply_player_media_title_to_queue(&mut store, "aqz-KE-bpKQ", "Big Buck Bunny");
+        assert!(notify);
+        assert_eq!(store.meta_of("aqz-KE-bpKQ").title, "Big Buck Bunny");
+
+        // 3) 既に実タイトル補完済みの 2 回目以降は再描画不要
+        let (_fx, notify_again) =
+            apply_player_media_title_to_queue(&mut store, "aqz-KE-bpKQ", "Big Buck Bunny");
+        assert!(!notify_again);
+
+        // 4) 他サイドタブ表示中（キュー一覧非表示）は再描画不要
+        let _ = store.remember_meta(&VideoRef {
+            video_id: "LXb3EKWsInQ".to_string(),
+            title: "LXb3EKWsInQ".to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        });
+        store.panel_side_tab = Some(QueuePanelSideTab::Waits);
+        let (_fx, notify_other_tab) =
+            apply_player_media_title_to_queue(&mut store, "LXb3EKWsInQ", "Costa Rica 4K");
+        assert!(!notify_other_tab);
     }
 }
