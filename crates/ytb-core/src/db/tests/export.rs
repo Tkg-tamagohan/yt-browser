@@ -663,3 +663,187 @@ fn export_playlist_sync_meta_roundtrip_and_validation() {
     dst.import_dump(&ok_sqlite_ts).unwrap();
     let _ = pl_manual;
 }
+
+/// DB-LD-47: `export_dump` のプレイリスト項目一括取得でも、
+/// `sort_order, id` 順（逆順および同値タイブレーク）、空プレイリスト保持、
+/// 項目 `position` 順、`videos` メタ欠落時の `None`、空文字 `channel_id` の `None` 化、
+/// 孤児 `playlist_items` 非混入が維持されることを検証する。
+#[test]
+fn export_dump_batches_playlist_items_preserving_order() {
+    let db = Db::connect_in_memory().unwrap();
+    let pl_a = db.playlist_create("A").unwrap();
+    let pl_b = db.playlist_create("B").unwrap();
+    let pl_c = db.playlist_create("C").unwrap();
+    let pl_d = db.playlist_create("D").unwrap();
+    assert!(pl_c.id < pl_d.id);
+
+    {
+        let conn = db.lock().unwrap();
+        // sort_order を逆順かつ pl_c / pl_d で同値にして ORDER BY sort_order, id を検証する
+        conn.execute(
+            "UPDATE playlists SET sort_order = 30 WHERE id = ?1",
+            [pl_a.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlists SET sort_order = 20 WHERE id = ?1",
+            [pl_b.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlists SET sort_order = 10 WHERE id = ?1",
+            [pl_c.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlists SET sort_order = 10 WHERE id = ?1",
+            [pl_d.id],
+        )
+        .unwrap();
+
+        // videos メタあり / 空文字 channel_id / メタ欠落を混在させる
+        conn.execute(
+            "INSERT INTO videos (video_id, channel_id, channel_title, title, thumbnail_url)
+             VALUES
+               ('aaaaaaaaaa1', 'UCchan000000000000000001', 'CH-A', 'A1', 'https://example.com/a1.jpg'),
+               ('cccccccccc1', 'UCchan000000000000000001', 'CH-C1', 'C1', 'https://example.com/c1.jpg'),
+               ('cccccccccc3', '', 'CH-C3', 'C3', 'https://example.com/c3.jpg'),
+               ('dddddddddd1', 'UCchan000000000000000002', 'CH-D', 'D1', 'https://example.com/d1.jpg')",
+            [],
+        )
+        .unwrap();
+
+        // pl_c は position 順と逆/非連番で挿入し、cccccccccc2 は videos 行を欠落させる
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, video_id, position) VALUES
+               (?1, 'cccccccccc3', 5),
+               (?1, 'cccccccccc1', 1),
+               (?1, 'cccccccccc2', 3),
+               (?2, 'aaaaaaaaaa1', 0),
+               (?3, 'dddddddddd1', 0)",
+            [pl_c.id, pl_a.id, pl_d.id],
+        )
+        .unwrap();
+
+        // 孤児 playlist_items は出力へ混入しない
+        let fk_before: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, video_id, position)
+             VALUES (99999, 'orphan00001', 0)",
+            [],
+        )
+        .unwrap();
+        if fk_before != 0 {
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        }
+    }
+
+    let dump = db.export_dump().unwrap();
+    let ordered: Vec<(i64, &str, i64)> = dump
+        .playlists
+        .iter()
+        .map(|p| (p.id, p.name.as_str(), p.sort_order))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            (pl_c.id, "C", 10),
+            (pl_d.id, "D", 10),
+            (pl_b.id, "B", 20),
+            (pl_a.id, "A", 30),
+        ]
+    );
+
+    #[derive(Debug, PartialEq)]
+    struct ItemView<'a>(
+        &'a str,
+        i64,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    fn items_of(items: &[ExportPlaylistItem]) -> Vec<ItemView<'_>> {
+        items
+            .iter()
+            .map(|i| {
+                ItemView(
+                    i.video_id.as_str(),
+                    i.position,
+                    i.title.as_deref(),
+                    i.channel_id.as_deref(),
+                    i.channel_title.as_deref(),
+                    i.thumbnail_url.as_deref(),
+                )
+            })
+            .collect()
+    }
+    assert_eq!(
+        items_of(&dump.playlists[0].items),
+        vec![
+            ItemView(
+                "cccccccccc1",
+                1,
+                Some("C1"),
+                Some("UCchan000000000000000001"),
+                Some("CH-C1"),
+                Some("https://example.com/c1.jpg"),
+            ),
+            ItemView("cccccccccc2", 3, None, None, None, None),
+            ItemView(
+                "cccccccccc3",
+                5,
+                Some("C3"),
+                None,
+                Some("CH-C3"),
+                Some("https://example.com/c3.jpg"),
+            ),
+        ]
+    );
+    assert_eq!(
+        items_of(&dump.playlists[1].items),
+        vec![ItemView(
+            "dddddddddd1",
+            0,
+            Some("D1"),
+            Some("UCchan000000000000000002"),
+            Some("CH-D"),
+            Some("https://example.com/d1.jpg"),
+        )]
+    );
+    assert!(
+        dump.playlists[2].items.is_empty(),
+        "空プレイリストも保持される"
+    );
+    assert_eq!(
+        dump.playlists[3]
+            .items
+            .iter()
+            .map(|i| (i.video_id.as_str(), i.position))
+            .collect::<Vec<_>>(),
+        vec![("aaaaaaaaaa1", 0)]
+    );
+
+    // プレイリスト 0 件かつ孤児 playlist_items のみでも空配列を返す
+    let empty_db = Db::connect_in_memory().unwrap();
+    {
+        let conn = empty_db.lock().unwrap();
+        let fk_before: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, video_id, position)
+             VALUES (99999, 'orphan00001', 0)",
+            [],
+        )
+        .unwrap();
+        if fk_before != 0 {
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        }
+    }
+    assert!(empty_db.export_dump().unwrap().playlists.is_empty());
+}
