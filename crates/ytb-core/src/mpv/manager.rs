@@ -202,6 +202,8 @@ impl PlayerManager {
         let worker_program = resolve_worker_program(backend)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
+        // 設定 deno.path または管理ディレクトリの deno を ytdl_hook / ytb-player 経由の yt-dlp へ伝える（Issue #513）
+        let js_runtime_deno = self.ytdlp_resolver.js_runtime_deno(&self.db).await;
         // wheel.lua の書き出しと --script 付与は mpv 時のみ行い、ytb-player 時は省略する
         let wheel_script = match backend {
             PlayerBackend::Mpv => match self.wheel_lua_path.clone() {
@@ -266,6 +268,7 @@ impl PlayerManager {
             // PO Token（FR-86、仕様決定 DK）。起動引数へ載せるため
             // 変更は次回の再生開始から有効（ytdlp.path と同じ有効化経路）
             po_token: crate::yt::po_token_setting(&self.db),
+            js_runtime_deno,
             wheel_script,
             wheel_volume_delta,
             window_geometry: self.pip_geometry(),

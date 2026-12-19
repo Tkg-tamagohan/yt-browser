@@ -3,6 +3,9 @@
 //! mpv・yt-dlp・deno の検出状況・バージョン・解決パスを `deps_status`
 //! コマンドが一覧で返し、設定画面の診断節と初回起動の依存検出画面が
 //! 同じ一覧を表示する。
+//! yt-dlp・deno のアプリ管理導入（検証付き取得・更新、Issue #513）は [`managed`] が担う。
+
+pub mod managed;
 
 use std::path::Path;
 use std::time::Duration;
@@ -12,7 +15,7 @@ use tokio::process::Command;
 use crate::db::Db;
 use crate::model::DepStatus;
 use crate::mpv::{player_backend, resolve_ytb_player_path, PlayerBackend, SETTING_PLAYER_BACKEND};
-use crate::yt::YtDlpResolver;
+use crate::yt::{ResolvedDeno, YtDlpResolver, DENO_PROGRAM};
 
 /// 設定キー: 初回起動の依存検出画面を表示済みにするフラグ（FR-75、仕様決定 CZ）。
 /// 値は "on" / "off"。未設定・その他の値は未表示（初回起動で表示する）。
@@ -31,7 +34,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// PATH 解決するコマンドを `name --version` で検出する。
 /// spawn 成功かつ終了コード 0 を検出とみなし、解決パスはコマンド名を返す
-/// （mpv・deno は PATH 解決のみの経路で、絶対パスの解決は持たない）。
+/// （mpv は PATH 解決のみの経路で、絶対パスの解決は持たない。deno は `probe_deno` を使う）。
 pub async fn probe_command(name: &str) -> DepStatus {
     match run_version(name).await {
         Some(out) if out.status.success() => DepStatus {
@@ -122,9 +125,10 @@ async fn probe_ytb_player_with_path(resolved: Option<&Path>) -> DepStatus {
 }
 
 /// 選択中の再生バックエンド（`mpv` または `ytb-player`）・yt-dlp・deno の検出状況をこの順で返す
-/// （FR-74、仕様決定 CY）。`mpv`・`deno` は PATH 上の `<cmd> --version` で検出し、
+/// （FR-74、仕様決定 CY）。`mpv` は PATH 上の `<cmd> --version` で検出し、
 /// `ytb-player` は `resolve_ytb_player_path()` の解決結果で検出する。
-/// `yt-dlp` は `YtDlpResolver` の解決順（設定 → 同梱 → PATH）の結果を使う。
+/// `yt-dlp` は `YtDlpResolver` の解決順（設定 → 同梱 → 管理ディレクトリ → PATH）の結果を使い、
+/// `deno` は同じ解決器の「設定 `deno.path` → 管理ディレクトリ → PATH」の結果を使う（Issue #513）。
 /// 起動直後の一覧表示を速くするため 3 件の検出は並行して行う。
 pub async fn collect_deps_status(db: &Db, resolver: &YtDlpResolver) -> Vec<DepStatus> {
     let backend = player_backend(db.setting_get(SETTING_PLAYER_BACKEND).ok().flatten());
@@ -134,8 +138,12 @@ pub async fn collect_deps_status(db: &Db, resolver: &YtDlpResolver) -> Vec<DepSt
             PlayerBackend::YtbPlayer => probe_ytb_player().await,
         }
     };
+    let deno_fut = async {
+        let resolved = resolver.resolve_deno(db).await;
+        probe_deno(resolved.as_ref()).await
+    };
     let (player_dep, (ypath, yversion), deno) =
-        tokio::join!(player_fut, resolver.status(db), probe_command("deno"));
+        tokio::join!(player_fut, resolver.status(db), deno_fut);
     vec![
         player_dep,
         DepStatus {
@@ -146,6 +154,29 @@ pub async fn collect_deps_status(db: &Db, resolver: &YtDlpResolver) -> Vec<DepSt
         },
         deno,
     ]
+}
+
+/// 解決済み deno（設定・管理ディレクトリ・PATH のいずれか）を `--version` で検出する（Issue #513）。
+/// 未解決・起動失敗・非 0 終了は未検出とし、検出時は解決パスを表示用に返す。
+pub async fn probe_deno(resolved: Option<&ResolvedDeno>) -> DepStatus {
+    let not_detected = || DepStatus {
+        name: DENO_PROGRAM.to_string(),
+        detected: false,
+        path: None,
+        version: None,
+    };
+    let Some(deno) = resolved else {
+        return not_detected();
+    };
+    match run_version_path(&deno.path).await {
+        Some(out) if out.status.success() => DepStatus {
+            name: DENO_PROGRAM.to_string(),
+            detected: true,
+            path: Some(deno.path.display().to_string()),
+            version: version_first_line(&out.stdout),
+        },
+        _ => not_detected(),
+    }
 }
 
 #[cfg(test)]

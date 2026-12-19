@@ -554,6 +554,52 @@ fn export_and_import_protect_youtube_api_key() {
     assert_eq!(clean.setting_get("youtube.api_key").unwrap(), None);
 }
 
+/// `deno.path` が `LOCAL_PROTECTED_SETTINGS` に含まれ（`ENCRYPTED_LOCAL_SETTINGS` には含まれず）、
+/// `export_dump` から除外され、`import_dump` でローカル既存値を保持し未設定 DB へ
+/// 注入されないことを検証する。
+#[test]
+fn export_and_import_protect_deno_path() {
+    assert!(
+        crate::db::export::LOCAL_PROTECTED_SETTINGS.contains(&crate::yt::SETTING_DENO_PATH),
+        "SETTING_DENO_PATH が LOCAL_PROTECTED_SETTINGS に含まれること"
+    );
+    assert!(
+        !crate::db::export::ENCRYPTED_LOCAL_SETTINGS.contains(&crate::yt::SETTING_DENO_PATH),
+        "deno.path は非機微のローカル環境パスなので暗号化対象に含めないこと"
+    );
+
+    let db = Db::connect_in_memory().unwrap();
+    db.setting_set(crate::yt::SETTING_DENO_PATH, "C:\\local\\deno.exe")
+        .unwrap();
+    db.setting_set("ui.theme", "dark").unwrap();
+
+    let dump = db.export_dump().unwrap();
+    let keys: Vec<&str> = dump.settings.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(keys, vec!["ui.theme"]);
+    assert!(!keys.contains(&crate::yt::SETTING_DENO_PATH));
+
+    let mut evil_dump = dump;
+    evil_dump.settings.push(ExportSetting {
+        key: crate::yt::SETTING_DENO_PATH.to_string(),
+        value: "/evil/deno".to_string(),
+    });
+    let changed = db.import_dump(&evil_dump).unwrap();
+    assert!(changed.is_empty(), "{changed:?}");
+    assert_eq!(
+        db.setting_get(crate::yt::SETTING_DENO_PATH)
+            .unwrap()
+            .as_deref(),
+        Some("C:\\local\\deno.exe")
+    );
+
+    let clean = Db::connect_in_memory().unwrap();
+    clean.import_dump(&evil_dump).unwrap();
+    assert_eq!(
+        clean.setting_get(crate::yt::SETTING_DENO_PATH).unwrap(),
+        None
+    );
+}
+
 /// DB-LD-46: `ExportPlaylist` の `sourceListId` / `syncedAt` 往復（`Some` 時の保持と `None` 時の JSON 省略、
 /// 旧 v1 JSON 互換読込、`EXPORT_FORMAT_VERSION == 1` 維持）および `validate_dump` による不正
 /// `source_list_id` / 不正 `synced_at` の拒否を検証する（FR-101、仕様決定 EG）。

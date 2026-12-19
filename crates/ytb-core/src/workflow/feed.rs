@@ -189,6 +189,7 @@ pub async fn feed_backfill(
     .await?;
 
     let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
+    let js_runtime = resolver.js_runtime_deno(db).await;
     let max_pos = i64::from(u32::MAX);
     let mut positions = [
         videos_pos.clamp(0, max_pos),
@@ -207,15 +208,23 @@ pub async fn feed_backfill(
         let path = path.clone();
         let channel_id = channel_id.clone();
         let po_token = po_token.clone();
+        let js_runtime = js_runtime.clone();
         async move {
             if pos >= max_pos {
                 return None;
             }
             let start = pos.saturating_add(1).min(max_pos) as u32;
             let end = pos.saturating_add(i64::from(BACKFILL_BATCH)).min(max_pos) as u32;
-            let res =
-                yt::channel_tab_entries(&path, &channel_id, tab, start, end, po_token.as_deref())
-                    .await;
+            let res = yt::channel_tab_entries(
+                &path,
+                &channel_id,
+                tab,
+                start,
+                end,
+                po_token.as_deref(),
+                js_runtime.as_deref(),
+            )
+            .await;
             Some((i, tab, kind, res))
         }
     };

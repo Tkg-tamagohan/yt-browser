@@ -203,6 +203,9 @@ impl MpvPlayer {
             explicit_format: Mutex::new(explicit_format),
             applied_ytdl_format: Mutex::new(opts.ytdl_format.clone()),
             applied_po_token: Mutex::new(normalized_po_token),
+            applied_js_runtime_raw: Mutex::new(crate::yt::js_runtime_raw_option(
+                opts.js_runtime_deno.as_deref(),
+            )),
             current_file_loaded: AtomicBool::new(false),
             eof_reached: AtomicBool::new(false),
             prefetch,
@@ -376,10 +379,11 @@ impl MpvPlayer {
         let generation = self.spawn_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let snap = self.snapshot();
         let was_fullscreen = lock(&self.fs_track).take_for_respawn();
-        // 起動条件は現在値へ引き直す（画質・動画の変更を温存する）
+        // 起動条件は現在値へ引き直す（画質・動画・deno 解決結果の変更を温存する）
         let mut opts = lock(&self.spawn_opts).clone();
         opts.video_id = snap.video_id.clone();
         opts.ytdl_format = snap.format.clone();
+        opts.js_runtime_deno = self.effective_js_runtime_deno();
         let log_file = log_file_path(&opts, self.instance_id, generation);
         if let Some(ref path) = log_file {
             prepare_mpv_log_file(path);
@@ -419,6 +423,9 @@ impl MpvPlayer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        lock(&self.spawn_opts).js_runtime_deno = opts.js_runtime_deno.clone();
+        *lock(&self.applied_js_runtime_raw) =
+            crate::yt::js_runtime_raw_option(opts.js_runtime_deno.as_deref());
         *lock(&self.last_healthy) = None;
         self.reset_sponsor_state();
         *lock(&self.video_aspect) = None;
@@ -571,6 +578,7 @@ impl MpvPlayer {
             ytdl_format: default_fmt.clone(),
             ytdlp_path: Some("yt-dlp".to_string()),
             po_token: None,
+            js_runtime_deno: None,
             wheel_script: None,
             wheel_volume_delta: None,
             window_geometry: DEFAULT_PIP_GEOMETRY.to_string(),
@@ -644,6 +652,7 @@ impl MpvPlayer {
             explicit_format: Mutex::new(None),
             applied_ytdl_format: Mutex::new(default_fmt),
             applied_po_token: Mutex::new(None),
+            applied_js_runtime_raw: Mutex::new(None),
             current_file_loaded: AtomicBool::new(false),
             eof_reached: AtomicBool::new(false),
             prefetch,
@@ -714,6 +723,7 @@ impl MpvPlayer {
             ytdl_format: default_fmt.clone(),
             ytdlp_path: Some("yt-dlp".to_string()),
             po_token: None,
+            js_runtime_deno: None,
             wheel_script: None,
             wheel_volume_delta: None,
             window_geometry: DEFAULT_PIP_GEOMETRY.to_string(),
@@ -783,6 +793,7 @@ impl MpvPlayer {
             explicit_format: Mutex::new(None),
             applied_ytdl_format: Mutex::new(default_fmt),
             applied_po_token: Mutex::new(None),
+            applied_js_runtime_raw: Mutex::new(None),
             current_file_loaded: AtomicBool::new(false),
             eof_reached: AtomicBool::new(false),
             prefetch,

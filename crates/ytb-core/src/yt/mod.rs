@@ -17,6 +17,14 @@ use tokio::process::Command;
 use crate::db::Db;
 use crate::util::lock;
 
+mod runtime;
+pub use runtime::{
+    executable_file_name, js_runtime_arg, js_runtime_args, js_runtime_raw_option,
+    managed_executable, resolve_deno_from, DenoSource, ResolvedDeno, DENO_PROGRAM,
+    SETTING_DENO_PATH, YTDLP_PROGRAM,
+};
+use runtime::{is_executable_file, resolve_program_in_path};
+
 /// yt-dlp 呼び出しのタイムアウト。`-U` や `-J` はネットワーク依存なので長めに取る。
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -129,15 +137,20 @@ pub enum YtError {
 
 /// yt-dlp のバイナリパス解決器。
 ///
-/// 解決順（Phase 1 で確定。決定記録「Phase 1 で確定した事項」参照）:
+/// 解決順（Phase 1 で確定し、Issue #513 で管理ディレクトリを追加）:
 /// 1. `settings.ytdlp_path`（`ytdlp.path` のユーザー指定）
 /// 2. 同梱リソースの `yt-dlp`（配布フェーズで bundle に同梱する想定）
-/// 3. PATH 上の `yt-dlp`（システムインストールのフォールバック）
+/// 3. アプリ管理ディレクトリの `bin/yt-dlp(.exe)`（`with_managed_bin_dir` 指定時のみ）
+/// 4. PATH 上の `yt-dlp`（システムインストールのフォールバック）
+///
+/// deno も同じ解決器から「設定 `deno.path` → 管理ディレクトリ → PATH」の順で解決する。
 #[derive(Clone)]
 pub struct YtDlpResolver {
     /// 同梱リソース探索用のディレクトリ。Tauri の resource_dir を起動時に確定して保持する。
     resource_dir: Option<std::path::PathBuf>,
-    /// `PATH` 探索結果のみを対象とした TTL キャッシュ（設定・同梱リソースは毎回参照）。
+    /// アプリ管理ディレクトリ（`deps::managed` が検証付きで配置する `bin`）。未指定なら探索しない。
+    managed_bin_dir: Option<PathBuf>,
+    /// `PATH` 探索結果のみを対象とした TTL キャッシュ（設定・同梱リソース・管理ディレクトリは毎回参照）。
     path_cache: Arc<Mutex<Option<PathCacheEntry>>>,
 }
 
@@ -145,11 +158,24 @@ impl YtDlpResolver {
     pub fn new(resource_dir: Option<std::path::PathBuf>) -> Self {
         Self {
             resource_dir,
+            managed_bin_dir: None,
             path_cache: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// 利用する yt-dlp を同期的に解決する（設定 → 同梱リソース → ファイルシステム PATH 走査）。
+    /// アプリ管理ディレクトリを解決順の 3 段目（同梱リソースの次、PATH の前）として設定する。
+    /// None なら管理ディレクトリを探索しない（`new` と同じ従来の 3 段解決）。
+    pub fn with_managed_bin_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.managed_bin_dir = dir;
+        self
+    }
+
+    /// 設定済みのアプリ管理ディレクトリ。
+    pub fn managed_bin_dir(&self) -> Option<&Path> {
+        self.managed_bin_dir.as_deref()
+    }
+
+    /// 利用する yt-dlp を同期的に解決する（設定 → 同梱リソース → 管理ディレクトリ → ファイルシステム PATH 走査）。
     /// 子プロセスは一切起動しない。
     /// `ytdlp.path` 設定は毎回先頭で参照して設定変更を即時反映し、`PATH` 探索結果のみ
     /// TTL 60 秒＋`PATH`/`PATHEXT` ハッシュ一致＋実行時 `NotFound` 即無効化でキャッシュする。
@@ -161,15 +187,17 @@ impl YtDlpResolver {
             }
         }
         if let Some(dir) = &self.resource_dir {
-            let name = if cfg!(windows) {
-                "yt-dlp.exe"
-            } else {
-                "yt-dlp"
-            };
-            let bundled = dir.join(name);
+            let bundled = dir.join(executable_file_name(YTDLP_PROGRAM));
             if is_executable_file(&bundled) {
                 return Some(bundled.to_string_lossy().into_owned());
             }
+        }
+        if let Some(managed) = self
+            .managed_bin_dir
+            .as_deref()
+            .and_then(|dir| managed_executable(dir, YTDLP_PROGRAM))
+        {
+            return Some(managed.to_string_lossy().into_owned());
         }
         let path_env = std::env::var_os("PATH");
         let pathext_env = std::env::var_os("PATHEXT");
@@ -236,6 +264,57 @@ impl YtDlpResolver {
         };
         (path, version)
     }
+
+    /// deno を「設定 `deno.path` → 管理ディレクトリ → PATH」の順で同期的に解決する。
+    /// 子プロセスは起動せず、ファイルシステムの存在確認だけを行う。
+    pub fn resolve_deno_sync(&self, db: &Db) -> Option<ResolvedDeno> {
+        let setting = db.setting_get(SETTING_DENO_PATH).ok().flatten();
+        let path_env = std::env::var_os("PATH");
+        let pathext_env = std::env::var_os("PATHEXT");
+        let cwd = std::env::current_dir().ok();
+        resolve_deno_from(
+            setting.as_deref(),
+            self.managed_bin_dir.as_deref(),
+            path_env.as_deref(),
+            pathext_env.as_deref(),
+            cwd.as_deref(),
+        )
+    }
+
+    /// `resolve_deno_sync` を Tokio のブロッキングスレッドで実行する。
+    pub async fn resolve_deno(&self, db: &Db) -> Option<ResolvedDeno> {
+        let db_owned = db.clone();
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.resolve_deno_sync(&db_owned))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// yt-dlp へ `--js-runtimes deno:<絶対パス>` で明示伝達すべき deno を同期的に解決する。
+    /// 設定 `deno.path` の絶対パス、または管理ディレクトリの deno だけを返し、
+    /// PATH 上の deno は yt-dlp 自身の既定探索に委ねるため走査しない。
+    pub fn js_runtime_deno_sync(&self, db: &Db) -> Option<PathBuf> {
+        let setting = db.setting_get(SETTING_DENO_PATH).ok().flatten();
+        resolve_deno_from(
+            setting.as_deref(),
+            self.managed_bin_dir.as_deref(),
+            None,
+            None,
+            None,
+        )
+        .and_then(|d| d.explicit_runtime_path().map(Path::to_path_buf))
+    }
+
+    /// `js_runtime_deno_sync` を Tokio のブロッキングスレッドで実行する。
+    pub async fn js_runtime_deno(&self, db: &Db) -> Option<PathBuf> {
+        let db_owned = db.clone();
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.js_runtime_deno_sync(&db_owned))
+            .await
+            .ok()
+            .flatten()
+    }
 }
 
 /// `yt-dlp --version` を実行してバージョン文字列を返す。
@@ -277,7 +356,13 @@ fn combined_output(out: &std::process::Output) -> String {
 /// `--flat-playlist --playlist-end 1 --dump-single-json` で最小限の取得に留める。
 /// 返される JSON の `channel_id` を読む（プレイリスト型応答を想定）。
 /// `po_token` は設定 `ytdlp.po_token` の値（FR-86、仕様決定 DK）。
-pub async fn channel_id(path: &str, url: &str, po_token: Option<&str>) -> Result<String, YtError> {
+/// `js_runtime_deno` は `YtDlpResolver::js_runtime_deno` の解決結果（Issue #513）。
+pub async fn channel_id(
+    path: &str,
+    url: &str,
+    po_token: Option<&str>,
+    js_runtime_deno: Option<&Path>,
+) -> Result<String, YtError> {
     let out = run_checked(
         Command::new(path)
             .arg(url)
@@ -285,7 +370,8 @@ pub async fn channel_id(path: &str, url: &str, po_token: Option<&str>) -> Result
             .arg("--playlist-end")
             .arg("1")
             .arg("--dump-single-json")
-            .args(po_token_args(po_token)),
+            .args(po_token_args(po_token))
+            .args(js_runtime_args(js_runtime_deno)),
     )
     .await?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
@@ -310,10 +396,12 @@ pub struct VideoChannelInfo {
 /// `title` から動画題名を同時抽出する。
 /// 動画視聴ページは単一項目のプレイリストとして `--flat-playlist` で軽く取る。
 /// `po_token` は設定 `ytdlp.po_token` の値（FR-86、仕様決定 DK）。
+/// `js_runtime_deno` は `YtDlpResolver::js_runtime_deno` の解決結果（Issue #513）。
 pub async fn video_channel_ref(
     path: &str,
     video_id: &str,
     po_token: Option<&str>,
+    js_runtime_deno: Option<&Path>,
 ) -> Result<VideoChannelInfo, YtError> {
     let url = format!("https://www.youtube.com/watch?v={video_id}");
     let out = run_checked(
@@ -321,7 +409,8 @@ pub async fn video_channel_ref(
             .arg(&url)
             .arg("--flat-playlist")
             .arg("--dump-single-json")
-            .args(po_token_args(po_token)),
+            .args(po_token_args(po_token))
+            .args(js_runtime_args(js_runtime_deno)),
     )
     .await?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
@@ -397,6 +486,7 @@ fn channel_ref_candidates(v: &serde_json::Value) -> Vec<String> {
 /// 投稿日はチャンネルタブの flat エントリに載らないため取らない
 /// （videos.published_at は NULL で投入され、フィード一覧では末尾側に並ぶ）。
 /// `po_token` は設定 `ytdlp.po_token` の値（FR-86、仕様決定 DK）。
+/// `js_runtime_deno` は `YtDlpResolver::js_runtime_deno` の解決結果（Issue #513）。
 pub async fn channel_tab_entries(
     path: &str,
     channel_id: &str,
@@ -404,6 +494,7 @@ pub async fn channel_tab_entries(
     start: u32,
     end: u32,
     po_token: Option<&str>,
+    js_runtime_deno: Option<&Path>,
 ) -> Result<Vec<(String, String, Option<String>)>, YtError> {
     let url = format!("https://www.youtube.com/channel/{channel_id}/{tab}");
     let out = run_checked(
@@ -415,7 +506,8 @@ pub async fn channel_tab_entries(
             .arg("--playlist-end")
             .arg(end.to_string())
             .arg("--dump-single-json")
-            .args(po_token_args(po_token)),
+            .args(po_token_args(po_token))
+            .args(js_runtime_args(js_runtime_deno)),
     )
     .await?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
@@ -458,17 +550,20 @@ fn parse_channel_tab(
 /// 戻り値は `(プレイリスト名, 登録順の VideoRef 列)`。
 /// 項目は動画 ID の取れたものだけを返し、ID の無いエントリは飛ばす。
 /// `po_token` は設定 `ytdlp.po_token` の値（FR-86、仕様決定 DK）。
+/// `js_runtime_deno` は `YtDlpResolver::js_runtime_deno` の解決結果（Issue #513）。
 pub async fn playlist_meta(
     path: &str,
     url: &str,
     po_token: Option<&str>,
+    js_runtime_deno: Option<&Path>,
 ) -> Result<(Option<String>, Vec<crate::model::VideoRef>), YtError> {
     let out = run_checked(
         Command::new(path)
             .arg(url)
             .arg("--flat-playlist")
             .arg("--dump-single-json")
-            .args(po_token_args(po_token)),
+            .args(po_token_args(po_token))
+            .args(js_runtime_args(js_runtime_deno)),
     )
     .await?;
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
@@ -518,83 +613,7 @@ pub(crate) fn resolve_ytdlp_in_path(
     pathext_env: Option<&OsStr>,
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
-    let paths = path_env?;
-    let candidates = ytdlp_candidate_names(pathext_env);
-    for dir in std::env::split_paths(paths) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let base = if dir.is_relative() {
-            match cwd {
-                Some(cwd_dir) => cwd_dir.join(&dir),
-                None => dir,
-            }
-        } else {
-            dir
-        };
-        for name in &candidates {
-            let candidate = base.join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn ytdlp_candidate_names(pathext_env: Option<&OsStr>) -> Vec<String> {
-    #[cfg(windows)]
-    {
-        let raw = pathext_env
-            .and_then(|v| v.to_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(".EXE;.CMD;.BAT");
-        let mut names = Vec::new();
-        for ext in raw.split(';') {
-            let ext = ext.trim();
-            if ext.is_empty() {
-                continue;
-            }
-            let normalized = if ext.starts_with('.') {
-                ext.to_ascii_lowercase()
-            } else {
-                format!(".{}", ext.to_ascii_lowercase())
-            };
-            if !matches!(normalized.as_str(), ".exe" | ".cmd" | ".bat" | ".com") {
-                continue;
-            }
-            let name = format!("yt-dlp{normalized}");
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        for fallback in ["yt-dlp.exe", "yt-dlp.cmd", "yt-dlp.bat"] {
-            if !names.iter().any(|n| n == fallback) {
-                names.push(fallback.to_string());
-            }
-        }
-        names
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pathext_env;
-        vec!["yt-dlp".to_string()]
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
+    resolve_program_in_path(YTDLP_PROGRAM, path_env, pathext_env, cwd)
 }
 
 /// コマンド出力を Win32 Job Object 登録およびタイムアウト付きで実行する。
@@ -631,11 +650,13 @@ async fn run_checked(cmd: &mut Command) -> Result<std::process::Output, YtError>
 /// flat エントリはチャンネル一覧表示と同等の軽量メタだけを持つ。
 /// `limit` は取得する最大件数。
 /// `po_token` は設定 `ytdlp.po_token` の値（FR-86、仕様決定 DK）。
+/// `js_runtime_deno` は `YtDlpResolver::js_runtime_deno` の解決結果（Issue #513）。
 pub async fn search(
     path: &str,
     query: &str,
     limit: u32,
     po_token: Option<&str>,
+    js_runtime_deno: Option<&Path>,
 ) -> Result<Vec<crate::model::SearchResult>, YtError> {
     let out = run_checked(
         Command::new(path)
@@ -643,7 +664,8 @@ pub async fn search(
             .arg("--dump-json")
             .arg("--flat-playlist")
             .arg("--no-warnings")
-            .args(po_token_args(po_token)),
+            .args(po_token_args(po_token))
+            .args(js_runtime_args(js_runtime_deno)),
     )
     .await?;
     Ok(parse_search_jsonl(&out.stdout))

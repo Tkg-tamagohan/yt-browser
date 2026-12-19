@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &[
     "ytdlp.po_token",
     "ytdlp.path",
+    "deno.path",
     "mpv.extra_args",
     "setup.deps_shown",
     "youtube.api_key",
@@ -191,8 +192,8 @@ impl Db {
     /// 置き換えの規則:
     /// - `channels`/`categories`/`settings`/`playlists`/`playlist_items` は
     ///   ダンプの内容に一致する状態へ戻す（ダンプに無い行は消える）。
-    /// - `LOCAL_PROTECTED_SETTINGS` の 5 キーは削除前にローカル既存値を退避し、
-    ///   ダンプ側の同 5 キーを読み飛ばした上で退避値を復元する（FR-94・FR-97、仕様決定 DX・EC）。
+    /// - `LOCAL_PROTECTED_SETTINGS` の 6 キーは削除前にローカル既存値を退避し、
+    ///   ダンプ側の同 6 キーを読み飛ばした上で退避値を復元する（FR-94・FR-97、仕様決定 DX・EC）。
     /// - `videos` 台帳は触らず、プレイリスト項目の表示メタだけ
     ///   `video_upsert` と同じ規則で補完する（既存メタは壊さない）。
     ///   `ExportPlaylistItem.channel_id` の非 UC 値は `None` へ正規化する。
@@ -209,7 +210,7 @@ impl Db {
         self.with_exclusive_conn(|conn| {
             let tx = conn.transaction()?;
             // `DELETE FROM settings` の直前に既存設定を全件読み取り、
-            // (1) 保護 5 キーの退避・復元 と (2) 非保護キーの前後差分算出 に使う。
+            // (1) 保護 6 キーの退避・復元 と (2) 非保護キーの前後差分算出 に使う。
             let before_settings: BTreeMap<String, String> = {
                 let mut stmt = tx.prepare("SELECT key, value FROM settings ORDER BY key")?;
                 let mut rows = stmt.query([])?;

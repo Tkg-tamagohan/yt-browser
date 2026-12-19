@@ -430,17 +430,19 @@ fn split_mpv_list(input: &str) -> Vec<String> {
     let mut quote = None;
     let mut characters = input.chars().peekable();
     while let Some(character) = characters.next() {
-        if character == '\\' {
-            if let Some(escaped) = characters.next_if(|c| matches!(c, ',' | '\\')) {
-                current.push(escaped);
+        // 引用符内は mpv のキー値リスト解析と同じく終端の引用符まで生の文字列として扱い、
+        // Windows パスのバックスラッシュ（UNC の `\\` を含む）やカンマをそのまま保つ（Issue #513）
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
             } else {
                 current.push(character);
             }
             continue;
         }
-        if let Some(active) = quote {
-            if character == active {
-                quote = None;
+        if character == '\\' {
+            if let Some(escaped) = characters.next_if(|c| matches!(c, ',' | '\\')) {
+                current.push(escaped);
             } else {
                 current.push(character);
             }
@@ -867,6 +869,44 @@ mod tests {
         let args = resolver.resolution_args("https://youtu.be/-abc", "best");
         let separator = args.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(args[separator + 1], "https://youtu.be/-abc");
+    }
+
+    /// ytb-core が組み立てる `js-runtimes="deno:<path>"` 要素が、空白・カンマ・バックスラッシュ・
+    /// コロンを含む Windows パス（UNC 含む）でも 1 引数のまま `--js-runtimes` へ往復展開されること（Issue #513）。
+    #[test]
+    fn issue_513_raw_options_round_trip_js_runtimes_windows_paths() {
+        let raw = r#"extractor-args=youtube:po_token=web.gvs+TOKEN,js-runtimes="deno:C:\Program Files\a,b\deno dir\deno.exe""#;
+        assert_eq!(
+            expand_ytdl_raw_options(raw),
+            vec![
+                "--extractor-args",
+                "youtube:po_token=web.gvs+TOKEN",
+                "--js-runtimes",
+                r"deno:C:\Program Files\a,b\deno dir\deno.exe",
+            ]
+        );
+        assert_eq!(
+            expand_ytdl_raw_options(r#"js-runtimes="deno:\\server\share\x\,y\deno.exe""#),
+            vec!["--js-runtimes", r"deno:\\server\share\x\,y\deno.exe"]
+        );
+        assert_eq!(
+            expand_ytdl_raw_options(r#"js-runtimes="deno:/opt/deno dir/a,b:c/deno""#),
+            vec!["--js-runtimes", "deno:/opt/deno dir/a,b:c/deno"]
+        );
+
+        // resolution_args でも 1 引数のまま URL 区切り `--` より前へ並ぶ
+        let resolver = YtdlResolver::new(YtdlOptions {
+            raw_options: vec![raw.to_string()],
+            ..YtdlOptions::default()
+        });
+        let args = resolver.resolution_args("https://youtu.be/abc", "best");
+        let pos = args.iter().position(|a| a == "--js-runtimes").unwrap();
+        assert_eq!(
+            args[pos + 1],
+            r"deno:C:\Program Files\a,b\deno dir\deno.exe"
+        );
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(pos < separator);
     }
 
     #[test]

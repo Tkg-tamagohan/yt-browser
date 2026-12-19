@@ -212,6 +212,13 @@ impl MpvPlayer {
         }
     }
 
+    /// 現在の設定・管理下・PATH（未接続時は起動時オプション）から実効の deno パスを返す。
+    pub(super) fn effective_js_runtime_deno(&self) -> Option<std::path::PathBuf> {
+        self.prefetch
+            .resolve_js_runtime_deno_sync()
+            .unwrap_or_else(|| lock(&self.spawn_opts).js_runtime_deno.clone())
+    }
+
     pub(super) fn build_worker_ytdl_sync_commands(
         &self,
         effective_format: &str,
@@ -229,13 +236,20 @@ impl MpvPlayer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if *lock(&self.applied_po_token) != normalized_po {
-            if let Some(arg) = crate::yt::po_token_extractor_arg(normalized_po.as_deref()) {
+        let effective_js_deno = self.effective_js_runtime_deno();
+        let effective_js_raw = crate::yt::js_runtime_raw_option(effective_js_deno.as_deref());
+        let po_changed = *lock(&self.applied_po_token) != normalized_po;
+        let js_changed = *lock(&self.applied_js_runtime_raw) != effective_js_raw;
+        if po_changed || js_changed {
+            if let Some(combined) = crate::mpv::player_args::combine_ytdl_raw_options(
+                normalized_po.as_deref(),
+                effective_js_deno.as_deref(),
+            ) {
                 cmds.push(vec![
                     json!("change-list"),
                     json!("ytdl-raw-options"),
                     json!("set"),
-                    json!(format!("extractor-args={arg}")),
+                    json!(combined),
                 ]);
             } else {
                 cmds.push(vec![
@@ -259,14 +273,29 @@ impl MpvPlayer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut applied_po = lock(&self.applied_po_token);
-        if *applied_po != normalized_po {
-            *applied_po = normalized_po;
+        let effective_js_deno = self.effective_js_runtime_deno();
+        let effective_js_raw = crate::yt::js_runtime_raw_option(effective_js_deno.as_deref());
+        let po_changed = {
+            let mut applied_po = lock(&self.applied_po_token);
+            let changed = *applied_po != normalized_po;
+            if changed {
+                *applied_po = normalized_po;
+            }
+            changed
+        };
+        let js_changed = {
+            let mut applied_js = lock(&self.applied_js_runtime_raw);
+            let changed = *applied_js != effective_js_raw;
+            if changed {
+                *applied_js = effective_js_raw;
+            }
+            changed
+        };
+        if po_changed || js_changed {
             // `change-list ytdl-raw-options set/clr` で `verbose=` も上書き消去されるため
             // 次回の FR-95 リトライ診断で再付与できるようフラグを戻す。
             self.ytdl_verbose_enabled.store(false, Ordering::Release);
         }
-        drop(applied_po);
         self.mutate_state(|st| {
             if st.format != effective_format {
                 st.format = effective_format.to_string();

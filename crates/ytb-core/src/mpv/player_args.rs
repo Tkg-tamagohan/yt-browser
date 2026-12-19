@@ -23,6 +23,10 @@ pub(crate) struct SpawnOptions {
     /// 経由で起動する yt-dlp へ `--ytdl-raw-options` で伝える値。
     /// 呼び出し側で設定値を解決済み。None なら引数を付けない。
     pub(crate) po_token: Option<String>,
+    /// yt-dlp へ `--js-runtimes deno:<絶対パス>` で伝える deno（Issue #513）。
+    /// 設定 `deno.path` またはアプリ管理ディレクトリ由来の絶対パスだけを呼び出し側で解決済み。
+    /// None なら引数を付けず、yt-dlp 既定の PATH 探索に委ねる（従来互換）。
+    pub(crate) js_runtime_deno: Option<PathBuf>,
     /// `--script` に渡す wheel.lua のパス（app_data/mpv/wheel.lua）。
     pub(crate) wheel_script: Option<PathBuf>,
     /// `wheel-volume_delta` に渡す音量変化量。None なら Lua 既定（2）。
@@ -126,9 +130,11 @@ pub(super) fn mpv_args(
     // 起動する yt-dlp が担うため、`ytdl-raw-options` 経由で yt-dlp 側へ
     // `--extractor-args "youtube:po_token=<値>"` を伝える
     // （mpv の key=value 形式で `extractor-args=<値>` とし、ytdl_hook が
-    // `--extractor-args <値>` へ展開する）
-    if let Some(arg) = crate::yt::po_token_extractor_arg(opts.po_token.as_deref()) {
-        args.push(format!("--ytdl-raw-options=extractor-args={arg}"));
+    // `--extractor-args <値>` へ展開する）。
+    // deno（Issue #513）は `js-runtimes="deno:<絶対パス>"` として同じリストへ並べる。
+    // mpv では `--ytdl-raw-options=` を重ねると後勝ちで置き換わるため、必ず 1 引数にまとめる
+    if let Some(raw) = ytdl_raw_options_value(opts) {
+        args.push(format!("--ytdl-raw-options={raw}"));
     }
     if let Some(script) = &opts.wheel_script {
         args.push(format!("--script={}", script.display()));
@@ -167,6 +173,28 @@ pub(super) fn mpv_args(
         args.extend(split_extra_args(extra));
     }
     args
+}
+
+/// `--ytdl-raw-options` の値（カンマ区切りの key=value リスト）を組み立てる。
+/// PO Token と deno のいずれも無ければ None（引数を付けない）。
+fn ytdl_raw_options_value(opts: &SpawnOptions) -> Option<String> {
+    combine_ytdl_raw_options(opts.po_token.as_deref(), opts.js_runtime_deno.as_deref())
+}
+
+/// `po_token` と `js_runtime_deno` を結合して `--ytdl-raw-options` の単一値を構築する。
+/// いずれも未設定または無効なら None（引数省略または `clr` 対象）を返す。
+pub(super) fn combine_ytdl_raw_options(
+    po_token: Option<&str>,
+    js_runtime_deno: Option<&Path>,
+) -> Option<String> {
+    let mut items = Vec::new();
+    if let Some(arg) = crate::yt::po_token_extractor_arg(po_token) {
+        items.push(format!("extractor-args={arg}"));
+    }
+    if let Some(item) = crate::yt::js_runtime_raw_option(js_runtime_deno) {
+        items.push(item);
+    }
+    (!items.is_empty()).then(|| items.join(","))
 }
 
 /// `wheel.lua` を埋め込み内容と同期する（既存一致時は書き込みスキップ）。
@@ -458,6 +486,7 @@ mod tests {
             ytdl_format: "best".into(),
             ytdlp_path: None,
             po_token: None,
+            js_runtime_deno: None,
             wheel_script: None,
             wheel_volume_delta: None,
             window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
@@ -553,6 +582,7 @@ mod tests {
             ytdl_format: "best".into(),
             ytdlp_path: Some("yt-dlp".into()),
             po_token: None,
+            js_runtime_deno: None,
             wheel_script: None,
             wheel_volume_delta: Some("5".into()),
             window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
@@ -580,6 +610,78 @@ mod tests {
         );
     }
 
+    /// DB-JR-05: PO Token と deno を 1 つの `--ytdl-raw-options` 引数へまとめ、
+    /// deno 未指定時は従来どおり PO Token だけ（両方無ければ引数なし）とする（Issue #513）。
+    #[test]
+    fn mpv_args_merge_po_token_and_js_runtime_into_single_raw_options() {
+        let mut opts = SpawnOptions {
+            backend: PlayerBackend::Mpv,
+            worker_program: PathBuf::from("mpv"),
+            video_id: "vid".into(),
+            start_sec: 0.0,
+            ytdl_format: "best".into(),
+            ytdlp_path: None,
+            po_token: Some("web.gvs+TOKEN".into()),
+            js_runtime_deno: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 0,
+            hwdec: "auto-safe".into(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        let raw_args = |opts: &SpawnOptions| -> Vec<String> {
+            mpv_args(opts, Path::new("/tmp/test.sock"), None)
+                .into_iter()
+                .filter(|a| a.starts_with("--ytdl-raw-options"))
+                .collect()
+        };
+        assert_eq!(
+            raw_args(&opts),
+            vec!["--ytdl-raw-options=extractor-args=youtube:po_token=web.gvs+TOKEN".to_string()]
+        );
+
+        #[cfg(windows)]
+        let deno = PathBuf::from(r"C:\Program Files\a,b\deno dir\deno.exe");
+        #[cfg(not(windows))]
+        let deno = PathBuf::from("/opt/a,b/deno dir/deno");
+        opts.js_runtime_deno = Some(deno.clone());
+        let merged = raw_args(&opts);
+        assert_eq!(
+            merged.len(),
+            1,
+            "--ytdl-raw-options は 1 引数にまとめること: {merged:?}"
+        );
+        assert_eq!(
+            merged[0],
+            format!(
+                "--ytdl-raw-options=extractor-args=youtube:po_token=web.gvs+TOKEN,js-runtimes=\"deno:{}\"",
+                deno.display()
+            )
+        );
+
+        opts.po_token = None;
+        assert_eq!(
+            raw_args(&opts),
+            vec![format!(
+                "--ytdl-raw-options=js-runtimes=\"deno:{}\"",
+                deno.display()
+            )]
+        );
+
+        // 相対パスは伝達しない
+        opts.js_runtime_deno = Some(PathBuf::from("deno"));
+        assert!(raw_args(&opts).is_empty());
+    }
+
     #[test]
     fn mpv_args_defaults_sid_to_no_before_extra_args() {
         let opts = SpawnOptions {
@@ -590,6 +692,7 @@ mod tests {
             ytdl_format: "best".into(),
             ytdlp_path: None,
             po_token: None,
+            js_runtime_deno: None,
             wheel_script: None,
             wheel_volume_delta: None,
             window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
