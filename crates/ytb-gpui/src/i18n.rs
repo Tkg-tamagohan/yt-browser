@@ -956,6 +956,24 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ),
     ("settings.ops.cleanupDone", "{count} 件の孤児行を削除しました"),
     ("settings.ops.cleanupFailed", "孤児行整理に失敗: {message}"),
+    ("settings.ops.thumbCache.label", "サムネイルキャッシュ"),
+    (
+        "settings.ops.thumbCache.desc",
+        "ディスク上に保存されたサムネイル画像（上限 64 MiB）",
+    ),
+    ("settings.ops.thumbCache.clear", "キャッシュを削除"),
+    (
+        "settings.ops.thumbCache.sizeFailed",
+        "サムネイルキャッシュサイズの取得に失敗: {message}",
+    ),
+    (
+        "settings.ops.thumbCache.cleared",
+        "サムネイルキャッシュを削除しました（{size}）",
+    ),
+    (
+        "settings.ops.thumbCache.clearFailed",
+        "サムネイルキャッシュの削除に失敗: {message}",
+    ),
     ("settings.ops.diag", "診断情報"),
     (
         "settings.ops.diag.desc",
@@ -1979,6 +1997,24 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ),
     ("settings.ops.cleanupDone", "Deleted {count} orphan rows"),
     ("settings.ops.cleanupFailed", "Cleanup failed: {message}"),
+    ("settings.ops.thumbCache.label", "Thumbnail cache"),
+    (
+        "settings.ops.thumbCache.desc",
+        "Cached thumbnail images on disk (up to 64 MiB)",
+    ),
+    ("settings.ops.thumbCache.clear", "Clear cache"),
+    (
+        "settings.ops.thumbCache.sizeFailed",
+        "Failed to get thumbnail cache size: {message}",
+    ),
+    (
+        "settings.ops.thumbCache.cleared",
+        "Cleared thumbnail cache ({size})",
+    ),
+    (
+        "settings.ops.thumbCache.clearFailed",
+        "Failed to clear thumbnail cache: {message}",
+    ),
     ("settings.ops.diag", "Diagnostics"),
     (
         "settings.ops.diag.desc",

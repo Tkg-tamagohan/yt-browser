@@ -13,6 +13,7 @@ pub struct AppPaths {
     pub log_dir: PathBuf,
     pub config_dir: Option<PathBuf>,
     pub socket_dir: PathBuf,
+    pub thumb_cache_dir: PathBuf,
     /// `YB_PERF_LOG=1` かつ `YB_PERF_DATA_DIR` が指定された隔離ベンチマーク実行か。
     pub isolated_perf: bool,
     /// `YB_DATA_DIR` で開発用データディレクトリへ明示分離されているか。
@@ -45,11 +46,13 @@ pub fn resolve_app_paths_from(
         if let Some(perf_dir) = perf_data_dir.filter(|v| !v.is_empty()).map(PathBuf::from) {
             let log_dir = perf_dir.join("logs");
             let socket_dir = perf_dir.join("run");
+            let thumb_cache_dir = perf_dir.join("cache").join("thumbs");
             return Ok(AppPaths {
                 data_dir: perf_dir,
                 log_dir,
                 config_dir,
                 socket_dir,
+                thumb_cache_dir,
                 isolated_perf: true,
                 custom_data_dir: false,
             });
@@ -59,11 +62,13 @@ pub fn resolve_app_paths_from(
     if let Some(custom_dir) = yb_data_dir.filter(|v| !v.is_empty()).map(PathBuf::from) {
         let log_dir = custom_dir.join("logs");
         let socket_dir = custom_dir.join("run");
+        let thumb_cache_dir = custom_dir.join("cache").join("thumbs");
         return Ok(AppPaths {
             data_dir: custom_dir,
             log_dir,
             config_dir,
             socket_dir,
+            thumb_cache_dir,
             isolated_perf: false,
             custom_data_dir: true,
         });
@@ -73,10 +78,11 @@ pub fn resolve_app_paths_from(
         "APPDATA 環境変数が未設定のためデータディレクトリを解決できません".to_string()
     })?;
     let data_dir = base_appdata.join(APP_IDENTIFIER);
-    let log_dir = local_dir
-        .unwrap_or_else(|| base_appdata.clone())
-        .join(APP_IDENTIFIER)
-        .join("logs");
+    let local_app_dir = local_dir
+        .map(|d| d.join(APP_IDENTIFIER))
+        .unwrap_or_else(|| data_dir.clone());
+    let log_dir = local_app_dir.join("logs");
+    let thumb_cache_dir = local_app_dir.join("cache").join("thumbs");
     let socket_dir = data_dir.join("run");
 
     Ok(AppPaths {
@@ -84,6 +90,7 @@ pub fn resolve_app_paths_from(
         log_dir,
         config_dir: Some(base_appdata),
         socket_dir,
+        thumb_cache_dir,
         isolated_perf: false,
         custom_data_dir: false,
     })
@@ -112,11 +119,32 @@ mod tests {
             PathBuf::from(r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\logs")
         );
         assert_eq!(
+            paths.thumb_cache_dir,
+            PathBuf::from(
+                r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\cache\thumbs"
+            )
+        );
+        assert_eq!(
             paths.config_dir,
             Some(PathBuf::from(r"C:\Users\dev\AppData\Roaming"))
         );
         assert!(!paths.isolated_perf);
         assert!(!paths.custom_data_dir);
+
+        let without_local = resolve_app_paths_from(
+            false,
+            None,
+            None,
+            Some(OsString::from(r"C:\Users\dev\AppData\Roaming")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            without_local.thumb_cache_dir,
+            PathBuf::from(
+                r"C:\Users\dev\AppData\Roaming\io.github.tkg-tamagohan.yt-browser\cache\thumbs"
+            )
+        );
     }
 
     #[test]
@@ -131,6 +159,10 @@ mod tests {
         .unwrap();
         assert_eq!(paths.data_dir, PathBuf::from(r"C:\tmp\ytb-dev"));
         assert_eq!(paths.log_dir, PathBuf::from(r"C:\tmp\ytb-dev\logs"));
+        assert_eq!(
+            paths.thumb_cache_dir,
+            PathBuf::from(r"C:\tmp\ytb-dev\cache\thumbs")
+        );
         assert!(!paths.isolated_perf);
         assert!(paths.custom_data_dir);
     }
@@ -159,5 +191,9 @@ mod tests {
         assert!(enabled.isolated_perf);
         assert_eq!(enabled.data_dir, PathBuf::from(r"C:\tmp\perf"));
         assert_eq!(enabled.log_dir, PathBuf::from(r"C:\tmp\perf\logs"));
+        assert_eq!(
+            enabled.thumb_cache_dir,
+            PathBuf::from(r"C:\tmp\perf\cache\thumbs")
+        );
     }
 }

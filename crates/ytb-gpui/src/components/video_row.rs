@@ -217,6 +217,11 @@ impl ThumbnailTracker {
         }
         self.failed.insert(url.to_string());
     }
+
+    /// 失敗履歴を全消去する（手動キャッシュクリア後の再取得を許可するため）。
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
+    }
 }
 
 /// `video_row` の描画プロパティ。
