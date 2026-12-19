@@ -5,6 +5,7 @@
 //! 参照・挿入時の期限判定のみで期限切れエントリを回収する（M5 == 0.0 回/分維持）。
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,14 +79,44 @@ pub(crate) struct PrefetchedManifest {
     pub(crate) manifest: IpcManifestPayload,
     pub(crate) expires_at: Instant,
     /// `raw.is_live == Some(false)`・非ライブ/非予定の `live_status`・正の有限長・
-    /// 非 HLS（`m3u8` 不含）の全条件を満たす場合のみ `true`。IPC へは直列化しない。
+    /// 非 HLS（`ytb-player` の `is_hls_stream_source` と同一 3 条件）の全条件を満たす場合のみ `true`。
+    /// IPC へは直列化しない。
     pub(crate) vod_cacheable: bool,
+    /// 共有キャッシュから Evict されたときに立つ失効フラグ。
+    /// `Clone`（TTL クランプ複製や `PrefetchSlot::Ready` 昇格）間で `Arc` 共有する。
+    pub(crate) evicted: Arc<AtomicBool>,
 }
 
 impl PrefetchedManifest {
     pub(crate) fn is_expired_at(&self, now: Instant) -> bool {
         now >= self.expires_at
     }
+
+    pub(crate) fn is_evicted(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_evicted(&self) {
+        self.evicted.store(true, Ordering::Release);
+    }
+
+    /// 失効済み（Evict 済み）でも期限切れでもない場合に `true` を返す。
+    pub(crate) fn is_usable_at(&self, now: Instant) -> bool {
+        !self.is_evicted() && !self.is_expired_at(now)
+    }
+}
+
+/// 対向 `ytb-player` の `is_hls_stream_source` と同一条件で HLS ストリームか判定する。
+pub(crate) fn is_hls_manifest_source(source: &IpcManifestStreamSource) -> bool {
+    let proto = source.protocol.to_ascii_lowercase();
+    if proto.contains("m3u8") || proto.contains("hls") {
+        return true;
+    }
+    if source.ext.eq_ignore_ascii_case("m3u8") {
+        return true;
+    }
+    let path_without_query = source.url.split(['?', '#']).next().unwrap_or(&source.url);
+    path_without_query.to_ascii_lowercase().ends_with(".m3u8")
 }
 
 /// `yt-dlp` 生メタデータと選択済みストリームから VOD キャッシュ可否を厳格判定する。
@@ -96,14 +127,14 @@ pub(crate) fn is_vod_cacheable_manifest(
     raw_is_live: Option<bool>,
     raw_live_status: Option<&str>,
     duration_seconds: Option<f64>,
-    video_protocol: &str,
-    audio_protocol: Option<&str>,
+    video: &IpcManifestStreamSource,
+    audio: Option<&IpcManifestStreamSource>,
 ) -> bool {
     let not_live_flag = raw_is_live == Some(false);
     let allowed_live_status = matches!(raw_live_status, None | Some("not_live" | "was_live"));
     let positive_finite_duration = duration_seconds.is_some_and(|d| d.is_finite() && d > 0.0);
-    let video_not_hls = !video_protocol.to_ascii_lowercase().contains("m3u8");
-    let audio_not_hls = audio_protocol.is_none_or(|p| !p.to_ascii_lowercase().contains("m3u8"));
+    let video_not_hls = !is_hls_manifest_source(video);
+    let audio_not_hls = audio.is_none_or(|a| !is_hls_manifest_source(a));
     not_live_flag
         && allowed_live_status
         && positive_finite_duration
@@ -149,7 +180,7 @@ impl ManifestCache {
         now: Instant,
     ) -> Option<Arc<PrefetchedManifest>> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.entries.retain(|(_, entry)| !entry.is_expired_at(now));
+        state.entries.retain(|(_, entry)| entry.is_usable_at(now));
         let pos = state.entries.iter().position(|(k, _)| k == key)?;
         let (k, entry) = state.entries.remove(pos);
         let hit = Arc::clone(&entry);
@@ -157,7 +188,7 @@ impl ManifestCache {
         Some(hit)
     }
 
-    /// `vod_cacheable == true` かつ未期限切れのエントリのみを TTL 上限でクランプして格納する。
+    /// `vod_cacheable == true` かつ未期限切れ・未失効のエントリのみを TTL 上限でクランプして格納する。
     /// 格納した場合 `true`、対象外または容量 0 で無視した場合 `false` を返す。
     pub(crate) fn insert_at(
         &self,
@@ -165,7 +196,7 @@ impl ManifestCache {
         entry: Arc<PrefetchedManifest>,
         now: Instant,
     ) -> bool {
-        if self.capacity == 0 || !entry.vod_cacheable || entry.is_expired_at(now) {
+        if self.capacity == 0 || !entry.vod_cacheable || !entry.is_usable_at(now) {
             return false;
         }
         let max_expires_at = now.checked_add(self.max_ttl).unwrap_or(entry.expires_at);
@@ -178,7 +209,7 @@ impl ManifestCache {
         };
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.entries.retain(|(existing_key, existing_entry)| {
-            !existing_entry.is_expired_at(now) && existing_key != &key
+            existing_entry.is_usable_at(now) && existing_key != &key
         });
         while state.entries.len() >= self.capacity {
             state.entries.remove(0);
@@ -187,19 +218,35 @@ impl ManifestCache {
         true
     }
 
-    /// 特定の解決キーに一致するエントリを即座に破棄する。
+    /// 特定の解決キーに一致するエントリを失効印付きで即座に破棄する。
+    #[cfg(test)]
     pub(crate) fn evict_key(&self, key: &PrefetchKey) -> bool {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.entries.len();
-        state.entries.retain(|(k, _)| k != key);
+        state.entries.retain(|(k, entry)| {
+            if k == key {
+                entry.mark_evicted();
+                false
+            } else {
+                true
+            }
+        });
         state.entries.len() != before
     }
 
-    /// 指定 `video_id` に紐づく全エントリ（画質・PO Token・`yt-dlp` パス違いを含む）を破棄する。
+    /// 指定 `video_id` に紐づく全エントリ（画質・PO Token・`yt-dlp` パス違いを含む）を
+    /// 失効印付きで破棄する。配布済みの `PrefetchSlot::Ready` も即座に無効化される。
     pub(crate) fn evict_video(&self, video_id: &str) -> usize {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let before = state.entries.len();
-        state.entries.retain(|(k, _)| k.video_id != video_id);
+        state.entries.retain(|(k, entry)| {
+            if k.video_id == video_id {
+                entry.mark_evicted();
+                false
+            } else {
+                true
+            }
+        });
         before - state.entries.len()
     }
 
@@ -226,19 +273,23 @@ mod tests {
         }
     }
 
+    fn make_source(url: &str, ext: &str, protocol: &str) -> IpcManifestStreamSource {
+        IpcManifestStreamSource {
+            url: url.to_string(),
+            headers: BTreeMap::new(),
+            ext: ext.to_string(),
+            protocol: protocol.to_string(),
+            codec: "avc1".to_string(),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30.0),
+        }
+    }
+
     fn make_entry(expires_at: Instant, vod_cacheable: bool) -> Arc<PrefetchedManifest> {
         Arc::new(PrefetchedManifest {
             manifest: IpcManifestPayload {
-                video: IpcManifestStreamSource {
-                    url: "https://example.invalid/video.mp4".to_string(),
-                    headers: BTreeMap::new(),
-                    ext: "mp4".to_string(),
-                    protocol: "https".to_string(),
-                    codec: "avc1".to_string(),
-                    width: Some(1920),
-                    height: Some(1080),
-                    fps: Some(30.0),
-                },
+                video: make_source("https://example.invalid/video.mp4", "mp4", "https"),
                 audio: None,
                 duration_seconds: Some(120.0),
                 is_live: Some(false),
@@ -248,6 +299,7 @@ mod tests {
             },
             expires_at,
             vod_cacheable,
+            evicted: Arc::default(),
         })
     }
 
@@ -341,7 +393,11 @@ mod tests {
         let mut k_a_po = make_key("vid_a", "1080p");
         k_a_po.po_token = Some("po-1".to_string());
 
-        for k in [&k_a_1080, &k_a_720, &k_a_po, &k_b_1080] {
+        let k_a_entry = make_entry(now + Duration::from_secs(2 * 60 * 60), true);
+        let k_a_clone_before = Arc::clone(&k_a_entry);
+        assert!(cache.insert_at(k_a_1080.clone(), k_a_entry, now));
+        let k_a_clamped = cache.get_at(&k_a_1080, now).expect("clamped cached");
+        for k in [&k_a_720, &k_a_po, &k_b_1080] {
             assert!(cache.insert_at(
                 k.clone(),
                 make_entry(now + Duration::from_secs(300), true),
@@ -350,11 +406,16 @@ mod tests {
         }
         assert!(cache.evict_key(&k_a_1080));
         assert!(!cache.evict_key(&k_a_1080));
+        assert!(k_a_clone_before.is_evicted());
+        assert!(k_a_clamped.is_evicted());
+        assert!(!k_a_clamped.is_usable_at(now));
         assert!(cache.get_at(&k_a_1080, now).is_none());
         assert!(cache.get_at(&k_a_720, now).is_some());
         assert!(cache.get_at(&k_a_po, now).is_some());
 
+        let k_a_720_entry = cache.get_at(&k_a_720, now).expect("720 cached");
         assert_eq!(cache.evict_video("vid_a"), 2);
+        assert!(k_a_720_entry.is_evicted());
         assert!(cache.get_at(&k_a_720, now).is_none());
         assert!(cache.get_at(&k_a_po, now).is_none());
         assert!(cache.get_at(&k_b_1080, now).is_some());
@@ -362,41 +423,43 @@ mod tests {
 
     #[test]
     fn mc_05_is_vod_cacheable_manifest_strict_four_conditions() {
+        let https_mp4 = make_source("https://example.invalid/v.mp4", "mp4", "https");
+        let dash_m4a = make_source("https://example.invalid/a.m4a", "m4a", "http_dash_segments");
         assert!(is_vod_cacheable_manifest(
             Some(false),
             Some("not_live"),
             Some(10.0),
-            "https",
-            Some("https"),
+            &https_mp4,
+            Some(&https_mp4),
         ));
         assert!(is_vod_cacheable_manifest(
             Some(false),
             Some("was_live"),
             Some(120.5),
-            "http_dash_segments",
+            &dash_m4a,
             None,
         ));
         assert!(is_vod_cacheable_manifest(
             Some(false),
             None,
             Some(1.0),
-            "https",
-            Some("http_dash_segments"),
+            &https_mp4,
+            Some(&dash_m4a),
         ));
         // (a) is_live が None または Some(true)
         assert!(!is_vod_cacheable_manifest(
             None,
             Some("not_live"),
             Some(10.0),
-            "https",
-            None
+            &https_mp4,
+            None,
         ));
         assert!(!is_vod_cacheable_manifest(
             Some(true),
             Some("not_live"),
             Some(10.0),
-            "https",
-            None
+            &https_mp4,
+            None,
         ));
         // (b) live_status が is_upcoming / post_live / is_live / その他
         for status in ["is_live", "is_upcoming", "post_live", ""] {
@@ -404,7 +467,7 @@ mod tests {
                 Some(false),
                 Some(status),
                 Some(10.0),
-                "https",
+                &https_mp4,
                 None,
             ));
         }
@@ -420,25 +483,41 @@ mod tests {
                 Some(false),
                 Some("not_live"),
                 dur,
-                "https",
-                None
+                &https_mp4,
+                None,
             ));
         }
-        // (d) video または audio に m3u8 を含む（大文字小文字混在含む）
-        assert!(!is_vod_cacheable_manifest(
-            Some(false),
-            Some("not_live"),
-            Some(10.0),
-            "m3u8_native",
-            Some("https"),
-        ));
-        assert!(!is_vod_cacheable_manifest(
-            Some(false),
-            Some("not_live"),
-            Some(10.0),
-            "https",
-            Some("https+M3U8"),
-        ));
+        // (d) ytb-player の is_hls_stream_source と同一の 3 条件（video / audio 双方）
+        for hls_src in [
+            make_source("https://example.invalid/v", "mp4", "m3u8_native"),
+            make_source("https://example.invalid/v", "mp4", "https+M3U8"),
+            make_source("https://example.invalid/v", "mp4", "hls"),
+            make_source("https://example.invalid/v", "mp4", "https_HLS"),
+            make_source("https://example.invalid/v", "M3U8", "https"),
+            make_source("https://example.invalid/index.m3u8", "", ""),
+            make_source("https://example.invalid/index.M3U8?foo=1#bar", "", "https"),
+        ] {
+            assert!(
+                !is_vod_cacheable_manifest(
+                    Some(false),
+                    Some("not_live"),
+                    Some(10.0),
+                    &hls_src,
+                    None,
+                ),
+                "video HLS rejected: {hls_src:?}"
+            );
+            assert!(
+                !is_vod_cacheable_manifest(
+                    Some(false),
+                    Some("not_live"),
+                    Some(10.0),
+                    &https_mp4,
+                    Some(&hls_src),
+                ),
+                "audio HLS rejected: {hls_src:?}"
+            );
+        }
     }
 
     #[test]

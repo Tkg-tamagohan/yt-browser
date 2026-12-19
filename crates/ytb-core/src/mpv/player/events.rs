@@ -256,12 +256,14 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     {
         match player.try_begin_load_retry(expected_gen) {
             RetryAttempt::Stale => return,
-            RetryAttempt::ManifestFallbackToLoadfile(retry_gen) => {
+            RetryAttempt::ManifestFallbackToLoadfile {
+                retry_gen,
+                failed_video_id,
+            } => {
                 // `load-manifest` 失敗時は `LOAD_RETRY_DELAY` なしで最大 1 回 `loadfile` へ即時フォールバックする
-                let failed_vid = player
-                    .load_retry_video_id(retry_gen)
-                    .unwrap_or_else(|| player.video_id());
-                player.prefetch.evict_cached_video(&failed_vid);
+                if let Some(failed_vid) = failed_video_id {
+                    player.prefetch.evict_cached_video(&failed_vid);
+                }
                 player.clear_load_requested_at();
                 let p = player.clone();
                 tokio::spawn(

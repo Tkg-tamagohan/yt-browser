@@ -1,6 +1,8 @@
 //! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
 use super::guarded_state::GuardedPlayerState;
-use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState};
+use super::state::{
+    clone_ipc_error, ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState,
+};
 use super::{observed_properties_for_backend, EventPumpFn, LoadMeasureKind, MpvPlayer, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
 use crate::mpv::error_diag::{RuntimeErrorLogBuffer, YtdlErrorBuffer};
@@ -232,8 +234,10 @@ impl MpvPlayer {
 
     /// 初回起動時のメディアロードを行う。
     /// `PlayerBackend::YtbPlayer` かつ共有 VOD `ManifestCache` ヒット時は
-    /// `load-manifest`（`source_url` 必須）を送信し、ワーカー拒否 `IpcError::Mpv(_)` 時は
-    /// 当該キーを即座に Evict して `loadfile` へフォールバックする。
+    /// ytdl 差分同期を前置して `load-manifest`（`source_url` 必須）を 1 バッチ送信し、
+    /// ワーカー拒否 `IpcError::Mpv(_)` 時はインラインで `loadfile` を送らず、
+    /// `dispatch_ytb_player_batch_load` と同様に `event_pump` 側のゼロ待機
+    /// `ManifestFallbackToLoadfile` へ委譲する。
     pub(super) async fn load_initial_media(
         &self,
         backend: PlayerBackend,
@@ -248,8 +252,8 @@ impl MpvPlayer {
                 .resolve_effective_params(explicit_fmt.as_deref());
             let target_key = PrefetchKey {
                 video_id: self.video_id(),
-                ytdl_format: params.ytdl_format,
-                po_token: params.po_token,
+                ytdl_format: params.ytdl_format.clone(),
+                po_token: params.po_token.clone(),
                 ytdlp_program: params.ytdlp_program,
             };
             let cached_manifest_cmd =
@@ -259,24 +263,46 @@ impl MpvPlayer {
                         build_load_manifest_command(&entry.manifest, start_sec, Some(&url))
                     });
             if let Some(load_manifest_cmd) = cached_manifest_cmd {
+                let mut commands = self.build_worker_ytdl_sync_commands(
+                    &params.ytdl_format,
+                    params.po_token.as_deref(),
+                );
+                let sync_len = commands.len();
+                commands.push(load_manifest_cmd);
                 self.arm_load_manifest(&url, options.clone());
-                match self.ipc.read().await.command(load_manifest_cmd).await {
-                    Ok(_) => return Ok(()),
-                    Err(IpcError::Mpv(e)) => {
+                let results = self
+                    .ipc
+                    .read()
+                    .await
+                    .command_batch(commands)
+                    .await
+                    .map_err(MpvError::Ipc)?;
+                if sync_len > 0
+                    && results.len() >= sync_len
+                    && results[..sync_len].iter().all(Result::is_ok)
+                {
+                    self.record_worker_ytdl_applied(
+                        &params.ytdl_format,
+                        params.po_token.as_deref(),
+                    );
+                }
+                return match results.get(sync_len) {
+                    Some(Ok(_)) => Ok(()),
+                    Some(Err(e)) if matches!(e, IpcError::Mpv(_)) => {
                         tracing::warn!(
                             instance_id = self.instance_id,
                             video_id = %target_key.video_id,
                             error = %e,
-                            "初回 spawn の load-manifest がワーカーに拒否されたためキャッシュを破棄して loadfile へフォールバック"
+                            "初回 spawn の load-manifest がワーカーに拒否されたため loadfile フォールバックへ委譲する"
                         );
-                        self.prefetch.evict_cached_key(&target_key);
                         self.clear_load_requested_at();
-                        self.terminal.clear_ended_reason();
+                        self.prefetch.evict_cached_video(&target_key.video_id);
+                        self.prefetch.cancel_all();
+                        Ok(())
                     }
-                    Err(e) => {
-                        return Err(MpvError::Ipc(e));
-                    }
-                }
+                    Some(Err(e)) => Err(MpvError::Ipc(clone_ipc_error(e))),
+                    None => Err(MpvError::Ipc(IpcError::Closed)),
+                };
             }
         }
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が

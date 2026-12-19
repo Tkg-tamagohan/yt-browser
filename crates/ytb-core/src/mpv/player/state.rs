@@ -168,12 +168,15 @@ impl EndedSignal {
 }
 
 /// ロード失敗の自動再送予約の成否（世代照合を含む）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RetryAttempt {
     /// 待機中に新規読み込みやポンプ停止が起き、世代が失効した。
     Stale,
     /// `load-manifest` 失敗に対し、`LOAD_RETRY_DELAY` なしで最大 1 回だけ `loadfile` へフォールバックする。
-    ManifestFallbackToLoadfile(u64),
+    ManifestFallbackToLoadfile {
+        retry_gen: u64,
+        failed_video_id: Option<String>,
+    },
     /// 自動再送を 1 回予約した（値は `LoadRetryState` の世代）。
     Scheduled(u64),
     /// 既に再送済み、または再送対象が未武装。

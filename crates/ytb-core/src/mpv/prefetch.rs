@@ -118,7 +118,7 @@ impl PrefetchSlot {
                 *self = Self::Empty;
                 true
             }
-            Self::Ready { entry, .. } if entry.is_expired_at(now) => {
+            Self::Ready { entry, .. } if !entry.is_usable_at(now) => {
                 *self = Self::Empty;
                 true
             }
@@ -199,12 +199,14 @@ impl PrefetchController {
         self.manifest_cache.get_at(key, Instant::now())
     }
 
-    pub(crate) fn evict_cached_key(&self, key: &PrefetchKey) {
-        self.manifest_cache.evict_key(key);
-    }
-
     pub(crate) fn evict_cached_video(&self, video_id: &str) {
         self.manifest_cache.evict_video(video_id);
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(&*slot, PrefetchSlot::Ready { key, .. } if key.video_id == video_id) {
+            self.gen.fetch_add(1, Ordering::SeqCst);
+            *slot = PrefetchSlot::Empty;
+            let _ = self.status_tx.send(PrefetchStatus::Idle);
+        }
     }
 
     pub(crate) fn resolve_effective_params(
@@ -285,7 +287,7 @@ impl PrefetchController {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         match &*slot {
             PrefetchSlot::Ready { key, entry }
-                if *key == desired_key && !entry.is_expired_at(now) =>
+                if *key == desired_key && entry.is_usable_at(now) =>
             {
                 return;
             }
@@ -361,7 +363,7 @@ impl PrefetchController {
                 abort_guard.disarm();
             }
             match result {
-                Ok(prefetched) if !prefetched.is_expired_at(Instant::now()) => {
+                Ok(prefetched) if prefetched.is_usable_at(Instant::now()) => {
                     let now_done = Instant::now();
                     let entry = Arc::new(prefetched);
                     // 世代一致かつ未期限切れの解決結果のみ共有キャッシュへ登録する
@@ -480,7 +482,7 @@ impl PrefetchController {
                 PrefetchSlot::Ready { key, entry } if key == *target_key => {
                     self.gen.fetch_add(1, Ordering::SeqCst);
                     let _ = self.status_tx.send(PrefetchStatus::Idle);
-                    return (!entry.is_expired_at(Instant::now())).then_some(entry);
+                    return entry.is_usable_at(Instant::now()).then_some(entry);
                 }
                 PrefetchSlot::InFlight {
                     key,
@@ -558,7 +560,7 @@ impl PrefetchController {
                     let _ = self.status_tx.send(PrefetchStatus::Idle);
                 }
                 return match res {
-                    Ok(entry) if !entry.is_expired_at(Instant::now()) => Some(entry),
+                    Ok(entry) if entry.is_usable_at(Instant::now()) => Some(entry),
                     _ => None,
                 };
             }
@@ -1056,8 +1058,8 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
         raw.is_live,
         raw.live_status.as_deref(),
         duration_seconds,
-        &video.protocol,
-        audio.as_ref().map(|a| a.protocol.as_str()),
+        &video,
+        audio.as_ref(),
     );
 
     Ok(PrefetchedManifest {
@@ -1072,6 +1074,7 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
         },
         expires_at,
         vod_cacheable,
+        evicted: Arc::default(),
     })
 }
 
@@ -1541,6 +1544,7 @@ mod tests {
             },
             expires_at,
             vod_cacheable: true,
+            evicted: Arc::default(),
         }
     }
 
@@ -2001,7 +2005,7 @@ mod tests {
         assert_eq!(upcoming.manifest.is_live, Some(false));
         assert!(!upcoming.vod_cacheable);
 
-        // その他非キャッシュ対象: is_live / post_live / is_live=null / duration=0 / m3u8
+        // その他非キャッシュ対象: is_live / post_live / is_live=null / duration=0 / HLS 3 条件
         for extra in [
             json!({ "is_live": true, "live_status": "is_live" }),
             json!({ "is_live": false, "live_status": "post_live" }),
@@ -2009,12 +2013,42 @@ mod tests {
             json!({ "duration": 0.0 }),
             json!({ "duration": null }),
             json!({ "protocol": "m3u8_native" }),
+            json!({ "protocol": "hls" }),
+            json!({ "protocol": "", "ext": "m3u8" }),
+            json!({ "protocol": "", "ext": "", "url": "https://rr1---sn-test.googlevideo.com/master.m3u8?foo=1" }),
         ] {
             let parsed =
                 parse_ytdlp_manifest_bytes(&make_payload(extra), 1_700_000_000, now, false)
                     .expect("parses");
             assert!(!parsed.vod_cacheable, "should reject non-VOD manifest");
         }
+        // 分離音声側が protocol 欠落 + .m3u8 URL でも非キャッシュになること
+        let audio_hls = serde_json::to_vec(&json!({
+            "title": "Audio HLS",
+            "duration": 120.0,
+            "is_live": false,
+            "live_status": "not_live",
+            "requested_formats": [
+                {
+                    "url": "https://rr1---sn-test.googlevideo.com/v.mp4",
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                    "ext": "mp4",
+                    "protocol": "https"
+                },
+                {
+                    "url": "https://rr1---sn-test.googlevideo.com/a.m3u8#frag",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                    "ext": "",
+                    "protocol": ""
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed_audio_hls =
+            parse_ytdlp_manifest_bytes(&audio_hls, 1_700_000_000, now, false).expect("parses");
+        assert!(!parsed_audio_hls.vod_cacheable);
     }
 
     #[tokio::test]
@@ -2122,17 +2156,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.load(AtomOrd::SeqCst), 2);
-        assert!(cache
-            .get_at(
-                &PrefetchKey {
-                    video_id: "VID_LIVE".to_string(),
-                    ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
-                    po_token: None,
-                    ytdlp_program: "yt-dlp".to_string(),
-                },
-                Instant::now()
-            )
-            .is_none());
+        // 別コントローラで Ready 昇格済みのエントリも、他インスタンスからの evict_cached_video で失効する
+        let ready_peer = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            None,
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            Some(Arc::clone(&hook)),
+            Arc::clone(&cache),
+        );
+        let peer_rx = ready_peer.subscribe_status().unwrap();
+        ready_peer.sync_queue_head(true, Some("VID_VOD"), None);
+        assert_eq!(
+            *peer_rx.borrow(),
+            PrefetchStatus::Ready("VID_VOD".to_string())
+        );
+        assert_eq!(calls.load(AtomOrd::SeqCst), 2);
+        producer.evict_cached_video("VID_VOD");
+        assert!(ready_peer.take_or_await_for_load(&base_key).await.is_none());
+        // Evict 後は同キーの sync_queue_head で再解決が走る（失効済み Ready を温存しない）
+        ready_peer.sync_queue_head(true, Some("VID_VOD"), None);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(AtomOrd::SeqCst) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

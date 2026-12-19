@@ -325,6 +325,9 @@ impl PlayerManager {
             Arc::clone(&self.manifest_cache),
         )
         .await?;
+        // 履歴 DB 書込待機中に初回 load-manifest 拒否のゼロ待機フォールバック失敗が
+        // broadcast で流れて取りこぼされないよう、spawn 直後に ended_rx を購読する。
+        let ended_rx = player.subscribe_ended();
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。
         // emitter 起動前に spawn_blocking(...).await で直列実行することで、
         // Tokio ワーカーをブロックせず `player://state` や進捗保存より先に履歴行と
@@ -360,7 +363,7 @@ impl PlayerManager {
         // アクティブプレイヤー存在中はサスペンド除外の不変条件と SponsorBlock 区間配信のため
         // emitter / sponsor 取得開始前にホストの復帰を行う（Phase 3C / Issue #243）
         self.events.wake_host();
-        let emitter = self.spawn_emitter(player.clone());
+        let emitter = self.spawn_emitter(player.clone(), ended_rx);
 
         Self::spawn_sponsor_fetch(&self.db, &self.http, player.clone(), video_id.to_string());
 
@@ -736,7 +739,11 @@ impl PlayerManager {
     /// 終端で mpv プロセスを残さないのは、UI がカードを外した後もプロセスが浮遊するのを防ぐため。
     /// あわせて IPC 無応答ウォッチドッグ（仕様決定 BE）を載せ、検知時は同一
     /// インスタンス内で mpv を再起動する（上限超過時は reason=error の終端経路へ切替）。
-    fn spawn_emitter(&self, player: Arc<MpvPlayer>) -> JoinHandle<()> {
+    fn spawn_emitter(
+        &self,
+        player: Arc<MpvPlayer>,
+        mut ended_rx: broadcast::Receiver<EndedSignal>,
+    ) -> JoinHandle<()> {
         let events = Arc::clone(&self.events);
         let db = self.db.clone();
         let http = self.http.clone();
@@ -744,7 +751,6 @@ impl PlayerManager {
         let players_changed = Arc::clone(&self.players_changed);
         let on_video_end = Arc::clone(&self.on_video_end);
         let on_video_start = Arc::clone(&self.on_video_start);
-        let mut ended_rx = player.subscribe_ended();
         let state_dirty = player.state_dirty();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(EMIT_INTERVAL);

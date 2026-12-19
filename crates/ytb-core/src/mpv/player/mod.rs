@@ -460,16 +460,6 @@ impl MpvPlayer {
             && lock(&self.load_retry).is_prefetched_manifest()
     }
 
-    /// `try_begin_load_retry` で確定した世代の対象 URL から動画 ID を取り出す。
-    /// `load_video_inner` 完了（`st.video_id` 更新）より先に `handle_load_error` が走っても
-    /// 失敗した実ロード対象を誤りなく Evict するために使う。
-    pub(super) fn load_retry_video_id(&self, retry_gen: u64) -> Option<String> {
-        let (url, _) = lock(&self.load_retry).spec_for(retry_gen)?;
-        url.strip_prefix("https://www.youtube.com/watch?v=")
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-    }
-
     pub(super) fn end_loading(&self) {
         *lock(&self.loading_since) = None;
     }
@@ -486,13 +476,23 @@ impl MpvPlayer {
             return RetryAttempt::Exhausted;
         };
         if is_manifest_fallback {
+            // 同一 `load_retry` ロック内で失敗対象動画 ID を抽出し、
+            // 並行切替時の TOCTOU による別動画の誤 Evict を防ぐ。
+            let failed_video_id = retry.spec_for(gen).and_then(|(url, _)| {
+                url.strip_prefix("https://www.youtube.com/watch?v=")
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            });
             // `loadfile` フォールバック時は古い先読みキャッシュを破棄し、
             // 以降の FR-95 診断を `loadfile` 側の fresh yt-dlp 出力で分類する。
             self.prefetch.cancel_all();
             lock(&self.ytdl_errors).clear();
             lock(&self.runtime_errors).clear();
             self.terminal.clear_ended_reason();
-            RetryAttempt::ManifestFallbackToLoadfile(gen)
+            RetryAttempt::ManifestFallbackToLoadfile {
+                retry_gen: gen,
+                failed_video_id,
+            }
         } else {
             lock(&self.ytdl_errors).reset_end_marker_for_retry();
             self.terminal.clear_ended_reason();
