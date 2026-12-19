@@ -1091,7 +1091,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn_blocking(move || {
-                    let removed = cache.clear_disk()?;
+                    let removed = cache.clear_disk_and_memory()?;
                     let after = cache.disk_cache_bytes().ok();
                     Ok::<(u64, Option<u64>), String>((removed, after))
                 })
@@ -1100,8 +1100,7 @@ impl ShellView {
                 view.leave_ops_busy(permit, cx);
                 match res {
                     Ok(Ok((removed, after))) => {
-                        view.image_cache.clear();
-                        view.thumbs.clear_failed();
+                        view.thumbs.reset_all();
                         view.settings.mgmt.thumb_cache_size_req.invalidate();
                         view.settings.mgmt.thumb_cache_bytes = after;
                         let size_str = fmt_bytes(removed);

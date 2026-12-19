@@ -145,6 +145,7 @@ pub fn resolve_thumbnail_pair(
 pub struct ThumbnailTracker {
     in_flight: HashSet<String>,
     failed: HashSet<String>,
+    generation: u64,
 }
 
 impl ThumbnailTracker {
@@ -218,8 +219,15 @@ impl ThumbnailTracker {
         self.failed.insert(url.to_string());
     }
 
-    /// 失敗履歴を全消去する（手動キャッシュクリア後の再取得を許可するため）。
-    pub fn clear_failed(&mut self) {
+    /// 現在の世代番号を返す（非同期完了時に手動クリア前タスクを識別するため）。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 取得中・失敗履歴を全消去して世代番号を進める（手動キャッシュクリア後の再取得を許可するため）。
+    pub fn reset_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight.clear();
         self.failed.clear();
     }
 }
@@ -710,5 +718,24 @@ mod tests {
             }
             other => panic!("expected retryable NeedsFetch after cancel, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn thumbnail_tracker_reset_all_advances_generation_and_clears_state() {
+        let mut tracker = ThumbnailTracker::new();
+        let gen0 = tracker.generation();
+        let inflight_url = "https://i.ytimg.com/vi/jNQXAC9IVRw/mqdefault.jpg";
+        let failed_url = "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg";
+
+        assert!(tracker.mark_in_flight(inflight_url));
+        assert!(!tracker.mark_in_flight(inflight_url));
+        assert!(tracker.mark_in_flight(failed_url));
+        tracker.finish_err(failed_url);
+        assert!(!tracker.mark_in_flight(failed_url));
+
+        tracker.reset_all();
+        assert_ne!(tracker.generation(), gen0);
+        assert!(tracker.mark_in_flight(inflight_url));
+        assert!(tracker.mark_in_flight(failed_url));
     }
 }

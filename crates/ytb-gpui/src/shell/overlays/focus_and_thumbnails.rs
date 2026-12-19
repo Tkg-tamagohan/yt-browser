@@ -864,6 +864,7 @@ impl ShellView {
         let decoder = Arc::clone(&self.thumb_decoder);
         let rt = self.rt_handle.clone();
         let url_req = url.clone();
+        let thumb_gen = self.thumbs.generation();
         cx.spawn(async move |this, cx| {
             let outcome: Result<(), ThumbFetchError> = match rt
                 .spawn(async move {
@@ -881,6 +882,10 @@ impl ShellView {
                 ))),
             };
             let _ = this.update(cx, |view, cx| {
+                // 手動キャッシュクリア前の旧世代タスク完了は無視し、新世代状態を汚さない
+                if view.thumbs.generation() != thumb_gen {
+                    return;
+                }
                 let action = apply_thumb_fetch_outcome(
                     &mut view.thumbs,
                     &url,

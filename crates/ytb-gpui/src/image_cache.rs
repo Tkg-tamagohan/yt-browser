@@ -449,19 +449,31 @@ const MAX_PREALLOC_IMAGE_BUF_CAP: usize = 512 * 1024;
 /// デコード用セマフォの最大並列数（HTTP I/O と独立に CPU デコードを制限）。
 const MAX_CONCURRENT_DECODES: usize = 4;
 
-type InFlightMap = HashMap<String, broadcast::Sender<Result<Arc<RenderImage>, ThumbFetchError>>>;
+type InFlightMap = HashMap<
+    String,
+    (
+        u64,
+        broadcast::Sender<Result<Arc<RenderImage>, ThumbFetchError>>,
+    ),
+>;
 
 /// `Leader` Future が途中キャンセル（drop / abort）されても `in_flight` から
-/// 確実にキーを除去するための RAII ガード。
+/// 同一 `flight_id` のエントリだけを確実に除去するための RAII ガード。
 struct InFlightGuard {
     map: Arc<Mutex<InFlightMap>>,
     key: String,
+    flight_id: u64,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.map.lock() {
-            map.remove(&self.key);
+            if map
+                .get(&self.key)
+                .is_some_and(|(id, _)| *id == self.flight_id)
+            {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -979,61 +991,85 @@ impl DiskThumbCache {
     }
 
     /// ディレクトリ内のキャッシュファイルと一時ファイルを全削除し、削除した合計バイト数を返す。
+    #[cfg(test)]
     fn clear_all(&self) -> Result<u64, String> {
+        self.clear_all_with(|| {})
+    }
+
+    /// `dir_lock` 書込保持下で全削除を完了させ、`on_cleared_before_epoch`（L1 消去）を
+    /// `clear_epoch` 更新より先に実行してから新世代を公開する。
+    fn clear_all_with<F: FnOnce()>(&self, on_cleared_before_epoch: F) -> Result<u64, String> {
         let _dir_guard = self.dir_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        self.write_count.store(0, Ordering::Relaxed);
-        match std::fs::symlink_metadata(&self.dir) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-            Ok(_) => return Err("thumbnail cache dir is not a real directory".to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("stat thumbnail cache dir failed: {e}")),
-        }
-        let read_dir = match std::fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("read thumbnail cache dir failed: {e}")),
-        };
-        let mut removed_bytes = 0u64;
-        let mut first_err: Option<String> = None;
-        for entry in read_dir {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("read cache entry failed: {e}"));
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !is_regular_file(&meta) {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !is_cache_img_name(name) && !is_orphan_tmp_name(name) {
-                continue;
-            }
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    if is_cache_img_name(name) {
-                        removed_bytes = removed_bytes.saturating_add(meta.len());
+        let mut not_real_dir = false;
+        let result = match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                match std::fs::read_dir(&self.dir) {
+                    Ok(read_dir) => {
+                        let mut removed_bytes = 0u64;
+                        let mut first_err: Option<String> = None;
+                        for entry in read_dir {
+                            let entry = match entry {
+                                Ok(e) => e,
+                                Err(e) => {
+                                    first_err.get_or_insert_with(|| {
+                                        format!("read cache entry failed: {e}")
+                                    });
+                                    continue;
+                                }
+                            };
+                            let path = entry.path();
+                            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if !is_regular_file(&meta) {
+                                continue;
+                            }
+                            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            if !is_cache_img_name(name) && !is_orphan_tmp_name(name) {
+                                continue;
+                            }
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {
+                                    if is_cache_img_name(name) {
+                                        removed_bytes = removed_bytes.saturating_add(meta.len());
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    first_err.get_or_insert_with(|| {
+                                        format!("remove cache file failed: {e}")
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            Err(err)
+                        } else {
+                            Ok(removed_bytes)
+                        }
                     }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    first_err.get_or_insert_with(|| format!("remove cache file failed: {e}"));
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(e) => Err(format!("read thumbnail cache dir failed: {e}")),
                 }
             }
+            Ok(_) => {
+                not_real_dir = true;
+                Err("thumbnail cache dir is not a real directory".to_string())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(format!("stat thumbnail cache dir failed: {e}")),
+        };
+        // 実ディレクトリ検証に失敗した場合を除き、全削除完了後に L1 クリア -> clear_epoch 更新の順で
+        // ロック解放直前に新世代を公開する。これにより (l1_epoch = N, write_epoch = N+1) の分裂と
+        // 削除中タスクの L2 書戻しを防ぐ。
+        if !not_real_dir {
+            on_cleared_before_epoch();
+            self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+            self.write_count.store(0, Ordering::Relaxed);
         }
-        if let Some(err) = first_err {
-            Err(err)
-        } else {
-            Ok(removed_bytes)
-        }
+        result
     }
 }
 
@@ -1046,6 +1082,8 @@ pub struct ImageCache {
     evicted_gpu: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     gpu_flush_scheduled: Arc<AtomicBool>,
     in_flight: Arc<Mutex<InFlightMap>>,
+    /// `InFlightGuard` が新世代 Leader のエントリを誤削除しないための単調増加 ID。
+    next_flight_id: Arc<AtomicU64>,
     /// HTTP ダウンロード専用セマフォ（デコード前に即解放して I/O パイプラインを詰まらせない）。
     http_semaphore: Arc<Semaphore>,
     /// CPU ラスタデコード専用セマフォ（同時デコードによるスレッド枯渇・フレーム遅延を抑止）。
@@ -1076,6 +1114,7 @@ impl ImageCache {
             evicted_gpu: Arc::new(Mutex::new(Vec::new())),
             gpu_flush_scheduled: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            next_flight_id: Arc::new(AtomicU64::new(0)),
             http_semaphore: Arc::new(Semaphore::new(http_limit)),
             decode_semaphore: Arc::new(Semaphore::new(decode_limit)),
             disk,
@@ -1172,16 +1211,18 @@ impl ImageCache {
                 .in_flight
                 .lock()
                 .map_err(|_| ThumbFetchError::Failed("in_flight lock poisoned".to_string()))?;
-            if let Some(tx) = map.get(&url) {
+            if let Some((_, tx)) = map.get(&url) {
                 FlightRole::Follower(tx.subscribe())
             } else {
                 let (tx, _rx) = broadcast::channel(4);
-                map.insert(url.clone(), tx.clone());
+                let flight_id = self.next_flight_id.fetch_add(1, Ordering::Relaxed);
+                map.insert(url.clone(), (flight_id, tx.clone()));
                 FlightRole::Leader {
                     tx,
                     guard: InFlightGuard {
                         map: Arc::clone(&self.in_flight),
                         key: url.clone(),
+                        flight_id,
                     },
                 }
             }
@@ -1246,12 +1287,14 @@ impl ImageCache {
                 })
                 .await;
                 if let Ok(Ok((render_img, decoded_bytes))) = decoded {
-                    self.store_decoded_if_epoch(
+                    if !self.store_decoded_if_epoch(
                         url.to_string(),
                         render_img.clone(),
                         decoded_bytes,
                         l1_epoch,
-                    );
+                    ) {
+                        return Err(ThumbFetchError::Cancelled);
+                    }
                     return Ok(render_img);
                 }
             }
@@ -1349,7 +1392,14 @@ impl ImageCache {
         if should_prune {
             self.spawn_disk_prune();
         }
-        self.store_decoded_if_epoch(url.to_string(), render_img.clone(), decoded_bytes, l1_epoch);
+        if !self.store_decoded_if_epoch(
+            url.to_string(),
+            render_img.clone(),
+            decoded_bytes,
+            l1_epoch,
+        ) {
+            return Err(ThumbFetchError::Cancelled);
+        }
         Ok(render_img)
     }
 
@@ -1375,7 +1425,22 @@ impl ImageCache {
         }
     }
 
+    /// L2 ディスクキャッシュと L1 メモリキャッシュ（`in_flight` 含む）を世代整合を保って全消去する。
+    ///
+    /// `DiskThumbCache::dir_lock` 書込保持下で L2 全削除 → L1 消去 → `clear_epoch` 更新の順に
+    /// 実行し、削除完了前に新世代が露出する問題と削除中タスクの L2 書戻しを防ぐ。
+    pub fn clear_disk_and_memory(&self) -> Result<u64, String> {
+        match &self.disk {
+            Some(disk) => disk.clear_all_with(|| self.clear()),
+            None => {
+                self.clear();
+                Ok(0)
+            }
+        }
+    }
+
     /// L2 ディスクキャッシュを全削除し、削除した合計バイト数を返す（無効時は `0`）。
+    #[cfg(test)]
     pub fn clear_disk(&self) -> Result<u64, String> {
         match &self.disk {
             Some(disk) => disk.clear_all(),
@@ -1401,31 +1466,41 @@ impl ImageCache {
         render_img: Arc<RenderImage>,
         decoded_bytes: usize,
         expected_l1_epoch: u64,
-    ) {
+    ) -> bool {
         let evicted = match self.store.lock() {
             Ok(mut store) => {
                 if self.l1_epoch.load(Ordering::Acquire) != expected_l1_epoch {
-                    return;
+                    return false;
                 }
                 store.insert(key, render_img, decoded_bytes)
             }
-            Err(_) => Vec::new(),
+            Err(_) => return false,
         };
         if !evicted.is_empty() {
             if let Ok(mut queue) = self.evicted_gpu.lock() {
                 queue.extend(evicted);
             }
         }
+        true
     }
 
-    /// キャッシュを全消去し、保持していた画像を GPU 解放キューへ移す。
+    /// キャッシュと in-flight 登録を全消去し、保持していた画像を GPU 解放キューへ移す。
     pub fn clear(&self) {
         let evicted = match self.store.lock() {
             Ok(mut store) => {
                 self.l1_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut in_flight) = self.in_flight.lock() {
+                    in_flight.clear();
+                }
                 store.clear()
             }
-            Err(_) => Vec::new(),
+            Err(_) => {
+                self.l1_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut in_flight) = self.in_flight.lock() {
+                    in_flight.clear();
+                }
+                Vec::new()
+            }
         };
         if !evicted.is_empty() {
             if let Ok(mut queue) = self.evicted_gpu.lock() {
@@ -2491,18 +2566,151 @@ mod tests {
         assert!(non_hash_img.exists());
         assert!(keep.exists());
 
-        // l1_epoch が進んだ後の旧世代 store_decoded_if_epoch は L1 へ再格納されない
+        // l1_epoch が進んだ後の旧世代 store_decoded_if_epoch は false を返し L1 へ再格納されない
         let bmp = generate_solid_bmp(16, 9, 10, 20, 30);
         let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
         let (render_img, decoded_bytes) = decode_to_render_image(bmp, &decoder).unwrap();
         let stale_epoch = cache.l1_epoch.load(Ordering::Acquire);
         cache.clear();
-        cache.store_decoded_if_epoch(
+        assert!(!cache.store_decoded_if_epoch(
             "https://i.ytimg.com/vi/ddddddddddd/hqdefault.jpg".to_string(),
             render_img,
             decoded_bytes,
             stale_epoch,
-        );
+        ));
         assert_eq!(cache.stats().items, 0);
+    }
+
+    #[test]
+    fn disk_cache_clear_disk_and_memory_updates_l1_before_disk_epoch() {
+        let dir = TempDirGuard::new("clear-order");
+        let cache = ImageCache::new(
+            ytb_core::util::http::HttpClients::new()
+                .unwrap()
+                .no_redirect,
+            ImageCacheConfig {
+                disk_cache_dir: Some(dir.path().to_path_buf()),
+                ..ImageCacheConfig::default()
+            },
+        );
+        let disk = cache.disk.as_ref().unwrap();
+        let url = "https://i.ytimg.com/vi/eeeeeeeeeee/hqdefault.jpg";
+        let initial_disk_epoch = disk.current_epoch();
+        let initial_l1_epoch = cache.l1_epoch.load(Ordering::Acquire);
+        std::fs::write(disk.entry_path(url), b"payload").unwrap();
+
+        let mut observed_disk_epoch_during_l1_clear = None;
+        let removed = disk
+            .clear_all_with(|| {
+                // on_cleared_before_epoch の時点では clear_epoch はまだ旧世代のままであること
+                observed_disk_epoch_during_l1_clear = Some(disk.current_epoch());
+                cache.clear();
+            })
+            .unwrap();
+        assert_eq!(removed, 7);
+        assert_eq!(
+            observed_disk_epoch_during_l1_clear,
+            Some(initial_disk_epoch)
+        );
+        assert_eq!(disk.current_epoch(), initial_disk_epoch + 1);
+        assert_eq!(cache.l1_epoch.load(Ordering::Acquire), initial_l1_epoch + 1);
+        assert!(!disk.entry_path(url).exists());
+
+        // clear_disk_and_memory も L1・L2 双方の世代を進め、L2 ファイルを削除する
+        std::fs::write(disk.entry_path(url), b"again").unwrap();
+        let l1_before = cache.l1_epoch.load(Ordering::Acquire);
+        let disk_before = disk.current_epoch();
+        assert_eq!(cache.clear_disk_and_memory().unwrap(), 5);
+        assert_eq!(cache.l1_epoch.load(Ordering::Acquire), l1_before + 1);
+        assert_eq!(disk.current_epoch(), disk_before + 1);
+        assert_eq!(cache.disk_cache_bytes().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn clear_during_in_flight_cancels_old_and_allows_fresh_refetch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDirGuard::new("clear-inflight");
+        let bmp = generate_solid_bmp(16, 9, 30, 160, 220);
+        let bmp_first = bmp.clone();
+        let bmp_second = bmp.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (first_accepted_tx, first_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // 1 回目（旧世代 Leader）: 接続受理後に release_first_rx まで応答を遅延させる
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock1.read(&mut buf).await;
+            let _ = first_accepted_tx.send(());
+
+            // 2 回目（clear 後の新世代 Leader）: 即座に応答する
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let _ = sock2.read(&mut buf).await;
+            let header2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bmp_second.len()
+            );
+            let _ = sock2.write_all(header2.as_bytes()).await;
+            let _ = sock2.write_all(&bmp_second).await;
+            drop(sock2);
+
+            // 新世代完了後に 1 回目を解放する
+            let _ = release_first_rx.await;
+            let header1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bmp_first.len()
+            );
+            let _ = sock1.write_all(header1.as_bytes()).await;
+            let _ = sock1.write_all(&bmp_first).await;
+        });
+
+        let cache = ImageCache::new(
+            ytb_core::util::http::HttpClients::new()
+                .unwrap()
+                .no_redirect,
+            ImageCacheConfig {
+                disk_cache_dir: Some(dir.path().to_path_buf()),
+                fetch_timeout: Duration::from_secs(5),
+                ..ImageCacheConfig::default()
+            },
+        );
+        let url = format!("http://{addr}/race.bmp");
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+
+        let old_cache = cache.clone();
+        let old_url = url.clone();
+        let old_dec = Arc::clone(&decoder);
+        let old_task = tokio::spawn(async move {
+            old_cache
+                .fetch_or_get_validated(old_url, old_dec, |_| true)
+                .await
+        });
+
+        first_accepted_rx.await.unwrap();
+        // 削除操作で L2/L1・in_flight を一括クリア
+        assert_eq!(cache.clear_disk_and_memory().unwrap(), 0);
+
+        // クリア後の再取得は旧 Leader に合流せず新 Leader として成功し、L1・L2 へ格納される
+        let new_img = cache
+            .fetch_or_get_validated(url.clone(), Arc::clone(&decoder), |_| true)
+            .await
+            .unwrap();
+        assert!(cache.get(&url).is_some());
+        assert_eq!(cache.disk_cache_bytes().unwrap(), bmp.len() as u64);
+
+        // 旧世代 Leader を解放すると Cancelled を返し、新世代の L1 エントリを上書き・削除しない
+        let _ = release_first_tx.send(());
+        let old_res = old_task.await.unwrap();
+        assert_eq!(old_res.err(), Some(ThumbFetchError::Cancelled));
+        let cached = cache
+            .get(&url)
+            .expect("new generation entry must remain in L1");
+        assert!(Arc::ptr_eq(&cached, &new_img));
+
+        server.await.unwrap();
     }
 }
