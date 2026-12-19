@@ -32,6 +32,10 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
 
+use crate::util::dpapi::{
+    default_secret_protector, SecretProtectError, SecretProtector, DPAPI_PREFIX,
+};
+
 /// SQLite 接続ごとの Prepared Statement キャッシュ容量（CORE-OPT-03）。
 /// フィード 24 分岐と主要クエリを追い出しなく収容するため 64 に拡張する。
 const DB_STMT_CACHE_CAPACITY: usize = 64;
@@ -45,6 +49,7 @@ pub struct StartupMeta {
 
 pub use channels::PollTarget;
 pub use library::PlaylistImportItem;
+pub use settings::SecretSettingState;
 // IngestOutcome と BroadcastRefreshTarget は戻り値型としてのみ使われ外部から名前参照されないが、
 // 公開面（crate::db::IngestOutcome 等）を維持するため re-export する。
 #[allow(unused_imports)]
@@ -76,6 +81,18 @@ pub enum DbError {
     StaleSync,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("機微設定の保護に失敗: {0}")]
+    SecretProtect(#[from] SecretProtectError),
+}
+
+/// `settings_cache` に保持する 1 キー分の状態。
+///
+/// 空文字 `""` は `Present("")` として保持することで、`setting_get` の
+/// 既存互換（`Some("")` 返却、SYS-04）と `setting_state` の `Unset` 判定を両立する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CachedSetting {
+    Present(String),
+    Unreadable,
 }
 
 /// アプリ全体で共有する DB 接続。`Clone` は同一接続を共有する。
@@ -101,12 +118,21 @@ pub struct Db {
     /// `Db::connect` / `Db::connect_in_memory` の `migrate()` 直後に即時ロードし、
     /// `Option` 不使用とロック順序 `conn` → `read_conn` → `settings_cache` 固定により
     /// ABA レースとデッドロックを構造的に排除する。
-    settings_cache: Arc<RwLock<HashMap<String, String>>>,
+    settings_cache: Arc<RwLock<HashMap<String, CachedSetting>>>,
+    /// 機微設定キー（`ENCRYPTED_LOCAL_SETTINGS`）の暗号化・復号プロバイダ（Issue #515）。
+    secret_protector: Arc<dyn SecretProtector>,
 }
 
 impl Db {
     /// `path` のデータベースを開き、未適用マイグレーションをすべて適用する。
     pub fn connect(path: &Path) -> Result<Self, DbError> {
+        Self::connect_with_protector(path, default_secret_protector())
+    }
+
+    pub(crate) fn connect_with_protector(
+        path: &Path,
+        secret_protector: Arc<dyn SecretProtector>,
+    ) -> Result<Self, DbError> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -121,6 +147,7 @@ impl Db {
             history_suppressed: Arc::new(Mutex::new(HashSet::new())),
             import_epoch: Arc::new(AtomicU64::new(0)),
             settings_cache: Arc::new(RwLock::new(HashMap::new())),
+            secret_protector,
         };
         db.init_pragmas()?;
         db.migrate()?;
@@ -136,6 +163,13 @@ impl Db {
     /// `:memory:` は別接続を開くと空 DB になるため、`read_conn = None` で `conn` へフォールバックする。
     #[cfg(any(test, feature = "test-support"))]
     pub fn connect_in_memory() -> Result<Self, DbError> {
+        Self::connect_in_memory_with_protector(default_secret_protector())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn connect_in_memory_with_protector(
+        secret_protector: Arc<dyn SecretProtector>,
+    ) -> Result<Self, DbError> {
         let conn = Connection::open_in_memory_with_flags(
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -149,6 +183,7 @@ impl Db {
             history_suppressed: Arc::new(Mutex::new(HashSet::new())),
             import_epoch: Arc::new(AtomicU64::new(0)),
             settings_cache: Arc::new(RwLock::new(HashMap::new())),
+            secret_protector,
         };
         db.init_pragmas()?;
         db.migrate()?;
@@ -157,14 +192,90 @@ impl Db {
     }
 
     /// `migrate()` 完了直後に `conn` から全設定を即時ロードして `settings_cache` を初期化する。
+    ///
+    /// 暗号化対象キーかつ非空値について:
+    /// - `DPAPI_PREFIX` なしの既存平文は透過的に `seal` し、出力が入力と変わる場合のみ `UPDATE` する。
+    ///   移行失敗時は警告ログを出して平文のまま `Present` 保持し、DB オープンを継続する。
+    /// - `DPAPI_PREFIX` 付きの暗号文は復号を試み、失敗時は SQLite のレコードを温存したまま
+    ///   `Unreadable` としてキャッシュ登録し、キー名とエラー分類のみを警告ログへ記録する。
     fn load_settings_cache(&self) -> Result<(), DbError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
-        let mut rows = stmt.query([])?;
-        let mut map = HashMap::new();
-        while let Some(row) = rows.next()? {
-            map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        let raw_rows: Vec<(String, String)> = {
+            let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+            }
+            out
+        };
+
+        let mut map = HashMap::with_capacity(raw_rows.len());
+        let mut migrations: Vec<(String, String)> = Vec::new();
+        for (key, value) in raw_rows {
+            if export::is_encrypted_local_setting(&key) && !value.is_empty() {
+                if value.starts_with(DPAPI_PREFIX) {
+                    match self.secret_protector.unseal(&value) {
+                        Ok(plain) => {
+                            map.insert(key, CachedSetting::Present(plain));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                key = %key,
+                                reason = err.kind(),
+                                "機微設定キーの復号に失敗したため未設定（復号不能）として扱います。DB 上の暗号文レコードは温存されます"
+                            );
+                            map.insert(key, CachedSetting::Unreadable);
+                        }
+                    }
+                } else {
+                    match self.secret_protector.seal(&value) {
+                        Ok(sealed) => {
+                            if sealed != value {
+                                migrations.push((key.clone(), sealed));
+                            }
+                            map.insert(key, CachedSetting::Present(value));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                key = %key,
+                                reason = err.kind(),
+                                "機微設定キーの暗号化移行に失敗したため平文のまま継続します"
+                            );
+                            map.insert(key, CachedSetting::Present(value));
+                        }
+                    }
+                }
+            } else {
+                map.insert(key, CachedSetting::Present(value));
+            }
         }
+
+        if !migrations.is_empty() {
+            match conn.prepare_cached("UPDATE settings SET value = ?2 WHERE key = ?1") {
+                Ok(mut stmt) => {
+                    for (key, sealed) in &migrations {
+                        if stmt.execute(rusqlite::params![key, sealed]).is_err() {
+                            tracing::warn!(
+                                key = %key,
+                                reason = "sqlite_update_failed",
+                                "機微設定キーの暗号化移行保存に失敗したため平文のまま継続します"
+                            );
+                        }
+                    }
+                }
+                Err(_) => {
+                    for (key, _) in &migrations {
+                        tracing::warn!(
+                            key = %key,
+                            reason = "sqlite_prepare_failed",
+                            "機微設定キーの暗号化移行保存に失敗したため平文のまま継続します"
+                        );
+                    }
+                }
+            }
+        }
+
         *self.settings_cache.write().map_err(|_| DbError::Poisoned)? = map;
         Ok(())
     }

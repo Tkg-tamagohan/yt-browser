@@ -582,6 +582,7 @@ fn migrate_v22_adds_description_column() {
         history_suppressed: Arc::new(Mutex::new(HashSet::new())),
         import_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         settings_cache: Arc::new(RwLock::new(HashMap::new())),
+        secret_protector: default_secret_protector(),
     };
     let t = db
         .meta_resolve_targets(10)
