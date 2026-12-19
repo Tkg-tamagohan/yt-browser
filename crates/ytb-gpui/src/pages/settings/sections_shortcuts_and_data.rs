@@ -135,6 +135,7 @@ pub(super) fn push_ops_notices_update_sections(
             mgmt_cb.on_ops_diag.clone(),
             mgmt_cb.on_ops_vacuum.clone(),
             mgmt_cb.on_ops_cleanup.clone(),
+            mgmt_cb.on_ops_clear_thumb_cache.clone(),
         ));
     }
 

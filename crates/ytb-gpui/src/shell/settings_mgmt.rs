@@ -33,6 +33,7 @@ impl ShellView {
         self.settings_load_blocked(cx);
         self.settings_load_filters(cx);
         self.settings_load_db_size(cx);
+        self.settings_load_thumb_cache_size(cx);
     }
 
     /// カテゴリ一覧を DB から再取得する。
@@ -1024,6 +1025,127 @@ impl ShellView {
         .detach();
     }
 
+    /// サムネイル L2 ディスクキャッシュの使用バイト数を取得する。
+    pub(super) fn settings_load_thumb_cache_size(&mut self, cx: &mut Context<Self>) {
+        let req = self.settings.mgmt.thumb_cache_size_req.issue();
+        let cache = self.image_cache.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn_blocking(move || cache.disk_cache_bytes()).await;
+            let _ = this.update(cx, |view, cx| {
+                if !view.settings.mgmt.thumb_cache_size_req.is_current(req) {
+                    return;
+                }
+                match res {
+                    Ok(Ok(bytes)) => {
+                        view.settings.mgmt.thumb_cache_bytes = Some(bytes);
+                    }
+                    Ok(Err(msg)) => {
+                        view.settings.mgmt.thumb_cache_bytes = None;
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.ops.thumbCache.sizeFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        view.settings.mgmt.thumb_cache_bytes = None;
+                        let msg = join_err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.ops.thumbCache.sizeFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// サムネイル L1/L2 キャッシュと失敗履歴を全消去し、削除サイズを通知する。
+    pub(super) fn settings_ops_clear_thumb_cache(&mut self, cx: &mut Context<Self>) {
+        if !can_start_settings_ops(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.mgmt.ops_dialog_open,
+            self.settings.saving,
+        ) {
+            return;
+        }
+        let Some(permit) = self.try_enter_ops_busy(cx) else {
+            return;
+        };
+        cx.notify();
+
+        let cache = self.image_cache.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let removed = cache.clear_disk_and_memory()?;
+                    let after = cache.disk_cache_bytes().ok();
+                    Ok::<(u64, Option<u64>), String>((removed, after))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.leave_ops_busy(permit, cx);
+                match res {
+                    Ok(Ok((removed, after))) => {
+                        view.thumbs.reset_all();
+                        view.settings.mgmt.thumb_cache_size_req.invalidate();
+                        view.settings.mgmt.thumb_cache_bytes = after;
+                        let size_str = fmt_bytes(removed);
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.ops.thumbCache.cleared",
+                                &[("size", &size_str)],
+                            ),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Ok(Err(msg)) => {
+                        view.settings_load_thumb_cache_size(cx);
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.ops.thumbCache.clearFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        view.settings_load_thumb_cache_size(cx);
+                        let msg = join_err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.ops.thumbCache.clearFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 孤児行削除の確認モーダルを開く（`Window` 経路）。
     pub(super) fn settings_ops_cleanup_confirm(
         &mut self,
@@ -1259,6 +1381,9 @@ impl ShellView {
             on_ops_diag: mk_unit(|this, _, cx| this.settings_ops_diag_export(cx)),
             on_ops_vacuum: mk_unit(|this, _, cx| this.settings_ops_vacuum(cx)),
             on_ops_cleanup: mk_unit(|this, win, cx| this.settings_ops_cleanup_confirm(win, cx)),
+            on_ops_clear_thumb_cache: mk_unit(|this, _, cx| {
+                this.settings_ops_clear_thumb_cache(cx)
+            }),
             on_clear_notices: mk_unit(|this, _, cx| {
                 this.notice_history.clear();
                 cx.notify();

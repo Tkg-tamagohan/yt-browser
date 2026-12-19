@@ -58,6 +58,8 @@ pub struct SettingsMgmtState {
     // ---- ops ----
     pub db_bytes: Option<u64>,
     pub db_size_req: RequestGeneration,
+    pub thumb_cache_bytes: Option<u64>,
+    pub thumb_cache_size_req: RequestGeneration,
     pub ops_dialog_open: bool,
     pub ops_busy: InFlightTracker<()>,
     pub import_gen: RequestGeneration,
@@ -99,6 +101,8 @@ impl SettingsMgmtState {
             filter_removing_ids: InFlightTracker::new(),
             db_bytes: None,
             db_size_req: RequestGeneration::new(),
+            thumb_cache_bytes: None,
+            thumb_cache_size_req: RequestGeneration::new(),
             ops_dialog_open: false,
             ops_busy: InFlightTracker::new(),
             import_gen: RequestGeneration::new(),
@@ -130,6 +134,7 @@ pub struct SettingsMgmtCallbacks {
     pub on_ops_diag: MgmtUnitCb,
     pub on_ops_vacuum: MgmtUnitCb,
     pub on_ops_cleanup: MgmtUnitCb,
+    pub on_ops_clear_thumb_cache: MgmtUnitCb,
     pub on_clear_notices: MgmtUnitCb,
 }
 
@@ -665,11 +670,16 @@ pub fn render_ops_section(
     on_diag: MgmtUnitCb,
     on_vacuum: MgmtUnitCb,
     on_cleanup: MgmtUnitCb,
+    on_clear_thumb_cache: MgmtUnitCb,
 ) -> AnyElement {
     let ops_busy = state.ops_busy.is_active();
     let busy = !can_start_settings_ops(ops_busy, state.ops_dialog_open, settings_saving);
     let size_text = state
         .db_bytes
+        .map(fmt_bytes)
+        .unwrap_or_else(|| "-".to_string());
+    let thumb_cache_size_text = state
+        .thumb_cache_bytes
         .map(fmt_bytes)
         .unwrap_or_else(|| "-".to_string());
     let vacuum_label = if ops_busy {
@@ -681,6 +691,11 @@ pub fn render_ops_section(
         t(lang, "settings.ops.busy")
     } else {
         t(lang, "settings.ops.cleanup")
+    };
+    let clear_thumb_label = if ops_busy {
+        t(lang, "settings.ops.busy")
+    } else {
+        t(lang, "settings.ops.thumbCache.clear")
     };
 
     mgmt_card(t(lang, "settings.ops.title"), None, theme, pad)
@@ -769,6 +784,32 @@ pub fn render_ops_section(
                 move |_, win, cx| on_cleanup(win, cx),
             )
             .into_any_element(),
+            theme,
+        ))
+        .child(ops_row(
+            t(lang, "settings.ops.thumbCache.label"),
+            t(lang, "settings.ops.thumbCache.desc"),
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .child(thumb_cache_size_text),
+                )
+                .child(button(
+                    "ops-thumb-cache-clear-btn",
+                    clear_thumb_label,
+                    ButtonVariant::Default,
+                    busy,
+                    theme,
+                    move |_, win, cx| on_clear_thumb_cache(win, cx),
+                ))
+                .into_any_element(),
             theme,
         ))
         .into_any_element()

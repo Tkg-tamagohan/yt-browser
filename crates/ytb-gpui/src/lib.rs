@@ -259,6 +259,7 @@ pub fn run() {
         ImageCacheConfig {
             max_bytes: 64 * 1024 * 1024,
             max_items: 256,
+            disk_cache_dir: Some(paths.thumb_cache_dir.clone()),
             ..ImageCacheConfig::default()
         },
     );
@@ -1099,6 +1100,7 @@ mod tests {
             log_dir: PathBuf::from(r"C:\tmp\ytb\logs"),
             config_dir: Some(PathBuf::from(r"C:\Users\dev\AppData\Roaming")),
             socket_dir: PathBuf::from(r"C:\tmp\ytb\run"),
+            thumb_cache_dir: PathBuf::from(r"C:\tmp\ytb\cache\thumbs"),
             isolated_perf,
             custom_data_dir,
         }
