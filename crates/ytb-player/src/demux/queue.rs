@@ -1,0 +1,519 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(test)]
+use std::time::Duration;
+
+use ffmpeg::Packet;
+use ffmpeg_next as ffmpeg;
+
+pub(super) const PACKET_ACCOUNTING_OVERHEAD: usize = 256;
+
+/// ライブ配信で音声・映像・デマクサが共有する遅延確定 PTS アンカー。
+/// プローブ時の `stream.start_time` ではなく、最初に到達した有効パケットの raw PTS と
+/// 基準マスター位置（初回 0.0 秒、再接続・再同期時は現在の master_seconds）を原子的に紐付ける。
+/// リーフロックとして扱い、内部ロック保持中に他のロックを取得しない。
+pub struct LivePtsAnchor {
+    state: Mutex<LivePtsAnchorState>,
+}
+
+struct LivePtsAnchorState {
+    epoch: u64,
+    last_jump_id: u64,
+    base_master_seconds: f64,
+    anchor_raw_pts: Option<f64>,
+    last_master_seconds: f64,
+}
+
+impl LivePtsAnchor {
+    pub fn new(initial_master_seconds: f64) -> Self {
+        let base = if initial_master_seconds.is_finite() && initial_master_seconds > 0.0 {
+            initial_master_seconds
+        } else {
+            0.0
+        };
+        Self {
+            state: Mutex::new(LivePtsAnchorState {
+                epoch: 0,
+                last_jump_id: 0,
+                base_master_seconds: base,
+                anchor_raw_pts: None,
+                last_master_seconds: base,
+            }),
+        }
+    }
+
+    pub fn update_master_seconds(&self, master_seconds: f64) {
+        if !master_seconds.is_finite() || master_seconds < 0.0 {
+            return;
+        }
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        state.last_master_seconds = master_seconds;
+    }
+
+    pub fn master_seconds(&self) -> f64 {
+        self.state
+            .lock()
+            .expect("live pts anchor poisoned")
+            .last_master_seconds
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.state.lock().expect("live pts anchor poisoned").epoch
+    }
+
+    /// raw PTS（秒）を現在のエポックで正規化し、`Some((epoch, normalized_seconds))` を返す。
+    /// アンカー未確定であれば、このパケットの raw PTS を初回アンカーとして原子的に確定する。
+    /// 非有限値（NaN / Inf）はアンカーを汚染しないよう `None` を返して拒否する。
+    pub fn normalize(&self, raw_pts_seconds: f64) -> Option<(u64, f64)> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        let anchor = *state.anchor_raw_pts.get_or_insert(raw_pts_seconds);
+        let normalized = state.base_master_seconds + (raw_pts_seconds - anchor);
+        Some((state.epoch, normalized))
+    }
+
+    /// 再接続時など、次に到達する有効パケットの raw PTS を基準マスター位置へ再紐付けするため
+    /// エポックを進めてアンカーを未確定へ戻す。
+    pub fn begin_resync(&self, target_master_seconds: Option<f64>) -> u64 {
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        state.epoch = state.epoch.saturating_add(1);
+        state.base_master_seconds = target_master_seconds
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(state.last_master_seconds);
+        state.anchor_raw_pts = None;
+        state.epoch
+    }
+
+    /// 明示的なライブエッジ復帰時に同一 `jump_id` につき 1 回だけ冪等にエポックを進め、
+    /// 次パケットの raw PTS を `target_master_seconds` 基準へ再紐付けする。
+    /// 同一 `jump_id` が既に適用済み、または `jump_id == 0` の場合は `(現在エポック, false)` を返す。
+    pub fn begin_resync_for_jump(
+        &self,
+        jump_id: u64,
+        target_master_seconds: Option<f64>,
+    ) -> (u64, bool) {
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        if jump_id == 0 || state.last_jump_id == jump_id {
+            return (state.epoch, false);
+        }
+        state.last_jump_id = jump_id;
+        state.epoch = state.epoch.saturating_add(1);
+        state.base_master_seconds = target_master_seconds
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(state.last_master_seconds);
+        state.last_master_seconds = state.base_master_seconds;
+        state.anchor_raw_pts = None;
+        (state.epoch, true)
+    }
+
+    /// 期待するエポックと一致している場合にのみ、現在の `last_master_seconds` を基準に
+    /// 指定された `raw_pts_seconds` へ再アンカーし、`Some((new_epoch, normalized_seconds, resynced))` を返す。
+    /// 既に別スレッドでエポックが進んでいた場合は、新エポックで正規化した結果を `resynced = false` で返す。
+    /// 非有限値（NaN / Inf）は `None` を返して拒否する。
+    pub fn resync_if_epoch(
+        &self,
+        expected_epoch: u64,
+        raw_pts_seconds: f64,
+    ) -> Option<(u64, f64, bool)> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
+        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        if state.epoch == expected_epoch {
+            state.epoch = state.epoch.saturating_add(1);
+            state.base_master_seconds = state.last_master_seconds;
+            state.anchor_raw_pts = Some(raw_pts_seconds);
+            Some((state.epoch, state.base_master_seconds, true))
+        } else {
+            let anchor = *state.anchor_raw_pts.get_or_insert(raw_pts_seconds);
+            let normalized = state.base_master_seconds + (raw_pts_seconds - anchor);
+            Some((state.epoch, normalized, false))
+        }
+    }
+}
+
+/// demuxer のライブ配信向け設定。
+#[derive(Clone, Default)]
+pub(crate) struct DemuxLiveConfig {
+    pub(crate) is_live: bool,
+    pub(crate) live_pts_anchor: Option<Arc<LivePtsAnchor>>,
+}
+
+/// seek 後の decoder flush や EOF を decoder worker へ届ける ordered event。
+pub enum DemuxEvent {
+    Packet(Packet),
+    Seek {
+        target_seconds: f64,
+        generation: u64,
+        cache_leading_frames: bool,
+    },
+    Reconnect {
+        discard_before_seconds: Option<f64>,
+    },
+    LiveJump {
+        generation: u64,
+        jump_id: u64,
+        target_master_seconds: f64,
+    },
+    Eof,
+    Error(String),
+}
+
+pub(crate) struct SharedPacketMemory {
+    state: Mutex<(usize, usize)>,
+    available: Condvar,
+}
+
+impl SharedPacketMemory {
+    pub(crate) fn new(capacity_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new((0, capacity_bytes.max(1))),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(
+        &self,
+        bytes: usize,
+        cancel: &AtomicBool,
+        interrupt: &AtomicBool,
+        overflow_capacity: Option<usize>,
+        allow_if_stream_empty: bool,
+    ) -> bool {
+        let mut guard = self.state.lock().expect("packet memory poisoned");
+        loop {
+            if cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
+                return false;
+            }
+            let (used, capacity) = *guard;
+            let effective_capacity = overflow_capacity.unwrap_or(capacity).max(capacity);
+            if used + bytes <= effective_capacity
+                || (used == 0 && bytes > effective_capacity)
+                || allow_if_stream_empty
+            {
+                *guard = (used + bytes, capacity);
+                return true;
+            }
+            guard = self.available.wait(guard).expect("packet memory poisoned");
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        {
+            let mut guard = self.state.lock().expect("packet memory poisoned");
+            guard.0 = guard.0.saturating_sub(bytes);
+        }
+        self.available.notify_all();
+    }
+
+    pub(crate) fn wake(&self) {
+        // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
+        let _guard = self.state.lock().expect("packet memory poisoned");
+        drop(_guard);
+        self.available.notify_all();
+    }
+}
+
+pub(super) struct PacketQueueInner {
+    pub(super) events: VecDeque<(DemuxEvent, usize)>,
+    pub(super) used_bytes: usize,
+    closed: bool,
+    #[cfg(test)]
+    stream_budget_waiters: usize,
+}
+
+/// 1 ストリーム分の ordered packet queue。制御 event は bytes 上限の対象外。
+pub struct DemuxPacketStream {
+    pub(super) inner: Mutex<PacketQueueInner>,
+    memory: Arc<SharedPacketMemory>,
+    pub(super) stream_capacity_bytes: Option<usize>,
+    woke: Condvar,
+    space_available: Condvar,
+    #[cfg(test)]
+    budget_wait_entered: Condvar,
+}
+
+impl DemuxPacketStream {
+    pub(super) fn new(
+        memory: Arc<SharedPacketMemory>,
+        stream_capacity_bytes: Option<usize>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(PacketQueueInner {
+                events: VecDeque::new(),
+                used_bytes: 0,
+                closed: false,
+                #[cfg(test)]
+                stream_budget_waiters: 0,
+            }),
+            memory,
+            stream_capacity_bytes: stream_capacity_bytes.map(|limit| limit.max(1)),
+            woke: Condvar::new(),
+            space_available: Condvar::new(),
+            #[cfg(test)]
+            budget_wait_entered: Condvar::new(),
+        }
+    }
+
+    fn wait_stream_budget(
+        &self,
+        bytes: usize,
+        cancel: &AtomicBool,
+        interrupt: &AtomicBool,
+        ignore_stream_limit: bool,
+    ) -> bool {
+        let Some(limit) = self.stream_capacity_bytes else {
+            return true;
+        };
+        if ignore_stream_limit {
+            return true;
+        }
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        #[cfg(test)]
+        let mut counted_waiter = false;
+        let allowed = loop {
+            if inner.closed || cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
+                break false;
+            }
+            if inner.used_bytes + bytes <= limit || (inner.used_bytes == 0 && bytes > limit) {
+                break true;
+            }
+            #[cfg(test)]
+            if !counted_waiter {
+                inner.stream_budget_waiters += 1;
+                counted_waiter = true;
+                self.budget_wait_entered.notify_all();
+            }
+            inner = self
+                .space_available
+                .wait(inner)
+                .expect("packet queue poisoned");
+        };
+        #[cfg(test)]
+        if counted_waiter {
+            inner.stream_budget_waiters = inner.stream_budget_waiters.saturating_sub(1);
+            self.budget_wait_entered.notify_all();
+        }
+        allowed
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_until_stream_budget_blocked(
+        &self,
+        expected: usize,
+        aborted: &AtomicBool,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        while inner.stream_budget_waiters < expected {
+            if inner.closed || aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let wait_for = remaining.min(Duration::from_millis(50));
+            let (next_guard, _) = self
+                .budget_wait_entered
+                .wait_timeout(inner, wait_for)
+                .expect("packet queue poisoned");
+            inner = next_guard;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn notify_budget_wait_observer(&self) {
+        let _guard = self.inner.lock().expect("packet queue poisoned");
+        self.budget_wait_entered.notify_all();
+    }
+
+    pub(super) fn push_packet(
+        &self,
+        packet: Packet,
+        cancel: &AtomicBool,
+        interrupt: &AtomicBool,
+        overflow_capacity: Option<usize>,
+    ) -> bool {
+        let bytes = packet.size().saturating_add(PACKET_ACCOUNTING_OVERHEAD);
+        if !self.wait_stream_budget(bytes, cancel, interrupt, overflow_capacity.is_some()) {
+            return false;
+        }
+        let stream_empty = {
+            let inner = self.inner.lock().expect("packet queue poisoned");
+            inner.used_bytes == 0
+        };
+        if !self
+            .memory
+            .acquire(bytes, cancel, interrupt, overflow_capacity, stream_empty)
+        {
+            return false;
+        }
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        if inner.closed {
+            drop(inner);
+            self.memory.release(bytes);
+            return false;
+        }
+        inner.used_bytes = inner.used_bytes.saturating_add(bytes);
+        inner.events.push_back((DemuxEvent::Packet(packet), bytes));
+        drop(inner);
+        self.woke.notify_one();
+        true
+    }
+
+    pub(super) fn push_control(&self, event: DemuxEvent) {
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        if inner.closed {
+            return;
+        }
+        inner.events.push_back((event, 0));
+        drop(inner);
+        self.woke.notify_one();
+    }
+
+    pub(super) fn clear(&self) {
+        let mut released = 0;
+        {
+            let mut inner = self.inner.lock().expect("packet queue poisoned");
+            for (_, bytes) in inner.events.drain(..) {
+                released += bytes;
+            }
+            inner.used_bytes = 0;
+            if inner.events.capacity() > 64 {
+                inner.events.shrink_to(64);
+            }
+        }
+        self.memory.release(released);
+        self.space_available.notify_all();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("packet queue poisoned")
+            .events
+            .is_empty()
+    }
+
+    pub fn pop(&self) -> Option<DemuxEvent> {
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        loop {
+            if let Some((event, bytes)) = inner.events.pop_front() {
+                inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
+                drop(inner);
+                self.memory.release(bytes);
+                if bytes > 0 {
+                    self.space_available.notify_all();
+                }
+                return Some(event);
+            }
+            if inner.closed {
+                return None;
+            }
+            inner = self.woke.wait(inner).expect("packet queue poisoned");
+        }
+    }
+
+    /// デコード失敗ラッチ後に制御イベント（またはクローズ・キャンセル）だけを待機する。
+    /// 先頭が `DemuxEvent::Packet` の間は pop せずメモリ予算を保持することで、
+    /// 一時停止中などのバックプレッシャ喪失による無制限 HTTP ダウンロードと CPU 空転を防ぐ。
+    pub fn pop_control_or_wait(&self, cancel: &AtomicBool) -> Option<DemuxEvent> {
+        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some((front, _)) = inner.events.front() {
+                if !matches!(front, DemuxEvent::Packet(_)) {
+                    let (event, bytes) = inner.events.pop_front().expect("front checked");
+                    inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
+                    drop(inner);
+                    self.memory.release(bytes);
+                    if bytes > 0 {
+                        self.space_available.notify_all();
+                    }
+                    return Some(event);
+                }
+            }
+            if inner.closed {
+                return None;
+            }
+            inner = self.woke.wait(inner).expect("packet queue poisoned");
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let released = {
+            let mut inner = self.inner.lock().expect("packet queue poisoned");
+            inner.closed = true;
+            inner.used_bytes = 0;
+            let total = inner
+                .events
+                .drain(..)
+                .map(|(_, bytes)| bytes)
+                .sum::<usize>();
+            inner.events.shrink_to(0);
+            total
+        };
+        self.memory.release(released);
+        self.woke.notify_all();
+        self.space_available.notify_all();
+        #[cfg(test)]
+        self.budget_wait_entered.notify_all();
+    }
+
+    pub(super) fn wake(&self) {
+        // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
+        let _inner = self.inner.lock().expect("packet queue poisoned");
+        drop(_inner);
+        self.woke.notify_all();
+        self.space_available.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(capacity_bytes: usize) -> Arc<Self> {
+        Arc::new(Self::new(
+            Arc::new(SharedPacketMemory::new(capacity_bytes)),
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_packet_for_test(&self, packet: Packet) {
+        let cancel = AtomicBool::new(false);
+        let interrupt = AtomicBool::new(false);
+        assert!(
+            self.push_packet(packet, &cancel, &interrupt, None),
+            "test packet push must succeed"
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_control_for_test(&self, event: DemuxEvent) {
+        self.push_control(event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_events_len_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("packet queue poisoned")
+            .events
+            .len()
+    }
+}
+
+/// 映像・音声それぞれのストリーム単位パケット容量上限（`None` は個別上限なし）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StreamCapacityLimits {
+    pub(crate) video: Option<usize>,
+    pub(crate) audio: Option<usize>,
+}
