@@ -37,7 +37,7 @@ fn st_01_default_form_state_and_constants() {
     assert_eq!(HWDEC_MODES.len(), 11);
     assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
     assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
-    assert_eq!(SETTING_KEYS.len(), 37);
+    assert_eq!(SETTING_KEYS.len(), 38);
 
     let def = default_settings_form_state();
     assert_eq!(def.selected, QUALITY_PRESETS[0].format);
@@ -951,7 +951,8 @@ fn st_23_filter_section_ids_with_category_and_query() {
 
     let deps_deno =
         filter_section_ids_with_category(Some(SettingsCategory::DepsAndData), "deno", Language::Ja);
-    assert_eq!(deps_deno.len(), 1);
+    assert_eq!(deps_deno.len(), 2);
+    assert!(deps_deno.contains(&SettingsSectionId::Deps));
     assert!(deps_deno.contains(&SettingsSectionId::Diag));
 
     let ui_font = filter_section_ids_with_category(
@@ -1184,4 +1185,74 @@ fn st_27_decide_tab_switch_state_machine() {
             TabSwitchDecision::Switch
         );
     }
+}
+
+/// ST-28: `deno.path` の登録・読込・差分検出・保存計画・クリア保存・節検索を検証する。
+#[test]
+fn st_28_deno_path_load_diff_save_clear_and_section_search() {
+    assert!(SETTING_KEYS.contains(&ytb_core::yt::SETTING_DENO_PATH));
+
+    // 1. 節検索で `deno.path` / `deno` が `SettingsSectionId::Deps` にヒットする
+    for query in ["deno.path", "deno", "deno のパス"] {
+        let hits = filter_section_ids(query, Language::Ja);
+        assert!(
+            hits.contains(&SettingsSectionId::Deps),
+            "Ja query={query} hits={hits:?}"
+        );
+    }
+    let en_hits = filter_section_ids("deno path", Language::En);
+    assert!(en_hits.contains(&SettingsSectionId::Deps));
+
+    // 2. DB 値の読込とトリム正規化
+    let mut raw = HashMap::new();
+    raw.insert(
+        ytb_core::yt::SETTING_DENO_PATH.to_string(),
+        Some(r"  C:\tools\deno.exe  ".to_string()),
+    );
+    let mut saved = parse_settings_form_state(&raw);
+    assert_eq!(saved.deno_path, r"C:\tools\deno.exe");
+
+    // 3. 値変更で未保存差分と保存計画が生成され、逐次コミットで saved へ確定する
+    let mut form = saved.clone();
+    form.deno_path = r"  C:\custom\deno.exe  ".to_string();
+    let diff = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].id, ytb_core::yt::SETTING_DENO_PATH);
+    assert_eq!(diff[0].before_text, r"C:\tools\deno.exe");
+    assert_eq!(diff[0].after_text, r"C:\custom\deno.exe");
+
+    let mut written = Vec::new();
+    let exec = execute_settings_save(&mut saved, &form, |k, v| {
+        written.push((k, v.to_string()));
+        Ok(())
+    });
+    assert!(exec.failed_writes.is_empty());
+    assert_eq!(
+        written,
+        vec![(
+            ytb_core::yt::SETTING_DENO_PATH,
+            r"C:\custom\deno.exe".to_string()
+        )]
+    );
+    assert_eq!(saved.deno_path, r"C:\custom\deno.exe");
+
+    // 4. クリア操作（空文字列）でも差分検出・空文字書込・コミットが機能する
+    form.deno_path.clear();
+    let clear_diff = diff_settings_form_state(&saved, &form, Language::En, &[]);
+    assert_eq!(clear_diff.len(), 1);
+    assert_eq!(clear_diff[0].id, ytb_core::yt::SETTING_DENO_PATH);
+    assert_eq!(clear_diff[0].before_text, r"C:\custom\deno.exe");
+
+    written.clear();
+    let clear_exec = execute_settings_save(&mut saved, &form, |k, v| {
+        written.push((k, v.to_string()));
+        Ok(())
+    });
+    assert!(clear_exec.failed_writes.is_empty());
+    assert_eq!(
+        written,
+        vec![(ytb_core::yt::SETTING_DENO_PATH, String::new())]
+    );
+    assert_eq!(saved.deno_path, "");
+    assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
 }

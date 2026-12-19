@@ -187,6 +187,7 @@ pub(super) fn push_deps_and_diag_sections(
     } = *ctx;
     // ---- 17. deps（依存コマンド・PO Token・YouTube Data API キー） ----
     if visible.contains(&SettingsSectionId::Deps) {
+        let on_clear_deno = cb.on_clear_deno_path.clone();
         let on_toggle_po = cb.on_toggle_show_po_token.clone();
         let on_clear_po = cb.on_clear_po_token.clone();
         let on_toggle_api = cb.on_toggle_show_api_key.clone();
@@ -248,6 +249,30 @@ pub(super) fn push_deps_and_diag_sections(
                 t(lang, "settings.deps.ytdlpPath"),
                 Some(t(lang, "settings.deps.ytdlpPath.desc").to_string().into()),
                 state.ytdlp_path_input.clone().into_any_element(),
+                theme,
+            ))
+            .child(field_block(
+                t(lang, "settings.deps.denoPath"),
+                Some(t(lang, "settings.deps.denoPath.desc").to_string().into()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(state.deno_path_input.clone()),
+                    )
+                    .child(button(
+                        "set-deno-clear",
+                        t(lang, "settings.deps.clear"),
+                        ButtonVariant::Default,
+                        busy || state.form.deno_path.is_empty(),
+                        theme,
+                        move |_, win, cx| on_clear_deno(win, cx),
+                    ))
+                    .into_any_element(),
                 theme,
             ))
             .child(field_block(

@@ -39,7 +39,7 @@ use crate::theme::{Density, Theme};
 
 pub use sections_shortcuts_and_data::render_unsaved_leave_modal;
 
-/// `/settings` ページが保持する全 16 個の `TextInput` スロット列挙と固定長テーブル `ALL` を単一リストから同時生成する。
+/// `/settings` ページが保持する全 17 個の `TextInput` スロット列挙と固定長テーブル `ALL` を単一リストから同時生成する。
 ///
 /// 列挙バリアント追加時に `ALL` 配列への登録漏れが構文上起こらないことを保証し、
 /// あわせて [`SettingsPageState::text_input`]・[`SettingsPageState::is_text_input_visible`] の
@@ -59,7 +59,7 @@ macro_rules! define_settings_text_input_slots {
 }
 
 define_settings_text_input_slots!(
-    16;
+    17;
     Filter,
     CustomFormat,
     WheelDelta,
@@ -72,6 +72,7 @@ define_settings_text_input_slots!(
     ChatFontSize,
     ChatOpacity,
     YtDlpPath,
+    DenoPath,
     PoToken,
     YoutubeApiKey,
     MgmtFilterPattern,
@@ -225,6 +226,7 @@ pub struct SettingsPageState {
     pub chat_font_size_input: Entity<TextInput>,
     pub chat_opacity_input: Entity<TextInput>,
     pub ytdlp_path_input: Entity<TextInput>,
+    pub deno_path_input: Entity<TextInput>,
     pub po_token_input: Entity<TextInput>,
     pub youtube_api_key_input: Entity<TextInput>,
 }
@@ -268,6 +270,13 @@ impl SettingsPageState {
                 theme,
             )
         });
+        let deno_path_input = cx.new(|cx| {
+            TextInput::new_disabled(
+                cx,
+                t(lang, "settings.deps.denoPath.placeholder").to_string(),
+                theme,
+            )
+        });
         let po_token_input = cx.new(|cx| {
             TextInput::new_disabled(
                 cx,
@@ -287,7 +296,7 @@ impl SettingsPageState {
 
         let mgmt = SettingsMgmtState::new(theme, lang, cx);
 
-        // 全 13 フォーム入力欄は TextInput::new_disabled で初期無効生成済みのため、
+        // 全 14 フォーム入力欄は TextInput::new_disabled で初期無効生成済みのため、
         // ここでは cx.notify() を発生させない（GPUI-OPT-02）
         Self {
             initialized: false,
@@ -326,6 +335,7 @@ impl SettingsPageState {
             chat_font_size_input,
             chat_opacity_input,
             ytdlp_path_input,
+            deno_path_input,
             po_token_input,
             youtube_api_key_input,
         }
@@ -353,6 +363,7 @@ impl SettingsPageState {
             SettingsTextInputSlot::ChatFontSize => &self.chat_font_size_input,
             SettingsTextInputSlot::ChatOpacity => &self.chat_opacity_input,
             SettingsTextInputSlot::YtDlpPath => &self.ytdlp_path_input,
+            SettingsTextInputSlot::DenoPath => &self.deno_path_input,
             SettingsTextInputSlot::PoToken => &self.po_token_input,
             SettingsTextInputSlot::YoutubeApiKey => &self.youtube_api_key_input,
             SettingsTextInputSlot::MgmtFilterPattern => &self.mgmt.filter_pattern_input,
@@ -393,6 +404,7 @@ impl SettingsPageState {
                 vis(SettingsSectionId::ChatPopup)
             }
             SettingsTextInputSlot::YtDlpPath
+            | SettingsTextInputSlot::DenoPath
             | SettingsTextInputSlot::PoToken
             | SettingsTextInputSlot::YoutubeApiKey => vis(SettingsSectionId::Deps),
             SettingsTextInputSlot::MgmtFilterPattern => vis(SettingsSectionId::Filters),
@@ -400,12 +412,12 @@ impl SettingsPageState {
         }
     }
 
-    /// 全 16 個の `TextInput` への参照一覧（購読登録・テーマ同期用）。
-    pub fn all_inputs(&self) -> [&Entity<TextInput>; 16] {
+    /// 全 17 個の `TextInput` への参照一覧（購読登録・テーマ同期用）。
+    pub fn all_inputs(&self) -> [&Entity<TextInput>; 17] {
         SettingsTextInputSlot::ALL.map(|slot| self.text_input(slot))
     }
 
-    /// フォーム入力 13 個（節検索入力を除く）の有効/無効状態を一括切替する（保存中相互排他用）。
+    /// フォーム入力 14 個（節検索入力を除く）の有効/無効状態を一括切替する（保存中相互排他用）。
     pub fn set_form_inputs_disabled(&self, disabled: bool, cx: &mut App) {
         for input in [
             &self.custom_format_input,
@@ -419,6 +431,7 @@ impl SettingsPageState {
             &self.chat_font_size_input,
             &self.chat_opacity_input,
             &self.ytdlp_path_input,
+            &self.deno_path_input,
             &self.po_token_input,
             &self.youtube_api_key_input,
         ] {
@@ -426,14 +439,14 @@ impl SettingsPageState {
         }
     }
 
-    /// 全 16 入力欄へテーマを反映する。
+    /// 全 17 入力欄へテーマを反映する。
     pub fn sync_theme(&self, theme: Theme, cx: &mut App) {
         for input in self.all_inputs() {
             input.update(cx, |i, cx| i.set_theme(theme, cx));
         }
     }
 
-    /// 全 15 入力欄へテーマと言語別プレースホルダを反映する。
+    /// 全 17 入力欄へテーマと言語別プレースホルダを反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
         self.sync_theme(theme, cx);
         let filter_ph = t(lang, "settings.filter.placeholder").to_string();
@@ -442,6 +455,9 @@ impl SettingsPageState {
         let ytdlp_ph = t(lang, "settings.deps.ytdlpPath.placeholder").to_string();
         self.ytdlp_path_input
             .update(cx, |i, cx| i.set_placeholder(ytdlp_ph, cx));
+        let deno_ph = t(lang, "settings.deps.denoPath.placeholder").to_string();
+        self.deno_path_input
+            .update(cx, |i, cx| i.set_placeholder(deno_ph, cx));
         let po_ph = t(lang, "settings.deps.poToken.placeholder").to_string();
         self.po_token_input
             .update(cx, |i, cx| i.set_placeholder(po_ph, cx));
@@ -451,9 +467,9 @@ impl SettingsPageState {
         self.mgmt.sync_placeholders(lang, cx);
     }
 
-    /// `self.form` の各フィールド値を 13 フォーム `TextInput` へ反映する。
+    /// `self.form` の各フィールド値を 14 フォーム `TextInput` へ反映する。
     pub fn sync_inputs_from_form(&self, cx: &mut App) {
-        let pairs: [(&Entity<TextInput>, &str); 13] = [
+        let pairs: [(&Entity<TextInput>, &str); 14] = [
             (&self.custom_format_input, &self.form.custom_format),
             (&self.wheel_delta_input, &self.form.wheel_delta),
             (&self.initial_speed_input, &self.form.initial_speed),
@@ -471,6 +487,7 @@ impl SettingsPageState {
             (&self.chat_font_size_input, &self.form.chat_font_size),
             (&self.chat_opacity_input, &self.form.chat_opacity),
             (&self.ytdlp_path_input, &self.form.ytdlp_path),
+            (&self.deno_path_input, &self.form.deno_path),
             (&self.po_token_input, &self.form.po_token),
             (&self.youtube_api_key_input, &self.form.youtube_api_key),
         ];
@@ -533,6 +550,7 @@ pub struct SettingsCallbacks {
     pub on_select_ui_font_family: StrCb,
     pub on_select_ui_language: StrCb,
     pub on_toggle_confirm_unsaved: UnitCb,
+    pub on_clear_deno_path: UnitCb,
     pub on_toggle_show_po_token: UnitCb,
     pub on_clear_po_token: UnitCb,
     pub on_toggle_show_api_key: UnitCb,
@@ -1162,13 +1180,13 @@ mod tests {
 
     use super::*;
 
-    /// TIR-01: マクロ生成された `SettingsTextInputSlot::ALL` に重複がなく全 16 バリアントを網羅していることを検証する。
+    /// TIR-01: マクロ生成された `SettingsTextInputSlot::ALL` に重複がなく全 17 バリアントを網羅していることを検証する。
     #[test]
     fn tir_01_settings_text_input_slot_all_is_unique_and_exhaustive() {
         let unique: HashSet<SettingsTextInputSlot> =
             SettingsTextInputSlot::ALL.into_iter().collect();
         assert_eq!(unique.len(), SettingsTextInputSlot::ALL.len());
-        assert_eq!(SettingsTextInputSlot::ALL.len(), 16);
+        assert_eq!(SettingsTextInputSlot::ALL.len(), 17);
     }
 
     /// SET-MEMO-01: `SettingsChangesMemo` が既存 `diff_settings_form_state` と完全一致し、

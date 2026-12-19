@@ -137,6 +137,9 @@ impl ShellView {
         sub_settings_input!(settings_page.ytdlp_path_input, |this: &mut Self, v| {
             this.settings.form.ytdlp_path = v;
         });
+        sub_settings_input!(settings_page.deno_path_input, |this: &mut Self, v| {
+            this.settings.form.deno_path = v;
+        });
         sub_settings_input!(settings_page.po_token_input, |this: &mut Self, v| {
             this.settings.form.po_token = v;
         });

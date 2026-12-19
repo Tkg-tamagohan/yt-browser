@@ -27,6 +27,11 @@ pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHoo
 pub(crate) use player::event_pump_boxed;
 pub use player::FrameDropSnapshot;
 pub use prefetch::PrefetchStatus;
+#[cfg(test)]
+pub(crate) use prefetch::{
+    IpcManifestPayload, IpcManifestStreamSource, PrefetchContext, PrefetchKey,
+    PrefetchResolverHook, PrefetchedManifest,
+};
 use thiserror::Error;
 
 /// 未設定時の画質式（設計書 §4.3 の 1080p 上限プリセット）。

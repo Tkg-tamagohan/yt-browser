@@ -876,6 +876,12 @@ const JA_MESSAGES: &[(&str, &str)] = &[
         "settings.deps.ytdlpPath.desc",
         "空欄で自動検出（同梱リソース → PATH）。保存後の次回呼び出しから反映",
     ),
+    ("settings.deps.denoPath", "deno のパス"),
+    ("settings.deps.denoPath.placeholder", "自動検出（空欄）"),
+    (
+        "settings.deps.denoPath.desc",
+        "空欄で自動検出（アプリ管理 → PATH）。保存後の次回呼び出しから反映",
+    ),
     ("settings.deps.poToken", "PO Token"),
     ("settings.deps.poToken.placeholder", "未設定（空欄）"),
     (
@@ -1952,6 +1958,12 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     (
         "settings.deps.ytdlpPath.desc",
         "Empty for auto-detect (bundled → PATH). Takes effect on the next call after saving",
+    ),
+    ("settings.deps.denoPath", "deno path"),
+    ("settings.deps.denoPath.placeholder", "Auto-detect (empty)"),
+    (
+        "settings.deps.denoPath.desc",
+        "Empty for auto-detect (app-managed → PATH). Takes effect on the next call after saving",
     ),
     ("settings.deps.poToken", "PO Token"),
     ("settings.deps.poToken.placeholder", "Not set (empty)"),

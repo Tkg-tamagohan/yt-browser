@@ -57,6 +57,7 @@ pub struct SettingsFormState {
     pub mpv_demuxer_max_bytes: String,
     pub mpv_demuxer_max_back_bytes: String,
     pub ytdlp_path: String,
+    pub deno_path: String,
     pub po_token: String,
     pub youtube_api_key: String,
 }
@@ -104,6 +105,7 @@ pub fn default_settings_form_state() -> SettingsFormState {
         mpv_demuxer_max_bytes: "48MiB".to_string(),
         mpv_demuxer_max_back_bytes: "16MiB".to_string(),
         ytdlp_path: String::new(),
+        deno_path: String::new(),
         po_token: String::new(),
         youtube_api_key: String::new(),
     }
@@ -230,6 +232,9 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
     if let Some(p) = raw("ytdlp.path") {
         next.ytdlp_path = p.trim().to_string();
     }
+    if let Some(p) = raw(ytb_core::yt::SETTING_DENO_PATH) {
+        next.deno_path = p.trim().to_string();
+    }
     if let Some(tok) = raw("ytdlp.po_token") {
         next.po_token = tok.trim().to_string();
     }
@@ -307,6 +312,7 @@ pub enum CommittedField {
     MpvDemuxerMaxBytes(String),
     MpvDemuxerMaxBackBytes(String),
     YtdlpPath(String),
+    DenoPath(String),
     PoToken(String),
     YoutubeApiKey(String),
 }
@@ -698,13 +704,21 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
         });
     }
 
-    // 12. deps（ytdlp.path / ytdlp.po_token / youtube.api_key）
+    // 12. deps（ytdlp.path / deno.path / ytdlp.po_token / youtube.api_key）
     if form.ytdlp_path.trim() != saved.ytdlp_path.trim() {
         let v = form.ytdlp_path.trim().to_string();
         plan.ops.push(SettingsWriteOp {
             db_key: "ytdlp.path",
             write_value: v.clone(),
             committed: CommittedField::YtdlpPath(v),
+        });
+    }
+    if form.deno_path.trim() != saved.deno_path.trim() {
+        let v = form.deno_path.trim().to_string();
+        plan.ops.push(SettingsWriteOp {
+            db_key: ytb_core::yt::SETTING_DENO_PATH,
+            write_value: v.clone(),
+            committed: CommittedField::DenoPath(v),
         });
     }
     if form.po_token.trim() != saved.po_token.trim() {
@@ -786,6 +800,7 @@ pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedFie
         CommittedField::MpvDemuxerMaxBytes(v) => saved.mpv_demuxer_max_bytes = v.clone(),
         CommittedField::MpvDemuxerMaxBackBytes(v) => saved.mpv_demuxer_max_back_bytes = v.clone(),
         CommittedField::YtdlpPath(v) => saved.ytdlp_path = v.clone(),
+        CommittedField::DenoPath(v) => saved.deno_path = v.clone(),
         CommittedField::PoToken(v) => saved.po_token = v.clone(),
         CommittedField::YoutubeApiKey(v) => saved.youtube_api_key = v.clone(),
     }

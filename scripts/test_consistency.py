@@ -181,6 +181,45 @@ jobs:
             self.assertIn("不一致", msgs)
             self.assertIn("missing_bg.js", msgs)
 
+            # managed/mod.rs の APP_IDENTIFIER 不一致・欠落を検出すること
+            bad_managed = Path(td) / "managed_mod_mismatch.rs"
+            _write_text(
+                bad_managed,
+                'pub const APP_IDENTIFIER: &str = "io.github.example.other-app";\n',
+            )
+            res_id = cdc.check_extension_constants(managed_mod_path=bad_managed)
+            self.assertEqual(res_id.worst(), cdc.ERROR)
+            self.assertIn("不一致", "\n".join(msg for _, msg in res_id.items))
+
+            missing_managed = Path(td) / "managed_mod_missing.rs"
+            _write_text(missing_managed, "// no constant\n")
+            res_missing = cdc.check_extension_constants(
+                managed_mod_path=missing_managed
+            )
+            self.assertEqual(res_missing.worst(), cdc.ERROR)
+            self.assertIn(
+                "APP_IDENTIFIER を読めない",
+                "\n".join(msg for _, msg in res_missing.items),
+            )
+
+            # paths.rs にリテラル重複定義または pub use 欠落がある場合は ERROR とすること
+            dup_paths = Path(td) / "paths_dup.rs"
+            _write_text(
+                dup_paths,
+                'pub const APP_IDENTIFIER: &str = "io.github.tkg-tamagohan.yt-browser";\n',
+            )
+            res_dup = cdc.check_extension_constants(paths_rs_path=dup_paths)
+            self.assertEqual(res_dup.worst(), cdc.ERROR)
+            self.assertIn("重複定義", "\n".join(msg for _, msg in res_dup.items))
+
+            missing_reexport = Path(td) / "paths_no_reexport.rs"
+            _write_text(missing_reexport, "// missing reexport\n")
+            res_reexport = cdc.check_extension_constants(
+                paths_rs_path=missing_reexport
+            )
+            self.assertEqual(res_reexport.worst(), cdc.ERROR)
+            self.assertIn("pub use", "\n".join(msg for _, msg in res_reexport.items))
+
         # check_text_and_syntax の不正ファイル検出
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

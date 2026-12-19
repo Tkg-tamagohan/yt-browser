@@ -526,6 +526,15 @@ pub fn diff_settings_form_state(
         &current.ytdlp_path,
         &|v, _| or_empty(v),
     );
+    push_trimmed(
+        &mut items,
+        ytb_core::yt::SETTING_DENO_PATH,
+        "settings.deps.title",
+        "settings.deps.denoPath",
+        &saved.deno_path,
+        &current.deno_path,
+        &|v, _| or_empty(v),
+    );
     // 秘匿設定は平文を出さずマスク表示する
     push_masked_secret(
         &mut items,
