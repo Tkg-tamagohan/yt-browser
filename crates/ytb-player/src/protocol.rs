@@ -76,6 +76,14 @@ pub fn end_file_event(reason: &str) -> Value {
     })
 }
 
+/// SMTC の次曲・前曲アクションイベントを作る。
+pub fn smtc_action_event(action: &str) -> Value {
+    serde_json::json!({
+        "event": "smtc-action",
+        "action": action,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +101,18 @@ mod tests {
         assert_eq!(
             CommandResponse::property_unavailable(None).error,
             "property unavailable"
+        );
+    }
+
+    #[test]
+    fn smtc_action_event_serializes_expected_payload() {
+        assert_eq!(
+            smtc_action_event("next"),
+            serde_json::json!({ "event": "smtc-action", "action": "next" })
+        );
+        assert_eq!(
+            smtc_action_event("previous"),
+            serde_json::json!({ "event": "smtc-action", "action": "previous" })
         );
     }
 }

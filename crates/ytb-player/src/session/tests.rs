@@ -4617,3 +4617,343 @@ async fn devlost_08_render_failure_transitions_active_stream_to_fail_without_dem
     assert!(session.step_position_notifier().is_none());
     session.request_shutdown();
 }
+
+#[test]
+fn smtc_01_set_smtc_meta_ipc_updates_window_link_and_rejects_invalid() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_count_cb = Arc::clone(&wake_count);
+    session
+        .window_link()
+        .set_wake_notify(Some(Arc::new(move || {
+            wake_count_cb.fetch_add(1, Ordering::AcqRel);
+        })));
+    let initial_rev = session.window_link().smtc_revision();
+
+    // 正常な初回更新。
+    let outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                serde_json::json!("set-smtc-meta"),
+                serde_json::json!({
+                    "title": "Sample Song",
+                    "artist": "Sample Channel",
+                    "can_next": true,
+                    "can_previous": false,
+                    "enabled": true,
+                }),
+            ],
+            request_id: Some(10),
+        },
+    );
+    assert_eq!(outcome.response.error, "success");
+    assert_eq!(outcome.response.request_id, Some(10));
+    assert_eq!(
+        session.window_link().smtc_state(),
+        crate::window::WindowSmtcState {
+            enabled: true,
+            title: Some("Sample Song".to_string()),
+            artist: Some("Sample Channel".to_string()),
+            can_next: true,
+            can_previous: false,
+        }
+    );
+    assert_eq!(session.window_link().smtc_revision(), initial_rev + 1);
+    // 再描画を伴う wake 経路は発火させないこと。
+    assert_eq!(wake_count.load(Ordering::Acquire), 0);
+
+    // 同一内容の再送では世代が進まないこと。
+    let duplicate = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                serde_json::json!("set-smtc-meta"),
+                serde_json::json!({
+                    "title": "Sample Song",
+                    "artist": "Sample Channel",
+                    "can_next": true,
+                    "can_previous": false,
+                    "enabled": true,
+                }),
+            ],
+            request_id: Some(11),
+        },
+    );
+    assert_eq!(duplicate.response.error, "success");
+    assert_eq!(session.window_link().smtc_revision(), initial_rev + 1);
+
+    // 部分更新で指定キーのみ上書きされ、未指定キーが維持されること。
+    let partial = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                serde_json::json!("set-smtc-meta"),
+                serde_json::json!({
+                    "can_previous": true,
+                    "enabled": false,
+                }),
+            ],
+            request_id: Some(12),
+        },
+    );
+    assert_eq!(partial.response.error, "success");
+    assert_eq!(
+        session.window_link().smtc_state(),
+        crate::window::WindowSmtcState {
+            enabled: false,
+            title: Some("Sample Song".to_string()),
+            artist: Some("Sample Channel".to_string()),
+            can_next: true,
+            can_previous: true,
+        }
+    );
+    assert_eq!(session.window_link().smtc_revision(), initial_rev + 2);
+
+    // 不正引数は invalid parameter を返し、状態を変更しないこと。
+    for (req_id, command) in [
+        (13, vec![serde_json::json!("set-smtc-meta")]),
+        (
+            14,
+            vec![serde_json::json!("set-smtc-meta"), serde_json::json!("bad")],
+        ),
+        (
+            15,
+            vec![
+                serde_json::json!("set-smtc-meta"),
+                serde_json::json!({ "can_next": "yes" }),
+            ],
+        ),
+        (
+            16,
+            vec![
+                serde_json::json!("set-smtc-meta"),
+                serde_json::json!({ "title": 123 }),
+            ],
+        ),
+    ] {
+        let invalid = session.handle_command(
+            1,
+            CommandRequest {
+                command,
+                request_id: Some(req_id),
+            },
+        );
+        assert_eq!(invalid.response.error, "invalid parameter");
+        assert_eq!(invalid.response.request_id, Some(req_id));
+    }
+    assert_eq!(session.window_link().smtc_revision(), initial_rev + 2);
+}
+
+#[test]
+fn smtc_02_media_play_pause_stop_transition_session_pause_without_shutdown() {
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let mut rx = session.subscribe();
+    let observe = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                serde_json::json!("observe_property"),
+                serde_json::json!(1),
+                serde_json::json!("pause"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(observe.response.error, "success");
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+
+    // MediaPause で一時停止へ遷移し pause=true が通知されること。
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaPause);
+    session.process_window_input_events();
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    let ev = rx.try_recv().expect("pause=true イベントが届くこと");
+    match ev {
+        SessionEvent::Targeted { value, .. } => {
+            assert_eq!(value.get("name"), Some(&serde_json::json!("pause")));
+            assert_eq!(value.get("data"), Some(&Value::Bool(true)));
+        }
+        other => panic!("Targeted pause event expected, got {other:?}"),
+    }
+
+    // すでに一時停止中の MediaPause は重複イベントを出さないこと。
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaPause);
+    session.process_window_input_events();
+    assert!(rx.try_recv().is_err());
+
+    // MediaPlay で再生再開へ遷移し pause=false が通知されること。
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaPlay);
+    session.process_window_input_events();
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(false)));
+    let ev = rx.try_recv().expect("pause=false イベントが届くこと");
+    match ev {
+        SessionEvent::Targeted { value, .. } => {
+            assert_eq!(value.get("name"), Some(&serde_json::json!("pause")));
+            assert_eq!(value.get("data"), Some(&Value::Bool(false)));
+        }
+        other => panic!("Targeted pause event expected, got {other:?}"),
+    }
+
+    // すでに再生中の MediaPlay は重複イベントを出さないこと。
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaPlay);
+    session.process_window_input_events();
+    assert!(rx.try_recv().is_err());
+
+    // MediaStop はウィンドウを閉じずに一時停止のみを行うこと。
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaStop);
+    session.process_window_input_events();
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    assert!(!session.window_link().is_shutdown());
+    let ev = rx
+        .try_recv()
+        .expect("MediaStop の pause=true イベントが届くこと");
+    match ev {
+        SessionEvent::Targeted { value, .. } => {
+            assert_eq!(value.get("name"), Some(&serde_json::json!("pause")));
+            assert_eq!(value.get("data"), Some(&Value::Bool(true)));
+        }
+        other => panic!("Targeted pause event expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn smtc_03_media_next_and_previous_emit_smtc_action_broadcast_events() {
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let mut rx = session.subscribe();
+
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaNext);
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaPrevious);
+    session.process_window_input_events();
+
+    let first = rx.try_recv().expect("next イベントが届くこと");
+    match first {
+        SessionEvent::Broadcast(value) => assert_eq!(
+            value,
+            serde_json::json!({
+                "event": "smtc-action",
+                "action": "next",
+            })
+        ),
+        other => panic!("Broadcast smtc-action expected, got {other:?}"),
+    }
+
+    let second = rx.try_recv().expect("previous イベントが届くこと");
+    match second {
+        SessionEvent::Broadcast(value) => assert_eq!(
+            value,
+            serde_json::json!({
+                "event": "smtc-action",
+                "action": "previous",
+            })
+        ),
+        other => panic!("Broadcast smtc-action expected, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn smtc_04_media_play_during_eof_keeps_paused_and_notifier_inactive() {
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        10.0,
+    );
+    let generation = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation += 1;
+        core.generation
+    };
+    session.finish_load(generation, track, 10.0);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.eof_reached = true;
+        core.pause = true;
+    }
+    session.window_link().set_session_eof_reached(true);
+    session.window_link().set_paused(true);
+    assert!(
+        !session.position_notifier_active(),
+        "EOF 待機中は position_notifier_active が false であること"
+    );
+
+    let mut rx = session.subscribe();
+    let observe = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                serde_json::json!("observe_property"),
+                serde_json::json!(1),
+                serde_json::json!("pause"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(observe.response.error, "success");
+    while rx.try_recv().is_ok() {}
+
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaPlay);
+    session.process_window_input_events();
+
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    assert_eq!(
+        session.property_value("eof-reached"),
+        Some(Value::Bool(true))
+    );
+    assert!(
+        session.window_link().playback_paused(),
+        "WindowPlaybackLink の一時停止状態が維持されること"
+    );
+    assert!(
+        !session.position_notifier_active(),
+        "EOF 待機中の MediaPlay 後も position_notifier_active が false のままであること"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "EOF 待機中の MediaPlay では pause=false イベントを送出しないこと"
+    );
+}

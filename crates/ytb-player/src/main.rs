@@ -90,6 +90,7 @@ fn run_ipc_only_player(options: PlayerOptions) -> i32 {
                 border: options.border,
                 geometry: options.geometry.clone(),
             });
+        session.window_link().set_smtc_enabled(options.smtc);
         session.start_position_notifier();
         match ytb_player::ipc::run_ipc_server(&options.ipc_server, session).await {
             Ok(()) => 0,
@@ -129,6 +130,7 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
             geometry: options.geometry.clone(),
         });
     let window_link = session.window_link();
+    window_link.set_smtc_enabled(options.smtc);
     window_link.set_window_mode(true);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

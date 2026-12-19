@@ -164,6 +164,11 @@ pub enum WindowInputEvent {
     SilentFrameStep,
     SilentFrameBackStep,
     TogglePause,
+    MediaPlay,
+    MediaPause,
+    MediaStop,
+    MediaNext,
+    MediaPrevious,
     JumpToLive,
     SeekAbsolute(f64),
     SeekRelative(f64),
@@ -171,6 +176,38 @@ pub enum WindowInputEvent {
     ToggleMute,
     SetSpeed(f64),
     SetSid(SidSelection),
+}
+
+/// 親 IPC または CLI から指定される Windows SMTC 用のメタデータと有効状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSmtcState {
+    pub enabled: bool,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub can_next: bool,
+    pub can_previous: bool,
+}
+
+impl Default for WindowSmtcState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            title: None,
+            artist: None,
+            can_next: false,
+            can_previous: false,
+        }
+    }
+}
+
+/// `set-smtc-meta` IPC コマンドによる SMTC 状態の部分更新パッチ。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WindowSmtcPatch {
+    pub title: Option<Option<String>>,
+    pub artist: Option<Option<String>>,
+    pub can_next: Option<bool>,
+    pub can_previous: Option<bool>,
+    pub enabled: Option<bool>,
 }
 
 type WindowInputNotify = Arc<dyn Fn() + Send + Sync>;
@@ -199,6 +236,9 @@ pub struct WindowPlaybackLink {
     window_control_revision: AtomicU64,
     geometry_revision: AtomicU64,
     media_title: Mutex<Option<String>>,
+    media_title_revision: AtomicU64,
+    smtc_state: Mutex<WindowSmtcState>,
+    smtc_revision: AtomicU64,
     is_live: AtomicBool,
     overlay_snapshot: Mutex<WindowOverlaySnapshot>,
     overlay_snapshot_revision: AtomicU64,
@@ -239,6 +279,9 @@ impl WindowPlaybackLink {
             window_control_revision: AtomicU64::new(0),
             geometry_revision: AtomicU64::new(0),
             media_title: Mutex::new(None),
+            media_title_revision: AtomicU64::new(0),
+            smtc_state: Mutex::new(WindowSmtcState::default()),
+            smtc_revision: AtomicU64::new(0),
             is_live: AtomicBool::new(false),
             overlay_snapshot: Mutex::new(WindowOverlaySnapshot::default()),
             overlay_snapshot_revision: AtomicU64::new(0),
@@ -838,6 +881,7 @@ impl WindowPlaybackLink {
         let mut current = crate::sync::lock_or_recover(&self.media_title);
         if *current != title {
             *current = title;
+            self.media_title_revision.fetch_add(1, Ordering::AcqRel);
             drop(current);
             self.notify_wake();
         }
@@ -845,6 +889,61 @@ impl WindowPlaybackLink {
 
     pub fn media_title(&self) -> Option<String> {
         crate::sync::lock_or_recover(&self.media_title).clone()
+    }
+
+    /// `media_title` の更新世代番号を返す。
+    pub fn media_title_revision(&self) -> u64 {
+        self.media_title_revision.load(Ordering::Acquire)
+    }
+
+    /// SMTC の有効状態を更新し、変化時のみ再描画を伴わない状態変化起床を送る。
+    pub fn set_smtc_enabled(&self, enabled: bool) {
+        self.update_smtc_state(WindowSmtcPatch {
+            enabled: Some(enabled),
+            ..WindowSmtcPatch::default()
+        });
+    }
+
+    /// SMTC メタデータ・前後曲可否・有効状態を部分更新し、変化時のみ `StateChanged` 起床を送る。
+    pub fn update_smtc_state(&self, patch: WindowSmtcPatch) {
+        let changed = {
+            let mut current = crate::sync::lock_or_recover(&self.smtc_state);
+            let before = current.clone();
+            if let Some(title) = patch.title {
+                current.title = title;
+            }
+            if let Some(artist) = patch.artist {
+                current.artist = artist;
+            }
+            if let Some(can_next) = patch.can_next {
+                current.can_next = can_next;
+            }
+            if let Some(can_previous) = patch.can_previous {
+                current.can_previous = can_previous;
+            }
+            if let Some(enabled) = patch.enabled {
+                current.enabled = enabled;
+            }
+            if *current != before {
+                self.smtc_revision.fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_window_state_change();
+        }
+    }
+
+    /// 現在の SMTC 補足状態のスナップショットを返す。
+    pub fn smtc_state(&self) -> WindowSmtcState {
+        crate::sync::lock_or_recover(&self.smtc_state).clone()
+    }
+
+    /// SMTC 補足状態の更新世代番号を返す。
+    pub fn smtc_revision(&self) -> u64 {
+        self.smtc_revision.load(Ordering::Acquire)
     }
 
     pub fn set_is_live(&self, is_live: bool) {

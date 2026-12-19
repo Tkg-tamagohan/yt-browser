@@ -37,6 +37,7 @@ pub struct PlayerOptions {
     pub demuxer_max_back_bytes: Option<u64>,
     pub wheel_volume_delta: f64,
     pub sid: SidSelection,
+    pub smtc: bool,
     pub log_file: Option<PathBuf>,
     pub ytdl_options: YtdlOptions,
 }
@@ -83,6 +84,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
     let mut demuxer_max_back_bytes = None;
     let mut wheel_volume_delta = 5.0;
     let mut sid = SidSelection::No;
+    let mut smtc = true;
     let mut log_file = None;
     let mut ytdl_enabled = false;
     let mut ytdl_format = String::new();
@@ -161,6 +163,12 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
                 return Err(format!("invalid --sid value: {value}"));
             };
             sid = parsed;
+        } else if let Some(value) = arg.strip_prefix("--smtc=") {
+            smtc = match value {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(format!("invalid --smtc value: {value}")),
+            };
         } else if let Some(value) = arg.strip_prefix("--stream-lavf-o-append=") {
             for entry in split_mpv_csv(value) {
                 if let Some((name, option_value)) = entry.split_once('=') {
@@ -200,6 +208,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         demuxer_max_back_bytes,
         wheel_volume_delta,
         sid,
+        smtc,
         log_file,
         ytdl_options: YtdlOptions {
             enabled: ytdl_enabled,
@@ -518,6 +527,58 @@ mod tests {
         assert_eq!(overridden.sid, SidSelection::Auto);
 
         for invalid in ["--sid=0", "--sid=invalid", "--sid="] {
+            assert!(
+                parse_args(&[
+                    "ytb-player".to_string(),
+                    "--input-ipc-server=x".to_string(),
+                    invalid.to_string(),
+                ])
+                .is_err(),
+                "{invalid} はエラーになること"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_smtc_defaults_to_yes_and_parses_yes_no_or_rejects_invalid() {
+        let CliMode::Player(default_opts) =
+            parse_args(&["ytb-player".to_string(), "--input-ipc-server=x".to_string()]).unwrap()
+        else {
+            panic!("player mode になること");
+        };
+        assert!(default_opts.smtc);
+
+        for (arg, expected) in [("--smtc=yes", true), ("--smtc=no", false)] {
+            let CliMode::Player(opts) = parse_args(&[
+                "ytb-player".to_string(),
+                "--input-ipc-server=x".to_string(),
+                arg.to_string(),
+            ])
+            .unwrap() else {
+                panic!("player mode になること");
+            };
+            assert_eq!(opts.smtc, expected);
+        }
+
+        // 複数指定時は後勝ち上書きされること。
+        let CliMode::Player(overridden) = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--smtc=no".to_string(),
+            "--smtc=yes".to_string(),
+        ])
+        .unwrap() else {
+            panic!("player mode になること");
+        };
+        assert!(overridden.smtc);
+
+        for invalid in [
+            "--smtc=true",
+            "--smtc=false",
+            "--smtc=1",
+            "--smtc=invalid",
+            "--smtc=",
+        ] {
             assert!(
                 parse_args(&[
                     "ytb-player".to_string(),

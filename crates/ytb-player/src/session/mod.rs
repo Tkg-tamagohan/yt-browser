@@ -539,35 +539,46 @@ impl PlayerSession {
     }
 
     fn toggle_pause_from_window_input(&self) {
-        let (pause, playback, video, cache_update) = {
+        self.apply_pause_from_window_input(None);
+    }
+
+    fn apply_pause_from_window_input(&self, target_pause: Option<bool>) {
+        let Some((pause, playback, video, cache_update)) = ({
             let mut core = crate::sync::lock_or_recover(&self.core);
-            let pause = !core.pause;
-            if pause {
-                core.fallback_base = fallback_position(&core);
-            } else {
-                core.fallback_started = Instant::now();
-            }
-            core.pause = pause;
-            core.last_time_pos_emitted_at = None;
-            if let Some(progress) = core.stream_retry_recovery.as_mut() {
-                progress.pause_tracking();
-            }
-            let cache_paused = paused_for_cache(&core);
-            let cache_update = if cache_paused != core.paused_for_cache {
-                core.paused_for_cache = cache_paused;
-                Some(Value::Bool(cache_paused))
-            } else {
+            let pause = target_pause.unwrap_or(!core.pause);
+            // keep-open=yes 契約では EOF 待機中にシークなしで再生状態へ戻さない。
+            if (target_pause.is_some() && pause == core.pause) || (!pause && core.eof_reached) {
                 None
-            };
-            self.window_link.set_session_paused_for_cache(cache_paused);
-            (
-                pause,
-                core.playback.clone(),
-                (!pause)
-                    .then(|| core.video.as_ref().map(|v| v.shared()))
-                    .flatten(),
-                cache_update,
-            )
+            } else {
+                if pause {
+                    core.fallback_base = fallback_position(&core);
+                } else {
+                    core.fallback_started = Instant::now();
+                }
+                core.pause = pause;
+                core.last_time_pos_emitted_at = None;
+                if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                    progress.pause_tracking();
+                }
+                let cache_paused = paused_for_cache(&core);
+                let cache_update = if cache_paused != core.paused_for_cache {
+                    core.paused_for_cache = cache_paused;
+                    Some(Value::Bool(cache_paused))
+                } else {
+                    None
+                };
+                self.window_link.set_session_paused_for_cache(cache_paused);
+                Some((
+                    pause,
+                    core.playback.clone(),
+                    (!pause)
+                        .then(|| core.video.as_ref().map(|v| v.shared()))
+                        .flatten(),
+                    cache_update,
+                ))
+            }
+        }) else {
+            return;
         };
         if let Some(video_shared) = video {
             video_shared.set_frame_cache_enabled(false);
@@ -614,6 +625,23 @@ impl PlayerSession {
                 }
                 crate::window::WindowInputEvent::TogglePause => {
                     self.toggle_pause_from_window_input();
+                }
+                crate::window::WindowInputEvent::MediaPlay => {
+                    self.apply_pause_from_window_input(Some(false));
+                }
+                crate::window::WindowInputEvent::MediaPause
+                | crate::window::WindowInputEvent::MediaStop => {
+                    self.apply_pause_from_window_input(Some(true));
+                }
+                crate::window::WindowInputEvent::MediaNext => {
+                    self.emit_events(vec![SessionEvent::Broadcast(
+                        crate::protocol::smtc_action_event("next"),
+                    )]);
+                }
+                crate::window::WindowInputEvent::MediaPrevious => {
+                    self.emit_events(vec![SessionEvent::Broadcast(
+                        crate::protocol::smtc_action_event("previous"),
+                    )]);
                 }
                 crate::window::WindowInputEvent::JumpToLive => {
                     let outcome = self.jump_to_live(None);
