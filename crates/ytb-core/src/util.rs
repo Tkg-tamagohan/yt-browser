@@ -1,5 +1,6 @@
 //! モジュール横断で使う同期系の共有ユーティリティ。
 
+pub mod dpapi;
 pub mod http;
 pub mod job_object;
 pub mod perf;

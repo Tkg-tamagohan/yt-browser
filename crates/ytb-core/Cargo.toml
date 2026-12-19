@@ -65,11 +65,13 @@ minisign-verify = "0.2.5"
 
 [target."cfg(windows)".dependencies]
 windows-registry = "0.6"
-# mpv 窓の前面化（FR-42、仕様決定 BR）および子プロセス回収用 Win32 Job Object（Issue #509）。
+# mpv 窓の前面化（FR-42、仕様決定 BR）、子プロセス回収用 Win32 Job Object（Issue #509）、
+# および機微設定キーの DPAPI 暗号化（Issue #515）。
 # ライセンス: MIT OR Apache-2.0
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Cryptography",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",

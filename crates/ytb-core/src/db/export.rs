@@ -29,6 +29,15 @@ pub(crate) fn is_local_protected_setting(key: &str) -> bool {
     LOCAL_PROTECTED_SETTINGS.contains(&key)
 }
 
+/// ローカル保護設定のうち、SQLite 保管時に DPAPI 暗号化する機微キー（Issue #515）。
+/// 必ず [`LOCAL_PROTECTED_SETTINGS`] の真部分集合とする。
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["ytdlp.po_token", "youtube.api_key"];
+
+/// 指定キーが暗号化保管対象のローカル機微設定か判定する（Issue #515）。
+pub(crate) fn is_encrypted_local_setting(key: &str) -> bool {
+    ENCRYPTED_LOCAL_SETTINGS.contains(&key)
+}
+
 /// プレイリスト項目の `channel_id` を正規化する（FR-94、仕様決定 DX）。
 /// 正規 UC 形式（`is_channel_id`）のみ通し、非 UC 値は `None` に倒す。
 fn normalize_playlist_item_channel_id(channel_id: Option<&str>) -> Option<String> {
@@ -310,16 +319,30 @@ impl Db {
             tx.commit()?;
             // 復元コミットと同じ排他区間（ロック順序: conn → read_conn → settings_cache）内で
             // settings_cache を直接置換し、ABA レースを構造的に防止する（CORE-OPT-02）。
+            // 暗号化対象キーは SQLite から読んだ生の暗号文で上書きせず、既存キャッシュの
+            // 復号済み状態（Present / Unreadable）を保持する（Issue #515）。
             {
+                let mut cache = self.settings_cache.write().map_err(|_| DbError::Poisoned)?;
                 let mut next_cache =
                     HashMap::with_capacity(after_settings.len() + preserved_protected.len());
                 for (k, v) in &after_settings {
-                    next_cache.insert(k.clone(), v.clone());
+                    next_cache.insert(k.clone(), CachedSetting::Present(v.clone()));
                 }
                 for &(k, v) in &preserved_protected {
-                    next_cache.insert(k.clone(), v.clone());
+                    let entry = if is_encrypted_local_setting(k) {
+                        // キャッシュ未登録（SQL 直接書換等）の場合、暗号文は復号せず
+                        // Unreadable とし、接頭辞なしの値のみ平文として扱う。
+                        match cache.get(k.as_str()) {
+                            Some(cached) => cached.clone(),
+                            None if v.starts_with(DPAPI_PREFIX) => CachedSetting::Unreadable,
+                            None => CachedSetting::Present(v.clone()),
+                        }
+                    } else {
+                        CachedSetting::Present(v.clone())
+                    };
+                    next_cache.insert(k.clone(), entry);
                 }
-                *self.settings_cache.write().map_err(|_| DbError::Poisoned)? = next_cache;
+                *cache = next_cache;
             }
             // 復元コミットと同じ conn ロック区間内で世代を更新し、進行中の非同期同期を抑止する
             self.import_epoch.fetch_add(1, Ordering::Release);

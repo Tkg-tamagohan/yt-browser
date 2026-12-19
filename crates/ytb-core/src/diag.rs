@@ -368,17 +368,18 @@ fn is_secret_setting(key: &str) -> bool {
 }
 
 /// `settings.json` の中身。`{キー: 値}` の JSON オブジェクトで、
-/// 秘匿系キーの値は `"***"`、それ以外はテキストマスクを通した値。
+/// 秘匿系キーおよび `DPAPI_PREFIX` 付き暗号文の値は `"***"`、それ以外はテキストマスクを通した値。
 fn settings_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<String, DiagError> {
     let settings = ctx.db.settings_list()?;
     let map: serde_json::Map<String, serde_json::Value> = settings
         .into_iter()
         .map(|(key, value)| {
-            let v = if is_secret_setting(&key) {
-                "***".to_string()
-            } else {
-                masker.mask(&value)
-            };
+            let v =
+                if is_secret_setting(&key) || value.starts_with(crate::util::dpapi::DPAPI_PREFIX) {
+                    "***".to_string()
+                } else {
+                    masker.mask(&value)
+                };
             (key, serde_json::Value::String(v))
         })
         .collect();
@@ -403,6 +404,7 @@ async fn environment_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<Stri
 
     let generated_at = ctx.db.local_timestamp()?;
     let schema_version = ctx.db.schema_version()?;
+    let unreadable_secret_settings = ctx.db.unreadable_secret_settings()?;
     let env = serde_json::json!({
         "app": {
             "name": "yt-browser",
@@ -417,6 +419,7 @@ async fn environment_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<Stri
         },
         "windowingSystem": ctx.windowing,
         "db": { "schemaVersion": schema_version },
+        "unreadableSecretSettings": unreadable_secret_settings,
         "dependencies": deps,
         "paths": {
             "logDir": ctx.log_dir.as_ref().map(|p| masker.mask(&p.display().to_string())),
@@ -794,6 +797,61 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["youtube.api_key"], "***");
         assert_eq!(v["ui.theme"], "dark");
+    }
+
+    /// DPAPI 接頭辞付きの値が非秘匿キーに混入しても `settings_json` で `"***"` へマスクされ、
+    /// `environment_json` には復号不能キー名のみが含まれることを検証する（Issue #515）。
+    #[tokio::test]
+    async fn diag_masks_dpapi_prefix_and_reports_only_unreadable_key_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("diag_dpapi.db");
+        let corrupt_cipher = format!(
+            "{}CORRUPT_CIPHER_MATERIAL",
+            crate::util::dpapi::DPAPI_PREFIX
+        );
+        let misc_cipher = format!("{}MISC_CIPHER_MATERIAL", crate::util::dpapi::DPAPI_PREFIX);
+
+        {
+            let db = Db::connect(&db_path).unwrap();
+            db.setting_set("custom.misc_setting", &misc_cipher).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('youtube.api_key', ?1)",
+                [&corrupt_cipher],
+            )
+            .unwrap();
+        }
+
+        let db = Db::connect(&db_path).unwrap();
+        let resolver = YtDlpResolver::new(None);
+        let ctx = DiagContext {
+            db: &db,
+            ytdlp: &resolver,
+            log_dir: None,
+            data_dir: None,
+            config_dir: None,
+            home_dir: None,
+            windowing: "other",
+            runtime_version: "test",
+        };
+        let m = Masker::from_context(&ctx);
+
+        let settings = settings_json(&ctx, &m).unwrap();
+        assert!(!settings.contains(&corrupt_cipher), "{settings}");
+        assert!(!settings.contains(&misc_cipher), "{settings}");
+        let sv: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(sv["youtube.api_key"], "***");
+        assert_eq!(sv["custom.misc_setting"], "***");
+
+        let env = environment_json(&ctx, &m).await.unwrap();
+        assert!(!env.contains("CORRUPT_CIPHER_MATERIAL"), "{env}");
+        let ev: serde_json::Value = serde_json::from_str(&env).unwrap();
+        assert_eq!(
+            ev["unreadableSecretSettings"],
+            serde_json::json!(["youtube.api_key"])
+        );
     }
 
     /// DB-DG-11: `X-Goog-Api-Key` / `x-api-key` が HTTP ヘッダ・JSON・クエリ文字列表現の
