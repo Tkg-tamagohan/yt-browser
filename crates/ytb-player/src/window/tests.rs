@@ -1943,3 +1943,47 @@ fn devlost_11_incompatible_gpu_frame_is_pruned_before_clear_surface_branch() {
     assert!(app.current_frame.is_some());
     assert!(!app.current_frame_presented);
 }
+
+#[test]
+fn smtc_link_updates_revision_and_notifies_state_wake_only_on_change() {
+    let link = WindowPlaybackLink::new();
+    let state_wakes = Arc::new(AtomicU64::new(0));
+    let full_wakes = Arc::new(AtomicU64::new(0));
+
+    let state_cb = Arc::clone(&state_wakes);
+    link.set_state_wake_notify(Some(Arc::new(move || {
+        state_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+    let wake_cb = Arc::clone(&full_wakes);
+    link.set_wake_notify(Some(Arc::new(move || {
+        wake_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    assert_eq!(link.smtc_revision(), 0);
+    assert!(link.smtc_state().enabled);
+
+    // 既定値と同一の enabled=true 設定では起床しないこと。
+    link.set_smtc_enabled(true);
+    assert_eq!(link.smtc_revision(), 0);
+    assert_eq!(state_wakes.load(Ordering::Acquire), 0);
+    assert_eq!(full_wakes.load(Ordering::Acquire), 0);
+
+    // 実変化時は smtc_revision と state_wake_notify のみ進み、wake_notify は呼ばれないこと。
+    link.update_smtc_state(WindowSmtcPatch {
+        title: Some(Some("Live Concert".to_string())),
+        artist: Some(Some("Channel".to_string())),
+        can_next: Some(true),
+        can_previous: Some(false),
+        enabled: Some(true),
+    });
+    assert_eq!(link.smtc_revision(), 1);
+    assert_eq!(state_wakes.load(Ordering::Acquire), 1);
+    assert_eq!(full_wakes.load(Ordering::Acquire), 0);
+
+    // media_title 更新も変化時のみ media_title_revision を進めること。
+    assert_eq!(link.media_title_revision(), 0);
+    link.set_media_title(Some("Media A".to_string()));
+    assert_eq!(link.media_title_revision(), 1);
+    link.set_media_title(Some("Media A".to_string()));
+    assert_eq!(link.media_title_revision(), 1);
+}

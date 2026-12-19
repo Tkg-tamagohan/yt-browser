@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::model::{StreamManifest, StreamSource, SubtitleStream};
 use crate::protocol::{CommandRequest, CommandResponse};
+use crate::window::WindowSmtcPatch;
 use crate::ytdl::{redact_manifest_error_text, validate_stream_manifest_security, YtdlDiagnostic};
 
 use super::media_load::should_resolve_with_ytdl;
@@ -228,6 +229,7 @@ impl PlayerSession {
             "frame-step" => self.frame_step(1, request_id),
             "frame-back-step" => self.frame_step(-1, request_id),
             "jump-to-live" => self.jump_to_live(request_id),
+            "set-smtc-meta" => self.handle_set_smtc_meta(&request.command, request_id),
             "script-message" => {
                 let Some(message) = request.command.get(1).and_then(Value::as_str) else {
                     return outcome(CommandResponse::invalid_parameter(request_id));
@@ -412,11 +414,57 @@ impl PlayerSession {
         self.spawn_manifest_load(generation, manifest, start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
     }
+
+    fn handle_set_smtc_meta(&self, command: &[Value], request_id: Option<u64>) -> CommandOutcome {
+        let Some(patch) = parse_set_smtc_meta(command) else {
+            return outcome(CommandResponse::invalid_parameter(request_id));
+        };
+        self.window_link.update_smtc_state(patch);
+        outcome(CommandResponse::success(None, request_id))
+    }
+}
+
+fn normalize_optional_smtc_text(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_optional_smtc_string_field(value: &Value) -> Option<Option<String>> {
+    match value {
+        Value::String(text) => Some(normalize_optional_smtc_text(text)),
+        Value::Null => Some(None),
+        _ => None,
+    }
+}
+
+pub(super) fn parse_set_smtc_meta(command: &[Value]) -> Option<WindowSmtcPatch> {
+    if command.len() != 2 {
+        return None;
+    }
+    let payload = command.get(1)?.as_object()?;
+    let mut patch = WindowSmtcPatch::default();
+    if let Some(value) = payload.get("title") {
+        patch.title = Some(parse_optional_smtc_string_field(value)?);
+    }
+    if let Some(value) = payload.get("artist") {
+        patch.artist = Some(parse_optional_smtc_string_field(value)?);
+    }
+    if let Some(value) = payload.get("can_next") {
+        patch.can_next = Some(value.as_bool()?);
+    }
+    if let Some(value) = payload.get("can_previous") {
+        patch.can_previous = Some(value.as_bool()?);
+    }
+    if let Some(value) = payload.get("enabled") {
+        patch.enabled = Some(value.as_bool()?);
+    }
+    Some(patch)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ipc_stream_manifest;
+    use super::{parse_ipc_stream_manifest, parse_set_smtc_meta};
+    use crate::window::WindowSmtcPatch;
     use serde_json::json;
 
     #[test]
@@ -455,5 +503,68 @@ mod tests {
         let parsed =
             parse_ipc_stream_manifest(&omitted_positive).expect("valid legacy vod manifest");
         assert!(!parsed.is_live);
+    }
+
+    #[test]
+    fn parse_set_smtc_meta_supports_partial_updates_and_rejects_invalid_types() {
+        let full = parse_set_smtc_meta(&[
+            json!("set-smtc-meta"),
+            json!({
+                "title": "  Video Title  ",
+                "artist": "Channel Name",
+                "can_next": true,
+                "can_previous": false,
+                "enabled": true,
+            }),
+        ])
+        .expect("full payload should parse");
+        assert_eq!(
+            full,
+            WindowSmtcPatch {
+                title: Some(Some("Video Title".to_string())),
+                artist: Some(Some("Channel Name".to_string())),
+                can_next: Some(true),
+                can_previous: Some(false),
+                enabled: Some(true),
+            }
+        );
+
+        // 部分更新と null / 空文字クリア。
+        let partial = parse_set_smtc_meta(&[
+            json!("set-smtc-meta"),
+            json!({
+                "title": null,
+                "artist": "   ",
+                "can_previous": true,
+            }),
+        ])
+        .expect("partial payload should parse");
+        assert_eq!(
+            partial,
+            WindowSmtcPatch {
+                title: Some(None),
+                artist: Some(None),
+                can_next: None,
+                can_previous: Some(true),
+                enabled: None,
+            }
+        );
+
+        // 引数数不正・非オブジェクト・型不正は拒否されること。
+        for invalid in [
+            vec![json!("set-smtc-meta")],
+            vec![json!("set-smtc-meta"), json!({}), json!("extra")],
+            vec![json!("set-smtc-meta"), json!("not-object")],
+            vec![json!("set-smtc-meta"), json!({ "title": 123 })],
+            vec![json!("set-smtc-meta"), json!({ "artist": false })],
+            vec![json!("set-smtc-meta"), json!({ "can_next": "yes" })],
+            vec![json!("set-smtc-meta"), json!({ "can_previous": 1 })],
+            vec![json!("set-smtc-meta"), json!({ "enabled": "no" })],
+        ] {
+            assert!(
+                parse_set_smtc_meta(&invalid).is_none(),
+                "invalid command should be rejected: {invalid:?}"
+            );
+        }
     }
 }

@@ -365,6 +365,8 @@ impl PlayerWindowApp {
             self.window = None;
             return Err(error);
         }
+        #[cfg(windows)]
+        self.attach_smtc_window(&window);
         Ok(())
     }
 

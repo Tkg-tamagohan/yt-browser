@@ -35,6 +35,8 @@ winit = "0.30.12"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
+  "Foundation",
+  "Media",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
@@ -42,6 +44,7 @@ windows = { version = "0.61", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_System_Threading",
+  "Win32_System_WinRT",
 ] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",

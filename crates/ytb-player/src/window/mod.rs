@@ -28,6 +28,8 @@ mod geometry;
 mod input;
 mod link;
 mod present;
+#[cfg(any(windows, test))]
+mod smtc;
 
 pub use geometry::{
     clamp_position_right_bottom, compute_dar_resize_rect, compute_non_windows_dar_corrected_size,
@@ -38,7 +40,7 @@ pub use input::RightClickPauseTracker;
 pub use link::{
     parse_geometry, GeometryParseError, GeometrySpec, OverlaySubTrack, RendererReadyState,
     WindowControlState, WindowInputEvent, WindowOverlaySnapshot, WindowPlaybackLink,
-    WindowPropertyValue,
+    WindowPropertyValue, WindowSmtcPatch, WindowSmtcState,
 };
 
 #[cfg(windows)]
@@ -83,6 +85,16 @@ use link::WINDOW_INPUT_QUEUE_CAPACITY;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use winit::event::MouseScrollDelta;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SmtcSyncKey {
+    has_media: bool,
+    paused: bool,
+    eof_reached: bool,
+    media_title_revision: u64,
+    smtc_revision: u64,
+}
 
 struct PlayerWindowApp {
     link: Arc<WindowPlaybackLink>,
@@ -161,6 +173,10 @@ struct PlayerWindowApp {
     drag_coalescer: DragCoalescer,
     #[cfg(windows)]
     button_capture_active: bool,
+    #[cfg(windows)]
+    smtc: smtc::WindowSmtcController,
+    #[cfg(windows)]
+    last_smtc_sync_key: Option<SmtcSyncKey>,
     #[cfg(not(windows))]
     last_inner_size: Option<(u32, u32)>,
     #[cfg(not(windows))]
@@ -169,6 +185,8 @@ struct PlayerWindowApp {
 
 impl PlayerWindowApp {
     fn new(link: Arc<WindowPlaybackLink>, title: String, screen_index: Option<usize>) -> Self {
+        #[cfg(windows)]
+        let smtc = smtc::WindowSmtcController::new(Arc::clone(&link));
         Self {
             link,
             last_window_title: title.clone(),
@@ -241,6 +259,10 @@ impl PlayerWindowApp {
             drag_coalescer: DragCoalescer::default(),
             #[cfg(windows)]
             button_capture_active: false,
+            #[cfg(windows)]
+            smtc,
+            #[cfg(windows)]
+            last_smtc_sync_key: None,
             #[cfg(not(windows))]
             last_inner_size: None,
             #[cfg(not(windows))]
@@ -277,6 +299,65 @@ impl PlayerWindowApp {
                 self.request_overlay_repaint_if_changed();
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn build_smtc_desired_state(
+        &self,
+        has_media: bool,
+        paused: bool,
+        eof_reached: bool,
+    ) -> smtc::SmtcDesiredState {
+        let smtc_state = self.link.smtc_state();
+        let fallback_title = self.effective_title();
+        smtc::SmtcDesiredState::from_window_state(
+            &smtc_state,
+            &fallback_title,
+            has_media,
+            paused,
+            eof_reached,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(super) fn attach_smtc_window(&mut self, window: &Window) {
+        let (video, audio, _) = self.link.playback();
+        let has_media = video.is_some() || audio.is_some();
+        let paused = self.link.playback_paused();
+        let eof_reached = self.link.session_eof_reached();
+        let key = SmtcSyncKey {
+            has_media,
+            paused,
+            eof_reached,
+            media_title_revision: self.link.media_title_revision(),
+            smtc_revision: self.link.smtc_revision(),
+        };
+        let desired = self.build_smtc_desired_state(has_media, paused, eof_reached);
+        self.smtc.attach_window(window, &desired);
+        self.last_smtc_sync_key = Some(key);
+    }
+
+    #[cfg(windows)]
+    fn sync_smtc_if_needed(&mut self, has_media: bool, paused: bool, eof_reached: bool) {
+        let key = SmtcSyncKey {
+            has_media,
+            paused,
+            eof_reached,
+            media_title_revision: self.link.media_title_revision(),
+            smtc_revision: self.link.smtc_revision(),
+        };
+        if self.last_smtc_sync_key == Some(key) {
+            return;
+        }
+        self.last_smtc_sync_key = Some(key);
+        let desired = self.build_smtc_desired_state(has_media, paused, eof_reached);
+        self.smtc.sync(&desired);
+    }
+
+    #[cfg(windows)]
+    fn shutdown_smtc(&mut self) {
+        self.smtc.shutdown();
+        self.last_smtc_sync_key = None;
     }
 
     fn current_dar(&self) -> f64 {
@@ -742,12 +823,16 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         }
         match event {
             WindowEvent::CloseRequested => {
+                #[cfg(windows)]
+                self.shutdown_smtc();
                 self.end_active_drag(false);
                 self.release_button_capture();
                 self.link.request_shutdown();
                 event_loop.exit();
             }
             WindowEvent::Destroyed => {
+                #[cfg(windows)]
+                self.shutdown_smtc();
                 self.end_active_drag(false);
                 self.release_button_capture();
             }
@@ -780,6 +865,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.link.is_shutdown() {
+            #[cfg(windows)]
+            self.shutdown_smtc();
             self.timer_resolution.set_playing(false);
             self.execution_state.set_active(false);
             event_loop.exit();
@@ -800,12 +887,15 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             self.attempt_device_recovery(Instant::now());
         }
         let paused = self.link.playback_paused();
+        let eof_reached = self.link.session_eof_reached();
         self.execution_state.set_active(should_keep_display_awake(
             has_media,
             paused,
             self.link.session_paused_for_cache(),
-            self.link.session_eof_reached(),
+            eof_reached,
         ));
+        #[cfg(windows)]
+        self.sync_smtc_if_needed(has_media, paused, eof_reached);
         let playing = video.is_some() && !paused;
         let speed = audio
             .as_ref()
@@ -968,6 +1058,8 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
 
 impl Drop for PlayerWindowApp {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.shutdown_smtc();
         self.execution_state.set_active(false);
         self.end_active_drag(false);
         self.release_button_capture();
