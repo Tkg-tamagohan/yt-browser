@@ -12,7 +12,7 @@ use crate::model::{
     ExportPlaylist, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
     MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// ローカル環境依存または秘密情報を含むため、ダンプ出力から除外し
 /// インポート時もローカル既存値を保持する設定キー（FR-94・FR-97、仕様決定 DX・EC）。
@@ -120,31 +120,41 @@ impl Db {
                         row.get::<_, Option<String>>(4)?,
                     ));
                 }
-                let mut item_stmt = conn.prepare(
-                    "SELECT i.video_id, i.position, v.title,
-                            NULLIF(v.channel_id, ''), v.channel_title, v.thumbnail_url
-                     FROM playlist_items i LEFT JOIN videos v ON v.video_id = i.video_id
-                     WHERE i.playlist_id = ?1 ORDER BY i.position",
-                )?;
+                let mut items_by_playlist: HashMap<i64, Vec<ExportPlaylistItem>> = if out.is_empty()
+                {
+                    HashMap::new()
+                } else {
+                    let mut map: HashMap<i64, Vec<ExportPlaylistItem>> =
+                        HashMap::with_capacity(out.len());
+                    let mut item_stmt = conn.prepare(
+                        "SELECT i.playlist_id, i.video_id, i.position, v.title,
+                                    NULLIF(v.channel_id, ''), v.channel_title, v.thumbnail_url
+                             FROM playlist_items i LEFT JOIN videos v ON v.video_id = i.video_id
+                             ORDER BY i.playlist_id, i.position",
+                    )?;
+                    let mut item_rows = item_stmt.query([])?;
+                    while let Some(row) = item_rows.next()? {
+                        let playlist_id: i64 = row.get(0)?;
+                        map.entry(playlist_id)
+                            .or_default()
+                            .push(ExportPlaylistItem {
+                                video_id: row.get(1)?,
+                                position: row.get(2)?,
+                                title: row.get(3)?,
+                                channel_id: row.get(4)?,
+                                channel_title: row.get(5)?,
+                                thumbnail_url: row.get(6)?,
+                            });
+                    }
+                    map
+                };
                 let mut playlists = Vec::with_capacity(out.len());
                 for (id, name, sort_order, source_list_id, synced_at) in out {
-                    let mut items = Vec::new();
-                    let mut item_rows = item_stmt.query([id])?;
-                    while let Some(row) = item_rows.next()? {
-                        items.push(ExportPlaylistItem {
-                            video_id: row.get(0)?,
-                            position: row.get(1)?,
-                            title: row.get(2)?,
-                            channel_id: row.get(3)?,
-                            channel_title: row.get(4)?,
-                            thumbnail_url: row.get(5)?,
-                        });
-                    }
                     playlists.push(ExportPlaylist {
                         id,
                         name,
                         sort_order,
-                        items,
+                        items: items_by_playlist.remove(&id).unwrap_or_default(),
                         source_list_id,
                         synced_at,
                     });

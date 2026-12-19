@@ -16,7 +16,7 @@ use ytb_core::db::{Db, NewVideo, SubscribeArgs};
 use ytb_core::diag::Masker;
 use ytb_core::feed::parse_atom;
 use ytb_core::filter::Matcher;
-use ytb_core::model::{FeedFilter, Filter};
+use ytb_core::model::{FeedFilter, Filter, VideoRef};
 
 struct BenchConfig {
     filter: Option<String>,
@@ -254,6 +254,33 @@ fn build_seeded_db() -> (TempDbGuard, Db) {
     (TempDbGuard { path }, db)
 }
 
+fn build_seeded_export_db() -> (TempDbGuard, Db) {
+    let (guard, db) = build_seeded_db();
+    for pl_idx in 0..100 {
+        let pl = db
+            .playlist_create(&format!("Bench Playlist {pl_idx:03}"))
+            .expect("microbench プレイリスト作成に成功すること");
+        let items: Vec<VideoRef> = (0..20)
+            .map(|item_idx| {
+                let vid_idx = (pl_idx * 20 + item_idx) % 500;
+                let ch_idx = vid_idx / 50;
+                VideoRef {
+                    video_id: format!("vidB{vid_idx:07}"),
+                    title: format!("Bench Video Title #{vid_idx} Rust Optimization"),
+                    channel_id: Some(format!("UCbenchChannel{ch_idx:010}")),
+                    channel_title: Some(format!("Bench Channel {ch_idx}")),
+                    thumbnail_url: Some(format!(
+                        "https://i.ytimg.com/vi/vidB{vid_idx:07}/hqdefault.jpg"
+                    )),
+                }
+            })
+            .collect();
+        db.playlist_add_many(pl.id, &items)
+            .expect("microbench プレイリスト項目投入に成功すること");
+    }
+    (guard, db)
+}
+
 fn parse_ipc_line_baseline(line: &str) -> Option<(u64, String, Value)> {
     let v = serde_json::from_str::<Value>(line).ok()?;
     let Value::Object(mut map) = v else {
@@ -375,6 +402,17 @@ fn main() {
         }
     }) {
         results.push(r);
+    }
+
+    // 6. Db::export_dump (100 プレイリスト × 20 項目)
+    if cfg.matches("db_export_dump_100pl") {
+        let (_guard, db) = build_seeded_export_db();
+        if let Some(r) = run_bench("db_export_dump_100pl", &cfg, 1, || {
+            let dump = db.export_dump().expect("export_dump に成功すること");
+            black_box(dump);
+        }) {
+            results.push(r);
+        }
     }
 
     let report = json!({
