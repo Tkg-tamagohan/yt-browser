@@ -25,7 +25,7 @@ pub(crate) use ipc::IpcClient;
 use ipc::{IpcError, IpcEvent, IpcPropData};
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
 pub(crate) use player::event_pump_boxed;
-pub use player::FrameDropSnapshot;
+pub use player::{FrameDropSnapshot, SmtcMetaUpdate};
 pub use prefetch::PrefetchStatus;
 #[cfg(test)]
 pub(crate) use prefetch::{
@@ -99,6 +99,10 @@ pub(crate) const DEFAULT_INITIAL_VOLUME: f64 = 100.0;
 /// （mpv 窓とプレイヤーカード）を自動的に畳む。既定は `off`（残す）。
 /// 終端時点の設定値で都度判定する。
 pub(crate) const SETTING_PLAYER_CLOSE_ON_EOF: &str = "player.close_on_eof";
+/// 設定キー: Windows SMTC 連携の有効化（Issue #514）。
+/// 既定はオン（`off` / `false` / `0` / `no` のみ無効）。
+/// 同梱 `ytb-player` 起動時のみ `--smtc=yes|no` へ反映し、設定変更時は稼働中全 `ytb-player` へ即時適用する。
+pub const SETTING_PLAYER_SMTC: &str = "player.smtc";
 
 /// `pip.geometry` / 既定値として受け付ける mpv geometry 形式
 /// （`WxH` と任意の `+-x+-y` のみ。mpv に渡す値なので曖昧な入力を残さない）。

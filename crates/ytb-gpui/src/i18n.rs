@@ -767,6 +767,14 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.player.initialVolume.desc", "0〜130（空欄で既定 100）"),
     ("settings.player.navigateOnPlay", "再生開始時に再生画面へ移動する"),
     (
+        "settings.player.smtc",
+        "Windows メディアコントロール（SMTC）を有効にする",
+    ),
+    (
+        "settings.player.smtc.desc",
+        "メディアキーや OS フライアウトで操作します（ytb-player のみ。変更は稼働中にも即時反映）",
+    ),
+    (
         "settings.player.unsaved",
         "保存中に再生設定が変更されました（要再保存）",
     ),
@@ -1815,6 +1823,14 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     (
         "settings.player.navigateOnPlay",
         "Switch to Player view when playback starts",
+    ),
+    (
+        "settings.player.smtc",
+        "Enable Windows Media Controls (SMTC)",
+    ),
+    (
+        "settings.player.smtc.desc",
+        "Control playback with media keys and OS flyouts (ytb-player only; applies immediately)",
     ),
     (
         "settings.player.unsaved",

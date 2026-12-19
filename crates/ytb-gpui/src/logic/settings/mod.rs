@@ -122,8 +122,8 @@ pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 /// 再生バックエンド（`player.backend`）の選択肢。
 pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
 
-/// `/settings` で読み書きする全 37 設定キー。
-pub const SETTING_KEYS: &[&str; 38] = &[
+/// `/settings` で読み書きする全 39 設定キー。
+pub const SETTING_KEYS: &[&str; 39] = &[
     "quality.format",
     "quality.custom_format",
     "sponsor.categories",
@@ -144,6 +144,7 @@ pub const SETTING_KEYS: &[&str; 38] = &[
     "player.initial_speed",
     "player.initial_volume",
     "player.navigate_on_play",
+    ytb_core::mpv::SETTING_PLAYER_SMTC,
     "window.screen",
     "player.close_on_eof",
     "ui.theme",
@@ -375,8 +376,14 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
             "settings.player.initialSpeed",
             "settings.player.initialVolume",
             "settings.player.navigateOnPlay",
+            "settings.player.smtc",
         ],
-        extra_labels: &["player.backend", "player.navigate_on_play"],
+        extra_labels: &[
+            "player.backend",
+            "player.navigate_on_play",
+            "smtc",
+            "player.smtc",
+        ],
     },
     SettingsSectionDef {
         id: SettingsSectionId::Window,

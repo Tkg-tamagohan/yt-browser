@@ -37,7 +37,7 @@ fn st_01_default_form_state_and_constants() {
     assert_eq!(HWDEC_MODES.len(), 11);
     assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
     assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
-    assert_eq!(SETTING_KEYS.len(), 38);
+    assert_eq!(SETTING_KEYS.len(), 39);
 
     let def = default_settings_form_state();
     assert_eq!(def.selected, QUALITY_PRESETS[0].format);
@@ -61,6 +61,7 @@ fn st_01_default_form_state_and_constants() {
     assert!(def.chat_close_on_end);
     assert!(def.confirm_unsaved);
     assert!(def.navigate_on_play);
+    assert!(def.player_smtc);
     assert_eq!(def.ui_theme, "dark");
     assert_eq!(def.ui_density, "comfortable");
     assert_eq!(def.ui_font_family, "meiryo_ui");
@@ -1255,4 +1256,50 @@ fn st_28_deno_path_load_diff_save_clear_and_section_search() {
     );
     assert_eq!(saved.deno_path, "");
     assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
+}
+
+/// ST-SMTC: `player.smtc` の既定オン・off 系解釈・差分・保存・検索キーワードを検証する（Issue #514）。
+#[test]
+fn st_player_smtc_load_diff_save_and_search() {
+    assert!(SETTING_KEYS.contains(&ytb_core::mpv::SETTING_PLAYER_SMTC));
+
+    for (raw_val, expected) in [
+        (None, true),
+        (Some("on"), true),
+        (Some("yes"), true),
+        (Some("off"), false),
+        (Some("false"), false),
+        (Some("0"), false),
+        (Some(" NO "), false),
+    ] {
+        let mut vals = HashMap::new();
+        vals.insert(
+            ytb_core::mpv::SETTING_PLAYER_SMTC.to_string(),
+            raw_val.map(str::to_string),
+        );
+        assert_eq!(parse_settings_form_state(&vals).player_smtc, expected);
+    }
+
+    let mut saved = default_settings_form_state();
+    assert!(saved.player_smtc);
+    let mut form = saved.clone();
+    form.player_smtc = false;
+
+    let diffs = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].id, ytb_core::mpv::SETTING_PLAYER_SMTC);
+
+    let plan = build_save_plan(&saved, &form);
+    assert!(plan.validation_errors.is_empty());
+    assert_eq!(plan.ops.len(), 1);
+    assert_eq!(plan.ops[0].db_key, ytb_core::mpv::SETTING_PLAYER_SMTC);
+    assert_eq!(plan.ops[0].write_value, "off");
+    assert_eq!(plan.ops[0].committed, CommittedField::PlayerSmtc(false));
+
+    apply_committed_field(&mut saved, &plan.ops[0].committed);
+    assert!(!saved.player_smtc);
+    assert!(diff_settings_form_state(&saved, &form, Language::Ja, &[]).is_empty());
+
+    assert!(filter_section_ids("smtc", Language::Ja).contains(&SettingsSectionId::Player));
+    assert!(filter_section_ids("player.smtc", Language::En).contains(&SettingsSectionId::Player));
 }

@@ -68,6 +68,7 @@ pub(super) fn coalesce_event_batch(batch: Vec<Arc<AppEvent>>) -> Vec<Arc<AppEven
             }
             AppEvent::PlayerClosed { instance_id }
             | AppEvent::PlayerRestarted { instance_id, .. }
+            | AppEvent::PlayerMediaAction { instance_id, .. }
             | AppEvent::ChatOpenPanel { instance_id, .. } => {
                 active_state_slots.remove(instance_id);
                 out.push(ev);
@@ -175,7 +176,8 @@ impl ShellView {
                 // 動画終了・継続遷移とも mpv 側で A-B は解除される
                 self.ab_store.drop_instance(ev.instance_id);
                 let q_fx = self.queue_store.on_player_ended(ev);
-                self.apply_queue_effects(q_fx, cx);
+                self.apply_queue_effects_inner(q_fx, ev.closed.then_some(ev.instance_id), cx);
+                self.smtc_sync.remove(ev.instance_id);
                 if ev.closed {
                     self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id), cx);
                     self.cards.remove(&ev.instance_id);
@@ -200,7 +202,8 @@ impl ShellView {
                 let instance_id = *instance_id;
                 self.ab_store.drop_instance(instance_id);
                 let q_fx = self.queue_store.on_player_closed(instance_id);
-                self.apply_queue_effects(q_fx, cx);
+                self.apply_queue_effects_inner(q_fx, Some(instance_id), cx);
+                self.smtc_sync.remove(instance_id);
                 self.cleanup_chat_panel(instance_id, None, cx);
                 self.cards.remove(&instance_id);
                 self.cancel_autoscroll(cx);
@@ -218,6 +221,7 @@ impl ShellView {
                 ..
             } => {
                 self.ab_store.drop_instance(*instance_id);
+                self.smtc_sync.remove(*instance_id);
                 let id_str = instance_id.to_string();
                 let msg = if let Some(attempt) = attempt {
                     let attempt_str = attempt.to_string();
@@ -365,6 +369,13 @@ impl ShellView {
                 video_id,
             } => {
                 self.handle_chat_open_panel(*instance_id, video_id.clone(), cx);
+                false
+            }
+            AppEvent::PlayerMediaAction {
+                instance_id,
+                action,
+            } => {
+                self.handle_player_media_action(*instance_id, *action, cx);
                 false
             }
             AppEvent::SettingsChanged(ev) => {

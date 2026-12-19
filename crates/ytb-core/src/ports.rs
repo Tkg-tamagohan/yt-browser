@@ -15,6 +15,15 @@ use crate::model::{
 ///
 /// `Arc<AppEvent>` としてブロードキャストすることで、`serde_json::Value` の往復変換を排しつつ
 /// 複数購読者（メイン窓・チャットポップアップ等）へゼロコピー共有する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaTransportAction {
+    /// 次のトラック / キュー項目へ進む要求。
+    Next,
+    /// 前のトラック / キュー項目へ戻る要求。
+    Previous,
+}
+
+/// アプリケーション全体で送受信する型付きイベント（CORE-OPT-10 / GPUI-POST-02）。
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     /// `app://open_url`: カスタムスキーム URL の配送。
@@ -30,6 +39,11 @@ pub enum AppEvent {
         instance_id: u32,
         video_id: String,
         attempt: Option<u32>,
+    },
+    /// `player://media_action`: OS メディアコントロール（SMTC 等）からの次曲・前曲要求。
+    PlayerMediaAction {
+        instance_id: u32,
+        action: MediaTransportAction,
     },
     /// `livewait://changed`: ライブ待機一覧の変更。
     LiveWaitChanged(LiveWaitChanged),
@@ -70,6 +84,7 @@ impl AppEvent {
             Self::PlayerEnded(_) => "player://ended",
             Self::PlayerClosed { .. } => "player://closed",
             Self::PlayerRestarted { .. } => "player://restarted",
+            Self::PlayerMediaAction { .. } => "player://media_action",
             Self::LiveWaitChanged(_) => "livewait://changed",
             Self::LiveWaitStatus(_) => "livewait://status",
             Self::LibraryPlaylistsChanged(_) => "library://playlists_changed",

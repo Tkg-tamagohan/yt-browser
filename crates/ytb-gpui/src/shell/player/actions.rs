@@ -330,6 +330,7 @@ impl ShellView {
                     if entry.channel_req == req && entry.state.video_id == video_id {
                         if let Ok(Ok(ch)) = res {
                             entry.channel = Some(ch);
+                            view.sync_smtc_meta_for_instance(instance_id, cx);
                             cx.notify();
                         }
                     }
@@ -378,6 +379,7 @@ impl ShellView {
                                 title: Some(ch.title.clone()),
                                 subscribed: true,
                             });
+                            view.sync_smtc_meta_for_instance(instance_id, cx);
                         }
                     }
                 }
