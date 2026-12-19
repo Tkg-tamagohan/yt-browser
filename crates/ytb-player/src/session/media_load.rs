@@ -8,6 +8,7 @@ use crate::demux::{
     DemuxLiveConfig, DemuxStreamInfo, LivePtsAnchor, SharedPacketDemuxer, SharedPacketMemory,
     StreamCapacityLimits,
 };
+use crate::error::YtbError;
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::model::{AudioTrack, HwDecodeMode, StreamManifest, StreamSource};
 use crate::subtitle::subtitle_tracks_from_streams;
@@ -366,6 +367,7 @@ fn should_enable_ytdl_direct_manifest_probe(manifest: &StreamManifest) -> bool {
 fn seek_separate_demuxers_in_parallel<V, A, RV, RA, E>(
     video_seek: V,
     audio_seek: A,
+    on_panic: impl Fn(&'static str) -> E,
 ) -> Result<(RV, RA), E>
 where
     V: FnOnce() -> Result<RV, E> + Send,
@@ -380,10 +382,10 @@ where
         (
             video_task
                 .join()
-                .expect("video initial seek thread panicked"),
+                .unwrap_or_else(|_| Err(on_panic("映像初回シークスレッドが異常終了しました"))),
             audio_task
                 .join()
-                .expect("audio initial seek thread panicked"),
+                .unwrap_or_else(|_| Err(on_panic("音声初回シークスレッドが異常終了しました"))),
         )
     });
     Ok((video_res?, audio_res?))
@@ -522,9 +524,9 @@ where
     let mut demux_video = None;
     let mut demux_audio = None;
     let mut probed_duration = 0.0_f64;
-    if same_media_input {
+    if let Some(input) = same_media_input.then(|| video_input.clone()).flatten() {
         let opened = SharedPacketDemuxer::open_with_selection_and_live(
-            video_input.clone().expect("same input checked"),
+            input,
             cancel.cloned(),
             forward_capacity_bytes,
             true,
@@ -536,9 +538,9 @@ where
         demux_audio = opened
             .audio
             .map(|audio| (None::<Arc<SharedPacketDemuxer>>, audio));
-    } else if video_input.is_some() && audio_input.is_some() {
-        let video_input_thread = video_input.clone().expect("video input checked");
-        let audio_input_thread = audio_input.clone().expect("audio input checked");
+    } else if let (Some(video_input_thread), Some(audio_input_thread)) =
+        (video_input.clone(), audio_input.clone())
+    {
         let video_cancel = cancel.cloned();
         let audio_cancel = cancel.cloned();
         let video_live = demux_live.clone();
@@ -584,8 +586,16 @@ where
                 )
             });
             (
-                video_open.join().expect("video open thread panicked"),
-                audio_open.join().expect("audio open thread panicked"),
+                video_open.join().unwrap_or_else(|_| {
+                    Err(YtbError::Ffmpeg(
+                        "映像オープンスレッドが異常終了しました".into(),
+                    ))
+                }),
+                audio_open.join().unwrap_or_else(|_| {
+                    Err(YtbError::Ffmpeg(
+                        "音声オープンスレッドが異常終了しました".into(),
+                    ))
+                }),
             )
         });
         let video_opened = video_opened?;
@@ -637,6 +647,7 @@ where
                     seek_separate_demuxers_in_parallel(
                         || video_demuxer.seek(effective_start),
                         || audio_demuxer.seek(effective_start),
+                        |msg| YtbError::Ffmpeg(msg.into()),
                     )?;
                 }
                 (Some((video_demuxer, _)), _) => {
@@ -842,6 +853,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(40));
                 Ok(2)
             },
+            |msg| msg,
         );
         assert_eq!(result, Ok((1, 2)));
         assert!(
@@ -850,11 +862,11 @@ mod tests {
         );
 
         let err_video: Result<(u64, u64), &'static str> =
-            seek_separate_demuxers_in_parallel(|| Err("video_err"), || Ok(2));
+            seek_separate_demuxers_in_parallel(|| Err("video_err"), || Ok(2), |msg| msg);
         assert_eq!(err_video, Err("video_err"));
 
         let err_audio: Result<(u64, u64), &'static str> =
-            seek_separate_demuxers_in_parallel(|| Ok(1), || Err("audio_err"));
+            seek_separate_demuxers_in_parallel(|| Ok(1), || Err("audio_err"), |msg| msg);
         assert_eq!(err_audio, Err("audio_err"));
     }
 }

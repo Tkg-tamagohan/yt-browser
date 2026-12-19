@@ -237,10 +237,7 @@ pub(super) fn attempt_reconnect_episode(
                     // 共有 LivePtsAnchor の再同期エポック更新は帯域外で行わず、
                     // インバンドの DemuxEvent::Reconnect { None } を受信した映像デコーダ側で
                     // キュー内旧パケット消費後に実行し、旧パケット誤確定と DASH 片側干渉を防ぐ。
-                    *state
-                        .stream_positions
-                        .lock()
-                        .expect("stream positions poisoned") = (None, None);
+                    *crate::sync::lock_or_recover(&state.stream_positions) = (None, None);
                     broadcast_reconnect(state, None);
                     *ictx = reopened;
                     tracing::warn!(
@@ -256,10 +253,7 @@ pub(super) fn attempt_reconnect_episode(
                         // 整合しないため、通常 seek と同じ flush event を配信する。
                         // 既存 packet queue と decode 済み出力は保持し、
                         // decoder の圧縮状態だけを再接続境界で flush する。
-                        *state
-                            .stream_positions
-                            .lock()
-                            .expect("stream positions poisoned") = (None, None);
+                        *crate::sync::lock_or_recover(&state.stream_positions) = (None, None);
                         broadcast_reconnect(state, Some(resume_target));
                         *ictx = reopened;
                         tracing::warn!(

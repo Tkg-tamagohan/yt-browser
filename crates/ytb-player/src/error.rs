@@ -193,7 +193,9 @@ fn redact_bearer_tokens(text: &str) -> String {
             output.push_str("<redacted>");
             continue;
         }
-        let character = text[index..].chars().next().expect("index は文字境界");
+        let Some(character) = text[index..].chars().next() else {
+            break;
+        };
         output.push(character);
         index += character.len_utf8();
     }
@@ -327,7 +329,9 @@ fn redact_key_values(text: &str) -> String {
             }
         }
         index = key_start;
-        let character = text[index..].chars().next().expect("index は文字境界");
+        let Some(character) = text[index..].chars().next() else {
+            break;
+        };
         output.push(character);
         index += character.len_utf8();
     }

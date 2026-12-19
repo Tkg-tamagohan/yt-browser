@@ -27,7 +27,7 @@ ERROR = "ERROR"
 RUST_UPPER_MODULES = frozenset({"lib", "main", "commands", "error", "adapters"})
 RUST_SHARED_MODULES = frozenset({"db", "model", "util", "ports"})
 PLAYER_UPPER_MODULES = frozenset({"main", "lib", "cli", "ipc", "session"})
-PLAYER_SHARED_MODULES = frozenset({"model", "protocol", "ringbuf", "error"})
+PLAYER_SHARED_MODULES = frozenset({"model", "protocol", "ringbuf", "error", "sync"})
 
 
 @dataclass

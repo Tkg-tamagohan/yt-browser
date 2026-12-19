@@ -109,10 +109,7 @@ pub(super) struct PlaneResources {
 
 impl GpuYuvRenderer {
     fn bind_vs_if_changed_locked(&self, target: BoundVertexShader) {
-        let mut cache = self
-            .pipeline_state
-            .lock()
-            .expect("d3d11 pipeline state cache poisoned");
+        let mut cache = crate::sync::lock_or_recover(&self.pipeline_state);
         if cache.vs == Some(target) {
             return;
         }
@@ -128,10 +125,7 @@ impl GpuYuvRenderer {
     }
 
     fn bind_ps_if_changed_locked(&self, target: BoundPixelShader) {
-        let mut cache = self
-            .pipeline_state
-            .lock()
-            .expect("d3d11 pipeline state cache poisoned");
+        let mut cache = crate::sync::lock_or_recover(&self.pipeline_state);
         if cache.ps == Some(target) {
             return;
         }
@@ -153,10 +147,7 @@ impl GpuYuvRenderer {
             vp.Width.to_bits(),
             vp.Height.to_bits(),
         ];
-        let mut cache = self
-            .pipeline_state
-            .lock()
-            .expect("d3d11 pipeline state cache poisoned");
+        let mut cache = crate::sync::lock_or_recover(&self.pipeline_state);
         if cache.viewport == Some(key) {
             return;
         }
@@ -168,10 +159,7 @@ impl GpuYuvRenderer {
     }
 
     pub(super) fn bind_cs_peak_if_changed_locked(&self, is_array: bool) {
-        let mut cache = self
-            .pipeline_state
-            .lock()
-            .expect("d3d11 pipeline state cache poisoned");
+        let mut cache = crate::sync::lock_or_recover(&self.pipeline_state);
         if cache.cs_is_array == Some(is_array) {
             return;
         }
@@ -272,33 +260,26 @@ impl GpuYuvRenderer {
         &self,
         quad: OverlayQuad<'_>,
     ) -> Result<ID3D11ShaderResourceView, YtbError> {
-        let mut slots = self
-            .overlay_resources
-            .lock()
-            .expect("d3d11 overlay resources poisoned");
+        let mut slots = crate::sync::lock_or_recover(&self.overlay_resources);
         let slot = &mut slots[quad.slot as usize];
-        let needs_recreate = match slot.as_ref() {
-            Some(res) => res.width != quad.width || res.height != quad.height,
-            None => true,
+        let res = match slot.as_mut() {
+            Some(res) if res.width == quad.width && res.height == quad.height => res,
+            _ => {
+                let (texture, srv) = create_dynamic_plane_texture(
+                    &self.device,
+                    quad.width,
+                    quad.height,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                )?;
+                slot.insert(OverlayGpuResource {
+                    width: quad.width,
+                    height: quad.height,
+                    texture,
+                    srv,
+                    uploaded_revision: 0,
+                })
+            }
         };
-        if needs_recreate {
-            let (texture, srv) = create_dynamic_plane_texture(
-                &self.device,
-                quad.width,
-                quad.height,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-            )?;
-            *slot = Some(OverlayGpuResource {
-                width: quad.width,
-                height: quad.height,
-                texture,
-                srv,
-                uploaded_revision: 0,
-            });
-        }
-        let res = slot
-            .as_mut()
-            .expect("d3d11 overlay resource must be initialized");
         if res.uploaded_revision != quad.revision || quad.revision == 0 {
             upload_dynamic_texture(
                 &self.context,
@@ -327,10 +308,7 @@ impl GpuYuvRenderer {
             0,
             0,
         ];
-        let mut last = self
-            .last_overlay_cb
-            .lock()
-            .expect("d3d11 overlay_cb cache poisoned");
+        let mut last = crate::sync::lock_or_recover(&self.last_overlay_cb);
         if *last == Some(data) {
             return Ok(());
         }
@@ -544,10 +522,7 @@ impl GpuYuvRenderer {
             src_height,
             peak_sample_scale.to_bits(),
         ];
-        let mut last = self
-            .last_array_cb
-            .lock()
-            .expect("d3d11 array_cb cache poisoned");
+        let mut last = crate::sync::lock_or_recover(&self.last_array_cb);
         if *last == Some(data) {
             return Ok(());
         }
@@ -575,10 +550,7 @@ impl GpuYuvRenderer {
         &self,
         uniform: [u8; D3D11_COLOR_PARAMS_SIZE],
     ) -> Result<(), YtbError> {
-        let mut last = self
-            .last_uniform_bytes
-            .lock()
-            .expect("d3d11 uniform cache poisoned");
+        let mut last = crate::sync::lock_or_recover(&self.last_uniform_bytes);
         if *last == Some(uniform) {
             return Ok(());
         }
@@ -625,46 +597,43 @@ impl GpuYuvRenderer {
             is_16bit,
             plane_layout: frame.plane_layout,
         };
-        let mut cache = self
-            .plane_resources
-            .lock()
-            .expect("plane resource cache poisoned");
-        if !cache.contains_key(&key) {
+        let mut cache = crate::sync::lock_or_recover(&self.plane_resources);
+        if !cache.contains_key(&key) && cache.len() >= 4 {
             // 解像度切替時に古いキャッシュを滞留させないよう 4 エントリ上限とする。
-            if cache.len() >= 4 {
-                cache.clear();
-            }
-            let y_fmt = if is_16bit {
-                DXGI_FORMAT_R16_UNORM
-            } else {
-                DXGI_FORMAT_R8_UNORM
-            };
-            let chroma_w = frame.chroma_width();
-            let chroma_h = frame.chroma_height();
-            let (y_texture, y_srv) =
-                create_dynamic_plane_texture(&self.device, frame.width, frame.height, y_fmt)?;
-            let (u_texture, u_srv, v_texture, v_srv) = match frame.plane_layout {
-                Yuv420PlaneLayout::Planar3 => {
-                    let (u_tex, u_srv) =
-                        create_dynamic_plane_texture(&self.device, chroma_w, chroma_h, y_fmt)?;
-                    let (v_tex, v_srv) =
-                        create_dynamic_plane_texture(&self.device, chroma_w, chroma_h, y_fmt)?;
-                    (u_tex, u_srv, Some(v_tex), Some(v_srv))
-                }
-                Yuv420PlaneLayout::SemiPlanar2 => {
-                    let uv_fmt = if is_16bit {
-                        DXGI_FORMAT_R16G16_UNORM
-                    } else {
-                        DXGI_FORMAT_R8G8_UNORM
-                    };
-                    let (uv_tex, uv_srv) =
-                        create_dynamic_plane_texture(&self.device, chroma_w, chroma_h, uv_fmt)?;
-                    (uv_tex, uv_srv, None, None)
-                }
-            };
-            cache.insert(
-                key,
-                PlaneResources {
+            cache.clear();
+        }
+        let entry = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let y_fmt = if is_16bit {
+                    DXGI_FORMAT_R16_UNORM
+                } else {
+                    DXGI_FORMAT_R8_UNORM
+                };
+                let chroma_w = frame.chroma_width();
+                let chroma_h = frame.chroma_height();
+                let (y_texture, y_srv) =
+                    create_dynamic_plane_texture(&self.device, frame.width, frame.height, y_fmt)?;
+                let (u_texture, u_srv, v_texture, v_srv) = match frame.plane_layout {
+                    Yuv420PlaneLayout::Planar3 => {
+                        let (u_tex, u_srv) =
+                            create_dynamic_plane_texture(&self.device, chroma_w, chroma_h, y_fmt)?;
+                        let (v_tex, v_srv) =
+                            create_dynamic_plane_texture(&self.device, chroma_w, chroma_h, y_fmt)?;
+                        (u_tex, u_srv, Some(v_tex), Some(v_srv))
+                    }
+                    Yuv420PlaneLayout::SemiPlanar2 => {
+                        let uv_fmt = if is_16bit {
+                            DXGI_FORMAT_R16G16_UNORM
+                        } else {
+                            DXGI_FORMAT_R8G8_UNORM
+                        };
+                        let (uv_tex, uv_srv) =
+                            create_dynamic_plane_texture(&self.device, chroma_w, chroma_h, uv_fmt)?;
+                        (uv_tex, uv_srv, None, None)
+                    }
+                };
+                vacant.insert(PlaneResources {
                     y_texture,
                     y_srv,
                     u_texture,
@@ -673,12 +642,9 @@ impl GpuYuvRenderer {
                     v_srv,
                     uploaded_frame_id: None,
                     texture_uploads: 0,
-                },
-            );
-        }
-        let entry = cache
-            .get_mut(&key)
-            .expect("plane resource entry must exist");
+                })
+            }
+        };
         if entry.uploaded_frame_id != Some(frame.frame_id) {
             let bps = usize::from(frame.bytes_per_sample());
             let y_row_bytes = frame.width as usize * bps;

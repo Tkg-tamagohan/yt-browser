@@ -644,7 +644,7 @@ impl StreamingAudioDecodeHandle {
     }
 
     pub fn seek(&self, seconds: f64) -> Result<(), YtbError> {
-        let _operation = self.operation.lock().expect("audio operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -661,7 +661,7 @@ impl StreamingAudioDecodeHandle {
     /// 同一 demuxer を映像側が既に seek 済みの場合の音声側状態更新。
     /// demux queue には映像側 seek が broadcast 済みなので、ここでは再 seek しない。
     pub fn seek_on_shared_demuxer(&self) {
-        let _operation = self.operation.lock().expect("audio operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if !self.stopped.load(Ordering::Acquire) {
             self.prepare_seek_buffers();
         }
@@ -675,7 +675,7 @@ impl StreamingAudioDecodeHandle {
 
     /// ライブ最新位置復帰に先立ち、出力を遮断して PCM バッファを破棄する。
     pub fn prepare_live_jump_buffers(&self) {
-        let _operation = self.operation.lock().expect("audio operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if !self.stopped.load(Ordering::Acquire) {
             self.prepare_seek_buffers();
         }
@@ -684,7 +684,7 @@ impl StreamingAudioDecodeHandle {
     /// 音声専用 demuxer（split DASH 等）をライブ最新位置へ再接続する。
     /// 失敗時は `buffer.set_error` を立てず、呼び出し側のフォールバックまたは復旧に委ねる。
     pub fn jump_to_live(&self, jump_id: u64, target_master_seconds: f64) -> Result<u64, YtbError> {
-        let _operation = self.operation.lock().expect("audio operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if self.stopped.load(Ordering::Acquire) {
             return Err(YtbError::InvalidInput(
                 "audio decoder は停止済みです".to_string(),
@@ -699,7 +699,7 @@ impl StreamingAudioDecodeHandle {
         jump_id: u64,
         target_master_seconds: f64,
     ) -> Result<PreparedLiveJump, YtbError> {
-        let _operation = self.operation.lock().expect("audio operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if self.stopped.load(Ordering::Acquire) {
             return Err(YtbError::InvalidInput(
                 "audio decoder は停止済みです".to_string(),
@@ -711,7 +711,7 @@ impl StreamingAudioDecodeHandle {
 
     /// ライブ復帰失敗時にフォールバックせず既存パイプラインへ戻すため出力遮断を解除する。
     pub fn restore_after_failed_live_jump(&self) {
-        let _operation = self.operation.lock().expect("audio operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if !self.stopped.load(Ordering::Acquire) {
             self.output_blocked.store(false, Ordering::Release);
         }
@@ -726,12 +726,7 @@ impl StreamingAudioDecodeHandle {
         self.stopped.store(true, Ordering::Release);
         self.output_blocked.store(true, Ordering::SeqCst);
         self.buffer.close();
-        if let Some(task) = self
-            .task
-            .lock()
-            .expect("audio decode task poisoned")
-            .as_ref()
-        {
+        if let Some(task) = crate::sync::lock_or_recover(&self.task).as_ref() {
             task.cancel.store(true, Ordering::SeqCst);
         }
         self.packet_stream.close();
@@ -740,7 +735,7 @@ impl StreamingAudioDecodeHandle {
     }
 
     pub fn stop(&self) {
-        let _operation = self.operation.lock().expect("audio operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         self.stopped.store(true, Ordering::Release);
         self.output_blocked.store(true, Ordering::SeqCst);
         self.buffer.close();
@@ -770,7 +765,7 @@ impl StreamingAudioDecodeHandle {
                 )
             }
         });
-        *self.task.lock().expect("audio decode task poisoned") = Some(StreamingDecodeTask {
+        *crate::sync::lock_or_recover(&self.task) = Some(StreamingDecodeTask {
             cancel,
             join,
             finished,
@@ -778,7 +773,7 @@ impl StreamingAudioDecodeHandle {
     }
 
     fn stop_task(&self) {
-        let task = self.task.lock().expect("audio decode task poisoned").take();
+        let task = crate::sync::lock_or_recover(&self.task).take();
         if let Some(task) = task {
             task.cancel.store(true, Ordering::SeqCst);
             self.packet_stream.close();

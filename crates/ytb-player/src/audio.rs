@@ -107,18 +107,11 @@ impl PlaybackShared {
     }
 
     fn set_state_notify(&self, notify: Option<StreamWakeNotify>) {
-        *self
-            .state_notify
-            .lock()
-            .expect("playback state notify poisoned") = notify;
+        *crate::sync::lock_or_recover(&self.state_notify) = notify;
     }
 
     fn notify_state_changed(&self) {
-        let notify = self
-            .state_notify
-            .lock()
-            .expect("playback state notify poisoned")
-            .clone();
+        let notify = crate::sync::lock_or_recover(&self.state_notify).clone();
         if let Some(callback) = notify {
             callback();
         }
@@ -134,49 +127,37 @@ impl PlaybackShared {
     }
 
     pub fn control(&self) -> PlaybackControl {
-        *self.control.lock().expect("playback control poisoned")
+        *crate::sync::lock_or_recover(&self.control)
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.control
-            .lock()
-            .expect("playback control poisoned")
-            .paused = paused;
+        crate::sync::lock_or_recover(&self.control).paused = paused;
         self.clock.reset_interpolation();
         self.notify_state_changed();
     }
 
     pub fn set_volume(&self, volume: f64) {
-        self.control
-            .lock()
-            .expect("playback control poisoned")
-            .volume = volume;
+        crate::sync::lock_or_recover(&self.control).volume = volume;
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.control
-            .lock()
-            .expect("playback control poisoned")
-            .muted = muted;
+        crate::sync::lock_or_recover(&self.control).muted = muted;
     }
 
     pub fn set_speed(&self, speed: f64) {
-        self.control
-            .lock()
-            .expect("playback control poisoned")
-            .speed = speed;
+        crate::sync::lock_or_recover(&self.control).speed = speed;
         self.clock.reset_interpolation();
     }
 
     pub fn request_stop(&self) {
-        self.control.lock().expect("playback control poisoned").stop = true;
+        crate::sync::lock_or_recover(&self.control).stop = true;
         self.notify_state_changed();
     }
 
     /// 出力ストリームだけを再構築させる。再生位置は AudioClock をそのまま引き継ぐ。
     pub fn request_output_rebuild(&self) -> u64 {
         let epoch = {
-            let mut control = self.control.lock().expect("playback control poisoned");
+            let mut control = crate::sync::lock_or_recover(&self.control);
             control.output_epoch = control.output_epoch.wrapping_add(1);
             control.output_epoch
         };
@@ -185,10 +166,7 @@ impl PlaybackShared {
     }
 
     pub fn output_epoch(&self) -> u64 {
-        self.control
-            .lock()
-            .expect("playback control poisoned")
-            .output_epoch
+        crate::sync::lock_or_recover(&self.control).output_epoch
     }
 
     pub fn position_seconds(&self) -> f64 {
@@ -253,7 +231,7 @@ impl PlaybackShared {
         self.eof_notified.store(false, Ordering::Release);
         self.seek_in_progress.store(false, Ordering::Release);
         {
-            let mut state = self.speed_state.lock().expect("speed state poisoned");
+            let mut state = crate::sync::lock_or_recover(&self.speed_state);
             state.reset();
             self.scratch_non_empty.store(false, Ordering::Release);
         }
@@ -551,7 +529,7 @@ impl PersistentCpalSlot {
         playback.set_state_notify(Some(make_wake_notifier(&self.wake)));
         self.silent_callbacks.store(0, Ordering::Release);
         {
-            let mut guard = self.binding.lock().expect("cpal binding poisoned");
+            let mut guard = crate::sync::lock_or_recover(&self.binding);
             self.pending_eof.clear();
             if let Some(previous) = guard.replace(ActiveAudioBinding {
                 binding_id,
@@ -570,7 +548,7 @@ impl PersistentCpalSlot {
             join: None,
             detach: Some(Box::new(move || {
                 let detached = {
-                    let mut guard = binding.lock().expect("cpal binding poisoned");
+                    let mut guard = crate::sync::lock_or_recover(&binding);
                     if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
                         detach_pending_eof.clear();
                         if let Some(prev) = guard.take() {
@@ -589,15 +567,12 @@ impl PersistentCpalSlot {
     }
 
     fn is_idle(&self) -> bool {
-        self.binding
-            .lock()
-            .expect("cpal binding poisoned")
-            .is_none()
+        crate::sync::lock_or_recover(&self.binding).is_none()
     }
 
     fn shutdown(&mut self) {
         {
-            let mut guard = self.binding.lock().expect("cpal binding poisoned");
+            let mut guard = crate::sync::lock_or_recover(&self.binding);
             self.pending_eof.clear();
             if let Some(prev) = guard.take() {
                 prev.playback.set_state_notify(None);
@@ -736,7 +711,7 @@ impl AudioSink for CpalAudioSink {
         on_eof: Box<dyn Fn(u64) + Send>,
     ) -> Result<AudioSinkHandle, YtbError> {
         let binding_id = self.next_binding_id.fetch_add(1, Ordering::Relaxed);
-        let mut active_guard = self.active_slot.lock().expect("cpal active slot poisoned");
+        let mut active_guard = crate::sync::lock_or_recover(&self.active_slot);
         if let Some(slot) = active_guard.as_ref() {
             if slot.is_reusable_for(device_name, playback.track.spec) {
                 return Ok(slot.bind(binding_id, playback, on_eof));
@@ -769,7 +744,7 @@ impl AudioSink for CpalAudioSink {
     }
 
     fn release_idle_stream(&self) {
-        let mut active_guard = self.active_slot.lock().expect("cpal active slot poisoned");
+        let mut active_guard = crate::sync::lock_or_recover(&self.active_slot);
         if active_guard
             .as_ref()
             .is_some_and(PersistentCpalSlot::is_idle)
@@ -927,7 +902,7 @@ fn start_persistent_cpal_output(
                 join: None,
                 detach: Some(Box::new(move || {
                     let detached = {
-                        let mut guard = detach_binding.lock().expect("cpal binding poisoned");
+                        let mut guard = crate::sync::lock_or_recover(&detach_binding);
                         if guard.as_ref().is_some_and(|b| b.binding_id == binding_id) {
                             detach_pending_eof.clear();
                             if let Some(prev) = guard.take() {
@@ -957,14 +932,14 @@ fn start_persistent_cpal_output(
             Ok((slot, handle))
         }
         Ok(Err(error)) => {
-            if let Some(prev) = binding.lock().expect("cpal binding poisoned").take() {
+            if let Some(prev) = crate::sync::lock_or_recover(&binding).take() {
                 prev.playback.set_state_notify(None);
             }
             let _ = join.join();
             Err(error)
         }
         Err(_) => {
-            if let Some(prev) = binding.lock().expect("cpal binding poisoned").take() {
+            if let Some(prev) = crate::sync::lock_or_recover(&binding).take() {
                 prev.playback.set_state_notify(None);
             }
             let _ = join.join();
@@ -976,7 +951,7 @@ fn start_persistent_cpal_output(
 }
 
 fn should_stream_be_inactive(binding: &Mutex<Option<ActiveAudioBinding>>) -> bool {
-    let guard = binding.lock().expect("cpal binding poisoned");
+    let guard = crate::sync::lock_or_recover(binding);
     let Some(active) = guard.as_ref() else {
         return true;
     };
@@ -1180,7 +1155,7 @@ fn run_cpal_control_loop(
         // binding / wake ロックを解放した状態でコールバックを呼び出す。
         if pending_eof.is_pending() {
             let pending_callback = {
-                let guard = binding.lock().expect("cpal binding poisoned");
+                let guard = crate::sync::lock_or_recover(binding);
                 pending_eof.take().and_then(|(pending_binding_id, epoch)| {
                     if last_dispatched_eof == Some((pending_binding_id, epoch)) {
                         return None;
@@ -1193,7 +1168,7 @@ fn run_cpal_control_loop(
             };
             if let Some((pending_binding_id, epoch, on_eof)) = pending_callback {
                 last_dispatched_eof = Some((pending_binding_id, epoch));
-                (on_eof.lock().expect("cpal on_eof poisoned"))(epoch);
+                (crate::sync::lock_or_recover(&on_eof))(epoch);
             }
         }
         if stop_stream.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
@@ -1235,7 +1210,7 @@ fn run_cpal_control_loop(
             }
         }
 
-        let mut signaled = lock.lock().expect("cpal wake poisoned");
+        let mut signaled = crate::sync::lock_or_recover(lock);
         if stop_stream.load(Ordering::Acquire) || callback_failed.load(Ordering::Acquire) {
             break;
         }
@@ -1250,14 +1225,12 @@ fn run_cpal_control_loop(
                 drain_max_grace
             };
             if let Some(remaining) = target_grace.checked_sub(start.elapsed()) {
-                let (next, _) = cvar
-                    .wait_timeout(signaled, remaining)
-                    .expect("cpal wake poisoned");
+                let (next, _) = crate::sync::wait_timeout_or_recover(cvar, signaled, remaining);
                 signaled = next;
                 *signaled = false;
             }
         } else {
-            signaled = cvar.wait(signaled).expect("cpal wake poisoned");
+            signaled = crate::sync::wait_or_recover(cvar, signaled);
             *signaled = false;
         }
     }
@@ -1753,7 +1726,7 @@ where
 {
     let total_frames = playback.track.frame_count();
     let start_frame = playback.clock.consumed_frames();
-    let mut state = playback.speed_state.lock().expect("speed state poisoned");
+    let mut state = crate::sync::lock_or_recover(&playback.speed_state);
     let mut position = start_frame as f64 + state.fraction;
     let mut written_frames = 0_usize;
     for frame in 0..output_frames {
@@ -1805,7 +1778,7 @@ fn fill_output_streaming_speed<T>(
 where
     T: Sample + FromSample<f32>,
 {
-    let mut state = playback.speed_state.lock().expect("speed state poisoned");
+    let mut state = crate::sync::lock_or_recover(&playback.speed_state);
     // position は scratch 先頭からの小数入力フレーム位置。
     let mut position = state.fraction;
     let mut written_frames = 0_usize;
@@ -1923,13 +1896,16 @@ impl DeferredAudioSink {
             return sink;
         }
         let (lock, cvar) = &*self.waiter;
-        let mut done = lock.lock().expect("deferred audio sink poisoned");
+        let mut done = crate::sync::lock_or_recover(lock);
         while !*done {
-            done = cvar.wait(done).expect("deferred audio sink poisoned");
+            done = crate::sync::wait_or_recover(cvar, done);
         }
-        self.ready
-            .get()
-            .expect("deferred audio sink must be initialized")
+        self.ready.get_or_init(|| {
+            tracing::error!(
+                "deferred audio sink initialization failed; falling back to NullAudioSink"
+            );
+            Arc::new(NullAudioSink::new())
+        })
     }
 }
 

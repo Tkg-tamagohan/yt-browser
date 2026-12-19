@@ -535,10 +535,15 @@ async fn dispatch_command_outcome(
     outcome: crate::session::CommandOutcome,
     outbound: tokio::sync::mpsc::Sender<IpcOutbound>,
 ) {
+    let response_value = serde_json::to_value(&outcome.response).unwrap_or_else(|error| {
+        tracing::error!(%error, "IPC コマンド応答の JSON 化に失敗しました");
+        serde_json::json!({
+            "error": "internal serialization error",
+            "request_id": outcome.response.request_id,
+        })
+    });
     let mut client_connected = outbound
-        .send(IpcOutbound::Message(
-            serde_json::to_value(&outcome.response).expect("コマンド応答は JSON 化できる"),
-        ))
+        .send(IpcOutbound::Message(response_value))
         .await
         .is_ok();
     let shutdown = outcome.shutdown;

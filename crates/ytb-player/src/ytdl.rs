@@ -118,25 +118,17 @@ impl CancelToken {
 
     /// キャンセルされるまで `Condvar` で待機する。
     pub fn wait_cancelled(&self) {
-        let mut epoch = self
-            .inner
-            .wait_lock
-            .lock()
-            .expect("cancel token lock poisoned");
+        let mut epoch = crate::sync::lock_or_recover(&self.inner.wait_lock);
         while !self.is_cancelled() {
             if self.inner.external_flag {
-                let (next_epoch, _) = self
-                    .inner
-                    .wait_cv
-                    .wait_timeout(epoch, Duration::from_millis(20))
-                    .expect("cancel token lock poisoned");
+                let (next_epoch, _) = crate::sync::wait_timeout_or_recover(
+                    &self.inner.wait_cv,
+                    epoch,
+                    Duration::from_millis(20),
+                );
                 epoch = next_epoch;
             } else {
-                epoch = self
-                    .inner
-                    .wait_cv
-                    .wait(epoch)
-                    .expect("cancel token lock poisoned");
+                epoch = crate::sync::wait_or_recover(&self.inner.wait_cv, epoch);
             }
         }
     }
@@ -147,11 +139,7 @@ impl CancelToken {
             return true;
         }
         let deadline = Instant::now() + timeout;
-        let mut epoch = self
-            .inner
-            .wait_lock
-            .lock()
-            .expect("cancel token lock poisoned");
+        let mut epoch = crate::sync::lock_or_recover(&self.inner.wait_lock);
         while !self.is_cancelled() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -162,48 +150,29 @@ impl CancelToken {
             } else {
                 remaining
             };
-            let (next_epoch, _) = self
-                .inner
-                .wait_cv
-                .wait_timeout(epoch, wait_for)
-                .expect("cancel token lock poisoned");
+            let (next_epoch, _) =
+                crate::sync::wait_timeout_or_recover(&self.inner.wait_cv, epoch, wait_for);
             epoch = next_epoch;
         }
         self.is_cancelled()
     }
 
     fn epoch(&self) -> u64 {
-        *self
-            .inner
-            .wait_lock
-            .lock()
-            .expect("cancel token lock poisoned")
+        *crate::sync::lock_or_recover(&self.inner.wait_lock)
     }
 
     fn notify_state_change(&self) {
-        let mut epoch = self
-            .inner
-            .wait_lock
-            .lock()
-            .expect("cancel token lock poisoned");
+        let mut epoch = crate::sync::lock_or_recover(&self.inner.wait_lock);
         *epoch = epoch.wrapping_add(1);
         self.inner.wait_cv.notify_all();
     }
 
     fn wait_for_change_or_timeout(&self, observed_epoch: u64, timeout: Duration) {
-        let epoch = self
-            .inner
-            .wait_lock
-            .lock()
-            .expect("cancel token lock poisoned");
+        let epoch = crate::sync::lock_or_recover(&self.inner.wait_lock);
         if *epoch != observed_epoch || self.is_cancelled() {
             return;
         }
-        let _ = self
-            .inner
-            .wait_cv
-            .wait_timeout(epoch, timeout)
-            .expect("cancel token lock poisoned");
+        let _ = crate::sync::wait_timeout_or_recover(&self.inner.wait_cv, epoch, timeout);
     }
 }
 
@@ -271,12 +240,7 @@ impl YtdlResolver {
 
 impl StreamResolver for YtdlResolver {
     fn take_diagnostics(&self) -> Vec<YtdlDiagnostic> {
-        std::mem::take(
-            &mut self
-                .diagnostics
-                .lock()
-                .expect("yt-dlp diagnostics poisoned"),
-        )
+        std::mem::take(&mut crate::sync::lock_or_recover(&self.diagnostics))
     }
 
     fn resolve(&self, url: &str, format_expression: &str) -> Result<StreamManifest, YtbError> {
@@ -299,8 +263,12 @@ impl StreamResolver for YtdlResolver {
                 self.options.executable
             ))
         })?;
-        let mut stdout = child.stdout.take().expect("stdout pipe を確保済み");
-        let mut stderr = child.stderr.take().expect("stderr pipe を確保済み");
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            YtbError::StreamResolution("yt-dlp stdout pipe を取得できません".to_string())
+        })?;
+        let mut stderr = child.stderr.take().ok_or_else(|| {
+            YtbError::StreamResolution("yt-dlp stderr pipe を取得できません".to_string())
+        })?;
         let open_pipes = Arc::new(AtomicUsize::new(2));
         let stdout_guard = PipeCloseGuard {
             open_pipes: Arc::clone(&open_pipes),
@@ -342,10 +310,7 @@ impl StreamResolver for YtdlResolver {
             stdout,
             stderr,
         };
-        *self
-            .diagnostics
-            .lock()
-            .expect("yt-dlp diagnostics poisoned") = extract_ytdl_diagnostics(&output.stderr);
+        *crate::sync::lock_or_recover(&self.diagnostics) = extract_ytdl_diagnostics(&output.stderr);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail =
@@ -466,8 +431,8 @@ fn split_mpv_list(input: &str) -> Vec<String> {
     let mut characters = input.chars().peekable();
     while let Some(character) = characters.next() {
         if character == '\\' {
-            if matches!(characters.peek(), Some(',') | Some('\\')) {
-                current.push(characters.next().expect("peeked escape"));
+            if let Some(escaped) = characters.next_if(|c| matches!(c, ',' | '\\')) {
+                current.push(escaped);
             } else {
                 current.push(character);
             }

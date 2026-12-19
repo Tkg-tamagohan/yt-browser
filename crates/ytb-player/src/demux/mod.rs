@@ -496,7 +496,7 @@ impl SharedPacketDemuxer {
 
     pub fn stop(&self) {
         self.request_stop();
-        let join = self.join.lock().expect("demux join poisoned").take();
+        let join = crate::sync::lock_or_recover(&self.join).take();
         if let Some(join) = join {
             let _ = join.join();
         }
@@ -512,7 +512,7 @@ impl Drop for SharedPacketDemuxer {
         for stream in &self.streams {
             stream.close();
         }
-        if let Some(join) = self.join.lock().expect("demux join poisoned").take() {
+        if let Some(join) = crate::sync::lock_or_recover(&self.join).take() {
             let _ = join.join();
         }
     }

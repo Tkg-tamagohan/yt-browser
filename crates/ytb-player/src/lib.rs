@@ -17,6 +17,7 @@ pub mod render;
 pub mod ringbuf;
 pub mod session;
 pub mod subtitle;
+pub mod sync;
 pub mod window;
 pub mod ytdl;
 

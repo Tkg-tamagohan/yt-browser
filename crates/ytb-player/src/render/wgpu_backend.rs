@@ -755,17 +755,12 @@ impl GpuYuvRenderer {
 
     #[cfg(test)]
     pub(super) fn plane_cache_len(&self) -> usize {
-        self.plane_resources
-            .lock()
-            .expect("plane resource cache poisoned")
-            .len()
+        crate::sync::lock_or_recover(&self.plane_resources).len()
     }
 
     #[cfg(test)]
     pub(super) fn total_texture_uploads(&self) -> u64 {
-        self.plane_resources
-            .lock()
-            .expect("plane resource cache poisoned")
+        crate::sync::lock_or_recover(&self.plane_resources)
             .values()
             .map(|entry| entry.texture_uploads)
             .sum()
@@ -1318,61 +1313,54 @@ impl GpuYuvRenderer {
                 "オーバーレイ RGBA バッファ長が不足しています".into(),
             ));
         }
-        let mut slots = self
-            .overlay_resources
-            .lock()
-            .expect("wgpu overlay resources poisoned");
+        let mut slots = crate::sync::lock_or_recover(&self.overlay_resources);
         let slot = &mut slots[quad.slot as usize];
-        let needs_recreate = match slot.as_ref() {
-            Some(res) => res.width != quad.width || res.height != quad.height,
-            None => true,
+        let res = match slot.as_mut() {
+            Some(res) if res.width == quad.width && res.height == quad.height => res,
+            _ => {
+                let texture = create_plane_texture(
+                    &self.device,
+                    "overlay-quad-tex",
+                    quad.width,
+                    quad.height,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
+                let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("overlay-quad-uniform"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("overlay-quad-bind-group"),
+                    layout: &self.overlay_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: uniform_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+                slot.insert(OverlayGpuResource {
+                    width: quad.width,
+                    height: quad.height,
+                    texture,
+                    uniform_buffer,
+                    bind_group,
+                    uploaded_revision: 0,
+                    last_params: None,
+                })
+            }
         };
-        if needs_recreate {
-            let texture = create_plane_texture(
-                &self.device,
-                "overlay-quad-tex",
-                quad.width,
-                quad.height,
-                wgpu::TextureFormat::Rgba8Unorm,
-            );
-            let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("overlay-quad-uniform"),
-                size: 32,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("overlay-quad-bind-group"),
-                layout: &self.overlay_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            *slot = Some(OverlayGpuResource {
-                width: quad.width,
-                height: quad.height,
-                texture,
-                uniform_buffer,
-                bind_group,
-                uploaded_revision: 0,
-                last_params: None,
-            });
-        }
-        let res = slot
-            .as_mut()
-            .expect("wgpu overlay resource must be initialized");
         let rect_ndc = overlay_rect_ndc(
             quad.x,
             quad.y,
@@ -1417,10 +1405,7 @@ impl GpuYuvRenderer {
         &self,
         format: wgpu::TextureFormat,
     ) -> Result<wgpu::RenderPipeline, YtbError> {
-        if let Some(pipeline) = self
-            .overlay_pipelines
-            .lock()
-            .expect("overlay pipeline cache poisoned")
+        if let Some(pipeline) = crate::sync::lock_or_recover(&self.overlay_pipelines)
             .get(&format)
             .cloned()
         {
@@ -1461,10 +1446,7 @@ impl GpuYuvRenderer {
                 multiview_mask: None,
                 cache: None,
             });
-        self.overlay_pipelines
-            .lock()
-            .expect("overlay pipeline cache poisoned")
-            .insert(format, pipeline.clone());
+        crate::sync::lock_or_recover(&self.overlay_pipelines).insert(format, pipeline.clone());
         Ok(pipeline)
     }
 
@@ -1504,66 +1486,70 @@ impl GpuYuvRenderer {
             texture_format: y_format,
             plane_layout: frame.plane_layout,
         };
-        let mut caches = self
-            .plane_resources
-            .lock()
-            .expect("plane resource cache poisoned");
+        let mut caches = crate::sync::lock_or_recover(&self.plane_resources);
         if !caches.contains_key(&key) {
             // 同時に描画するフレーム仕様は原則 1 種類なので、過去解像度の GPU リソースを溜めない。
             caches.clear();
-            let y_texture =
-                create_plane_texture(&self.device, "y", frame.width, frame.height, y_format);
-            let u_texture =
-                create_plane_texture(&self.device, "u", chroma_width, chroma_height, uv_format);
-            let v_texture =
-                (frame.plane_layout == crate::model::Yuv420PlaneLayout::Planar3).then(|| {
-                    create_plane_texture(&self.device, "v", chroma_width, chroma_height, uv_format)
+        }
+        let resources = match caches.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let y_texture =
+                    create_plane_texture(&self.device, "y", frame.width, frame.height, y_format);
+                let u_texture =
+                    create_plane_texture(&self.device, "u", chroma_width, chroma_height, uv_format);
+                let (v_texture, v_view) =
+                    if frame.plane_layout == crate::model::Yuv420PlaneLayout::SemiPlanar2 {
+                        (
+                            None,
+                            u_texture.create_view(&wgpu::TextureViewDescriptor::default()),
+                        )
+                    } else {
+                        let v_tex = create_plane_texture(
+                            &self.device,
+                            "v",
+                            chroma_width,
+                            chroma_height,
+                            uv_format,
+                        );
+                        let v_view = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                        (Some(v_tex), v_view)
+                    };
+                let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("color-conversion-uniform"),
+                    size: 48,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
                 });
-            let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("color-conversion-uniform"),
-                size: 48,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let v_view = if frame.plane_layout == crate::model::Yuv420PlaneLayout::SemiPlanar2 {
-                u_texture.create_view(&wgpu::TextureViewDescriptor::default())
-            } else {
-                v_texture
-                    .as_ref()
-                    .expect("planar v texture")
-                    .create_view(&wgpu::TextureViewDescriptor::default())
-            };
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("yuv420-bind-group"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&y_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&u_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&v_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: uniform_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            caches.insert(
-                key,
-                PlaneResources {
+                let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("yuv420-bind-group"),
+                    layout: &self.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&y_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&u_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&v_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: uniform_buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+                vacant.insert(PlaneResources {
                     y_texture,
                     u_texture,
                     v_texture,
@@ -1572,12 +1558,9 @@ impl GpuYuvRenderer {
                     bind_group,
                     uploaded_frame_id: None,
                     texture_uploads: 0,
-                },
-            );
-        }
-        let resources = caches
-            .get_mut(&key)
-            .expect("plane resources は直前に初期化されていること");
+                })
+            }
+        };
         let effective_bit_depth = if use_16bit { frame.bit_depth } else { 8 };
         let sample_scale = if use_16bit { frame.sample_scale() } else { 1.0 };
         let uniform_bytes =
@@ -1622,19 +1605,21 @@ impl GpuYuvRenderer {
                         chroma_height,
                         bytes_per_sample,
                     );
-                    write_plane(
-                        &self.queue,
-                        resources.v_texture.as_ref().expect("planar v texture"),
-                        &plane_bytes_for_upload(
-                            &frame.v,
-                            frame.bit_depth,
-                            frame.high_bit_upper_aligned,
-                            use_16bit,
-                        ),
-                        chroma_width,
-                        chroma_height,
-                        bytes_per_sample,
-                    );
+                    if let Some(v_texture) = resources.v_texture.as_ref() {
+                        write_plane(
+                            &self.queue,
+                            v_texture,
+                            &plane_bytes_for_upload(
+                                &frame.v,
+                                frame.bit_depth,
+                                frame.high_bit_upper_aligned,
+                                use_16bit,
+                            ),
+                            chroma_width,
+                            chroma_height,
+                            bytes_per_sample,
+                        );
+                    }
                 }
                 crate::model::Yuv420PlaneLayout::SemiPlanar2 => {
                     write_plane(
@@ -1662,12 +1647,7 @@ impl GpuYuvRenderer {
         &self,
         format: wgpu::TextureFormat,
     ) -> Result<wgpu::RenderPipeline, YtbError> {
-        if let Some(pipeline) = self
-            .pipelines
-            .lock()
-            .expect("render pipeline cache poisoned")
-            .get(&format)
-        {
+        if let Some(pipeline) = crate::sync::lock_or_recover(&self.pipelines).get(&format) {
             return Ok(pipeline.clone());
         }
         let pipeline_layout = self
@@ -1705,10 +1685,7 @@ impl GpuYuvRenderer {
                 multiview_mask: None,
                 cache: None,
             });
-        self.pipelines
-            .lock()
-            .expect("render pipeline cache poisoned")
-            .insert(format, pipeline.clone());
+        crate::sync::lock_or_recover(&self.pipelines).insert(format, pipeline.clone());
         Ok(pipeline)
     }
 }

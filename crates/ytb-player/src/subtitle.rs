@@ -68,7 +68,7 @@ impl SubtitleTrack {
 
     pub fn ensure_loaded_with_cancel(&self, cancel: Option<&Arc<AtomicBool>>) -> bool {
         let (state_lock, state_changed) = &*self.state;
-        let mut state = state_lock.lock().expect("subtitle state poisoned");
+        let mut state = crate::sync::lock_or_recover(state_lock);
         loop {
             match &*state {
                 SubtitleTrackState::Loaded(_) => return true,
@@ -81,9 +81,11 @@ impl SubtitleTrack {
                     if is_cancelled(cancel) {
                         return false;
                     }
-                    let (next_state, _) = state_changed
-                        .wait_timeout(state, Duration::from_millis(20))
-                        .expect("subtitle state poisoned");
+                    let (next_state, _) = crate::sync::wait_timeout_or_recover(
+                        state_changed,
+                        state,
+                        Duration::from_millis(20),
+                    );
                     state = next_state;
                 }
             }
@@ -128,7 +130,7 @@ impl SubtitleTrack {
 
     fn finish_load(&self, next_state: SubtitleTrackState) {
         let (state_lock, state_changed) = &*self.state;
-        *state_lock.lock().expect("subtitle state poisoned") = next_state;
+        *crate::sync::lock_or_recover(state_lock) = next_state;
         state_changed.notify_all();
     }
 
@@ -138,14 +140,14 @@ impl SubtitleTrack {
 
     pub fn is_failed(&self) -> bool {
         matches!(
-            &*self.state.0.lock().expect("subtitle state poisoned"),
+            &*crate::sync::lock_or_recover(&self.state.0),
             SubtitleTrackState::Failed
         )
     }
 
     /// 明示的な再選択に備えて失敗状態だけを未取得へ戻す。
     pub fn reset_failed(&self) {
-        let mut state = self.state.0.lock().expect("subtitle state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state.0);
         if matches!(*state, SubtitleTrackState::Failed) {
             *state = SubtitleTrackState::NotLoaded;
         }
@@ -153,7 +155,7 @@ impl SubtitleTrack {
 
     /// 指定時刻に有効な全キューの表示行を返す。未取得または失敗時は空列を返す。
     pub fn lines_at(&self, seconds: f64) -> Vec<String> {
-        let state = self.state.0.lock().expect("subtitle state poisoned");
+        let state = crate::sync::lock_or_recover(&self.state.0);
         let SubtitleTrackState::Loaded(cues) = &*state else {
             return Vec::new();
         };
@@ -391,7 +393,7 @@ fn fetch_subtitle_text(
     }
     let avio = AvioContextGuard::new(avio_ptr);
 
-    let http_code_key = CString::new("http_code").expect("static key must not contain NUL");
+    let http_code_key = c"http_code";
     let mut http_code = 0_i64;
     // SAFETY: `avio.ptr` は `avio_open2` 成功済みの有効な `AVIOContext*`（先頭 `AVClass` あり）、
     // `http_code_key` は NUL 終端済み `CString`、`&mut http_code` は有効な出力先。

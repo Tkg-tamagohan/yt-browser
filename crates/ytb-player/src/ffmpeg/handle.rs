@@ -382,7 +382,7 @@ impl VideoPlaybackHandle {
     }
 
     fn seek_with_cache_mode(&self, seconds: f64, keep_cache: bool) {
-        let _operation = self.operation.lock().expect("video operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -403,7 +403,7 @@ impl VideoPlaybackHandle {
     /// ライブ最新位置復帰に先立ち、世代書き込みを遮断して待機キューを破棄する（`last_presented` は保持）。
     /// 失敗時復旧用の直前世代を返す。停止済みの場合は `None`。
     pub fn prepare_live_jump(&self) -> Option<u64> {
-        let _operation = self.operation.lock().expect("video operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
@@ -419,7 +419,7 @@ impl VideoPlaybackHandle {
         jump_id: u64,
         target_master_seconds: f64,
     ) -> Result<u64, YtbError> {
-        let _operation = self.operation.lock().expect("video operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if self.stopped.load(Ordering::Acquire) {
             return Err(YtbError::InvalidInput(
                 "video decoder は停止済みです".to_string(),
@@ -434,7 +434,7 @@ impl VideoPlaybackHandle {
         jump_id: u64,
         target_master_seconds: f64,
     ) -> Result<PreparedLiveJump, YtbError> {
-        let _operation = self.operation.lock().expect("video operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if self.stopped.load(Ordering::Acquire) {
             return Err(YtbError::InvalidInput(
                 "video decoder は停止済みです".to_string(),
@@ -446,7 +446,7 @@ impl VideoPlaybackHandle {
 
     /// ライブ復帰完了または失敗時復旧で書き込み許可世代を設定する。
     pub fn finish_live_jump(&self, generation: u64) {
-        let _operation = self.operation.lock().expect("video operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         if !self.stopped.load(Ordering::Acquire) {
             self.shared.set_decode_generation(generation);
         }
@@ -456,20 +456,15 @@ impl VideoPlaybackHandle {
     pub fn request_stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.shared.block_decode_permanently();
-        if let Some(task) = self.task.lock().expect("video task poisoned").as_ref() {
+        if let Some(task) = crate::sync::lock_or_recover(&self.task).as_ref() {
             task.cancel.store(true, Ordering::Release);
         }
         {
-            let _queue_barrier = self.shared.queue.lock().expect("video queue poisoned");
+            let _queue_barrier = crate::sync::lock_or_recover(&self.shared.queue);
         }
         self.shared.wake_queue_waiters();
         #[cfg(windows)]
-        if let Some(lock) = self
-            .zero_copy_device_lock
-            .lock()
-            .expect("zero copy device lock poisoned")
-            .clone()
-        {
+        if let Some(lock) = crate::sync::lock_or_recover(&self.zero_copy_device_lock).clone() {
             lock.wake_ring_waiters();
         }
         self.packet_stream.close();
@@ -477,7 +472,7 @@ impl VideoPlaybackHandle {
     }
 
     pub fn stop(&self) {
-        let _operation = self.operation.lock().expect("video operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.operation);
         self.stopped.store(true, Ordering::Release);
         self.stop_task();
     }
@@ -502,7 +497,7 @@ impl VideoPlaybackHandle {
                 )
             }
         });
-        *self.task.lock().expect("video task poisoned") = Some(DecodeTask {
+        *crate::sync::lock_or_recover(&self.task) = Some(DecodeTask {
             cancel,
             join,
             finished,
@@ -511,21 +506,16 @@ impl VideoPlaybackHandle {
     }
 
     fn stop_task(&self) {
-        let task = self.task.lock().expect("video task poisoned").take();
+        let task = crate::sync::lock_or_recover(&self.task).take();
         if let Some(task) = task {
             self.shared.block_decode_permanently();
             task.cancel.store(true, Ordering::Release);
             {
-                let _queue_barrier = self.shared.queue.lock().expect("video queue poisoned");
+                let _queue_barrier = crate::sync::lock_or_recover(&self.shared.queue);
             }
             self.shared.wake_queue_waiters();
             #[cfg(windows)]
-            if let Some(lock) = self
-                .zero_copy_device_lock
-                .lock()
-                .expect("zero copy device lock poisoned")
-                .clone()
-            {
+            if let Some(lock) = crate::sync::lock_or_recover(&self.zero_copy_device_lock).clone() {
                 lock.wake_ring_waiters();
             }
             self.packet_stream.close();

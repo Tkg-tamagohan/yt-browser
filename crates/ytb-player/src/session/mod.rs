@@ -321,7 +321,7 @@ impl PlayerSession {
     /// 窓スレッド用の軽量オーバーレイスナップショットを現行 `SessionCore` から同期する。
     pub(super) fn sync_window_overlay_snapshot(&self) {
         let (pause, duration, volume, mute, speed, is_live, sid, sub_tracks) = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             let tracks = core
                 .subtitles
                 .iter()
@@ -365,19 +365,13 @@ impl PlayerSession {
     /// 起動引数で与えられた HDR 変換設定を IPC 状態と窓描画へ反映する。
     pub fn configure_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
         {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             core.tone_mapping = tone_mapping;
             core.hdr_compute_peak = hdr_compute_peak;
         }
         self.window_link
             .set_hdr_options(tone_mapping, hdr_compute_peak);
-        if let Some(video) = self
-            .core
-            .lock()
-            .expect("session core poisoned")
-            .video
-            .as_ref()
-        {
+        if let Some(video) = crate::sync::lock_or_recover(&self.core).video.as_ref() {
             video.shared().set_hdr_compute_peak(hdr_compute_peak);
         }
         self.notify_state_change();
@@ -385,12 +379,12 @@ impl PlayerSession {
 
     /// 起動引数で与えられた hwdec 方針を保持する。
     pub fn configure_hwdec(&self, hwdec: HwDecodeMode) {
-        self.core.lock().expect("session core poisoned").hwdec = hwdec;
+        crate::sync::lock_or_recover(&self.core).hwdec = hwdec;
     }
 
     /// 起動引数で与えられた初期字幕選択を保持する。
     pub fn configure_sid(&self, sid: SidSelection) {
-        self.core.lock().expect("session core poisoned").sid = sid;
+        crate::sync::lock_or_recover(&self.core).sid = sid;
     }
 
     /// mpv 互換の demuxer/cache 上限とホイール音量刻みを保持する。
@@ -401,7 +395,7 @@ impl PlayerSession {
         demuxer_max_back_bytes: Option<u64>,
         wheel_volume_delta: f64,
     ) {
-        let mut core = self.core.lock().expect("session core poisoned");
+        let mut core = crate::sync::lock_or_recover(&self.core);
         core.demuxer_max_bytes = demuxer_max_bytes;
         core.demuxer_max_back_bytes = demuxer_max_back_bytes;
         core.wheel_volume_delta = wheel_volume_delta.clamp(1.0, 20.0);
@@ -410,7 +404,7 @@ impl PlayerSession {
     }
 
     pub fn cache_options(&self) -> (Option<u64>, Option<u64>, f64) {
-        let core = self.core.lock().expect("session core poisoned");
+        let core = crate::sync::lock_or_recover(&self.core);
         (
             core.demuxer_max_bytes,
             core.demuxer_max_back_bytes,
@@ -427,7 +421,7 @@ impl PlayerSession {
     }
 
     pub fn unregister_client(&self, client_id: u64) {
-        let mut core = self.core.lock().expect("session core poisoned");
+        let mut core = crate::sync::lock_or_recover(&self.core);
         core.observers.remove(&client_id);
         core.log_levels.remove(&client_id);
     }
@@ -462,7 +456,7 @@ impl PlayerSession {
             return;
         }
         let (playback, volume) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             let volume = (core.volume + core.wheel_volume_delta * ticks).clamp(0.0, 100.0);
             core.volume = volume;
             (core.playback.clone(), volume)
@@ -482,7 +476,7 @@ impl PlayerSession {
         }
         let volume = raw_volume.clamp(0.0, 130.0);
         let (playback, unmuted) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             core.volume = volume;
             let unmuted = if volume > 0.0 && core.mute {
                 core.mute = false;
@@ -509,7 +503,7 @@ impl PlayerSession {
 
     fn toggle_mute_from_window_input(&self) {
         let (playback, mute) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             core.mute = !core.mute;
             (core.playback.clone(), core.mute)
         };
@@ -525,7 +519,7 @@ impl PlayerSession {
             return;
         }
         let target = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             if core.is_live {
                 return;
             }
@@ -546,7 +540,7 @@ impl PlayerSession {
 
     fn toggle_pause_from_window_input(&self) {
         let (pause, playback, video, cache_update) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             let pause = !core.pause;
             if pause {
                 core.fallback_base = fallback_position(&core);
@@ -584,7 +578,7 @@ impl PlayerSession {
             playback.set_paused(pause);
         }
         let time_pos_update = if pause {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             take_changed_time_pos_locked(&mut core)
         } else {
             None

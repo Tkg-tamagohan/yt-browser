@@ -107,10 +107,7 @@ impl GpuYuvRenderer {
         flush_if_pending: bool,
     ) -> AsyncPeakMeasurement {
         if !metadata.is_hdr() {
-            let mut state = self
-                .peak_async_state
-                .lock()
-                .expect("d3d11 peak async state poisoned");
+            let mut state = crate::sync::lock_or_recover(&self.peak_async_state);
             state.last_peak_nits = None;
             state.last_generation = Some(timeline_generation);
             return AsyncPeakMeasurement::default();
@@ -127,10 +124,7 @@ impl GpuYuvRenderer {
         }
         let peak_started = crate::model::perf_stages::start();
         let _guard = self.device_lock.lock();
-        let mut state = self
-            .peak_async_state
-            .lock()
-            .expect("d3d11 peak async state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.peak_async_state);
         if state.last_generation != Some(timeline_generation) {
             // シークまたはファイル切替で世代が変わったら旧世代の近似ピーク値を破棄する。
             state.last_peak_nits = None;
@@ -253,17 +247,12 @@ impl GpuYuvRenderer {
 
     #[cfg(test)]
     pub(in crate::render) fn plane_cache_len(&self) -> usize {
-        self.plane_resources
-            .lock()
-            .expect("plane resource cache poisoned")
-            .len()
+        crate::sync::lock_or_recover(&self.plane_resources).len()
     }
 
     #[cfg(test)]
     pub(in crate::render) fn total_texture_uploads(&self) -> u64 {
-        self.plane_resources
-            .lock()
-            .expect("plane resource cache poisoned")
+        crate::sync::lock_or_recover(&self.plane_resources)
             .values()
             .map(|entry| entry.texture_uploads)
             .sum()

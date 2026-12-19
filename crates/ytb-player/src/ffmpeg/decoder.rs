@@ -94,10 +94,7 @@ fn reinitialize_d3d11_zero_copy_or_fallback(
 
     // 新デバイス待機前に旧デコーダ・旧ゼロコピー状態・作業フレーム・キュー内旧 GPU フレームを
     // すべて先行 Drop し、旧 ID3D11Device の COM 参照を確実に解放する。
-    *prepared
-        .zero_copy_device_lock
-        .lock()
-        .expect("zero copy device lock poisoned") = None;
+    *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) = None;
     prepared.zero_copy = None;
     prepared.decoder = None;
     *scaler_state = None;
@@ -124,10 +121,7 @@ fn reinitialize_d3d11_zero_copy_or_fallback(
         match open_d3d11_zero_copy_decoder(prepared.parameters.clone(), &new_ctx) {
             Ok(new_decoder) => {
                 let new_generation = new_ctx.device_generation();
-                *prepared
-                    .zero_copy_device_lock
-                    .lock()
-                    .expect("zero copy device lock poisoned") =
+                *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) =
                     Some(Arc::clone(new_ctx.device_lock()));
                 prepared.decoder = Some(new_decoder);
                 prepared.zero_copy = Some(D3d11ZeroCopyState::new(new_ctx));
@@ -147,7 +141,7 @@ fn reinitialize_d3d11_zero_copy_or_fallback(
         .queue_capacity_frames
         .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
     {
-        let _queue_barrier = shared.queue.lock().expect("video queue poisoned");
+        let _queue_barrier = crate::sync::lock_or_recover(&shared.queue);
     }
     shared.wake_queue_waiters();
 
@@ -635,10 +629,7 @@ pub(super) fn run_video_decoder(
                     let was_zero_copy = {
                         let had = prepared.zero_copy.take().is_some();
                         if had {
-                            *prepared
-                                .zero_copy_device_lock
-                                .lock()
-                                .expect("zero copy device lock poisoned") = None;
+                            *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) = None;
                         }
                         had
                     };
@@ -649,7 +640,7 @@ pub(super) fn run_video_decoder(
                             .queue_capacity_frames
                             .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
                         {
-                            let _queue_barrier = shared.queue.lock().expect("video queue poisoned");
+                            let _queue_barrier = crate::sync::lock_or_recover(&shared.queue);
                         }
                         shared.wake_queue_waiters();
                     }
@@ -726,10 +717,7 @@ pub(super) fn run_video_decoder(
                 let was_zero_copy = {
                     let had = prepared.zero_copy.take().is_some();
                     if had {
-                        *prepared
-                            .zero_copy_device_lock
-                            .lock()
-                            .expect("zero copy device lock poisoned") = None;
+                        *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) = None;
                     }
                     had
                 };
@@ -741,7 +729,7 @@ pub(super) fn run_video_decoder(
                         .queue_capacity_frames
                         .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
                     {
-                        let _queue_barrier = shared.queue.lock().expect("video queue poisoned");
+                        let _queue_barrier = crate::sync::lock_or_recover(&shared.queue);
                     }
                     shared.wake_queue_waiters();
                     tracing::warn!(
@@ -907,25 +895,13 @@ fn convert_decoded_video_frame(
     #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
     force_cpu: bool,
 ) -> Result<Option<Yuv420Frame>, YtbError> {
-    let use_zero_copy = {
-        #[cfg(windows)]
-        {
-            !force_cpu
-                && zero_copy.is_some()
-                && decoded.format() == Pixel::D3D11
-                && !shared.frame_cache_enabled.load(Ordering::Acquire)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (shared, force_cpu);
-            false
-        }
-    };
     let convert_started = crate::model::perf_stages::start();
-    if use_zero_copy {
-        #[cfg(windows)]
-        {
-            let zc = zero_copy.as_mut().expect("zero_copy checked above");
+    #[cfg(windows)]
+    if !force_cpu
+        && decoded.format() == Pixel::D3D11
+        && !shared.frame_cache_enabled.load(Ordering::Acquire)
+    {
+        if let Some(zc) = zero_copy.as_mut() {
             // B-2 ゼロコピーは AVFrame 所有権を DirectArraySlice 等へ引き渡すため、
             // 再利用スクラッチから std::mem::replace で安全に切り出す。
             let owned_decoded = std::mem::replace(decoded, Video::empty());
@@ -933,13 +909,14 @@ fn convert_decoded_video_frame(
             if matches!(res, Ok(Some(_))) {
                 crate::model::perf_stages::record_decode_convert(convert_started, true);
             }
-            res
+            return res;
         }
-        #[cfg(not(windows))]
-        {
-            unreachable!()
-        }
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (shared, force_cpu);
+    }
+    {
         let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
             transfer_hardware_frame_reused(decoded, hw_transfer_frame)?;
             hw_transfer_frame
@@ -1361,7 +1338,7 @@ pub(super) fn normalized_pts_seconds(
 }
 
 fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBool>) -> bool {
-    let mut queue = shared.queue.lock().expect("video queue poisoned");
+    let mut queue = crate::sync::lock_or_recover(&shared.queue);
     loop {
         if cancel.load(Ordering::Acquire) {
             return false;
@@ -1369,9 +1346,6 @@ fn wait_for_queue_space(shared: &Arc<VideoPlaybackShared>, cancel: &Arc<AtomicBo
         if queue.frames.len() < shared.queue_capacity_frames() {
             return true;
         }
-        queue = shared
-            .queue_space_available
-            .wait(queue)
-            .expect("video queue poisoned");
+        queue = crate::sync::wait_or_recover(&shared.queue_space_available, queue);
     }
 }

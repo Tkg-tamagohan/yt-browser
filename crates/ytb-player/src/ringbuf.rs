@@ -79,7 +79,7 @@ impl StickyWakeEvent {
 
     #[inline]
     fn signal(&self) {
-        let mut signaled = self.signaled.lock().expect("pcm ring wake event poisoned");
+        let mut signaled = crate::sync::lock_or_recover(&self.signaled);
         *signaled = true;
         drop(signaled);
         self.cvar.notify_all();
@@ -87,12 +87,9 @@ impl StickyWakeEvent {
 
     #[inline]
     fn wait(&self) {
-        let mut signaled = self.signaled.lock().expect("pcm ring wake event poisoned");
+        let mut signaled = crate::sync::lock_or_recover(&self.signaled);
         while !*signaled {
-            signaled = self
-                .cvar
-                .wait(signaled)
-                .expect("pcm ring wake event poisoned");
+            signaled = crate::sync::wait_or_recover(&self.cvar, signaled);
         }
         *signaled = false;
     }
@@ -176,7 +173,7 @@ impl SpscPcmRingBuffer {
         {
             return Err(SpscPcmWriteError);
         }
-        let mut producer_gate = self.producer_gate.lock().expect("pcm ring gate poisoned");
+        let mut producer_gate = crate::sync::lock_or_recover(&self.producer_gate);
         let mut offset = 0;
         while offset < samples.len() {
             if should_cancel() || self.closed.load(Ordering::Acquire) {
@@ -207,7 +204,7 @@ impl SpscPcmRingBuffer {
                     self.space_event.wait();
                 }
                 self.producer_waiting.0.store(false, Ordering::SeqCst);
-                producer_gate = self.producer_gate.lock().expect("pcm ring gate poisoned");
+                producer_gate = crate::sync::lock_or_recover(&self.producer_gate);
                 continue;
             }
             let start = tail % self.capacity_values;
@@ -360,7 +357,7 @@ impl SpscPcmRingBuffer {
     /// 現在の内容を flush し、新旧データを世代で区別する。
     /// 生産者ゲートを取るため、公開途中のバッチと競合しない。
     pub fn clear(&self) {
-        let _producer_gate = self.producer_gate.lock().expect("pcm ring gate poisoned");
+        let _producer_gate = crate::sync::lock_or_recover(&self.producer_gate);
         // 奇数世代へ遷移させて消費者の旧データ読み取りを無効化する。
         self.epoch.0.fetch_add(1, Ordering::AcqRel);
         let tail = self.tail.0.load(Ordering::Acquire);

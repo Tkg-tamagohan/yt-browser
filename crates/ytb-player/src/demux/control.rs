@@ -192,10 +192,7 @@ pub(super) fn note_packet_position(state: &DemuxThreadState, stream_index: usize
     let Some(timestamp) = timestamp else {
         return;
     };
-    let mut positions = state
-        .stream_positions
-        .lock()
-        .expect("stream positions poisoned");
+    let mut positions = crate::sync::lock_or_recover(&state.stream_positions);
     if state
         .video_stream
         .as_ref()
@@ -216,10 +213,7 @@ pub(super) fn note_packet_position(state: &DemuxThreadState, stream_index: usize
 }
 
 pub(super) fn current_stream_pts(state: &DemuxThreadState) -> Option<f64> {
-    let positions = state
-        .stream_positions
-        .lock()
-        .expect("stream positions poisoned");
+    let positions = crate::sync::lock_or_recover(&state.stream_positions);
     match *positions {
         (Some(video), Some(audio)) => Some(video.min(audio)),
         (Some(video), None) => Some(video),
@@ -229,10 +223,7 @@ pub(super) fn current_stream_pts(state: &DemuxThreadState) -> Option<f64> {
 }
 
 pub(super) fn max_stream_pts(state: &DemuxThreadState) -> Option<f64> {
-    let positions = state
-        .stream_positions
-        .lock()
-        .expect("stream positions poisoned");
+    let positions = crate::sync::lock_or_recover(&state.stream_positions);
     match *positions {
         (Some(video), Some(audio)) => Some(video.max(audio)),
         (Some(video), None) => Some(video),
@@ -242,23 +233,13 @@ pub(super) fn max_stream_pts(state: &DemuxThreadState) -> Option<f64> {
 }
 
 pub(super) fn resume_position_after_reopen(state: &DemuxThreadState) -> f64 {
-    current_stream_pts(state).unwrap_or_else(|| {
-        *state
-            .last_seek_target_seconds
-            .lock()
-            .expect("last seek target poisoned")
-    })
+    current_stream_pts(state)
+        .unwrap_or_else(|| *crate::sync::lock_or_recover(&state.last_seek_target_seconds))
 }
 
 pub(super) fn reset_positions_for_seek(state: &DemuxThreadState, target_seconds: f64) {
-    *state
-        .last_seek_target_seconds
-        .lock()
-        .expect("last seek target poisoned") = target_seconds;
-    *state
-        .stream_positions
-        .lock()
-        .expect("stream positions poisoned") = (None, None);
+    *crate::sync::lock_or_recover(&state.last_seek_target_seconds) = target_seconds;
+    *crate::sync::lock_or_recover(&state.stream_positions) = (None, None);
 }
 
 pub(super) fn broadcast_reconnect(state: &DemuxThreadState, discard_before_seconds: Option<f64>) {
@@ -407,10 +388,7 @@ pub(super) fn process_control(
                     };
                     *ictx = reopened;
                     *eof = false;
-                    *state
-                        .stream_positions
-                        .lock()
-                        .expect("stream positions poisoned") = (None, None);
+                    *crate::sync::lock_or_recover(&state.stream_positions) = (None, None);
                     let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     for (_, queue) in [&state.video_stream, &state.audio_stream]
                         .into_iter()

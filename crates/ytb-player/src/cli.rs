@@ -217,8 +217,8 @@ fn split_mpv_csv(value: &str) -> Vec<String> {
     let mut characters = value.chars().peekable();
     while let Some(character) = characters.next() {
         if character == '\\' {
-            if matches!(characters.peek(), Some(',') | Some('\\')) {
-                current.push(characters.next().expect("peeked escape"));
+            if let Some(escaped) = characters.next_if(|c| matches!(c, ',' | '\\')) {
+                current.push(escaped);
             } else {
                 current.push(character);
             }

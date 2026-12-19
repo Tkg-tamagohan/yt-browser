@@ -29,17 +29,14 @@ use super::{
 
 impl PlayerSession {
     pub(super) fn current_ytdl_options(&self) -> (YtdlOptions, String) {
-        let core = self.core.lock().expect("session core poisoned");
+        let core = crate::sync::lock_or_recover(&self.core);
         let mut options = self.ytdl_options.clone();
         options.raw_options = core.ytdl_raw_options.clone();
         (options, core.ytdl_format.clone())
     }
 
     pub(super) fn current_hdr_compute_peak(&self) -> bool {
-        self.core
-            .lock()
-            .expect("session core poisoned")
-            .hdr_compute_peak
+        crate::sync::lock_or_recover(&self.core).hdr_compute_peak
     }
 
     pub(super) fn spawn_load(
@@ -49,14 +46,11 @@ impl PlayerSession {
         start: f64,
         resume_paused: bool,
     ) {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let session = Arc::clone(self);
         let (ytdl_options, format_expression) = self.current_ytdl_options();
         let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             (
                 core.hwdec,
                 core.demuxer_max_back_bytes
@@ -69,7 +63,7 @@ impl PlayerSession {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation || *self.shutdown_tx.borrow() {
                 return;
             }
@@ -121,14 +115,11 @@ impl PlayerSession {
         start: f64,
         resume_paused: bool,
     ) {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let session = Arc::clone(self);
         let ytdl_options = self.ytdl_options.clone();
         let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             (
                 core.hwdec,
                 core.demuxer_max_back_bytes
@@ -141,7 +132,7 @@ impl PlayerSession {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation || *self.shutdown_tx.borrow() {
                 return;
             }
@@ -204,10 +195,7 @@ impl PlayerSession {
         resume_paused: bool,
         diagnostics: Vec<YtdlDiagnostic>,
     ) {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         if !self.is_current_generation(generation) {
             return;
         }
@@ -270,7 +258,7 @@ impl PlayerSession {
         let video_shared = video.as_ref().map(|handle| handle.shared());
         let effective_paused;
         {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation {
                 let release_idle = core.sink_handle.is_none() && core.active_load_cancel.is_none();
                 drop(core);
@@ -401,10 +389,7 @@ impl PlayerSession {
         error: String,
         diagnostics: Vec<YtdlDiagnostic>,
     ) {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         self.fail_load_locked(generation, error, &diagnostics);
     }
 
@@ -418,7 +403,7 @@ impl PlayerSession {
             return;
         }
         let retry_origin = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation {
                 return;
             }
@@ -448,7 +433,7 @@ impl PlayerSession {
         events.push(SessionEvent::Broadcast(end_file_event("error")));
         self.emit_events(events);
         let has_active_media = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             core.playback.is_some() || core.video.is_some()
         };
         if !has_active_media {
@@ -467,7 +452,7 @@ impl PlayerSession {
         // 非 EOF 状態では effective_end が duration へ引き上げられて条件が
         // 常時成立し、やはり手動シークを上書きする。
         let loop_delegation = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation || core.eof_reached || core.seek_in_progress {
                 return;
             }
@@ -533,7 +518,7 @@ impl PlayerSession {
     /// アンロードしてから end-file("eof") を送出する）。
     pub(super) fn finalize_eof(self: &Arc<Self>, generation: u64, audio_epoch: Option<u64>) {
         let (playback, position, seek_seq) = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation || core.eof_reached || core.seek_in_progress {
                 return;
             }
@@ -561,7 +546,7 @@ impl PlayerSession {
         let mut events = Vec::new();
         let mut cache_event = None;
         {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation
                 || core.eof_reached
                 || core.seek_in_progress
@@ -648,25 +633,23 @@ impl PlayerSession {
     }
 
     pub(super) fn is_current_generation(&self, generation: u64) -> bool {
-        self.core.lock().expect("session core poisoned").generation == generation
+        crate::sync::lock_or_recover(&self.core).generation == generation
     }
 
     pub(super) fn current_volume(&self) -> f64 {
-        self.core.lock().expect("session core poisoned").volume
+        crate::sync::lock_or_recover(&self.core).volume
     }
 
     pub(super) fn current_mute(&self) -> bool {
-        self.core.lock().expect("session core poisoned").mute
+        crate::sync::lock_or_recover(&self.core).mute
     }
 
     pub(super) fn current_speed(&self) -> f64 {
-        self.core.lock().expect("session core poisoned").speed
+        crate::sync::lock_or_recover(&self.core).speed
     }
 
     pub(super) fn current_audio_device(&self) -> String {
-        self.core
-            .lock()
-            .expect("session core poisoned")
+        crate::sync::lock_or_recover(&self.core)
             .audio_device
             .clone()
     }
@@ -686,12 +669,9 @@ impl PlayerSession {
         if !self.sink.supports_output_device(device) {
             return false;
         }
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let (playback, generation, previous_device, mut old_handle) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.audio_device == device {
                 return true;
             }
@@ -717,7 +697,7 @@ impl PlayerSession {
             .start_on_device(playback.clone(), device, self.eof_callback(generation))
         {
             Ok(handle) => {
-                let mut core = self.core.lock().expect("session core poisoned");
+                let mut core = crate::sync::lock_or_recover(&self.core);
                 core.sink_handle = Some(handle);
                 core.audio_device = device.to_string();
                 true
@@ -731,7 +711,7 @@ impl PlayerSession {
                     self.eof_callback(generation),
                 ) {
                     Ok(handle) => {
-                        self.core.lock().expect("session core poisoned").sink_handle = Some(handle);
+                        crate::sync::lock_or_recover(&self.core).sink_handle = Some(handle);
                         restored = true;
                     }
                     Err(restore_error) => {
@@ -746,7 +726,7 @@ impl PlayerSession {
                         self.eof_callback(generation),
                     ) {
                         Ok(handle) => {
-                            let mut core = self.core.lock().expect("session core poisoned");
+                            let mut core = crate::sync::lock_or_recover(&self.core);
                             core.sink_handle = Some(handle);
                             core.audio_device = "auto".to_string();
                             fell_back_to_auto = true;
@@ -762,11 +742,7 @@ impl PlayerSession {
     }
 
     pub(super) fn join_previous_teardown(&self) {
-        let handle = self
-            .previous_teardown
-            .lock()
-            .expect("previous teardown poisoned")
-            .take();
+        let handle = crate::sync::lock_or_recover(&self.previous_teardown).take();
         if let Some(join) = handle {
             let _ = join.join();
         }
@@ -774,13 +750,13 @@ impl PlayerSession {
 
     pub(super) fn stop_current_playback(&self, advance_generation: bool) -> (bool, u64) {
         self.stop_current_playback_matching(advance_generation, None, None, false)
-            .expect("generation を限定しない停止は必ず実行できる")
+            .unwrap_or_else(|| (false, crate::sync::lock_or_recover(&self.core).generation))
     }
 
     #[cfg(test)]
     pub(super) fn stop_current_playback_for_load(&self, url: &str) -> (bool, u64) {
         self.stop_current_playback_matching(true, None, Some(url), true)
-            .expect("generation を限定しない停止は必ず実行できる")
+            .unwrap_or_else(|| (false, crate::sync::lock_or_recover(&self.core).generation))
     }
 
     pub(super) fn stop_current_playback_for_load_and_start(
@@ -788,13 +764,10 @@ impl PlayerSession {
         url: &str,
         clear_subtitles: bool,
     ) -> (bool, u64) {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let (had_media, generation) = self
             .stop_current_playback_locked(true, None, Some(url), true, clear_subtitles)
-            .expect("generation を限定しない停止は必ず実行できる");
+            .unwrap_or_else(|| (false, crate::sync::lock_or_recover(&self.core).generation));
         let mut events = Vec::new();
         if had_media {
             events.push(SessionEvent::Broadcast(end_file_event("stop")));
@@ -828,10 +801,7 @@ impl PlayerSession {
         overlap_teardown: bool,
         build_events: impl FnOnce(bool) -> Vec<SessionEvent>,
     ) -> Option<(bool, u64)> {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let result = self.stop_current_playback_locked(
             advance_generation,
             expected_generation,
@@ -864,7 +834,7 @@ impl PlayerSession {
             was_live,
             cancelled_active_load,
         ) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if expected_generation.is_some_and(|expected| core.generation != expected) {
                 return None;
             }
@@ -997,11 +967,8 @@ impl PlayerSession {
                     });
                 match join {
                     Ok(join) => {
-                        let replaced = self
-                            .previous_teardown
-                            .lock()
-                            .expect("previous teardown poisoned")
-                            .replace(join);
+                        let replaced =
+                            crate::sync::lock_or_recover(&self.previous_teardown).replace(join);
                         if let Some(old) = replaced {
                             let _ = old.join();
                         }
@@ -1047,12 +1014,9 @@ impl PlayerSession {
         resume_paused: bool,
         failure: ActiveStreamFailure,
     ) {
-        let operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let operation = crate::sync::lock_or_recover(&self.playback_operation);
         let (effective_url, retry_count) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation {
                 return;
             }
@@ -1081,10 +1045,7 @@ impl PlayerSession {
         };
         // `stop_current_playback_locked` は他経路での残留を防ぐため常に `retry_origin_failure` を
         // クリアする。同一 `playback_operation` ロック配下のここで再設定して再解決失敗へ引き継ぐ。
-        self.core
-            .lock()
-            .expect("session core poisoned")
-            .retry_origin_failure = Some(failure.clone());
+        crate::sync::lock_or_recover(&self.core).retry_origin_failure = Some(failure.clone());
         tracing::warn!(
             source = failure.source,
             stage = failure.stage.as_str(),
@@ -1105,10 +1066,7 @@ impl PlayerSession {
         generation: u64,
         failure: ActiveStreamFailure,
     ) {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         self.fail_active_stream_locked(generation, failure);
     }
 

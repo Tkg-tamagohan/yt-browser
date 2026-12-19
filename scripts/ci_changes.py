@@ -54,7 +54,7 @@ PLAYER_INTEGRATION_TEST_SET = frozenset(PLAYER_INTEGRATION_TESTS)
 
 # 下位共有層・上位統合層の変更は影響範囲が全体に及ぶため全結合テストを実行する
 PLAYER_FULL_MODULES = frozenset(
-    {"model", "protocol", "ringbuf", "error", "session", "lib", "main"}
+    {"model", "protocol", "ringbuf", "error", "sync", "session", "lib", "main"}
 )
 
 # 個別ドメインモジュール変更時の対象結合テスト写像
