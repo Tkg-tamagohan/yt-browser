@@ -98,7 +98,9 @@ pub async fn fetch_remote_playlist(
 
     let path = resolver.resolve(db).await.ok_or(yt::YtError::NotFound)?;
     let po_token = run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
-    let (title, refs) = yt::playlist_meta(&path, url, po_token.as_deref()).await?;
+    let js_runtime = resolver.js_runtime_deno(db).await;
+    let (title, refs) =
+        yt::playlist_meta(&path, url, po_token.as_deref(), js_runtime.as_deref()).await?;
     let items = refs
         .into_iter()
         .map(|video| PlaylistImportItem {

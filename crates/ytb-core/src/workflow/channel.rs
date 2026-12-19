@@ -137,9 +137,10 @@ pub async fn resolve_video_channel_with_timeout(
             .await
             .ok()
             .flatten();
+        let js_runtime = resolver.js_runtime_deno(db).await;
         match tokio::time::timeout(
             fallback_timeout,
-            yt::video_channel_ref(&path, video_id, po_token.as_deref()),
+            yt::video_channel_ref(&path, video_id, po_token.as_deref(), js_runtime.as_deref()),
         )
         .await
         {
@@ -211,7 +212,14 @@ pub async fn resolve_channel_ref(
             let url = url::Url::parse(&format!("https://www.youtube.com/@{h}"))
                 .map_err(|_| WorkflowError::invalid_input("ハンドルの形式が不正です"))?;
             let po_token = run_db(db, |db| Ok(yt::po_token_setting(db))).await?;
-            Ok(yt::channel_id(&path, url.as_str(), po_token.as_deref()).await?)
+            let js_runtime = resolver.js_runtime_deno(db).await;
+            Ok(yt::channel_id(
+                &path,
+                url.as_str(),
+                po_token.as_deref(),
+                js_runtime.as_deref(),
+            )
+            .await?)
         }
     }
 }

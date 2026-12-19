@@ -15,6 +15,7 @@ fn base_spawn_opts() -> SpawnOptions {
         ytdl_format: "best".to_string(),
         ytdlp_path: None,
         po_token: None,
+        js_runtime_deno: None,
         wheel_script: None,
         wheel_volume_delta: None,
         window_geometry: super::DEFAULT_PIP_GEOMETRY.to_string(),
