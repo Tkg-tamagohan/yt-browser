@@ -96,7 +96,7 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.source_sha }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ./.github/actions/setup-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Compute FFmpeg cache key
         id: ffmpeg-key

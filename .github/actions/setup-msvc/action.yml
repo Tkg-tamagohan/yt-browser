@@ -1,0 +1,230 @@
+name: Setup MSVC
+description: Visual Studio の vcvars64.bat を呼び出し、MSVC x64 環境変数の差分を GITHUB_ENV と GITHUB_PATH へ書き出す
+
+runs:
+  using: composite
+  steps:
+    - name: Configure MSVC x64 environment
+      shell: powershell
+      run: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+
+        if ([string]::IsNullOrWhiteSpace($env:GITHUB_ENV)) {
+          throw 'GITHUB_ENV is not set.'
+        }
+        if ([string]::IsNullOrWhiteSpace($env:GITHUB_PATH)) {
+          throw 'GITHUB_PATH is not set.'
+        }
+
+        $programFilesX86 = ${env:ProgramFiles(x86)}
+        if ([string]::IsNullOrWhiteSpace($programFilesX86)) {
+          throw 'ProgramFiles(x86) is not set.'
+        }
+
+        $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+          throw "vswhere.exe not found: $vswhere"
+        }
+
+        $global:LASTEXITCODE = 0
+        $vsInstallPaths = @(
+          & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        )
+        if ($LASTEXITCODE -ne 0) {
+          throw "vswhere.exe failed with exit code $LASTEXITCODE."
+        }
+
+        $vsInstallPath = $vsInstallPaths |
+          ForEach-Object { [string]$_ } |
+          ForEach-Object { $_.Trim() } |
+          Where-Object { -not [string]::IsNullOrEmpty($_) } |
+          Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($vsInstallPath)) {
+          throw 'Visual Studio with Microsoft.VisualStudio.Component.VC.Tools.x86.x64 was not found.'
+        }
+
+        $vcvars = Join-Path $vsInstallPath 'VC\Auxiliary\Build\vcvars64.bat'
+        if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+          throw "vcvars64.bat not found: $vcvars"
+        }
+
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) {
+          throw "powershell.exe not found: $psExe"
+        }
+
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("setup-msvc-" + [System.Guid]::NewGuid().ToString('N'))
+        [void](New-Item -ItemType Directory -Path $tempDir -Force)
+
+        $savedVars = @{}
+        $helperVarNames = @(
+          'SETUP_MSVC_PS',
+          'SETUP_MSVC_DUMP',
+          'SETUP_MSVC_BEFORE',
+          'SETUP_MSVC_AFTER',
+          'SETUP_MSVC_VCVARS',
+          'SETUP_MSVC_LOG'
+        )
+        foreach ($name in $helperVarNames) {
+          $savedVars[$name] = [System.Environment]::GetEnvironmentVariable($name, 'Process')
+        }
+
+        try {
+          $dumpScript = Join-Path $tempDir 'dump-env.ps1'
+          $beforeFile = Join-Path $tempDir 'env-before.json'
+          $afterFile = Join-Path $tempDir 'env-after.json'
+          $vcvarsLog = Join-Path $tempDir 'vcvars.log'
+          $runnerCmd = Join-Path $tempDir 'run-vcvars.cmd'
+
+          $dumpSource = @'
+        param([Parameter(Mandatory = $true)][string]$OutFile)
+        $ErrorActionPreference = 'Stop'
+        $map = [ordered]@{}
+        foreach ($entry in [System.Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
+          $k = [string]$entry.Key
+          if ([string]::IsNullOrEmpty($k) -or $k.StartsWith('=', [System.StringComparison]::Ordinal)) { continue }
+          $map[$k] = [string]$entry.Value
+        }
+        $json = $map | ConvertTo-Json -Depth 2 -Compress
+        [System.IO.File]::WriteAllText($OutFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+        '@
+          [System.IO.File]::WriteAllText($dumpScript, $dumpSource, $utf8NoBom)
+
+          $cmdLines = @(
+            '@echo off',
+            'setlocal DisableDelayedExpansion',
+            '"%SETUP_MSVC_PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%SETUP_MSVC_DUMP%" "%SETUP_MSVC_BEFORE%"',
+            'if not "%errorlevel%"=="0" exit /b %errorlevel%',
+            'call "%SETUP_MSVC_VCVARS%" > "%SETUP_MSVC_LOG%" 2>&1',
+            'if not "%errorlevel%"=="0" exit /b %errorlevel%',
+            '"%SETUP_MSVC_PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%SETUP_MSVC_DUMP%" "%SETUP_MSVC_AFTER%"',
+            'if not "%errorlevel%"=="0" exit /b %errorlevel%'
+          )
+          $asciiNoBom = New-Object System.Text.ASCIIEncoding
+          [System.IO.File]::WriteAllText($runnerCmd, (($cmdLines -join "`r`n") + "`r`n"), $asciiNoBom)
+
+          $env:SETUP_MSVC_PS = $psExe
+          $env:SETUP_MSVC_DUMP = $dumpScript
+          $env:SETUP_MSVC_BEFORE = $beforeFile
+          $env:SETUP_MSVC_AFTER = $afterFile
+          $env:SETUP_MSVC_VCVARS = $vcvars
+          $env:SETUP_MSVC_LOG = $vcvarsLog
+
+          $cmdExe = if (-not [string]::IsNullOrWhiteSpace($env:ComSpec)) {
+            $env:ComSpec
+          } else {
+            Join-Path $env:SystemRoot 'System32\cmd.exe'
+          }
+
+          $global:LASTEXITCODE = 0
+          & $cmdExe /d /c $runnerCmd
+          $cmdExit = $LASTEXITCODE
+          if ($cmdExit -ne 0) {
+            $logText = ''
+            if (Test-Path -LiteralPath $vcvarsLog -PathType Leaf) {
+              $logText = [System.IO.File]::ReadAllText($vcvarsLog)
+            }
+            if (-not [string]::IsNullOrWhiteSpace($logText)) {
+              Write-Host $logText
+            }
+            throw "vcvars64.bat failed with exit code ${cmdExit}: $vcvars"
+          }
+
+          if (-not (Test-Path -LiteralPath $beforeFile -PathType Leaf) -or -not (Test-Path -LiteralPath $afterFile -PathType Leaf)) {
+            throw 'Failed to capture environment snapshots around vcvars64.bat.'
+          }
+
+          $beforeMap = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $beforeObj = [System.IO.File]::ReadAllText($beforeFile, $utf8NoBom) | ConvertFrom-Json
+          foreach ($prop in $beforeObj.PSObject.Properties) {
+            $beforeMap[$prop.Name] = [string]$prop.Value
+          }
+
+          $afterMap = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $afterObj = [System.IO.File]::ReadAllText($afterFile, $utf8NoBom) | ConvertFrom-Json
+          foreach ($prop in $afterObj.PSObject.Properties) {
+            $afterMap[$prop.Name] = [string]$prop.Value
+          }
+
+          # Write added/changed environment variables (excluding PATH) to GITHUB_ENV.
+          $envLines = [System.Text.StringBuilder]::new()
+          $envCount = 0
+          $sortedKeys = [System.Collections.Generic.List[string]]::new($afterMap.Keys)
+          $sortedKeys.Sort([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($key in $sortedKeys) {
+            if ([string]::IsNullOrEmpty($key)) { continue }
+            if ($key.Equals('PATH', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($key.StartsWith('SETUP_MSVC_', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($key.StartsWith('=', [System.StringComparison]::Ordinal)) { continue }
+            if ($key.Contains('=') -or $key.Contains("`r") -or $key.Contains("`n") -or $key.Contains([char]0)) {
+              throw "Unsafe environment variable name for GITHUB_ENV: $key"
+            }
+
+            $afterVal = $afterMap[$key]
+            $hasBefore = $beforeMap.ContainsKey($key)
+            if ($hasBefore -and [string]::Equals($beforeMap[$key], $afterVal, [System.StringComparison]::Ordinal)) {
+              continue
+            }
+
+            if ($afterVal.Contains("`n") -or $afterVal.Contains("`r") -or $afterVal.Contains('<<')) {
+              $delimiter = 'EOF_' + [System.Guid]::NewGuid().ToString('N')
+              while ($afterVal.Contains($delimiter)) {
+                $delimiter = 'EOF_' + [System.Guid]::NewGuid().ToString('N')
+              }
+              [void]$envLines.Append($key).Append('<<').Append($delimiter).Append("`n")
+              [void]$envLines.Append($afterVal).Append("`n")
+              [void]$envLines.Append($delimiter).Append("`n")
+            } else {
+              [void]$envLines.Append($key).Append('=').Append($afterVal).Append("`n")
+            }
+            $envCount++
+          }
+
+          if ($envCount -gt 0) {
+            [System.IO.File]::AppendAllText($env:GITHUB_ENV, $envLines.ToString(), $utf8NoBom)
+          }
+
+          # Deduplicate newly added PATH entries while preserving precedence.
+          $beforePathRaw = if ($beforeMap.ContainsKey('PATH')) { $beforeMap['PATH'] } else { '' }
+          $afterPathRaw = if ($afterMap.ContainsKey('PATH')) { $afterMap['PATH'] } else { '' }
+
+          $seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($entry in ($beforePathRaw -split ';')) {
+            $norm = $entry.Trim().TrimEnd('\', '/')
+            if ($norm.Length -gt 0) {
+              [void]$seenPaths.Add($norm)
+            }
+          }
+
+          $addedPaths = [System.Collections.Generic.List[string]]::new()
+          foreach ($entry in ($afterPathRaw -split ';')) {
+            $trimmed = $entry.Trim()
+            if ($trimmed.Length -eq 0) { continue }
+            if ($trimmed.Contains("`r") -or $trimmed.Contains("`n") -or $trimmed.Contains([char]0)) {
+              throw 'Unsafe newline or NUL character detected in PATH entry for GITHUB_PATH.'
+            }
+            $norm = $trimmed.TrimEnd('\', '/')
+            if ($norm.Length -eq 0 -or $seenPaths.Contains($norm)) { continue }
+            [void]$seenPaths.Add($norm)
+            $addedPaths.Add($trimmed)
+          }
+
+          if ($addedPaths.Count -gt 0) {
+            # actions/runner applies Global.PrependPath.Reverse() to the front of PATH,
+            # so writing in reverse order preserves vcvars64.bat precedence.
+            $addedPaths.Reverse()
+            $pathPayload = ($addedPaths -join "`n") + "`n"
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, $pathPayload, $utf8NoBom)
+          }
+
+          Write-Host "Configured MSVC x64 environment (env: $envCount, path: $($addedPaths.Count)): $vsInstallPath"
+        } finally {
+          foreach ($name in $helperVarNames) {
+            [System.Environment]::SetEnvironmentVariable($name, $savedVars[$name], 'Process')
+          }
+          if (Test-Path -LiteralPath $tempDir) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+        }
