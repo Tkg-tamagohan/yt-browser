@@ -314,6 +314,7 @@ impl MpvPlayer {
         batch: YtbPlayerLoadBatch,
         is_manifest_load: bool,
         armed_replace: bool,
+        video_id: &str,
         effective_format: &str,
         effective_po_token: Option<&str>,
     ) -> Result<(), MpvError> {
@@ -340,10 +341,12 @@ impl MpvPlayer {
                 // ゼロ待機 `ManifestFallbackToLoadfile` へ委ね、誤終端や切替失敗を防ぐ。
                 tracing::warn!(
                     instance_id = self.instance_id,
+                    video_id = %video_id,
                     error = %e,
                     "load-manifest がワーカーに拒否されたため loadfile フォールバックへ委譲する"
                 );
                 self.clear_load_requested_at();
+                self.prefetch.evict_cached_video(video_id);
                 self.prefetch.cancel_all();
             } else {
                 self.clear_load_requested_at();
@@ -499,6 +502,7 @@ impl MpvPlayer {
                         batch,
                         true,
                         armed_replace,
+                        video_id,
                         &params.ytdl_format,
                         params.po_token.as_deref(),
                     )
@@ -521,6 +525,7 @@ impl MpvPlayer {
                         batch,
                         false,
                         armed_replace,
+                        video_id,
                         &params.ytdl_format,
                         params.po_token.as_deref(),
                     )

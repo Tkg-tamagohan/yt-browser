@@ -1,18 +1,24 @@
 //! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
 use super::guarded_state::GuardedPlayerState;
-use super::state::{ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState};
+use super::state::{
+    clone_ipc_error, ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState,
+};
 use super::{observed_properties_for_backend, EventPumpFn, LoadMeasureKind, MpvPlayer, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
 use crate::mpv::error_diag::{RuntimeErrorLogBuffer, YtdlErrorBuffer};
+use crate::mpv::manifest_cache::ManifestCache;
 use crate::mpv::player_args::{
     log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
 };
-use crate::mpv::prefetch::{PrefetchContext, PrefetchController, PrefetchResolverHook};
+use crate::mpv::prefetch::{
+    build_load_manifest_command, PrefetchContext, PrefetchController, PrefetchKey,
+    PrefetchResolverHook,
+};
 use crate::mpv::spawn::{ipc_endpoint, launch, loadfile_replace};
 use crate::mpv::terminal::TerminalTracker;
-use crate::mpv::MpvError;
 #[cfg(test)]
-use crate::mpv::{IpcClient, IpcEvent, PlayerBackend, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT};
+use crate::mpv::{IpcClient, IpcEvent, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT};
+use crate::mpv::{IpcError, MpvError, PlayerBackend};
 use crate::ports::EventSink;
 use crate::util::lock;
 use serde_json::json;
@@ -99,6 +105,7 @@ impl MpvPlayer {
         prefetch_ctx: Option<PrefetchContext>,
         explicit_format: Option<String>,
         prefetch_resolver_override: Option<PrefetchResolverHook>,
+        manifest_cache: Arc<ManifestCache>,
     ) -> Result<Arc<Self>, MpvError> {
         let socket_path = ipc_endpoint(socket_dir, instance_id);
         // 同名ソケットが残っていれば掃除する（前回プロセスの残骸対策、Unix のみ）
@@ -137,6 +144,7 @@ impl MpvPlayer {
             opts.network_timeout_ms,
             opts.ytdlp_path.clone(),
             prefetch_resolver_override,
+            manifest_cache,
         );
         let player = Arc::new(Self {
             instance_id,
@@ -209,22 +217,101 @@ impl MpvPlayer {
         let mut pump_guard = SpawnPumpGuard::new(pump_handle.abort_handle());
         *player.pump.lock().await = Some(pump_handle);
 
-        // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
-        // 変わったため loadfile_replace が新旧両形式に対応する。
-        // options の値は文字列のみ受ける mpv（0.34 系など）があるため文字列で渡す。
-        let url = format!("https://www.youtube.com/watch?v={}", player.video_id());
-        let options = json!({ "start": format!("{}", opts.start_sec) });
-        player.arm_load(&url, options.clone());
-        if let Err(e) = loadfile_replace(&*player.ipc.read().await, &url, options).await {
+        if let Err(e) = player
+            .load_initial_media(opts.backend, opts.start_sec)
+            .await
+        {
             player.end_loading();
             // この時点ではまだマネージャ未登録なので、ここで mpv を確実に止める。
             pump_guard.disarm();
             player.abort_pump().await;
             player.shutdown().await;
-            return Err(MpvError::Ipc(e));
+            return Err(e);
         }
         pump_guard.disarm();
         Ok(player)
+    }
+
+    /// 初回起動時のメディアロードを行う。
+    /// `PlayerBackend::YtbPlayer` かつ共有 VOD `ManifestCache` ヒット時は
+    /// ytdl 差分同期を前置して `load-manifest`（`source_url` 必須）を 1 バッチ送信し、
+    /// ワーカー拒否 `IpcError::Mpv(_)` 時はインラインで `loadfile` を送らず、
+    /// `dispatch_ytb_player_batch_load` と同様に `event_pump` 側のゼロ待機
+    /// `ManifestFallbackToLoadfile` へ委譲する。
+    pub(super) async fn load_initial_media(
+        &self,
+        backend: PlayerBackend,
+        start_sec: f64,
+    ) -> Result<(), MpvError> {
+        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        let options = json!({ "start": format!("{start_sec}") });
+        if backend == PlayerBackend::YtbPlayer {
+            let explicit_fmt = lock(&self.explicit_format).clone();
+            let params = self
+                .prefetch
+                .resolve_effective_params(explicit_fmt.as_deref());
+            let target_key = PrefetchKey {
+                video_id: self.video_id(),
+                ytdl_format: params.ytdl_format.clone(),
+                po_token: params.po_token.clone(),
+                ytdlp_program: params.ytdlp_program,
+            };
+            let cached_manifest_cmd =
+                self.prefetch
+                    .get_cached_manifest(&target_key)
+                    .and_then(|entry| {
+                        build_load_manifest_command(&entry.manifest, start_sec, Some(&url))
+                    });
+            if let Some(load_manifest_cmd) = cached_manifest_cmd {
+                let mut commands = self.build_worker_ytdl_sync_commands(
+                    &params.ytdl_format,
+                    params.po_token.as_deref(),
+                );
+                let sync_len = commands.len();
+                commands.push(load_manifest_cmd);
+                self.arm_load_manifest(&url, options.clone());
+                let results = self
+                    .ipc
+                    .read()
+                    .await
+                    .command_batch(commands)
+                    .await
+                    .map_err(MpvError::Ipc)?;
+                if sync_len > 0
+                    && results.len() >= sync_len
+                    && results[..sync_len].iter().all(Result::is_ok)
+                {
+                    self.record_worker_ytdl_applied(
+                        &params.ytdl_format,
+                        params.po_token.as_deref(),
+                    );
+                }
+                return match results.get(sync_len) {
+                    Some(Ok(_)) => Ok(()),
+                    Some(Err(e)) if matches!(e, IpcError::Mpv(_)) => {
+                        tracing::warn!(
+                            instance_id = self.instance_id,
+                            video_id = %target_key.video_id,
+                            error = %e,
+                            "初回 spawn の load-manifest がワーカーに拒否されたため loadfile フォールバックへ委譲する"
+                        );
+                        self.clear_load_requested_at();
+                        self.prefetch.evict_cached_video(&target_key.video_id);
+                        self.prefetch.cancel_all();
+                        Ok(())
+                    }
+                    Some(Err(e)) => Err(MpvError::Ipc(clone_ipc_error(e))),
+                    None => Err(MpvError::Ipc(IpcError::Closed)),
+                };
+            }
+        }
+        // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
+        // 変わったため loadfile_replace が新旧両形式に対応する。
+        // options の値は文字列のみ受ける mpv（0.34 系など）があるため文字列で渡す。
+        self.arm_load(&url, options.clone());
+        loadfile_replace(&*self.ipc.read().await, &url, options)
+            .await
+            .map_err(MpvError::Ipc)
     }
 
     /// 生存確認用の軽いコマンド（ウォッチドッグの ping、仕様決定 BE）。
@@ -474,6 +561,7 @@ impl MpvPlayer {
             30_000,
             Some("yt-dlp".to_string()),
             None,
+            Arc::new(ManifestCache::default()),
         );
         let opts = SpawnOptions {
             backend: PlayerBackend::Mpv,
@@ -572,6 +660,26 @@ impl MpvPlayer {
         prefetch_ctx: Option<PrefetchContext>,
         prefetch_resolver: Option<PrefetchResolverHook>,
     ) -> Arc<Self> {
+        Self::new_for_ipc_test_with_cache(
+            backend,
+            ipc,
+            ev_rx,
+            prefetch_ctx,
+            prefetch_resolver,
+            Arc::new(ManifestCache::default()),
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn new_for_ipc_test_with_cache(
+        backend: PlayerBackend,
+        ipc: IpcClient,
+        ev_rx: mpsc::Receiver<IpcEvent>,
+        prefetch_ctx: Option<PrefetchContext>,
+        prefetch_resolver: Option<PrefetchResolverHook>,
+        manifest_cache: Arc<ManifestCache>,
+    ) -> Arc<Self> {
         let mut dummy = if cfg!(windows) {
             let mut c = tokio::process::Command::new("cmd");
             c.args(["/C", "exit", "0"]);
@@ -596,6 +704,7 @@ impl MpvPlayer {
             30_000,
             Some("yt-dlp".to_string()),
             prefetch_resolver,
+            manifest_cache,
         );
         let opts = SpawnOptions {
             backend,

@@ -107,6 +107,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     if reason == "error" && player.loading_age().is_none() {
                         let runtime_lines = lock(&player.runtime_errors).snapshot();
                         let snap = player.snapshot();
+                        player.prefetch.evict_cached_video(&snap.video_id);
                         tracing::warn!(
                             instance_id = player.instance_id(),
                             video_id = %snap.video_id,
@@ -255,8 +256,14 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
     {
         match player.try_begin_load_retry(expected_gen) {
             RetryAttempt::Stale => return,
-            RetryAttempt::ManifestFallbackToLoadfile(retry_gen) => {
+            RetryAttempt::ManifestFallbackToLoadfile {
+                retry_gen,
+                failed_video_id,
+            } => {
                 // `load-manifest` 失敗時は `LOAD_RETRY_DELAY` なしで最大 1 回 `loadfile` へ即時フォールバックする
+                if let Some(failed_vid) = failed_video_id {
+                    player.prefetch.evict_cached_video(&failed_vid);
+                }
                 player.clear_load_requested_at();
                 let p = player.clone();
                 tokio::spawn(
