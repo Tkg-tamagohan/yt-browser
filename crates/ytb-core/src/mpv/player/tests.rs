@@ -30,6 +30,7 @@ fn base_spawn_opts() -> SpawnOptions {
         log_dir: None,
         initial_speed: 1.0,
         initial_volume: 100.0,
+        smtc_enabled: true,
     }
 }
 
@@ -4111,4 +4112,168 @@ async fn build_worker_ytdl_sync_preserves_js_runtime_and_clears_only_when_both_n
     player.abort_pump().await;
     drop(push_tx);
     srv.abort();
+}
+
+#[test]
+fn setting_player_smtc_defaults_on_and_respects_explicit_off() {
+    assert_eq!(crate::mpv::SETTING_PLAYER_SMTC, "player.smtc");
+    assert!(crate::mpv::parse_default_on_bool(None));
+    assert!(crate::mpv::parse_default_on_bool(Some("on".into())));
+    assert!(crate::mpv::parse_default_on_bool(Some("yes".into())));
+    assert!(crate::mpv::parse_default_on_bool(Some(String::new())));
+    for off in ["off", "OFF", "false", "0", "no", " no "] {
+        assert!(
+            !crate::mpv::parse_default_on_bool(Some(off.into())),
+            "off 系文字列 {off:?} は false になること"
+        );
+    }
+}
+
+#[test]
+fn parse_smtc_action_maps_next_previous_and_ignores_unknown() {
+    use crate::ports::MediaTransportAction;
+    assert_eq!(
+        super::parse_smtc_action(&json!({ "event": "smtc-action", "action": "next" })),
+        Some(MediaTransportAction::Next)
+    );
+    assert_eq!(
+        super::parse_smtc_action(&json!({ "event": "smtc-action", "action": "previous" })),
+        Some(MediaTransportAction::Previous)
+    );
+    for invalid in [
+        json!({ "event": "smtc-action", "action": "pause" }),
+        json!({ "event": "smtc-action", "action": "" }),
+        json!({ "event": "smtc-action", "action": 1 }),
+        json!({ "event": "smtc-action" }),
+    ] {
+        assert_eq!(
+            super::parse_smtc_action(&invalid),
+            None,
+            "未知・不正ペイロードは無視すること: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn build_set_smtc_meta_command_omits_unset_and_serializes_null_clear() {
+    assert_eq!(
+        super::build_set_smtc_meta_command(&super::SmtcMetaUpdate::default()),
+        None
+    );
+
+    let full = super::SmtcMetaUpdate {
+        title: Some(Some("動画タイトル".to_string())),
+        artist: Some(None),
+        can_next: Some(true),
+        can_previous: Some(false),
+        enabled: Some(true),
+    };
+    assert_eq!(
+        super::build_set_smtc_meta_command(&full),
+        Some(vec![
+            json!("set-smtc-meta"),
+            json!({
+                "title": "動画タイトル",
+                "artist": null,
+                "can_next": true,
+                "can_previous": false,
+                "enabled": true,
+            }),
+        ])
+    );
+
+    let partial = super::SmtcMetaUpdate {
+        enabled: Some(false),
+        ..super::SmtcMetaUpdate::default()
+    };
+    assert_eq!(
+        super::build_set_smtc_meta_command(&partial),
+        Some(vec![json!("set-smtc-meta"), json!({ "enabled": false })])
+    );
+}
+
+#[test]
+fn respawn_smtc_meta_update_syncs_latest_enabled_only_for_ytb_player() {
+    let empty = super::SmtcMetaUpdate::default();
+    assert_eq!(
+        super::respawn_smtc_meta_update(super::PlayerBackend::YtbPlayer, false, &empty),
+        None
+    );
+
+    let last = super::SmtcMetaUpdate {
+        title: Some(Some("再生中".into())),
+        artist: Some(Some("投稿者".into())),
+        can_next: Some(true),
+        can_previous: Some(false),
+        enabled: Some(true),
+    };
+    assert_eq!(
+        super::respawn_smtc_meta_update(super::PlayerBackend::Mpv, false, &last),
+        None
+    );
+    assert_eq!(
+        super::respawn_smtc_meta_update(super::PlayerBackend::YtbPlayer, false, &last),
+        Some(super::SmtcMetaUpdate {
+            title: Some(Some("再生中".into())),
+            artist: Some(Some("投稿者".into())),
+            can_next: Some(true),
+            can_previous: Some(false),
+            enabled: Some(false),
+        })
+    );
+}
+
+#[tokio::test]
+async fn set_smtc_meta_sends_for_ytb_player_updates_state_and_is_noop_for_mpv() {
+    let (ytb_ipc, ytb_rx, ytb_received, ytb_push_tx, ytb_srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ytb_player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ytb_ipc,
+        ytb_rx,
+        None,
+        None,
+    )
+    .await;
+
+    let update = super::SmtcMetaUpdate {
+        title: Some(Some("テスト動画".into())),
+        artist: Some(Some("テスト投稿者".into())),
+        can_next: Some(true),
+        can_previous: Some(false),
+        enabled: Some(false),
+    };
+    ytb_player.set_smtc_meta(&update).await.unwrap();
+    let ytb_cmds = ytb_received.lock().unwrap().clone();
+    assert_eq!(
+        ytb_cmds,
+        vec![json!([
+            "set-smtc-meta",
+            {
+                "title": "テスト動画",
+                "artist": "テスト投稿者",
+                "can_next": true,
+                "can_previous": false,
+                "enabled": false
+            }
+        ])]
+    );
+    assert!(!crate::util::lock(&ytb_player.spawn_opts).smtc_enabled);
+    assert_eq!(*crate::util::lock(&ytb_player.last_smtc_meta), update);
+    ytb_player.abort_pump().await;
+    drop(ytb_push_tx);
+    ytb_srv.abort();
+
+    let (mpv_ipc, mpv_rx, mpv_received, mpv_push_tx, mpv_srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let mpv_player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, mpv_ipc, mpv_rx, None, None)
+            .await;
+    mpv_player.set_smtc_meta(&update).await.unwrap();
+    assert!(!mpv_player.record_smtc_enabled(false));
+    assert!(mpv_received.lock().unwrap().is_empty());
+    assert!(crate::util::lock(&mpv_player.last_smtc_meta).is_empty());
+    mpv_player.abort_pump().await;
+    drop(mpv_push_tx);
+    mpv_srv.abort();
 }

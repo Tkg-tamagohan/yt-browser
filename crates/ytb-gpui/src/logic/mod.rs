@@ -27,5 +27,6 @@ pub mod settings;
 pub mod settings_mgmt;
 pub mod shell_notify;
 pub mod shortcuts;
+pub mod smtc;
 pub mod updater;
 pub mod video_actions;

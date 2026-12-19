@@ -631,6 +631,8 @@ impl ShellView {
             save_playlist_input,
             ab_store: AbStore::new(),
             ab_in_flight: HashSet::new(),
+            smtc_sync: crate::logic::smtc::SmtcMetaSyncCache::new(),
+            smtc_switch_in_flight: HashSet::new(),
             bookmarks: Vec::new(),
             bookmarks_req: 0,
             bookmark_edit: BookmarkEditState::default(),

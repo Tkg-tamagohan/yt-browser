@@ -788,6 +788,10 @@ impl ShellView {
                 this.settings.form.navigate_on_play = !this.settings.form.navigate_on_play;
                 cx.notify();
             }),
+            on_toggle_player_smtc: mk_unit(|this, _, cx| {
+                this.settings.form.player_smtc = !this.settings.form.player_smtc;
+                cx.notify();
+            }),
             on_select_window_screen: mk_str(|this, v, cx| {
                 this.settings.form.window_screen = v;
                 cx.notify();

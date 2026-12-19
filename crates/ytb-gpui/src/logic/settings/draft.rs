@@ -17,7 +17,7 @@ use super::{
     QUALITY_PRESETS, SPONSOR_ACTIONS, SPONSOR_CATEGORIES,
 };
 
-/// `/settings` 画面で編集・保存する全設定フォーム状態（38 設定対応）。
+/// `/settings` 画面で編集・保存する全設定フォーム状態（39 設定対応）。
 ///
 /// 数値入力欄は不正文字列入力中も差分検出・保存時検証ができるようテキストのまま保持する。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +49,7 @@ pub struct SettingsFormState {
     pub ui_language: String,
     pub confirm_unsaved: bool,
     pub navigate_on_play: bool,
+    pub player_smtc: bool,
     pub tone_mapping: String,
     pub compute_peak: String,
     pub mpv_extra_args: String,
@@ -97,6 +98,7 @@ pub fn default_settings_form_state() -> SettingsFormState {
         ui_language: "ja".to_string(),
         confirm_unsaved: true,
         navigate_on_play: true,
+        player_smtc: true,
         tone_mapping: "auto".to_string(),
         compute_peak: "auto".to_string(),
         mpv_extra_args: String::new(),
@@ -168,6 +170,7 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
     next.initial_speed = parse_optional_finite_text(raw("player.initial_speed"));
     next.initial_volume = parse_optional_finite_text(raw("player.initial_volume"));
     next.navigate_on_play = parse_off_disabled_enabled(raw("player.navigate_on_play"));
+    next.player_smtc = parse_off_disabled_enabled(raw(ytb_core::mpv::SETTING_PLAYER_SMTC));
 
     if let Some(screen) = raw("window.screen") {
         next.window_screen = screen.trim().to_string();
@@ -297,6 +300,7 @@ pub enum CommittedField {
     InitialSpeed(String),
     InitialVolume(String),
     NavigateOnPlay(bool),
+    PlayerSmtc(bool),
     WindowScreen(String),
     CloseOnEof(bool),
     UiTheme(String),
@@ -586,6 +590,13 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
             committed: CommittedField::NavigateOnPlay(form.navigate_on_play),
         });
     }
+    if form.player_smtc != saved.player_smtc {
+        plan.ops.push(SettingsWriteOp {
+            db_key: ytb_core::mpv::SETTING_PLAYER_SMTC,
+            write_value: bool_to_on_off(form.player_smtc),
+            committed: CommittedField::PlayerSmtc(form.player_smtc),
+        });
+    }
 
     // 9. window.screen / player.close_on_eof
     if form.window_screen != saved.window_screen {
@@ -785,6 +796,7 @@ pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedFie
         CommittedField::InitialSpeed(v) => saved.initial_speed = v.clone(),
         CommittedField::InitialVolume(v) => saved.initial_volume = v.clone(),
         CommittedField::NavigateOnPlay(v) => saved.navigate_on_play = *v,
+        CommittedField::PlayerSmtc(v) => saved.player_smtc = *v,
         CommittedField::WindowScreen(v) => saved.window_screen = v.clone(),
         CommittedField::CloseOnEof(v) => saved.close_on_eof = *v,
         CommittedField::UiTheme(v) => saved.ui_theme = v.clone(),

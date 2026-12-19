@@ -25,13 +25,19 @@ use super::terminal::TerminalTracker;
 #[cfg(test)]
 use super::{IpcClient, DEFAULT_PIP_GEOMETRY};
 use super::{IpcEvent, PlayerBackend};
+#[cfg(test)]
+use commands::build_set_smtc_meta_command;
+pub use commands::SmtcMetaUpdate;
 pub(crate) use events::event_pump_boxed;
 #[cfg(test)]
 use events::{
-    execute_sponsor_skip, should_retry_load_error, wait_for_load_error_snapshot, SponsorSkipOutcome,
+    execute_sponsor_skip, parse_smtc_action, should_retry_load_error, wait_for_load_error_snapshot,
+    SponsorSkipOutcome,
 };
 #[cfg(test)]
-use lifecycle::{respawn_restore_properties, respawn_sid_arg, SpawnPumpGuard};
+use lifecycle::{
+    respawn_restore_properties, respawn_sid_arg, respawn_smtc_meta_update, SpawnPumpGuard,
+};
 use state::{
     apply_sponsor_segments_if_current, ArmedQueue as PlayerArmedQueue,
     FullscreenTrackState as PlayerFullscreenTrackState, LoadRetryState as PlayerLoadRetryState,
@@ -253,6 +259,8 @@ pub(crate) struct MpvPlayer {
     /// 通常起動時は付与せず、`retry_failed_load` の初回実行時のみ 1 回だけ追記する。
     /// `respawn` で新プロセスへ差し替えたときは `false` に戻す。
     ytdl_verbose_enabled: AtomicBool,
+    /// `ytb-player` へ直近反映意図のある SMTC メタデータ・可否状態（`respawn` 再反映用、Issue #514）。
+    last_smtc_meta: Mutex<SmtcMetaUpdate>,
 }
 
 impl MpvPlayer {

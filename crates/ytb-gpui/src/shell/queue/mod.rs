@@ -16,8 +16,10 @@ use crate::i18n::t_fmt;
 use crate::logic::bookmark::bookmark_compare;
 use crate::logic::livewait::live_wait_compare;
 use crate::logic::queue::{
-    apply_invalidated_add_targets, ArmTarget, PersistJob, PlaylistPersistOp, QueueEffects, QueueKey,
+    apply_invalidated_add_targets, is_fallback_title, ArmTarget, PersistJob, PlaylistPersistOp,
+    QueueEffects, QueueKey,
 };
+use crate::logic::smtc::SmtcMetaSnapshot;
 
 use super::ShellView;
 
@@ -300,6 +302,15 @@ impl ShellView {
     }
 
     pub(super) fn apply_queue_effects(&mut self, fx: QueueEffects, cx: &mut Context<Self>) {
+        self.apply_queue_effects_inner(fx, None, cx);
+    }
+
+    pub(super) fn apply_queue_effects_inner(
+        &mut self,
+        fx: QueueEffects,
+        excluded_smtc_instance: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
         apply_invalidated_add_targets(&fx, &mut self.queue_add_pending, &mut self.queue_clear_gens);
         if fx.selected_queue_invalidated {
             self.queue_items_scroll_handle
@@ -319,6 +330,138 @@ impl ShellView {
         for target in fx.arm_targets {
             self.enqueue_arm(target, cx);
         }
+        self.sync_smtc_meta_for_active_cards(excluded_smtc_instance, cx);
+    }
+
+    /// 稼働中インスタンスの `(title, artist, can_next, can_previous)` を差分キャッシュ経由で
+    /// `set-smtc-meta` へ同期する（変化なし時は IPC 送信ゼロ、`M5 == 0.0` 維持）。
+    pub(in crate::shell) fn sync_smtc_meta_for_instance(
+        &mut self,
+        instance_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let (video_id, media_title, channel_title) = {
+            let Some(entry) = self.cards.get(&instance_id) else {
+                return;
+            };
+            (
+                entry.state.video_id.clone(),
+                entry.state.media_title.clone(),
+                entry.channel.as_ref().and_then(|c| c.title.clone()),
+            )
+        };
+        let meta = self.queue_store.meta_of(&video_id);
+        let title = if !media_title.trim().is_empty() {
+            Some(media_title.as_str())
+        } else if !meta.title.trim().is_empty() && !is_fallback_title(&meta.title, &video_id) {
+            Some(meta.title.as_str())
+        } else {
+            None
+        };
+        let artist = channel_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                meta.channel_title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let (can_next, can_previous) = self.queue_store.smtc_nav_availability(instance_id);
+        let snapshot = SmtcMetaSnapshot::normalized(title, artist, can_next, can_previous);
+        let Some(update) = self.smtc_sync.prepare_update(instance_id, snapshot) else {
+            return;
+        };
+        let players = Arc::clone(&self.players);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |_, _| {
+            let _ = rt
+                .spawn(async move {
+                    if let Err(e) = players.set_smtc_meta(instance_id, update).await {
+                        tracing::debug!(instance_id, error = %e, "set-smtc-meta の送信をスキップ");
+                    }
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    fn sync_smtc_meta_for_active_cards(
+        &mut self,
+        excluded_instance: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<u32> = self
+            .cards
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != excluded_instance)
+            .collect();
+        for id in ids {
+            self.sync_smtc_meta_for_instance(id, cx);
+        }
+    }
+
+    /// Windows SMTC の次曲・前曲要求をキュー項目切替パイプライン（再生切替・arm・永続化）へ接続する。
+    /// 単発再生時や端到達時は何もせず無視する。
+    pub(in crate::shell) fn handle_player_media_action(
+        &mut self,
+        instance_id: u32,
+        action: ytb_core::ports::MediaTransportAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.smtc_switch_in_flight.contains(&instance_id) {
+            return;
+        }
+        let Some(step) = self.queue_store.smtc_step_target(instance_id, action) else {
+            return;
+        };
+        self.smtc_switch_in_flight.insert(instance_id);
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        let target_vid = step.target_video_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::player_switch(
+                        instance_id,
+                        &target_vid,
+                        QUEUE_START_RESUME,
+                        None,
+                        &players,
+                        &db,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.smtc_switch_in_flight.remove(&instance_id);
+                match res {
+                    Ok(Ok(())) => {
+                        let fx = view.queue_store.apply_smtc_step_switched(
+                            step.key,
+                            instance_id,
+                            step.target_uid,
+                            &step.target_video_id,
+                        );
+                        view.apply_queue_effects(fx, cx);
+                    }
+                    Ok(Err(e)) => {
+                        view.push_play_error_toast(&e, "player.error", cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// インスタンス別 `player_set_queue` 直列化チェーンへ武装要求を投入する。

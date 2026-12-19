@@ -91,6 +91,7 @@ pub(super) fn push_playback_sections(
     // ---- 3. player（再生） ----
     if visible.contains(&SettingsSectionId::Player) {
         let on_nav = cb.on_toggle_navigate_on_play.clone();
+        let on_smtc = cb.on_toggle_player_smtc.clone();
         let backend_opts: Vec<(String, String)> = crate::logic::settings::PLAYER_BACKEND_OPTIONS
             .iter()
             .map(|&v| {
@@ -160,7 +161,27 @@ pub(super) fn push_playback_sections(
             busy,
             theme,
             move |_, win, cx| on_nav(win, cx),
-        ));
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(toggle(
+                    "set-player-smtc",
+                    t(lang, "settings.player.smtc"),
+                    state.form.player_smtc,
+                    busy,
+                    theme,
+                    move |_, win, cx| on_smtc(win, cx),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(t(lang, "settings.player.smtc.desc").to_string()),
+                ),
+        );
         cards.push(card.into_any_element());
     }
 
