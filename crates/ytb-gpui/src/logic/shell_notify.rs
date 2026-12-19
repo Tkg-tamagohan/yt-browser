@@ -110,14 +110,14 @@ pub enum CoreEventKind {
     SettingsChanged { notifies_shell: bool },
 }
 
-/// コアイベント受信時のトースト送出方針。
+/// コアイベント受信時のトースト送出方針（イベントハンドラが直接送出するもの）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventToastPolicy {
-    /// 送出しない。
+    /// 直接は送出しない（非同期再読込タスク側の失敗トーストは呼び出し先の責務）。
     None,
     /// 常に送出する。
     Always,
-    /// 条件付きで送出する（エラー種別・ループ設定・非同期完了結果等）。
+    /// 条件付きで送出する（エラー種別・ループ設定・チャット警告レベル・ディープリンク結果等）。
     Conditional,
 }
 
@@ -126,11 +126,17 @@ pub enum EventToastPolicy {
 pub struct CoreEventUiEffect {
     /// `handle_core_event` の戻り値として `ShellView::cx.notify()` を要求するか。
     ///
-    /// `PlayerState` は [`should_notify_shell_on_player_state`] へ委譲するためここでは `false`。
+    /// - `PlayerState` は [`should_notify_shell_on_player_state`] へ委譲するためここでは `false`。
+    /// - 委譲先ハンドラや非同期タスク内部で直接 `cx.notify()` を呼ぶもの（`LibraryPlaylistsChanged`・
+    ///   `ChatOpenPanel`・子ビュー更新等）は戻り値契約に含めない。
     pub notify_shell: bool,
     /// フィード一覧の再読込を実行するか。
     pub reload_feed: bool,
-    /// トースト通知の送出方針。
+    /// イベントハンドラが直接送出するトースト通知の方針。
+    ///
+    /// `OpenUrl` は `Unsupported` とディープリンク完了ハンドラを含めて `Conditional` とする。
+    /// 一覧再読込（`feed_load_items`・`refresh_live_waits`・`library_refresh_playlists`）の
+    /// 失敗トーストは各非同期タスク側の責務とし、ここでは `None` と扱う。
     pub toast: EventToastPolicy,
 }
 
@@ -218,11 +224,16 @@ pub const fn plan_core_event_ui_effect(
             reload_feed: false,
             toast: EventToastPolicy::None,
         },
+        CoreEventKind::ChatStatus => CoreEventUiEffect {
+            notify_shell: false,
+            reload_feed: false,
+            // `handle_chat_status` が `status.level != "info"` のときのみトーストを送出する
+            toast: EventToastPolicy::Conditional,
+        },
         CoreEventKind::LiveWaitChanged
         | CoreEventKind::LibraryPlaylistsChanged
         | CoreEventKind::SponsorSegments
         | CoreEventKind::ChatMessage
-        | CoreEventKind::ChatStatus
         | CoreEventKind::ChatReset
         | CoreEventKind::ChatOpenPanel => CoreEventUiEffect {
             notify_shell: false,
@@ -500,13 +511,20 @@ mod tests {
                     toast: EventToastPolicy::Conditional,
                 }
             );
+            assert_eq!(
+                plan_core_event_ui_effect(CoreEventKind::ChatStatus, tab),
+                CoreEventUiEffect {
+                    notify_shell: false,
+                    reload_feed: false,
+                    toast: EventToastPolicy::Conditional,
+                }
+            );
             for kind in [
                 CoreEventKind::PlayerState,
                 CoreEventKind::LiveWaitChanged,
                 CoreEventKind::LibraryPlaylistsChanged,
                 CoreEventKind::SponsorSegments,
                 CoreEventKind::ChatMessage,
-                CoreEventKind::ChatStatus,
                 CoreEventKind::ChatReset,
                 CoreEventKind::ChatOpenPanel,
             ] {

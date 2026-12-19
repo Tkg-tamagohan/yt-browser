@@ -350,8 +350,12 @@ impl ShellView {
                 false
             }
             AppEvent::ChatStatus(st) => {
+                let fx = plan_core_event_ui_effect(
+                    CoreEventKind::ChatStatus,
+                    to_shell_tab(self.active_tab),
+                );
                 self.handle_chat_status(st.clone(), cx);
-                false
+                fx.notify_shell
             }
             AppEvent::ChatReset(rst) => {
                 self.handle_chat_reset(rst.clone(), cx);
