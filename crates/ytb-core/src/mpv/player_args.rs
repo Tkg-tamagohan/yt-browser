@@ -178,11 +178,20 @@ pub(super) fn mpv_args(
 /// `--ytdl-raw-options` の値（カンマ区切りの key=value リスト）を組み立てる。
 /// PO Token と deno のいずれも無ければ None（引数を付けない）。
 fn ytdl_raw_options_value(opts: &SpawnOptions) -> Option<String> {
+    combine_ytdl_raw_options(opts.po_token.as_deref(), opts.js_runtime_deno.as_deref())
+}
+
+/// `po_token` と `js_runtime_deno` を結合して `--ytdl-raw-options` の単一値を構築する。
+/// いずれも未設定または無効なら None（引数省略または `clr` 対象）を返す。
+pub(super) fn combine_ytdl_raw_options(
+    po_token: Option<&str>,
+    js_runtime_deno: Option<&Path>,
+) -> Option<String> {
     let mut items = Vec::new();
-    if let Some(arg) = crate::yt::po_token_extractor_arg(opts.po_token.as_deref()) {
+    if let Some(arg) = crate::yt::po_token_extractor_arg(po_token) {
         items.push(format!("extractor-args={arg}"));
     }
-    if let Some(item) = crate::yt::js_runtime_raw_option(opts.js_runtime_deno.as_deref()) {
+    if let Some(item) = crate::yt::js_runtime_raw_option(js_runtime_deno) {
         items.push(item);
     }
     (!items.is_empty()).then(|| items.join(","))

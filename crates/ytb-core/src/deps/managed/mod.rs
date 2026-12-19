@@ -30,6 +30,7 @@ use reqwest::header::LOCATION;
 use reqwest::StatusCode;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
 use url::Url;
 
 use crate::util::http::HttpClients;
@@ -195,21 +196,116 @@ pub enum ManagedInstallEvent {
 }
 
 /// 導入処理のキャンセル指示（UI 側から共有して `cancel` を呼ぶ）。
-#[derive(Clone, Debug, Default)]
-pub struct InstallCancel(Arc<AtomicBool>);
+#[derive(Clone, Debug)]
+pub struct InstallCancel(Arc<InstallCancelInner>);
+
+#[derive(Debug)]
+struct InstallCancelInner {
+    cancelled: AtomicBool,
+    notify: watch::Sender<bool>,
+}
+
+impl Default for InstallCancel {
+    fn default() -> Self {
+        let (notify, _) = watch::channel(false);
+        Self(Arc::new(InstallCancelInner {
+            cancelled: AtomicBool::new(false),
+            notify,
+        }))
+    }
+}
 
 impl InstallCancel {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// キャンセルを指示する。進行中の取得・展開は次のチャンク境界で中断し、一時ファイルを削除する。
+    /// キャンセルを指示する。待機中の HTTP 受信を即座に起床し、進行中の展開・配置を境界で中断して一時ファイルを削除する。
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
+        let _ = self.0.notify.send(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn wait_cancelled(&self) {
+        let mut rx = self.0.notify.subscribe();
+        if self.is_cancelled() || *rx.borrow_and_update() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() || self.is_cancelled() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// 外部 `InstallCancel` と、Future 破棄時にのみ立つ内部中断フラグを組み合わせた実行単位キャンセル。
+/// 呼び出し元の `InstallCancel` を汚染せずに、`spawn_blocking` 内の展開・配置へ中断を伝える。
+#[derive(Clone)]
+struct RunCancel {
+    external: InstallCancel,
+    dropped: InstallCancel,
+}
+
+impl RunCancel {
+    fn new(external: &InstallCancel) -> (Self, DropCancelGuard) {
+        let dropped = InstallCancel::new();
+        let guard = DropCancelGuard {
+            dropped: dropped.clone(),
+            armed: true,
+        };
+        (
+            Self {
+                external: external.clone(),
+                dropped,
+            },
+            guard,
+        )
+    }
+
+    #[cfg(test)]
+    fn from_external(external: &InstallCancel) -> Self {
+        Self {
+            external: external.clone(),
+            dropped: InstallCancel::new(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.external.is_cancelled() || self.dropped.is_cancelled()
+    }
+
+    async fn wait_cancelled(&self) {
+        tokio::select! {
+            biased;
+            () = self.external.wait_cancelled() => {}
+            () = self.dropped.wait_cancelled() => {}
+        }
+    }
+}
+
+/// `install_with_config` が完走前に drop されたとき、内部中断フラグだけを立てる RAII ガード。
+struct DropCancelGuard {
+    dropped: InstallCancel,
+    armed: bool,
+}
+
+impl DropCancelGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DropCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dropped.cancel();
+        }
     }
 }
 
@@ -523,9 +619,10 @@ async fn install_with_config(
     on_event: &(dyn Fn(ManagedInstallEvent) + Send + Sync),
     cancel: &InstallCancel,
 ) -> Result<PathBuf, ManagedInstallError> {
-    check_cancel(cancel)?;
+    let (run_cancel, mut drop_cancel_guard) = RunCancel::new(cancel);
+    check_cancel(&run_cancel)?;
     let dest = tool.installed_path(bin_dir);
-    let _in_progress = InProgressGuard::acquire(&dest)?;
+    let in_progress = Arc::new(InProgressGuard::acquire(&dest)?);
     tokio::fs::create_dir_all(bin_dir)
         .await
         .map_err(|e| io_error("管理ディレクトリの作成", &e))?;
@@ -544,16 +641,17 @@ async fn install_with_config(
         limits.max_redirects,
         limits.checksum_timeout,
         MAX_CHECKSUM_BYTES,
+        &run_cancel,
     )
     .await?;
-    let checksum_body = read_body_bounded(checksum_resp, MAX_CHECKSUM_BYTES, cancel).await?;
+    let checksum_body = read_body_bounded(checksum_resp, MAX_CHECKSUM_BYTES, &run_cancel).await?;
     let expected = match asset.checksum_format {
         ChecksumFormat::Sha256Sums => parse_sha256sums(&checksum_body, &asset.asset_name)?,
         ChecksumFormat::SingleAsset => {
             parse_single_asset_checksum(&checksum_body, &asset.asset_name)?
         }
     };
-    check_cancel(cancel)?;
+    check_cancel(&run_cancel)?;
 
     // 2. 本体の取得（SHA-256 を逐次計算しながら一時ファイルへ書き出す）
     on_event(ManagedInstallEvent::Phase {
@@ -567,6 +665,7 @@ async fn install_with_config(
         limits.max_redirects,
         limits.binary_timeout,
         asset.max_download_bytes,
+        &run_cancel,
     )
     .await?;
     let download_ext = match asset.payload {
@@ -580,7 +679,7 @@ async fn install_with_config(
         download_ext,
         asset.max_download_bytes,
         on_event,
-        cancel,
+        &run_cancel,
     )
     .await?;
 
@@ -594,9 +693,10 @@ async fn install_with_config(
             asset: asset.asset_name.clone(),
         });
     }
-    check_cancel(cancel)?;
+    check_cancel(&run_cancel)?;
 
-    // 4. 展開（ZIP のみ）。ZIP の一時ファイルは展開後にガードの drop で削除する
+    // 4. 展開（ZIP のみ）。ブロッキング完了まで排他と ZIP ガードを保持し、
+    //    Future 破棄時もハンドルを閉じてから一時ファイルを確実に削除する。
     let executable_guard = match &asset.payload {
         Payload::Raw => download_guard,
         Payload::Zip { entry } => {
@@ -604,36 +704,41 @@ async fn install_with_config(
                 tool,
                 phase: ManagedInstallPhase::Extracting,
             });
-            let out_guard = TempFileGuard::new(new_temp_path(bin_dir, tool, "part"));
-            let zip_path = download_guard.path().to_path_buf();
-            let out_path = out_guard.path().to_path_buf();
+            let out_path = new_temp_path(bin_dir, tool, "part");
             let entry = entry.clone();
             let max = asset.max_extracted_bytes;
-            let cancel_flag = cancel.clone();
+            let cancel_flag = run_cancel.clone();
+            let in_progress_for_task = Arc::clone(&in_progress);
             tokio::task::spawn_blocking(move || {
-                extract_single_entry(&zip_path, &entry, &out_path, max, &cancel_flag)
+                let _in_progress = in_progress_for_task;
+                let _download_guard = download_guard;
+                extract_single_entry(_download_guard.path(), &entry, &out_path, max, &cancel_flag)
             })
             .await
-            .map_err(|e| ManagedInstallError::Io(format!("展開タスクの失敗: {e}")))??;
-            drop(download_guard);
-            out_guard
+            .map_err(|e| ManagedInstallError::Io(format!("展開タスクの失敗: {e}")))??
         }
     };
-    check_cancel(cancel)?;
+    check_cancel(&run_cancel)?;
 
-    // 5. 置換配置
+    // 5. 置換配置（ブロッキング完了まで排他を保持し、rename 直前にも中断判定する）
     on_event(ManagedInstallEvent::Phase {
         tool,
         phase: ManagedInstallPhase::Installing,
     });
     let dest_for_task = dest.clone();
-    tokio::task::spawn_blocking(move || install_verified_file(executable_guard, &dest_for_task))
-        .await
-        .map_err(|e| ManagedInstallError::Io(format!("配置タスクの失敗: {e}")))??;
+    let cancel_flag = run_cancel.clone();
+    let in_progress_for_task = Arc::clone(&in_progress);
+    tokio::task::spawn_blocking(move || {
+        let _in_progress = in_progress_for_task;
+        install_verified_file(executable_guard, &dest_for_task, &cancel_flag)
+    })
+    .await
+    .map_err(|e| ManagedInstallError::Io(format!("配置タスクの失敗: {e}")))??;
+    drop_cancel_guard.disarm();
     Ok(dest)
 }
 
-fn check_cancel(cancel: &InstallCancel) -> Result<(), ManagedInstallError> {
+fn check_cancel(cancel: &RunCancel) -> Result<(), ManagedInstallError> {
     if cancel.is_cancelled() {
         Err(ManagedInstallError::Cancelled)
     } else {
@@ -772,18 +877,23 @@ async fn fetch_with_manual_redirects(
     max_redirects: usize,
     timeout: Duration,
     max_bytes: u64,
+    cancel: &RunCancel,
 ) -> Result<reqwest::Response, ManagedInstallError> {
     let mut current_raw = initial_url.to_string();
     for hops in 0..=max_redirects {
+        check_cancel(cancel)?;
         let current_url = validate_url(&current_raw, policy)?;
-        let resp = http
+        let send_fut = http
             .no_redirect
             .get(current_url.as_str())
             .header(reqwest::header::USER_AGENT, INSTALL_USER_AGENT)
             .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| ManagedInstallError::Http(e.without_url().to_string()))?;
+            .send();
+        let resp = tokio::select! {
+            biased;
+            () = cancel.wait_cancelled() => return Err(ManagedInstallError::Cancelled),
+            res = send_fut => res.map_err(|e| ManagedInstallError::Http(e.without_url().to_string()))?,
+        };
         let status = resp.status();
         if matches!(
             status,
@@ -832,14 +942,19 @@ async fn fetch_with_manual_redirects(
 async fn read_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: u64,
-    cancel: &InstallCancel,
+    cancel: &RunCancel,
 ) -> Result<Vec<u8>, ManagedInstallError> {
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| ManagedInstallError::Http(e.without_url().to_string()))?
-    {
+    loop {
+        check_cancel(cancel)?;
+        let next = tokio::select! {
+            biased;
+            () = cancel.wait_cancelled() => return Err(ManagedInstallError::Cancelled),
+            res = resp.chunk() => res.map_err(|e| ManagedInstallError::Http(e.without_url().to_string()))?,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         check_cancel(cancel)?;
         if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
             return Err(ManagedInstallError::ResponseTooLarge { limit: max_bytes });
@@ -858,7 +973,7 @@ async fn download_to_temp(
     ext: &str,
     max_bytes: u64,
     on_event: &(dyn Fn(ManagedInstallEvent) + Send + Sync),
-    cancel: &InstallCancel,
+    cancel: &RunCancel,
 ) -> Result<(TempFileGuard, [u8; 32]), ManagedInstallError> {
     let total = resp.content_length();
     let (guard, mut file) = create_temp_file(bin_dir, tool, ext).await?;
@@ -870,11 +985,16 @@ async fn download_to_temp(
         downloaded: 0,
         total,
     });
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| ManagedInstallError::Http(e.without_url().to_string()))?
-    {
+    loop {
+        check_cancel(cancel)?;
+        let next = tokio::select! {
+            biased;
+            () = cancel.wait_cancelled() => return Err(ManagedInstallError::Cancelled),
+            res = resp.chunk() => res.map_err(|e| ManagedInstallError::Http(e.without_url().to_string()))?,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         check_cancel(cancel)?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > max_bytes {
@@ -1143,14 +1263,15 @@ fn is_safe_entry_name(name: &str) -> bool {
 ///
 /// すべてのエントリ名を先に検査し、危険な名前・シンボリックリンク・ディレクトリ・対象以外のファイル・
 /// 対象の重複があれば展開前に拒否する。展開時は宣言サイズと実際の読み出しサイズの双方で上限を強制する。
-/// 失敗時は `out_path` を削除する。
+/// 成功時は武装したままの [`TempFileGuard`] を返し、呼び出し元の破棄や失敗時にも `out_path` が残らないようにする。
 fn extract_single_entry(
     zip_path: &Path,
     entry_name: &str,
     out_path: &Path,
     max_bytes: u64,
-    cancel: &InstallCancel,
-) -> Result<(), ManagedInstallError> {
+    cancel: &RunCancel,
+) -> Result<TempFileGuard, ManagedInstallError> {
+    check_cancel(cancel)?;
     let file = std::fs::File::open(zip_path).map_err(|e| io_error("アーカイブを開く", &e))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| ManagedInstallError::InvalidArchive(e.to_string()))?;
@@ -1217,8 +1338,8 @@ fn extract_single_entry(
     })();
     drop(out);
     result?;
-    guard.disarm();
-    Ok(())
+    check_cancel(cancel)?;
+    Ok(guard)
 }
 
 /// 置換失敗が実行中ロック・共有違反によるものか判定する。
@@ -1233,14 +1354,21 @@ fn is_busy_error(e: &std::io::Error) -> bool {
 /// 検証済み一時ファイルを配置先へ置換配置する（ブロッキング処理）。
 ///
 /// 同一ディレクトリ内の `rename` で置き換え、Windows では既存ファイルを置換する。
+/// `rename` 直前にも中断判定を行い、キャンセル・破棄済みなら配置先を触れず一時ファイルを削除する。
 /// 失敗時はガードの drop で一時ファイルを削除し、実行中ロック・共有違反なら
 /// [`ManagedInstallError::ReplaceBusy`] を返す（既存の配置ファイルは変更しない）。
-fn install_verified_file(mut temp: TempFileGuard, dest: &Path) -> Result<(), ManagedInstallError> {
+fn install_verified_file(
+    mut temp: TempFileGuard,
+    dest: &Path,
+    cancel: &RunCancel,
+) -> Result<(), ManagedInstallError> {
+    check_cancel(cancel)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755))
             .map_err(|e| io_error("実行権限の付与", &e))?;
+        check_cancel(cancel)?;
     }
     match std::fs::rename(temp.path(), dest) {
         Ok(()) => {

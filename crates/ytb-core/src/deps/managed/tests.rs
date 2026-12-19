@@ -199,7 +199,14 @@ fn extract_bytes(zip_bytes: &[u8], max: u64) -> (Result<(), ManagedInstallError>
     let zip_path = dir.path().join("a.zip");
     std::fs::write(&zip_path, zip_bytes).unwrap();
     let out = dir.path().join("out.part");
-    let res = extract_single_entry(&zip_path, &deno_entry(), &out, max, &InstallCancel::new());
+    let res = extract_single_entry(
+        &zip_path,
+        &deno_entry(),
+        &out,
+        max,
+        &RunCancel::from_external(&InstallCancel::new()),
+    )
+    .map(|mut guard| guard.disarm());
     let exists = out.exists();
     let content = std::fs::read(&out).unwrap_or_default();
     (res, exists, content)
@@ -326,6 +333,7 @@ async fn manual_redirects_follow_relative_and_reject_disallowed_targets() {
                 max,
                 Duration::from_secs(5),
                 1024,
+                &RunCancel::from_external(&InstallCancel::new()),
             )
             .await
         }
@@ -630,7 +638,13 @@ fn extract_single_entry_honors_cancel() {
     let out = dir.path().join("out.part");
     let cancel = InstallCancel::new();
     cancel.cancel();
-    let res = extract_single_entry(&zip_path, &deno_entry(), &out, 4096, &cancel);
+    let res = extract_single_entry(
+        &zip_path,
+        &deno_entry(),
+        &out,
+        4096,
+        &RunCancel::from_external(&cancel),
+    );
     assert!(matches!(res, Err(ManagedInstallError::Cancelled)));
     assert!(!out.exists());
 }
@@ -1078,7 +1092,12 @@ fn install_verified_file_reports_busy_and_removes_temp() {
         .unwrap();
     let temp = new_temp_path(dir.path(), ManagedTool::YtDlp, "part");
     std::fs::write(&temp, b"new").unwrap();
-    let err = install_verified_file(TempFileGuard::new(temp.clone()), &dest).unwrap_err();
+    let err = install_verified_file(
+        TempFileGuard::new(temp.clone()),
+        &dest,
+        &RunCancel::from_external(&InstallCancel::new()),
+    )
+    .unwrap_err();
     assert!(
         matches!(err, ManagedInstallError::ReplaceBusy { .. }),
         "{err:?}"
@@ -1089,7 +1108,12 @@ fn install_verified_file_reports_busy_and_removes_temp() {
 
     // ロック解除後は置換できる
     std::fs::write(&temp, b"new").unwrap();
-    install_verified_file(TempFileGuard::new(temp.clone()), &dest).unwrap();
+    install_verified_file(
+        TempFileGuard::new(temp.clone()),
+        &dest,
+        &RunCancel::from_external(&InstallCancel::new()),
+    )
+    .unwrap();
     assert!(!temp.exists());
     assert_eq!(std::fs::read(&dest).unwrap(), b"new");
 }
@@ -1217,4 +1241,360 @@ async fn probe_deno_reports_resolved_path_and_version() {
         source: crate::yt::DenoSource::Managed,
     };
     assert!(!crate::deps::probe_deno(Some(&missing)).await.detected);
+}
+
+/// ストール応答（ヘッダ未応答または本文途中停止）を返すローカルモックサーバー。
+enum StallMode {
+    /// リクエスト受信後に応答ヘッダを送らず停止する。
+    BeforeHeaders,
+    /// 200 ヘッダと先頭バイトを送った後に停止する。
+    MidBody { declared: usize, prefix: Vec<u8> },
+}
+
+fn spawn_stall_mock(
+    responses: Vec<Mock>,
+    stall_mode: StallMode,
+) -> (
+    u16,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+    JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let accept_one = || -> Option<std::net::TcpStream> {
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => return Some(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() > deadline {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+        let read_req = |stream: &mut std::net::TcpStream| {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 2048];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+        };
+        for resp in responses {
+            let Some(mut stream) = accept_one() else {
+                return;
+            };
+            stream.set_nonblocking(false).unwrap();
+            read_req(&mut stream);
+            let _ = stream.write_all(&render(&resp));
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        let Some(mut stream) = accept_one() else {
+            return;
+        };
+        stream.set_nonblocking(false).unwrap();
+        read_req(&mut stream);
+        if let StallMode::MidBody { declared, prefix } = stall_mode {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&prefix);
+            let _ = stream.flush();
+        }
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    });
+    (port, entered_rx, release_tx, handle)
+}
+
+/// DB-MI-19: ヘッダ応答前ストールおよび本文途中ストール（チェックサム・本体）で
+/// `InstallCancel::cancel()` が 2 秒以内に HTTP 受信を起床させて `Cancelled` を返し、
+/// 一時ファイル削除と `InProgressGuard` 解放により直後の再実行が `AlreadyInProgress` にならないこと。
+#[tokio::test]
+async fn cancel_wakes_stalled_header_and_body_reads_immediately() {
+    let payload = b"fake-ytdlp-ok".to_vec();
+    let checksum_ok = format!(
+        "{}  {}\n",
+        sha256_hex(&payload),
+        test_asset(ManagedTool::YtDlp, 1).asset_name
+    );
+
+    let cases = [
+        ("header_stall", vec![], StallMode::BeforeHeaders),
+        (
+            "checksum_body_stall",
+            vec![],
+            StallMode::MidBody {
+                declared: 1024,
+                prefix: b"abcd".to_vec(),
+            },
+        ),
+        (
+            "binary_body_stall",
+            vec![Mock::Ok(checksum_ok.into_bytes())],
+            StallMode::MidBody {
+                declared: 4096,
+                prefix: b"partial-body".to_vec(),
+            },
+        ),
+    ];
+
+    for (name, prefix_resps, stall_mode) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, entered_rx, release_tx, srv) = spawn_stall_mock(prefix_resps, stall_mode);
+        let asset = test_asset(ManagedTool::YtDlp, port);
+        let dest = ManagedTool::YtDlp.installed_path(dir.path());
+        let cancel = InstallCancel::new();
+        let cancel_task = cancel.clone();
+        let dir_path = dir.path().to_path_buf();
+        let asset_task = asset.clone();
+        let handle = tokio::spawn(async move {
+            let http = HttpClients::new().unwrap();
+            let on_event = |_: ManagedInstallEvent| {};
+            install_with_config(
+                &http,
+                ManagedTool::YtDlp,
+                &asset_task,
+                &dir_path,
+                UrlPolicy::LoopbackTestOnly { allowed_port: port },
+                FetchLimits {
+                    max_redirects: 3,
+                    checksum_timeout: Duration::from_secs(30),
+                    binary_timeout: Duration::from_secs(30),
+                },
+                &on_event,
+                &cancel_task,
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("stall mock entered")
+        })
+        .await
+        .unwrap();
+
+        let started = Instant::now();
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: キャンセル後 2 秒以内に終了すること"))
+            .unwrap();
+        assert!(
+            matches!(res, Err(ManagedInstallError::Cancelled)),
+            "{name}: {res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{name}: キャンセル起床が遅い: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            temp_files(dir.path()).is_empty(),
+            "{name}: 一時ファイル残留"
+        );
+        assert!(!dest.exists(), "{name}: 配置先が作成されてはならない");
+
+        // 解放確認: モック接続を閉じる前に排他ロックが解放済みで再取得できること
+        drop(InProgressGuard::acquire(&dest).unwrap_or_else(|e| {
+            panic!("{name}: キャンセル直後に AlreadyInProgress 等になった: {e}")
+        }));
+
+        let _ = release_tx.send(());
+        srv.join().unwrap();
+
+        // 再実行でも AlreadyInProgress にならず完走できること
+        let (ok_port, ok_srv) = spawn_mock(vec![
+            Mock::Ok(
+                format!(
+                    "{}  {}\n",
+                    sha256_hex(&payload),
+                    test_asset(ManagedTool::YtDlp, 1).asset_name
+                )
+                .into_bytes(),
+            ),
+            Mock::Ok(payload.clone()),
+        ]);
+        let ok_asset = test_asset(ManagedTool::YtDlp, ok_port);
+        let (_, on_event) = recorder();
+        let retry_res = run_install(
+            ManagedTool::YtDlp,
+            &ok_asset,
+            dir.path(),
+            ok_port,
+            &on_event,
+            &InstallCancel::new(),
+        )
+        .await;
+        assert!(
+            retry_res.is_ok(),
+            "{name}: 再実行が成功すること: {retry_res:?}"
+        );
+        ok_srv.join().unwrap();
+    }
+}
+
+/// DB-MI-20: `extract_single_entry` は武装した `TempFileGuard` を返し（破棄で `.part` 削除）、
+/// `install_verified_file` は `rename` 直前に中断を検知して一時ファイルを削除し配置先を変更しないこと。
+/// また Future 破棄後も `spawn_blocking` 終了まで `InProgressGuard` が保持され、
+/// 呼び出し元 `InstallCancel` を汚染せず一時ファイルも残留しないこと。
+#[tokio::test]
+async fn drop_during_extract_keeps_guard_and_cleans_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("a.zip");
+    std::fs::write(&zip_path, make_zip(&[(&deno_entry(), b"deno-bin")])).unwrap();
+    let out = dir.path().join("extracted.part");
+
+    // 1. 戻り値 TempFileGuard を drop すると展開済み一時ファイルが削除される
+    let guard = extract_single_entry(
+        &zip_path,
+        &deno_entry(),
+        &out,
+        4096,
+        &RunCancel::from_external(&InstallCancel::new()),
+    )
+    .unwrap();
+    assert!(out.exists());
+    drop(guard);
+    assert!(!out.exists());
+
+    // 2. install_verified_file は rename 直前にキャンセルを検知し配置先を守って一時ファイルを削除する
+    let dest = dir.path().join("deno.exe");
+    std::fs::write(&dest, b"existing").unwrap();
+    let temp = dir.path().join("pending.part");
+    std::fs::write(&temp, b"new-content").unwrap();
+    let cancelled = InstallCancel::new();
+    cancelled.cancel();
+    let err = install_verified_file(
+        TempFileGuard::new(temp.clone()),
+        &dest,
+        &RunCancel::from_external(&cancelled),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ManagedInstallError::Cancelled), "{err:?}");
+    assert!(!temp.exists());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"existing");
+
+    // 3. 展開タスク実行中に Future が破棄されても、ブロッキング処理終了まで排他が保持され
+    //    終了時に一時ファイルと排他が解放される（決定論的検証）
+    let guarded_dest = ManagedTool::Deno.installed_path(dir.path());
+    let in_progress = Arc::new(InProgressGuard::acquire(&guarded_dest).unwrap());
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let (run_cancel, drop_guard) = RunCancel::new(&InstallCancel::new());
+    let ext_cancel = run_cancel.external.clone();
+    let cancel_in_task = run_cancel.clone();
+    let in_progress_task = Arc::clone(&in_progress);
+    let blocking = tokio::task::spawn_blocking(move || {
+        let _in_progress = in_progress_task;
+        let _ = started_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        assert!(cancel_in_task.is_cancelled());
+    });
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    drop(in_progress);
+    drop(drop_guard);
+    assert!(
+        !ext_cancel.is_cancelled(),
+        "内部破棄ガードは呼び出し元の InstallCancel を汚染しないこと"
+    );
+    assert!(
+        matches!(
+            InProgressGuard::acquire(&guarded_dest),
+            Err(ManagedInstallError::AlreadyInProgress(_))
+        ),
+        "ブロッキング終了前は排他が維持されること"
+    );
+    let _ = release_tx.send(());
+    blocking.await.unwrap();
+    drop(
+        InProgressGuard::acquire(&guarded_dest).expect("ブロッキング終了後に排他が解放されること"),
+    );
+
+    // 4. install_with_config の Extracting 到達直後に Future を破棄しても
+    //    外部 InstallCancel を汚さず、配置先未作成・一時ファイル残留ゼロ・排他解放済みになる
+    let install_dir = tempfile::tempdir().unwrap();
+    let big_payload = vec![0u8; 8 * 1024 * 1024];
+    let zip_bytes = make_zip(&[(&deno_entry(), &big_payload)]);
+    let deno_asset_name = test_asset(ManagedTool::Deno, 1).asset_name;
+    let checksum = format!("{}  {}\n", sha256_hex(&zip_bytes), deno_asset_name);
+    let (port, srv) = spawn_mock(vec![Mock::Ok(checksum.into_bytes()), Mock::Ok(zip_bytes)]);
+    let asset = test_asset(ManagedTool::Deno, port);
+    let http = HttpClients::new().unwrap();
+    let external_cancel = InstallCancel::new();
+    let extracting = Arc::new(tokio::sync::Notify::new());
+    let extracting_cb = Arc::clone(&extracting);
+    let on_event = move |ev: ManagedInstallEvent| {
+        if matches!(
+            ev,
+            ManagedInstallEvent::Phase {
+                phase: ManagedInstallPhase::Extracting,
+                ..
+            }
+        ) {
+            extracting_cb.notify_one();
+        }
+    };
+    {
+        let fut = install_with_config(
+            &http,
+            ManagedTool::Deno,
+            &asset,
+            install_dir.path(),
+            UrlPolicy::LoopbackTestOnly { allowed_port: port },
+            test_limits(),
+            &on_event,
+            &external_cancel,
+        );
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            _ = extracting.notified() => {
+                // Extracting 進入直後に Future を破棄する
+            }
+            res = &mut fut => panic!("Extracting 通知前に完了した: {res:?}"),
+        }
+    }
+    assert!(
+        !external_cancel.is_cancelled(),
+        "Future 破棄で呼び出し元 InstallCancel が汚染されないこと"
+    );
+    srv.join().unwrap();
+
+    let deno_dest = ManagedTool::Deno.installed_path(install_dir.path());
+    let settle_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if InProgressGuard::acquire(&deno_dest).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "ブロッキング終了後に排他が解放されること"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!deno_dest.exists(), "破棄後に配置先が作られてはならない");
+    assert!(
+        temp_files(install_dir.path()).is_empty(),
+        "破棄後に .part / .zip.part が残留してはならない: {:?}",
+        temp_files(install_dir.path())
+    );
 }

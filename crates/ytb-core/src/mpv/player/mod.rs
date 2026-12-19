@@ -229,6 +229,8 @@ pub(crate) struct MpvPlayer {
     applied_ytdl_format: Mutex<String>,
     /// ワーカーへ直近適用済みの正規化済み PO Token（`loadfile` フォールバック時の差分同期用）。
     applied_po_token: Mutex<Option<String>>,
+    /// ワーカーへ直近適用済みの `js-runtimes` raw option 文字列（`ytdl-raw-options` 差分同期用）。
+    applied_js_runtime_raw: Mutex<Option<String>>,
     /// 現在の読み込みが `file-loaded` へ到達済みか（ライブ配信 `duration == 0.0` を含む再生中判定）。
     current_file_loaded: AtomicBool,
     /// 現在の読み込みが `eof-reached` に達しているか。

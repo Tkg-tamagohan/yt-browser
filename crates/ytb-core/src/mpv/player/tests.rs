@@ -3937,3 +3937,177 @@ async fn mpv_mc_04_load_initial_media_warm_hit_reject_evict_and_mpv_isolation() 
         srv.abort();
     }
 }
+
+/// ウォームプレイヤーの `ytdl-raw-options` 差分同期で `js-runtimes="deno:<絶対パス>"` を
+/// PO Token 追加・変更・クリア後も保持し、両方 `None` になったときのみ `clr` を送ること、
+/// および `js_runtime_deno` 変更時に結合値で `set` して `ytdl_verbose_enabled` を戻すことを検証する。
+#[tokio::test]
+async fn build_worker_ytdl_sync_preserves_js_runtime_and_clears_only_when_both_none() {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+
+    let deno_a = std::env::temp_dir().join("ytb-test-deno-a.exe");
+    let deno_b = std::env::temp_dir().join("ytb-test-deno-b.exe");
+    let deno_c = std::env::temp_dir().join("ytb-test-deno-c.exe");
+    let js_opt_a = crate::yt::js_runtime_raw_option(Some(&deno_a)).expect("deno_a raw option");
+    let js_opt_b = crate::yt::js_runtime_raw_option(Some(&deno_b)).expect("deno_b raw option");
+    let js_opt_c = crate::yt::js_runtime_raw_option(Some(&deno_c)).expect("deno_c raw option");
+    let fmt = super::super::DEFAULT_YTDL_FORMAT;
+
+    let (ipc, ev_rx, _received, push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::YtbPlayer, ipc, ev_rx, None, None)
+            .await;
+
+    // (a) deno 設定ありで PO Token 追加・変更・クリアしても js-runtimes が残り clr にならない
+    crate::util::lock(&player.spawn_opts).js_runtime_deno = Some(deno_a.clone());
+    *crate::util::lock(&player.applied_js_runtime_raw) = Some(js_opt_a.clone());
+    assert!(player.build_worker_ytdl_sync_commands(fmt, None).is_empty());
+
+    let cmds = player.build_worker_ytdl_sync_commands(fmt, Some("web.gvs+TOK1"));
+    assert_eq!(
+        cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("set"),
+            json!(format!(
+                "extractor-args=youtube:po_token=web.gvs+TOK1,{js_opt_a}"
+            )),
+        ]]
+    );
+    player.record_worker_ytdl_applied(fmt, Some("web.gvs+TOK1"));
+
+    let cmds = player.build_worker_ytdl_sync_commands(fmt, Some("web.gvs+TOK2"));
+    assert_eq!(
+        cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("set"),
+            json!(format!(
+                "extractor-args=youtube:po_token=web.gvs+TOK2,{js_opt_a}"
+            )),
+        ]]
+    );
+    player.record_worker_ytdl_applied(fmt, Some("web.gvs+TOK2"));
+
+    let cmds = player.build_worker_ytdl_sync_commands(fmt, None);
+    assert_eq!(
+        cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("set"),
+            json!(js_opt_a),
+        ]]
+    );
+    player.record_worker_ytdl_applied(fmt, None);
+
+    // (b) po_token と js_runtime_deno が両方 None のときだけ clr を送る
+    crate::util::lock(&player.spawn_opts).js_runtime_deno = None;
+    let cmds = player.build_worker_ytdl_sync_commands(fmt, None);
+    assert_eq!(
+        cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("clr"),
+            json!(""),
+        ]]
+    );
+    player.record_worker_ytdl_applied(fmt, None);
+
+    // (c) js_runtime_deno 変更時に新しい結合値で set し、ytdl_verbose_enabled をリセットする
+    player.ytdl_verbose_enabled.store(true, Ordering::Release);
+    crate::util::lock(&player.spawn_opts).js_runtime_deno = Some(deno_b.clone());
+    let cmds = player.build_worker_ytdl_sync_commands(fmt, None);
+    assert_eq!(
+        cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("set"),
+            json!(js_opt_b),
+        ]]
+    );
+    player.record_worker_ytdl_applied(fmt, None);
+    assert!(!player.ytdl_verbose_enabled.load(Ordering::Acquire));
+
+    player.record_worker_ytdl_applied(fmt, Some("web.gvs+TOK3"));
+    player.ytdl_verbose_enabled.store(true, Ordering::Release);
+    crate::util::lock(&player.spawn_opts).js_runtime_deno = Some(deno_c.clone());
+    let cmds = player.build_worker_ytdl_sync_commands(fmt, Some("web.gvs+TOK3"));
+    assert_eq!(
+        cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("set"),
+            json!(format!(
+                "extractor-args=youtube:po_token=web.gvs+TOK3,{js_opt_c}"
+            )),
+        ]]
+    );
+    player.record_worker_ytdl_applied(fmt, Some("web.gvs+TOK3"));
+    assert!(!player.ytdl_verbose_enabled.load(Ordering::Acquire));
+
+    player.abort_pump().await;
+    drop(push_tx);
+    srv.abort();
+
+    // (d) PrefetchContext 接続時は DB の deno.path 変更を effective_js_runtime_deno が反映する
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let deno_file = dir.path().join("deno.exe");
+    #[cfg(not(windows))]
+    let deno_file = dir.path().join("deno");
+    std::fs::write(&deno_file, b"stub").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&deno_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let db = crate::db::Db::connect_in_memory().unwrap();
+    db.setting_set(
+        crate::yt::SETTING_DENO_PATH,
+        &deno_file.display().to_string(),
+    )
+    .unwrap();
+    let ctx = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let (ipc, ev_rx, _received, push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        Some(ctx),
+        None,
+    )
+    .await;
+    assert_eq!(
+        player.effective_js_runtime_deno(),
+        Some(PathBuf::from(&deno_file))
+    );
+    let expected_raw = crate::yt::js_runtime_raw_option(Some(&deno_file)).unwrap();
+    let cmds = player.build_worker_ytdl_sync_commands(fmt, Some("web.gvs+CTX"));
+    assert_eq!(
+        cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("set"),
+            json!(format!(
+                "extractor-args=youtube:po_token=web.gvs+CTX,{expected_raw}"
+            )),
+        ]]
+    );
+
+    player.abort_pump().await;
+    drop(push_tx);
+    srv.abort();
+}
