@@ -310,22 +310,48 @@ mod tests {
         assert!(!player_state_unchanged(&base, &diff_instance));
         assert!(!player_card_display_changed(&base, &diff_instance));
 
-        // 残りフィールド（duration / fps / state / mute / format / audio_device / sid）
+        // 残り 13 表示フィールド（video_id / pause / duration / fps / state / volume / mute / speed / media_title / format / audio_device / sid / is_live）
+        let mut video_id = base.clone();
+        video_id.video_id = "aqz-KE-bpKQ".to_string();
+        let mut pause = base.clone();
+        pause.pause = !pause.pause;
         let mut duration = base.clone();
         duration.duration = 120.0;
         let mut fps = base.clone();
         fps.fps = 30.0;
         let mut status = base.clone();
         status.state = PlayStatus::Paused;
+        let mut volume = base.clone();
+        volume.volume += 5.0;
         let mut mute = base.clone();
         mute.mute = true;
+        let mut speed = base.clone();
+        speed.speed = 1.5;
+        let mut media_title = base.clone();
+        media_title.media_title = "別のタイトル".to_string();
         let mut fmt = base.clone();
         fmt.format = "bestvideo+bestaudio".to_string();
         let mut audio = base.clone();
         audio.audio_device = "wasapi/speakers".to_string();
         let mut sid = base.clone();
         sid.sid = "1".to_string();
-        for changed in [&duration, &fps, &status, &mute, &fmt, &audio, &sid] {
+        let mut is_live = base.clone();
+        is_live.is_live = true;
+        for changed in [
+            &video_id,
+            &pause,
+            &duration,
+            &fps,
+            &status,
+            &volume,
+            &mute,
+            &speed,
+            &media_title,
+            &fmt,
+            &audio,
+            &sid,
+            &is_live,
+        ] {
             assert!(!player_state_unchanged(&base, changed));
             assert!(player_card_display_changed(&base, changed));
         }
