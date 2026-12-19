@@ -158,9 +158,18 @@ impl SmtcDiffFilter {
         self.applied = Some(state);
     }
 
-    /// 記録済み状態を消去する（再初期化時や終了時）。
+    /// 記録済み状態を消去する（再初期化時、終了時、反映失敗時）。
     pub(crate) fn reset(&mut self) {
         self.applied = None;
+    }
+
+    /// 適用結果を反映する。成功時のみ記録し、失敗時は次回エッジで全項目を再適用できるよう消去する。
+    pub(crate) fn record_apply_result(&mut self, desired: &SmtcDesiredState, succeeded: bool) {
+        if succeeded {
+            self.mark_applied(desired.clone());
+        } else {
+            self.reset();
+        }
     }
 }
 
@@ -358,12 +367,17 @@ impl WindowSmtcController {
                 }
             }
         }
-        if let Some(handle) = self.handle.as_ref() {
-            if let Err(error) = handle.apply_state(desired, effective_diff) {
+        let Some(handle) = self.handle.as_ref() else {
+            return;
+        };
+        let succeeded = match handle.apply_state(desired, effective_diff) {
+            Ok(()) => true,
+            Err(error) => {
                 tracing::warn!(%error, "Windows SMTC 状態の反映に失敗しました");
+                false
             }
-        }
-        self.filter.mark_applied(desired.clone());
+        };
+        self.filter.record_apply_result(desired, succeeded);
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -576,6 +590,38 @@ mod tests {
         // reset 後は再度全項目変更扱いになること。
         filter.reset();
         assert_eq!(filter.compute_diff(&base), SmtcStateDiff::all());
+    }
+
+    #[test]
+    fn diff_filter_resets_on_apply_failure_and_reapplies_all_on_next_edge() {
+        let mut filter = SmtcDiffFilter::default();
+        let applied = sample_state();
+        filter.record_apply_result(&applied, true);
+        assert!(filter.compute_diff(&applied).is_empty());
+
+        // タイトルと再生状態を同時変更したが途中失敗したケースを模擬する。
+        let mut failed_next = applied.clone();
+        failed_next.title = "Updated Title".to_string();
+        failed_next.playback_status = SmtcPlaybackStatus::Paused;
+        assert_eq!(
+            filter.compute_diff(&failed_next),
+            SmtcStateDiff {
+                enabled_changed: false,
+                status_changed: true,
+                metadata_changed: true,
+                nav_changed: false,
+            }
+        );
+        filter.record_apply_result(&failed_next, false);
+
+        // 次の実状態変化エッジ（例: Paused -> Playing、タイトルは同じ）で全項目が再適用対象になること。
+        let mut subsequent = failed_next.clone();
+        subsequent.playback_status = SmtcPlaybackStatus::Playing;
+        assert_eq!(filter.compute_diff(&subsequent), SmtcStateDiff::all());
+
+        // 成功後は同一状態の重複更新が再び抑止されること。
+        filter.record_apply_result(&subsequent, true);
+        assert!(filter.compute_diff(&subsequent).is_empty());
     }
 
     #[cfg(windows)]

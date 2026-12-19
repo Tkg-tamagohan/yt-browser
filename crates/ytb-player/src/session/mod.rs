@@ -546,7 +546,8 @@ impl PlayerSession {
         let Some((pause, playback, video, cache_update)) = ({
             let mut core = crate::sync::lock_or_recover(&self.core);
             let pause = target_pause.unwrap_or(!core.pause);
-            if target_pause.is_some() && pause == core.pause {
+            // keep-open=yes 契約では EOF 待機中にシークなしで再生状態へ戻さない。
+            if (target_pause.is_some() && pause == core.pause) || (!pause && core.eof_reached) {
                 None
             } else {
                 if pause {

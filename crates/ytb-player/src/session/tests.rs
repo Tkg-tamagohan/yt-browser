@@ -4884,3 +4884,76 @@ fn smtc_03_media_next_and_previous_emit_smtc_action_broadcast_events() {
     }
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn smtc_04_media_play_during_eof_keeps_paused_and_notifier_inactive() {
+    let session = PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        10.0,
+    );
+    let generation = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation += 1;
+        core.generation
+    };
+    session.finish_load(generation, track, 10.0);
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.eof_reached = true;
+        core.pause = true;
+    }
+    session.window_link().set_session_eof_reached(true);
+    session.window_link().set_paused(true);
+    assert!(
+        !session.position_notifier_active(),
+        "EOF 待機中は position_notifier_active が false であること"
+    );
+
+    let mut rx = session.subscribe();
+    let observe = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                serde_json::json!("observe_property"),
+                serde_json::json!(1),
+                serde_json::json!("pause"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(observe.response.error, "success");
+    while rx.try_recv().is_ok() {}
+
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MediaPlay);
+    session.process_window_input_events();
+
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    assert_eq!(
+        session.property_value("eof-reached"),
+        Some(Value::Bool(true))
+    );
+    assert!(
+        session.window_link().playback_paused(),
+        "WindowPlaybackLink の一時停止状態が維持されること"
+    );
+    assert!(
+        !session.position_notifier_active(),
+        "EOF 待機中の MediaPlay 後も position_notifier_active が false のままであること"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "EOF 待機中の MediaPlay では pause=false イベントを送出しないこと"
+    );
+}
