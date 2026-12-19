@@ -10,7 +10,8 @@
 //! 意図的なフェイルストップを維持すること。
 
 use std::sync::{
-    Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, WaitTimeoutResult,
+    Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    WaitTimeoutResult,
 };
 use std::time::Duration;
 
@@ -20,6 +21,17 @@ pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `Mutex` を非ブロッキングでロックし、競合中（`WouldBlock`）のみ `None` を返す。
+/// 汚染状態（`Poisoned`）であっても保持中の値を回収して `Some` で返す。
+#[inline]
+pub fn try_lock_or_recover<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// `RwLock` の読み取りロックを取得し、汚染状態であっても保持中の値を回収して返す。
@@ -184,5 +196,17 @@ mod tests {
         assert!(*ready);
         drop(ready);
         notifier.join().expect("notifier thread should finish");
+    }
+
+    /// SYNC-05: try_lock_or_recover が汚染済み Mutex を回収し、競合中のみ None を返すこと。
+    #[test]
+    fn sync_05_try_lock_or_recover_handles_poisoned_and_contended_mutex() {
+        let mutex = Arc::new(Mutex::new(7_u32));
+        poison_mutex(&mutex, |v| *v = 21);
+
+        let guard = try_lock_or_recover(&mutex).expect("poisoned mutex should still be acquired");
+        assert_eq!(*guard, 21);
+        assert!(try_lock_or_recover(&mutex).is_none());
+        drop(guard);
     }
 }

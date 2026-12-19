@@ -443,11 +443,10 @@ struct ActiveAudioBinding {
 }
 
 fn notify_cpal_wake(wake: &(Mutex<bool>, Condvar)) {
-    if let Ok(mut signaled) = wake.0.lock() {
-        *signaled = true;
-        drop(signaled);
-        wake.1.notify_all();
-    }
+    let mut signaled = crate::sync::lock_or_recover(&wake.0);
+    *signaled = true;
+    drop(signaled);
+    wake.1.notify_all();
 }
 
 fn make_wake_notifier(wake: &Arc<(Mutex<bool>, Condvar)>) -> StreamWakeNotify {
@@ -679,10 +678,9 @@ impl CpalAudioSink {
 
 impl Drop for CpalAudioSink {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.active_slot.lock() {
-            if let Some(mut active) = slot.take() {
-                active.shutdown();
-            }
+        let mut slot = crate::sync::lock_or_recover(&self.active_slot);
+        if let Some(mut active) = slot.take() {
+            active.shutdown();
         }
     }
 }
@@ -1418,8 +1416,9 @@ fn fill_from_active_binding_with_state<T>(
     let channels_usize = usize::from(channels);
     let mut should_notify_wake = false;
     {
-        let Ok(guard) = binding.try_lock() else {
-            // 切替競合（WouldBlock）や異常時はブロックせず無音出力し、RT スレッドの優先度逆転待ちを排除する。
+        let Some(guard) = crate::sync::try_lock_or_recover(binding) else {
+            // 切替競合（WouldBlock）時はブロックせず無音出力し、RT スレッドの優先度逆転待ちを排除する。
+            // 汚染状態（Poisoned）は回収して音声クロックと EOF 通知の恒久停止を防ぐ。
             fill_silence(data);
             fade_state.clear();
             return;
@@ -1857,6 +1856,18 @@ struct DeferredAudioSink {
     waiter: Arc<(Mutex<bool>, Condvar)>,
 }
 
+struct DeferredWakeGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DeferredWakeGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = crate::sync::lock_or_recover(lock);
+        *done = true;
+        drop(done);
+        cvar.notify_all();
+    }
+}
+
 impl DeferredAudioSink {
     fn spawn() -> Arc<dyn AudioSink> {
         if std::env::var("YTB_PLAYER_AUDIO").ok().as_deref() == Some("null") {
@@ -1869,24 +1880,15 @@ impl DeferredAudioSink {
         if let Err(error) = thread::Builder::new()
             .name("ytb-audio-init".to_string())
             .spawn(move || {
+                // select_audio_sink() がパニックした場合でも待機側を確実に起床させる。
+                let _wake_guard = DeferredWakeGuard(bg_waiter);
                 let sink = select_audio_sink();
                 let _ = bg_ready.set(sink);
-                let (lock, cvar) = &*bg_waiter;
-                if let Ok(mut done) = lock.lock() {
-                    *done = true;
-                    drop(done);
-                    cvar.notify_all();
-                }
             })
         {
             tracing::warn!(%error, "音声シンク初期化スレッド起動失敗のため同期初期化へ退避");
+            let _wake_guard = DeferredWakeGuard(Arc::clone(&waiter));
             let _ = ready.set(select_audio_sink());
-            let (lock, cvar) = &*waiter;
-            if let Ok(mut done) = lock.lock() {
-                *done = true;
-                drop(done);
-                cvar.notify_all();
-            }
         }
         Arc::new(Self { ready, waiter })
     }
@@ -2843,5 +2845,55 @@ mod tests {
             !playback.scratch_non_empty.load(Ordering::Acquire),
             "finish_seek 後は scratch_non_empty=false へ同期リセットされること"
         );
+    }
+
+    /// AUDIO-POISON-01: 汚染された wake Mutex でも notify_cpal_wake が signaled 更新と起床を行うこと。
+    #[test]
+    fn notify_cpal_wake_recovers_and_wakes_on_poisoned_mutex() {
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let poison_target = Arc::clone(&wake);
+        let handle = thread::spawn(move || {
+            let _guard = poison_target.0.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("intentional wake poison");
+        });
+        assert!(handle.join().is_err());
+        assert!(wake.0.is_poisoned());
+
+        let waiter_wake = Arc::clone(&wake);
+        let notifier = thread::spawn(move || {
+            notify_cpal_wake(&waiter_wake);
+        });
+
+        let mut signaled = crate::sync::lock_or_recover(&wake.0);
+        while !*signaled {
+            let (next, result) =
+                crate::sync::wait_timeout_or_recover(&wake.1, signaled, Duration::from_secs(2));
+            signaled = next;
+            assert!(
+                !result.timed_out() || *signaled,
+                "汚染済み wake に対して notify_cpal_wake が起床通知を失わないこと"
+            );
+        }
+        drop(signaled);
+        notifier.join().expect("notifier thread should finish");
+    }
+
+    /// AUDIO-POISON-02: DeferredWakeGuard が初期化スレッドのパニック時にも待機側を起床させ、
+    /// DeferredAudioSink::inner が NullAudioSink フォールバックへ到達できること。
+    #[test]
+    fn deferred_wake_guard_wakes_inner_after_init_thread_panic() {
+        let ready: Arc<OnceLock<Arc<dyn AudioSink>>> = Arc::new(OnceLock::new());
+        let waiter = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg_waiter = Arc::clone(&waiter);
+        let handle = thread::spawn(move || {
+            let _guard = DeferredWakeGuard(bg_waiter);
+            panic!("intentional init failure");
+        });
+        assert!(handle.join().is_err());
+
+        let sink = DeferredAudioSink { ready, waiter };
+        let resolved = sink.inner();
+        assert_eq!(resolved.spec(), NullAudioSink::new().spec());
+        assert!(resolved.supports_output_device("auto"));
     }
 }

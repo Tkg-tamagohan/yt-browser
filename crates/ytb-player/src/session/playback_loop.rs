@@ -146,7 +146,7 @@ impl PlayerSession {
         match (&video, &streaming_audio, shared_demuxer) {
             // 分離 DASH（2 本の独立 demuxer）は映像/音声シークを並列実行してシーク RTT を短縮する。
             (Some(video), Some(streaming), false) => {
-                seek_split_streams_in_parallel(
+                let (video_ok, audio_ok) = seek_split_streams_in_parallel(
                     || {
                         if keep_cache {
                             video.seek_keep_cache(target);
@@ -158,6 +158,17 @@ impl PlayerSession {
                         if let Err(error) = streaming.seek(target) {
                             tracing::warn!(%error, "音声ストリームのシークに失敗");
                         }
+                    },
+                );
+                // パニック吸収時に遮断済みのデコード世代・音声出力フラグが無エラーで残留しないようエラー経路へ合流させる。
+                record_split_seek_outcome(
+                    video_ok.is_some(),
+                    audio_ok.is_some(),
+                    |message| {
+                        let _ = video.shared().set_error(message.to_string());
+                    },
+                    |message| {
+                        let _ = streaming.buffer().set_error(message.to_string());
                     },
                 );
             }
@@ -1179,6 +1190,20 @@ where
     })
 }
 
+pub(super) fn record_split_seek_outcome(
+    video_ok: bool,
+    audio_ok: bool,
+    on_video_panic: impl FnOnce(&'static str),
+    on_audio_panic: impl FnOnce(&'static str),
+) {
+    if !video_ok {
+        on_video_panic("映像シークスレッドが異常終了しました");
+    }
+    if !audio_ok {
+        on_audio_panic("音声シークスレッドが異常終了しました");
+    }
+}
+
 pub(super) fn position_notifier_active(paused: bool, loaded: bool) -> bool {
     !paused && loaded
 }
@@ -1219,7 +1244,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
-    use super::seek_split_streams_in_parallel;
+    use super::{record_split_seek_outcome, seek_split_streams_in_parallel};
 
     #[test]
     fn split_dash_seek_runs_video_and_audio_in_parallel() {
@@ -1245,5 +1270,25 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "分離 DASH シークが直列化または異常遅延していないこと"
         );
+    }
+
+    /// SEEK-PANIC-01: 分離 DASH 並列シークで片側がパニックした際にエラー記録コールバックが発火すること。
+    #[test]
+    fn split_dash_seek_reports_panic_for_failed_stream_only() {
+        let (video_ok, audio_ok) =
+            seek_split_streams_in_parallel(|| panic!("intentional video seek panic"), || "audio");
+        assert!(video_ok.is_none());
+        assert_eq!(audio_ok, Some("audio"));
+
+        let mut video_error = None;
+        let mut audio_error = None;
+        record_split_seek_outcome(
+            video_ok.is_some(),
+            audio_ok.is_some(),
+            |msg| video_error = Some(msg),
+            |msg| audio_error = Some(msg),
+        );
+        assert!(video_error.is_some());
+        assert!(audio_error.is_none());
     }
 }

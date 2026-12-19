@@ -130,25 +130,27 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
         });
     let window_link = session.window_link();
     window_link.set_window_mode(true);
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("tokio runtime を構築できません: {error}");
+            return 1;
+        }
+    };
     let endpoint = options.ipc_server.clone();
     let server_session = std::sync::Arc::clone(&session);
     let server_thread = thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                eprintln!("tokio runtime を構築できません: {error}");
-                return 1;
-            }
-        };
         runtime.block_on(async move {
             server_session.start_position_notifier();
+            let shutdown_session = std::sync::Arc::clone(&server_session);
             match ytb_player::ipc::run_ipc_server(&endpoint, server_session).await {
                 Ok(()) => 0,
                 Err(error) => {
                     eprintln!("{error}");
+                    shutdown_session.request_shutdown();
                     1
                 }
             }

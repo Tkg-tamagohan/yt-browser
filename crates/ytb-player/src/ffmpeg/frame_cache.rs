@@ -904,7 +904,7 @@ impl VideoPlaybackShared {
         }
     }
 
-    pub(super) fn set_error(&self, error: String) -> bool {
+    pub(crate) fn set_error(&self, error: String) -> bool {
         self.set_failure(StreamErrorStage::Demux, error)
     }
 
