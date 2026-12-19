@@ -23,6 +23,7 @@ pub mod search;
 pub mod seek;
 pub mod settings;
 pub mod settings_mgmt;
+pub mod shell_notify;
 pub mod shortcuts;
 pub mod updater;
 pub mod video_actions;

@@ -13,9 +13,10 @@ use crate::components::scrollbar::ScrollTargetKey;
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::settings::{
-    apply_committed_field, build_save_plan, can_edit_or_save_settings, effective_quality_format,
-    parse_settings_form_state, reconcile_settings_diff_expanded, resolve_quality_to_apply,
-    select_quality_apply_targets, should_confirm_unsaved_leave, CommittedField, SETTING_KEYS,
+    apply_committed_field, build_save_plan, can_edit_or_save_settings, decide_tab_switch,
+    effective_quality_format, parse_settings_form_state, reconcile_settings_diff_expanded,
+    resolve_quality_to_apply, select_quality_apply_targets, CommittedField, TabSwitchDecision,
+    TabSwitchGuardInput, TabSwitchOrigin, SETTING_KEYS,
 };
 use crate::logic::settings_mgmt::should_continue_settings_save;
 use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
@@ -159,59 +160,62 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.saving
-            || self.settings.mgmt.ops_busy.is_active()
-            || crate::logic::overlays::is_operation_locked_by_update_apply(
+        let decision = decide_tab_switch(TabSwitchGuardInput {
+            origin: TabSwitchOrigin::UserNavBar,
+            update_locked: crate::logic::overlays::is_operation_locked_by_update_apply(
                 self.app_update.installing,
                 self.is_update_modal_open(),
-            )
-        {
-            return;
+            ),
+            settings_saving: self.settings.saving,
+            settings_ops_busy: self.settings.mgmt.ops_busy.is_active(),
+            loading_or_uninitialized: !self.settings.initialized || self.settings.loading,
+            confirm_unsaved: self.confirm_unsaved,
+            has_changes: self.settings_has_unsaved_changes(),
+            from_settings: self.active_tab == NavTab::Settings,
+            to_settings: tab == NavTab::Settings,
+        });
+        match decision {
+            TabSwitchDecision::Blocked => {}
+            TabSwitchDecision::ConfirmUnsavedLeave => {
+                self.capture_modal_prev_focus(window, cx);
+                self.blur_any_focused_text_input(window, cx);
+                self.close_video_context_menu(cx);
+                self.close_feed_dropdown(cx);
+                self.close_play_dropdown(cx);
+                self.settings_ops_confirm = None;
+                self.settings_leave_target = Some(tab);
+                self.settings_leave_modal_focus_index = 0;
+                self.settings_leave_modal_focus_state.clear();
+                window.focus(&self.settings_leave_modal_focus, cx);
+                cx.notify();
+            }
+            TabSwitchDecision::Switch => {
+                self.switch_tab(tab, cx);
+                cx.notify();
+            }
         }
-        if should_confirm_unsaved_leave(
-            !self.settings.initialized || self.settings.loading,
-            self.confirm_unsaved,
-            self.settings_has_unsaved_changes(),
-            self.active_tab == NavTab::Settings,
-            tab == NavTab::Settings,
-        ) {
-            self.capture_modal_prev_focus(window, cx);
-            self.blur_any_focused_text_input(window, cx);
-            self.close_video_context_menu(cx);
-            self.close_feed_dropdown(cx);
-            self.close_play_dropdown(cx);
-            self.settings_ops_confirm = None;
-            self.settings_leave_target = Some(tab);
-            self.settings_leave_modal_focus_index = 0;
-            self.settings_leave_modal_focus_state.clear();
-            window.focus(&self.settings_leave_modal_focus, cx);
-            cx.notify();
-            return;
-        }
-        self.switch_tab(tab, cx);
-        cx.notify();
     }
 
     /// 非 `Window` 経路（キュー開始・ブックマーク再生・deep link・トースト再生・各画面の非同期再生完了）からの自動タブ遷移。
     /// `/settings` で保存中または未保存離脱確認対象の場合は強制遷移せずモーダル確認へ委譲する。
     pub(super) fn switch_tab_respecting_unsaved(&mut self, tab: NavTab, cx: &mut Context<Self>) {
-        if crate::logic::overlays::is_operation_locked_by_update_apply(
-            self.app_update.installing,
-            self.is_update_modal_open(),
-        ) {
-            return;
-        }
-        if self.active_tab == NavTab::Settings && tab != NavTab::Settings {
-            if self.settings.saving || self.settings.mgmt.ops_busy.is_active() {
-                return;
-            }
-            if should_confirm_unsaved_leave(
-                !self.settings.initialized || self.settings.loading,
-                self.confirm_unsaved,
-                self.settings_has_unsaved_changes(),
-                true,
-                false,
-            ) {
+        let decision = decide_tab_switch(TabSwitchGuardInput {
+            origin: TabSwitchOrigin::Programmatic,
+            update_locked: crate::logic::overlays::is_operation_locked_by_update_apply(
+                self.app_update.installing,
+                self.is_update_modal_open(),
+            ),
+            settings_saving: self.settings.saving,
+            settings_ops_busy: self.settings.mgmt.ops_busy.is_active(),
+            loading_or_uninitialized: !self.settings.initialized || self.settings.loading,
+            confirm_unsaved: self.confirm_unsaved,
+            has_changes: self.settings_has_unsaved_changes(),
+            from_settings: self.active_tab == NavTab::Settings,
+            to_settings: tab == NavTab::Settings,
+        });
+        match decision {
+            TabSwitchDecision::Blocked => {}
+            TabSwitchDecision::ConfirmUnsavedLeave => {
                 // 非 Window 経路のため即時 MS-IME 未確定解除を行い、次フレーム render で背面 blur とモーダル focus を実行する
                 self.promote_mouse_down_prev_focus();
                 self.clear_all_text_input_marked_text(cx);
@@ -224,10 +228,11 @@ impl ShellView {
                 self.settings_leave_modal_focus_state
                     .request_deferred_focus();
                 cx.notify();
-                return;
+            }
+            TabSwitchDecision::Switch => {
+                self.switch_tab(tab, cx);
             }
         }
-        self.switch_tab(tab, cx);
     }
 
     /// 未保存変更を保存済みスナップショットへ戻す。

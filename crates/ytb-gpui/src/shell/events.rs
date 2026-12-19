@@ -12,7 +12,11 @@ use ytb_core::workflow;
 
 use crate::components::toast::{ToastAction, ToastKind};
 use crate::i18n::{sponsor_category_label, t, t_fmt, Language, SETTING_UI_LANGUAGE};
-use crate::logic::deeplink::{parse_open_url, OpenTarget};
+use crate::logic::deeplink::{
+    plan_open_url_dispatch, plan_open_url_playlist_completion, plan_open_url_video_completion,
+    OpenUrlDispatch, OpenUrlPlaylistOutcome, OpenUrlTargetTab, OpenUrlToastKind,
+    OpenUrlVideoOutcome,
+};
 use crate::logic::feed::{player_navigate_on_play, SETTING_PLAYER_NAVIGATE_ON_PLAY};
 use crate::logic::livewait::format_wait_status_toast;
 use crate::logic::playback_error::{
@@ -21,6 +25,9 @@ use crate::logic::playback_error::{
 use crate::logic::queue::should_emit_player_ended_toast;
 use crate::logic::seek::SponsorSegment;
 use crate::logic::settings::{ui_confirm_unsaved_enabled, SETTING_UI_CONFIRM_UNSAVED};
+use crate::logic::shell_notify::{
+    plan_core_event_ui_effect, CoreEventKind, EventToastPolicy, ShellTab,
+};
 use crate::logic::shortcuts::{shortcuts_enabled, SETTING_UI_SHORTCUTS};
 use crate::theme::{
     Density, ThemeMode, UiFontFamily, SETTING_UI_DENSITY, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME,
@@ -95,6 +102,31 @@ pub(super) fn coalesce_event_batch(batch: Vec<Arc<AppEvent>>) -> Vec<Arc<AppEven
     }
 
     out
+}
+
+fn to_shell_tab(tab: NavTab) -> ShellTab {
+    match tab {
+        NavTab::Play => ShellTab::Play,
+        NavTab::Feed => ShellTab::Feed,
+        NavTab::Search => ShellTab::Search,
+        NavTab::Library => ShellTab::Library,
+        NavTab::Settings => ShellTab::Settings,
+    }
+}
+
+fn to_nav_tab(tab: OpenUrlTargetTab) -> NavTab {
+    match tab {
+        OpenUrlTargetTab::Play => NavTab::Play,
+        OpenUrlTargetTab::Library => NavTab::Library,
+    }
+}
+
+fn to_toast_kind(kind: OpenUrlToastKind) -> ToastKind {
+    match kind {
+        OpenUrlToastKind::Info => ToastKind::Info,
+        OpenUrlToastKind::Success => ToastKind::Success,
+        OpenUrlToastKind::Danger => ToastKind::Danger,
+    }
 }
 
 impl ShellView {
@@ -210,19 +242,29 @@ impl ShellView {
                 false
             }
             AppEvent::FeedNewItems(ev) => {
-                if self.active_tab == NavTab::Feed {
+                let fx = plan_core_event_ui_effect(
+                    CoreEventKind::FeedNewItems,
+                    to_shell_tab(self.active_tab),
+                );
+                if fx.toast == EventToastPolicy::Always {
                     let count_str = ev.count.to_string();
                     self.push_toast(
                         t_fmt(self.lang, "feed.newItems", &[("count", &count_str)]),
                         ToastKind::Info,
                         cx,
                     );
+                }
+                if fx.reload_feed {
                     self.feed_load_items(cx);
                 }
-                false
+                fx.notify_shell
             }
             AppEvent::FeedStatus(ev) => {
-                if self.active_tab == NavTab::Feed {
+                let fx = plan_core_event_ui_effect(
+                    CoreEventKind::FeedStatus,
+                    to_shell_tab(self.active_tab),
+                );
+                if fx.toast == EventToastPolicy::Always {
                     let kind = match ev.level.as_str() {
                         "error" => ToastKind::Danger,
                         "warn" => ToastKind::Warn,
@@ -234,19 +276,27 @@ impl ShellView {
                         cx,
                     );
                 }
-                false
+                fx.notify_shell
             }
             AppEvent::FeedKindUpdated(_) => {
-                if self.active_tab == NavTab::Feed {
+                let fx = plan_core_event_ui_effect(
+                    CoreEventKind::FeedKindUpdated,
+                    to_shell_tab(self.active_tab),
+                );
+                if fx.reload_feed {
                     self.feed_load_items(cx);
                 }
-                false
+                fx.notify_shell
             }
             AppEvent::FeedReadUpdated(_) => {
-                if self.active_tab == NavTab::Feed {
+                let fx = plan_core_event_ui_effect(
+                    CoreEventKind::FeedReadUpdated,
+                    to_shell_tab(self.active_tab),
+                );
+                if fx.reload_feed {
                     self.feed_load_items(cx);
                 }
-                false
+                fx.notify_shell
             }
             AppEvent::LiveWaitStatus(ev) => {
                 let kind = match ev.level.as_str() {
@@ -300,8 +350,12 @@ impl ShellView {
                 false
             }
             AppEvent::ChatStatus(st) => {
+                let fx = plan_core_event_ui_effect(
+                    CoreEventKind::ChatStatus,
+                    to_shell_tab(self.active_tab),
+                );
                 self.handle_chat_status(st.clone(), cx);
-                false
+                fx.notify_shell
             }
             AppEvent::ChatReset(rst) => {
                 self.handle_chat_reset(rst.clone(), cx);
@@ -374,14 +428,17 @@ impl ShellView {
     // =========================================================================
 
     pub(super) fn handle_open_url_item(&mut self, item: OpenUrlItem, cx: &mut Context<Self>) {
-        if !self.deeplink_dedup.accept(item.seq) {
-            return;
-        }
-        match parse_open_url(&item.url) {
-            Some(OpenTarget::Video {
+        match plan_open_url_dispatch(
+            &mut self.deeplink_dedup,
+            item.seq,
+            &item.url,
+            self.queue_init_done,
+        ) {
+            OpenUrlDispatch::IgnoreDuplicate => {}
+            OpenUrlDispatch::PlayVideo {
                 video_id,
                 start_sec,
-            }) => {
+            } => {
                 let players = Arc::clone(&self.players);
                 let db = self.db.clone();
                 let rt = self.rt_handle.clone();
@@ -397,23 +454,44 @@ impl ShellView {
                         .await;
                     let _ = this.update(cx, |view, cx| match res {
                         Ok(Ok(_)) => {
-                            if view.navigate_on_play {
-                                view.switch_tab_respecting_unsaved(NavTab::Play, cx);
+                            let plan = plan_open_url_video_completion(
+                                OpenUrlVideoOutcome::Ok,
+                                view.navigate_on_play,
+                            );
+                            if let Some(target_tab) = plan.navigate_to {
+                                view.switch_tab_respecting_unsaved(to_nav_tab(target_tab), cx);
                             }
                             view.push_toast(
-                                t_fmt(view.lang, "deeplink.playing", &[("videoId", &vid_for_msg)]),
-                                ToastKind::Info,
+                                t_fmt(view.lang, plan.toast_key, &[("videoId", &vid_for_msg)]),
+                                to_toast_kind(plan.toast_kind),
                                 cx,
                             );
                         }
                         Ok(Err(e)) => {
-                            view.push_play_error_toast(&e, "deeplink.failed", cx);
+                            let plan = plan_open_url_video_completion(
+                                OpenUrlVideoOutcome::WorkflowError,
+                                view.navigate_on_play,
+                            );
+                            if plan.use_play_error_toast {
+                                view.push_play_error_toast(&e, plan.toast_key, cx);
+                            } else {
+                                let msg = e.to_string();
+                                view.push_toast(
+                                    t_fmt(view.lang, plan.toast_key, &[("message", &msg)]),
+                                    to_toast_kind(plan.toast_kind),
+                                    cx,
+                                );
+                            }
                         }
                         Err(e) => {
+                            let plan = plan_open_url_video_completion(
+                                OpenUrlVideoOutcome::JoinError,
+                                view.navigate_on_play,
+                            );
                             let msg = e.to_string();
                             view.push_toast(
-                                t_fmt(view.lang, "deeplink.failed", &[("message", &msg)]),
-                                ToastKind::Danger,
+                                t_fmt(view.lang, plan.toast_key, &[("message", &msg)]),
+                                to_toast_kind(plan.toast_kind),
                                 cx,
                             );
                         }
@@ -421,7 +499,7 @@ impl ShellView {
                 })
                 .detach();
             }
-            Some(OpenTarget::Playlist { url }) => {
+            OpenUrlDispatch::ImportPlaylist { url } => {
                 let ytapi = Arc::clone(&self.ytapi);
                 let resolver = self.ytdlp_resolver.clone();
                 let db = self.db.clone();
@@ -447,31 +525,41 @@ impl ShellView {
                         .await;
                     let _ = this.update(cx, |view, cx| match res {
                         Ok(Ok(pl)) => {
+                            let plan =
+                                plan_open_url_playlist_completion(OpenUrlPlaylistOutcome::Ok);
                             let count_s = pl.item_count.to_string();
                             view.push_toast(
                                 t_fmt(
                                     view.lang,
-                                    "deeplink.imported",
+                                    plan.toast_key,
                                     &[("name", &pl.name), ("count", &count_s)],
                                 ),
-                                ToastKind::Success,
+                                to_toast_kind(plan.toast_kind),
                                 cx,
                             );
-                            view.switch_tab_respecting_unsaved(NavTab::Library, cx);
+                            if let Some(target_tab) = plan.navigate_to {
+                                view.switch_tab_respecting_unsaved(to_nav_tab(target_tab), cx);
+                            }
                         }
                         Ok(Err(e)) => {
+                            let plan = plan_open_url_playlist_completion(
+                                OpenUrlPlaylistOutcome::WorkflowError,
+                            );
                             let msg = e.to_string();
                             view.push_toast(
-                                t_fmt(view.lang, "deeplink.failed", &[("message", &msg)]),
-                                ToastKind::Danger,
+                                t_fmt(view.lang, plan.toast_key, &[("message", &msg)]),
+                                to_toast_kind(plan.toast_kind),
                                 cx,
                             );
                         }
                         Err(e) => {
+                            let plan = plan_open_url_playlist_completion(
+                                OpenUrlPlaylistOutcome::JoinError,
+                            );
                             let msg = e.to_string();
                             view.push_toast(
-                                t_fmt(view.lang, "deeplink.failed", &[("message", &msg)]),
-                                ToastKind::Danger,
+                                t_fmt(view.lang, plan.toast_key, &[("message", &msg)]),
+                                to_toast_kind(plan.toast_kind),
                                 cx,
                             );
                         }
@@ -479,14 +567,13 @@ impl ShellView {
                 })
                 .detach();
             }
-            Some(target @ (OpenTarget::Queue { .. } | OpenTarget::PlaylistAdd { .. })) => {
-                if self.queue_init_done {
-                    self.dispatch_queue_or_playlist_add(target, cx);
-                } else {
-                    self.pending_queue_deeplinks.push(target);
-                }
+            OpenUrlDispatch::DispatchQueueTarget(target) => {
+                self.dispatch_queue_or_playlist_add(target, cx);
             }
-            None => {
+            OpenUrlDispatch::BufferPendingQueueTarget(target) => {
+                self.pending_queue_deeplinks.push(target);
+            }
+            OpenUrlDispatch::Unsupported => {
                 self.push_toast(
                     t(self.lang, "deeplink.unsupported").to_string(),
                     ToastKind::Warn,
