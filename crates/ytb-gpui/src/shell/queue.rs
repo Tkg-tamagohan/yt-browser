@@ -105,10 +105,11 @@ impl ShellView {
                             match bookmarks_res {
                                 Ok(mut list) => {
                                     list.sort_by(bookmark_compare);
-                                    if let Some(editing_id) = view.bookmark_edit.editing_id {
-                                        if !list.iter().any(|b| b.id == editing_id) {
-                                            view.cancel_bookmark_label_edit(cx);
-                                        }
+                                    if view
+                                        .bookmark_edit
+                                        .should_cancel_for_list(list.iter().map(|b| b.id))
+                                    {
+                                        view.cancel_bookmark_label_edit(cx);
                                     }
                                     view.bookmarks = list;
                                 }
@@ -316,11 +317,11 @@ impl ShellView {
                 .set_offset(gpui::point(px(0.0), px(0.0)));
             self.cancel_autoscroll(cx);
         }
-        if self.save_playlist.open
-            && (fx.selected_queue_invalidated
-                || self.save_playlist.target_key != Some(self.queue_store.selected_queue_key())
-                || !self.selected_queue_has_items())
-        {
+        if self.save_playlist.should_close_after_effects(
+            self.queue_store.selected_queue_key(),
+            fx.selected_queue_invalidated,
+            self.selected_queue_has_items(),
+        ) {
             self.close_save_playlist_input(cx);
         }
         for job in fx.persist_jobs {
@@ -1100,10 +1101,11 @@ impl ShellView {
                 match res {
                     Ok(Ok(mut list)) => {
                         list.sort_by(bookmark_compare);
-                        if let Some(editing_id) = view.bookmark_edit.editing_id {
-                            if !list.iter().any(|b| b.id == editing_id) {
-                                view.cancel_bookmark_label_edit(cx);
-                            }
+                        if view
+                            .bookmark_edit
+                            .should_cancel_for_list(list.iter().map(|b| b.id))
+                        {
+                            view.cancel_bookmark_label_edit(cx);
                         }
                         view.bookmarks = list;
                     }
@@ -1184,7 +1186,7 @@ impl ShellView {
     }
 
     fn remove_bookmark(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.bookmark_edit.editing_id == Some(id) {
+        if self.bookmark_edit.should_cancel_for_removed(id) {
             self.cancel_bookmark_label_edit(cx);
         }
         let db = self.db.clone();
@@ -2147,5 +2149,214 @@ impl ShellView {
             cx,
         ));
         container
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::queue_panel_surface_of;
+    use crate::logic::bookmark::BookmarkEditState;
+    use crate::logic::deeplink::{
+        plan_open_url_dispatch, OpenTarget, OpenUrlDispatch, SeqDeduper,
+    };
+    use crate::logic::queue::{
+        apply_player_media_title_to_queue, QueuePanelSideTab, QueueStore, SavePlaylistInputState,
+    };
+    use crate::logic::shell_notify::{
+        should_notify_shell_on_player_state, PlayerStateNotifyInput, QueuePanelSurface, ShellTab,
+    };
+    use crate::logic::shortcuts::{
+        can_dispatch_shortcut, has_visible_focused_text_input, is_bookmark_label_input_visible,
+        is_save_playlist_input_visible, ShortcutAction, ShortcutGuard, TextInputFocusState,
+    };
+    use ytb_core::model::VideoRef;
+
+    /// QL-17: 起動時 `pending_queue_deeplinks` 保留ドレイン契約と、
+    /// `QueuePanelSurface`・インライン入力欄自動閉鎖・ショートカット抑止・再描画通知の横断連動を検証する。
+    #[test]
+    fn ql_17_startup_deeplink_drain_and_queue_panel_surface_contracts() {
+        // 1) 初期化未完了時は Queue / PlaylistAdd を FIFO 保留し、重複 seq を弾き、Video は保留しない
+        let mut dedup = SeqDeduper::with_capacity(8);
+        let mut pending: Vec<OpenTarget> = Vec::new();
+        let queue_url = "yt-browser://queue?url=https%3A%2F%2Fyoutu.be%2FjNQXAC9IVRw";
+        let pl_add_url =
+            "yt-browser://playlist_add?url=https%3A%2F%2Fyoutu.be%2Faqz-KE-bpKQ&playlist_id=7";
+        let video_url = "yt-browser://open?url=https%3A%2F%2Fyoutu.be%2FLXb3EKWsInQ";
+
+        match plan_open_url_dispatch(&mut dedup, 1, queue_url, false) {
+            OpenUrlDispatch::BufferPendingQueueTarget(target) => pending.push(target),
+            other => panic!("expected buffered queue target, got {other:?}"),
+        }
+        assert_eq!(
+            plan_open_url_dispatch(&mut dedup, 1, queue_url, false),
+            OpenUrlDispatch::IgnoreDuplicate
+        );
+        match plan_open_url_dispatch(&mut dedup, 2, pl_add_url, false) {
+            OpenUrlDispatch::BufferPendingQueueTarget(target) => pending.push(target),
+            other => panic!("expected buffered playlist_add target, got {other:?}"),
+        }
+        assert_eq!(
+            plan_open_url_dispatch(&mut dedup, 3, video_url, false),
+            OpenUrlDispatch::PlayVideo {
+                video_id: "LXb3EKWsInQ".to_string(),
+                start_sec: None,
+            }
+        );
+
+        // 初期化完了後は std::mem::take で FIFO ドレインし、後続は即時 DispatchQueueTarget となる
+        let drained = std::mem::take(&mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(
+            drained,
+            vec![
+                OpenTarget::Queue {
+                    video_id: "jNQXAC9IVRw".to_string(),
+                },
+                OpenTarget::PlaylistAdd {
+                    video_id: "aqz-KE-bpKQ".to_string(),
+                    playlist_id: 7,
+                },
+            ]
+        );
+        assert_eq!(
+            plan_open_url_dispatch(&mut dedup, 4, queue_url, true),
+            OpenUrlDispatch::DispatchQueueTarget(OpenTarget::Queue {
+                video_id: "jNQXAC9IVRw".to_string(),
+            })
+        );
+
+        // ドレインされた Queue 項目を投入した直後は非空となり、保存入力欄が維持される
+        let mut store = QueueStore::new();
+        let mut save_state = SavePlaylistInputState::default();
+        let mut bm_state = BookmarkEditState::default();
+        let _ = store
+            .queue_add(&VideoRef {
+                video_id: "jNQXAC9IVRw".to_string(),
+                title: "jNQXAC9IVRw".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            })
+            .expect("queue add succeeds");
+        let sel_key = store.selected_queue_key();
+        assert_eq!(sel_key, None);
+        assert!(save_state.open(sel_key));
+        assert!(bm_state.begin_edit(42));
+        assert!(!save_state.should_close_after_effects(sel_key, false, true));
+
+        // 2) 全 4 Surface で可視判定・再描画通知契約を検証する
+        for (idx, (open, side_tab, expected_surface)) in [
+            (false, None, QueuePanelSurface::Closed),
+            (true, None, QueuePanelSurface::QueueList),
+            (
+                true,
+                Some(QueuePanelSideTab::Waits),
+                QueuePanelSurface::Waits,
+            ),
+            (
+                true,
+                Some(QueuePanelSideTab::Bookmarks),
+                QueuePanelSurface::Bookmarks,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.panel_open = open;
+            store.panel_side_tab = side_tab;
+            let surface = queue_panel_surface_of(&store);
+            assert_eq!(surface, expected_surface);
+
+            let on_queue_items = surface == QueuePanelSurface::QueueList;
+            let on_bookmarks = surface == QueuePanelSurface::Bookmarks;
+            let has_items = store
+                .queue_at(store.selected_queue_key())
+                .is_some_and(|q| !q.items.is_empty());
+            assert_eq!(
+                is_save_playlist_input_visible(open, on_queue_items, save_state.open, has_items),
+                expected_surface == QueuePanelSurface::QueueList
+            );
+            assert_eq!(
+                is_bookmark_label_input_visible(
+                    open,
+                    on_bookmarks,
+                    !bm_state.should_cancel_for_list([42]),
+                ),
+                expected_surface == QueuePanelSurface::Bookmarks
+            );
+
+            // 非 Play タブでは QueueList 表示中の初回タイトル補完のみシェル再描画通知される
+            let vid = format!("vidQl17_{idx:03}");
+            let _ = store.remember_meta(&VideoRef {
+                video_id: vid.clone(),
+                title: vid.clone(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            });
+            let (_fx, queue_title_changed) =
+                apply_player_media_title_to_queue(&mut store, &vid, "Resolved");
+            assert_eq!(queue_title_changed, on_queue_items);
+            assert_eq!(
+                should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                    active_tab: ShellTab::Feed,
+                    queue_surface: surface,
+                    is_new_card: false,
+                    state_unchanged: false,
+                    display_changed: false,
+                    chat_panel_changed: false,
+                    queue_title_changed,
+                }),
+                on_queue_items
+            );
+        }
+
+        // 3) 一時キュー空化と編集中ブックマーク消滅／削除後は自動閉鎖判定が true になり、
+        //    残存フォーカスハンドルがショートカットを恒久抑止しない
+        store.panel_open = true;
+        store.panel_side_tab = None;
+        let remove_fx = store.queue_remove_at(None, 0);
+        let has_items_after_remove = store
+            .queue_at(store.selected_queue_key())
+            .is_some_and(|q| !q.items.is_empty());
+        assert!(!has_items_after_remove);
+        assert!(save_state.should_close_after_effects(
+            store.selected_queue_key(),
+            remove_fx.selected_queue_invalidated,
+            has_items_after_remove,
+        ));
+        assert!(bm_state.should_cancel_for_list([99]));
+        assert!(bm_state.should_cancel_for_removed(42));
+        save_state.close();
+        bm_state.cancel_edit();
+
+        let stale_inputs = [
+            TextInputFocusState {
+                visible: is_save_playlist_input_visible(
+                    store.panel_open,
+                    true,
+                    save_state.open,
+                    has_items_after_remove,
+                ),
+                handle_focused: true,
+            },
+            TextInputFocusState {
+                visible: is_bookmark_label_input_visible(
+                    store.panel_open,
+                    true,
+                    bm_state.editing_id.is_some(),
+                ),
+                handle_focused: true,
+            },
+        ];
+        assert!(!has_visible_focused_text_input(&stale_inputs));
+        assert!(can_dispatch_shortcut(
+            true,
+            ShortcutAction::QueueToggle,
+            ShortcutGuard {
+                text_input_focused: has_visible_focused_text_input(&stale_inputs),
+                ..Default::default()
+            },
+        ));
     }
 }

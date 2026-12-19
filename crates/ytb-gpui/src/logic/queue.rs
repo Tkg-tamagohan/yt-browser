@@ -302,6 +302,22 @@ impl SavePlaylistInputState {
             false
         }
     }
+
+    /// `QueueEffects` 適用後に「プレイリストとして保存」入力欄を自動閉鎖すべきか判定する。
+    ///
+    /// 展開中かつ、選択中キューの無効化・対象キューの切替・対象キュー空化（または消滅）の
+    /// いずれかが成立したときに `true` を返す。
+    pub fn should_close_after_effects(
+        &self,
+        selected_key: QueueKey,
+        selected_queue_invalidated: bool,
+        selected_queue_has_items: bool,
+    ) -> bool {
+        self.open
+            && (selected_queue_invalidated
+                || self.target_key != Some(selected_key)
+                || !selected_queue_has_items)
+    }
 }
 
 /// 非エラーの `player://ended` で通常終了トーストを送出すべきか判定する（仕様決定 AA）。
@@ -2408,5 +2424,34 @@ mod tests {
         let (_fx, notify_other_tab) =
             apply_player_media_title_to_queue(&mut store, "LXb3EKWsInQ", "Costa Rica 4K");
         assert!(!notify_other_tab);
+    }
+
+    /// QL-16: `SavePlaylistInputState::should_close_after_effects` の全 5 分岐（未展開・維持・無効化・対象不一致・空化）。
+    #[test]
+    fn ql_16_save_playlist_should_close_after_effects_branches() {
+        let mut st = SavePlaylistInputState::default();
+
+        // 1) 未展開ならどの条件が立っても閉鎖判定しない
+        assert!(!st.should_close_after_effects(None, false, true));
+        assert!(!st.should_close_after_effects(None, true, false));
+        assert!(!st.should_close_after_effects(Some(7), true, false));
+
+        // 2) 展開中・対象一致・無効化なし・項目ありは維持（false）
+        assert!(st.open(Some(7)));
+        assert!(!st.should_close_after_effects(Some(7), false, true));
+
+        // 3) 選択キュー無効化なら閉鎖（true）
+        assert!(st.should_close_after_effects(Some(7), true, true));
+
+        // 4) 対象キュー不一致（別キュー切替／target_key 未設定）なら閉鎖（true）
+        assert!(st.should_close_after_effects(None, false, true));
+        assert!(st.should_close_after_effects(Some(9), false, true));
+
+        // 5) 対象キュー空化（または消滅）なら閉鎖（true）
+        assert!(st.should_close_after_effects(Some(7), false, false));
+
+        // open == true でも target_key == None のときは不一致として閉鎖（true）
+        st.target_key = None;
+        assert!(st.should_close_after_effects(None, false, true));
     }
 }
