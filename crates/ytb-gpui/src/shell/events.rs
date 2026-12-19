@@ -402,9 +402,14 @@ impl ShellView {
                         self.custom_quality_format = Some(cf);
                         return true;
                     }
-                } else if ev.key == ytb_core::yt::SETTING_YTDLP_PATH {
+                } else if ev.key == ytb_core::yt::SETTING_YTDLP_PATH
+                    || ev.key == ytb_core::yt::SETTING_DENO_PATH
+                    || ev.key == ytb_core::mpv::SETTING_PLAYER_BACKEND
+                {
                     self.refresh_deps_status(cx);
-                    self.refresh_ytdlp_status(cx);
+                    if ev.key == ytb_core::yt::SETTING_YTDLP_PATH {
+                        self.refresh_ytdlp_status(cx);
+                    }
                 }
                 false
             }

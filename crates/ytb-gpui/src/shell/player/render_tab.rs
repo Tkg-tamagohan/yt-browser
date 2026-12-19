@@ -101,11 +101,15 @@ impl ShellView {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .unwrap_or("?");
+        let ytdlp_busy = self.ytdlp_updating
+            || self
+                .deps_install
+                .is_running(ytb_core::deps::managed::ManagedTool::YtDlp);
         let expand_diag = should_expand_play_diag(
             self.db_schema_version,
             self.db_error.as_deref(),
             self.ytdlp_checking,
-            self.ytdlp_updating,
+            ytdlp_busy,
             ytdlp_ready,
         );
         let narrow_play = player_is_narrow_layout(viewport_width, self.queue_store.panel_open);
@@ -115,7 +119,7 @@ impl ShellView {
             } else {
                 theme.fg_muted
             };
-            let ytdlp_color = if !self.ytdlp_checking && !self.ytdlp_updating && !ytdlp_ready {
+            let ytdlp_color = if !self.ytdlp_checking && !ytdlp_busy && !ytdlp_ready {
                 theme.warn
             } else {
                 theme.fg_muted
@@ -228,13 +232,13 @@ impl ShellView {
                     .child(
                         button(
                             "play-ytdlp-update",
-                            if self.ytdlp_updating {
+                            if ytdlp_busy {
                                 t(lang, "play.ytdlp.updating")
                             } else {
                                 t(lang, "play.ytdlp.update")
                             },
                             ButtonVariant::Ghost,
-                            self.ytdlp_updating,
+                            ytdlp_busy || self.deps_install.is_any_running(),
                             theme,
                             cx.listener(|this, _, _, cx| {
                                 this.run_ytdlp_update(cx);

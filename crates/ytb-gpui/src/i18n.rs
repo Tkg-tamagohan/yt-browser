@@ -180,6 +180,57 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("deps.ok", "利用可能"),
     ("deps.missing", "未検出"),
     ("deps.recheck", "再確認"),
+    ("deps.managedBadge", "アプリ管理"),
+    ("deps.install.button", "自動導入"),
+    ("deps.install.reinstall", "再導入 / 更新"),
+    ("deps.install.cancel", "キャンセル"),
+    ("deps.install.cancelling", "中止中..."),
+    ("deps.install.phase.checksum", "チェックサムを取得中..."),
+    ("deps.install.phase.downloading", "ダウンロード中..."),
+    ("deps.install.phase.verifying", "SHA-256 を検証中..."),
+    ("deps.install.phase.extracting", "展開中..."),
+    ("deps.install.phase.installing", "配置中..."),
+    ("deps.install.succeeded", "{tool} を導入しました: {path}"),
+    ("deps.install.cancelled", "{tool} の導入をキャンセルしました"),
+    ("deps.install.failed", "{tool} の導入に失敗: {message}"),
+    (
+        "deps.install.replaceBusyToast",
+        "{tool} が使用中のため置き換えできません。再生や他の更新を終了して再試行してください。",
+    ),
+    (
+        "deps.install.error.replaceBusy",
+        "再生中または他のプロセスが使用中のため置き換えできません。終了してから再試行してください。",
+    ),
+    (
+        "deps.install.error.alreadyInProgress",
+        "同じ配置先への導入がすでに進行中です。",
+    ),
+    (
+        "deps.install.error.checksumMismatch",
+        "SHA-256 が公式チェックサムと一致しなかったため配置を中止しました。",
+    ),
+    (
+        "deps.install.error.network",
+        "通信またはサーバー応答に失敗しました。",
+    ),
+    (
+        "deps.install.error.unsupportedPlatform",
+        "この環境は管理導入の対象外です。",
+    ),
+    (
+        "deps.install.error.invalidPayload",
+        "チェックサムまたはアーカイブの形式が不正でした。",
+    ),
+    ("deps.install.error.other", "導入処理に失敗しました。"),
+    ("deps.install.errorDetail", "{summary}（{detail}）"),
+    (
+        "deps.install.overriddenBySetting",
+        "設定 {key} で上書き中のため自動導入は無効です。",
+    ),
+    (
+        "deps.install.overriddenByBundled",
+        "同梱バイナリが優先されるため自動導入は無効です。",
+    ),
     // ---- 再生画面 `/` ----
     ("play.title", "URL / 動画 ID で再生"),
     (
@@ -931,7 +982,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.ops.importFailed", "インポートに失敗: {message}"),
     (
         "settings.ops.protectedNote",
-        "ローカル保護設定（youtube.api_key / ytdlp.po_token / ytdlp.path / mpv.extra_args / setup.deps_shown）はエクスポートから除外され、インポート時も現在の値を保持します。",
+        "ローカル保護設定（youtube.api_key / ytdlp.po_token / ytdlp.path / deno.path / mpv.extra_args / setup.deps_shown）はエクスポートから除外され、インポート時も現在の値を保持します。",
     ),
     ("settings.ops.dbSize", "データベースサイズ"),
     ("settings.ops.dbSize.desc", "DB 本体 + WAL の合計"),
@@ -1152,6 +1203,57 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("deps.ok", "Available"),
     ("deps.missing", "Not found"),
     ("deps.recheck", "Recheck"),
+    ("deps.managedBadge", "Managed"),
+    ("deps.install.button", "Install"),
+    ("deps.install.reinstall", "Reinstall / Update"),
+    ("deps.install.cancel", "Cancel"),
+    ("deps.install.cancelling", "Cancelling..."),
+    ("deps.install.phase.checksum", "Fetching checksum..."),
+    ("deps.install.phase.downloading", "Downloading..."),
+    ("deps.install.phase.verifying", "Verifying SHA-256..."),
+    ("deps.install.phase.extracting", "Extracting..."),
+    ("deps.install.phase.installing", "Installing..."),
+    ("deps.install.succeeded", "Installed {tool}: {path}"),
+    ("deps.install.cancelled", "Cancelled installing {tool}"),
+    ("deps.install.failed", "Failed to install {tool}: {message}"),
+    (
+        "deps.install.replaceBusyToast",
+        "{tool} is currently in use and cannot be replaced. Stop playback or other updates and retry.",
+    ),
+    (
+        "deps.install.error.replaceBusy",
+        "Cannot replace while in use by playback or another process. Close it and retry.",
+    ),
+    (
+        "deps.install.error.alreadyInProgress",
+        "An installation to the same destination is already in progress.",
+    ),
+    (
+        "deps.install.error.checksumMismatch",
+        "SHA-256 did not match the official checksum; installation was aborted.",
+    ),
+    (
+        "deps.install.error.network",
+        "Network request or server response failed.",
+    ),
+    (
+        "deps.install.error.unsupportedPlatform",
+        "Managed installation is not supported on this platform.",
+    ),
+    (
+        "deps.install.error.invalidPayload",
+        "Invalid checksum or archive format.",
+    ),
+    ("deps.install.error.other", "Installation failed."),
+    ("deps.install.errorDetail", "{summary} ({detail})"),
+    (
+        "deps.install.overriddenBySetting",
+        "Auto-install is disabled while {key} overrides it.",
+    ),
+    (
+        "deps.install.overriddenByBundled",
+        "Auto-install is disabled while the bundled binary takes precedence.",
+    ),
     // ---- Play screen `/` ----
     ("play.title", "Play by URL / Video ID"),
     (
@@ -1972,7 +2074,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.ops.importFailed", "Import failed: {message}"),
     (
         "settings.ops.protectedNote",
-        "Local protected settings (youtube.api_key, ytdlp.po_token, ytdlp.path, mpv.extra_args, setup.deps_shown) are excluded from export and preserved on import.",
+        "Local protected settings (youtube.api_key, ytdlp.po_token, ytdlp.path, deno.path, mpv.extra_args, setup.deps_shown) are excluded from export and preserved on import.",
     ),
     ("settings.ops.dbSize", "Database size"),
     ("settings.ops.dbSize.desc", "Total of DB and WAL files"),

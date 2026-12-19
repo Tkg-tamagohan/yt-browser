@@ -286,7 +286,8 @@ pub fn run() {
     let ytdlp_resource_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let ytdlp_resolver = yt::YtDlpResolver::new(ytdlp_resource_dir);
+    let ytdlp_resolver = yt::YtDlpResolver::new(ytdlp_resource_dir)
+        .with_managed_bin_dir(Some(paths.managed_bin_dir.clone()));
     let ytapi_initial_key = db
         .setting_get(ytapi::SETTING_YOUTUBE_API_KEY)
         .ok()
@@ -1101,6 +1102,7 @@ mod tests {
             config_dir: Some(PathBuf::from(r"C:\Users\dev\AppData\Roaming")),
             socket_dir: PathBuf::from(r"C:\tmp\ytb\run"),
             thumb_cache_dir: PathBuf::from(r"C:\tmp\ytb\cache\thumbs"),
+            managed_bin_dir: PathBuf::from(r"C:\tmp\ytb\bin"),
             isolated_perf,
             custom_data_dir,
         }

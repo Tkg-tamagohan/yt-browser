@@ -734,6 +734,8 @@ impl ShellView {
         };
         let e_cat = e.clone();
         let e_sponsor = e.clone();
+        let e_install_tool = e.clone();
+        let e_cancel_tool = e.clone();
 
         let cb = SettingsCallbacks {
             on_clear_filter: mk_unit(|this, _, cx| {
@@ -908,6 +910,12 @@ impl ShellView {
             }),
             on_test_ytapi: mk_unit(|this, _, cx| this.settings_test_ytapi(cx)),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
+            on_install_managed_tool: Rc::new(move |tool, _, cx| {
+                e_install_tool.update(cx, |this, cx| this.start_managed_tool_install(tool, cx));
+            }),
+            on_cancel_managed_tool: Rc::new(move |tool, _, cx| {
+                e_cancel_tool.update(cx, |this, cx| this.cancel_managed_tool_install(tool, cx));
+            }),
             on_check_update: mk_unit(|this, _, cx| this.updater_check_manual(cx)),
             sections_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::SettingsBody, cx)),
         };
@@ -917,6 +925,10 @@ impl ShellView {
             &self.settings,
             &self.deps_list,
             self.deps_loading,
+            &self.deps_install,
+            self.deps_overrides,
+            &self.paths.managed_bin_dir,
+            self.ytdlp_updating,
             &self.notice_history,
             self.tz_offset_minutes,
             self.app_update.checking,
