@@ -1,0 +1,792 @@
+//! 個別プレイヤーカードの描画（ヘッダ・操作列・シーク・A-B・関連動画・チャット枠）。
+
+use std::rc::Rc;
+
+use gpui::{div, prelude::*, px, Context, IntoElement, SharedString};
+use ytb_core::model::{PlayStatus, PlayerAction};
+
+use crate::components::button::{button, ButtonVariant};
+use crate::components::dropdown::dropdown_trigger_button;
+use crate::components::related_panel::{render_related_panel, RelatedPanelCallbacks};
+use crate::components::scrollbar::ScrollTargetKey;
+use crate::components::select::{select_group, SelectOption};
+use crate::components::toast::ToastKind;
+use crate::components::tooltip::text_tooltip;
+use crate::components::video_context_menu::{ContextMenuSource, ContextMenuTrigger};
+use crate::i18n::t;
+use crate::logic::ab::AbState;
+use crate::logic::format::{
+    link_copy_text, quality_label, sanitize_media_title, selected_audio_device_label,
+    selected_speed_preset, selected_sub_label, SPEED_PRESETS,
+};
+use crate::logic::player::{
+    player_dropdown_max_widths, player_is_narrow_layout, should_show_jump_to_live_button,
+};
+use crate::logic::queue::LoopMode;
+use crate::platform;
+
+use super::super::overlays::PlayDropdownKind;
+use super::super::{PlayerCardEntry, ShellView};
+
+impl ShellView {
+    pub(super) fn render_player_card(
+        &self,
+        instance_id: u32,
+        entry: &PlayerCardEntry,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let lang = self.lang;
+        let metrics = self.density.metrics();
+        let st = &entry.state;
+
+        let display_title = {
+            let clean = sanitize_media_title(&st.media_title);
+            if clean.is_empty() {
+                st.video_id.clone()
+            } else {
+                clean.to_string()
+            }
+        };
+        let status_label = match st.state {
+            PlayStatus::Idle => "IDLE",
+            PlayStatus::Playing => "PLAYING",
+            PlayStatus::Paused => "PAUSED",
+            PlayStatus::Buffering => "BUFFERING",
+            PlayStatus::Ended => "ENDED",
+        };
+
+        // チャンネル名＋購読ボタン
+        let channel_title = entry
+            .channel
+            .as_ref()
+            .and_then(|c| c.title.clone())
+            .unwrap_or_default();
+        let can_subscribe = entry
+            .channel
+            .as_ref()
+            .is_some_and(|c| c.input.is_some() && !c.subscribed);
+        let is_subscribed = entry.channel.as_ref().is_some_and(|c| c.subscribed);
+
+        let pause_next = !st.pause;
+        let vol_down = (st.volume - 10.0).clamp(0.0, 130.0);
+        let vol_up = (st.volume + 10.0).clamp(0.0, 130.0);
+        let vol_pct = st.volume.round() as i64;
+        let video_id_copy = st.video_id.clone();
+        let media_title_copy = st.media_title.clone();
+
+        // 速度切替（セグメント選択）
+        let speed_options: Vec<SelectOption> = SPEED_PRESETS
+            .iter()
+            .map(|&spd| SelectOption::new(format!("{spd}"), format!("{spd}x")))
+            .collect();
+        let selected_speed = selected_speed_preset(st.speed);
+        let e_speed = cx.entity().clone();
+        let speed_row = select_group(
+            format!("p-{instance_id}-spd"),
+            format!("{}:", t(lang, "player.speed")),
+            &speed_options,
+            &selected_speed,
+            theme,
+            move |val, _, _, cx| {
+                if let Ok(value) = val.parse::<f64>() {
+                    e_speed.update(cx, |this, cx| {
+                        this.send_player_action(instance_id, PlayerAction::Speed { value }, cx);
+                    });
+                }
+            },
+        );
+
+        // 画質・字幕・音声出力先 プルダウン群
+        let open_dd = self
+            .play_dropdown
+            .filter(|d| d.instance_id == instance_id)
+            .map(|d| d.kind);
+
+        let (std_dd_max_w, audio_dd_max_w) =
+            player_dropdown_max_widths(viewport_width, self.queue_store.panel_open);
+
+        let e_q_dd = cx.entity().clone();
+        let quality_group = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(format!("{}:", t(lang, "player.quality"))),
+            )
+            .child(dropdown_trigger_button(
+                SharedString::from(format!("p-{instance_id}-q-dd")),
+                quality_label(lang, &st.format),
+                open_dd == Some(PlayDropdownKind::Quality),
+                Some(std_dd_max_w),
+                theme,
+                move |x, y, win, cx| {
+                    e_q_dd.update(cx, |this, cx| {
+                        this.toggle_play_dropdown(
+                            instance_id,
+                            PlayDropdownKind::Quality,
+                            x,
+                            y,
+                            win,
+                            cx,
+                        );
+                    });
+                },
+            ));
+
+        let e_sub_dd = cx.entity().clone();
+        let sub_group = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(format!("{}:", t(lang, "player.subtitle"))),
+            )
+            .child(dropdown_trigger_button(
+                SharedString::from(format!("p-{instance_id}-sub-dd")),
+                selected_sub_label(lang, &st.sid, &st.sub_tracks),
+                open_dd == Some(PlayDropdownKind::Subtitle),
+                Some(std_dd_max_w),
+                theme,
+                move |x, y, win, cx| {
+                    e_sub_dd.update(cx, |this, cx| {
+                        this.toggle_play_dropdown(
+                            instance_id,
+                            PlayDropdownKind::Subtitle,
+                            x,
+                            y,
+                            win,
+                            cx,
+                        );
+                    });
+                },
+            ));
+
+        let current_audio = if st.audio_device.is_empty() {
+            "auto"
+        } else {
+            st.audio_device.as_str()
+        };
+        let e_audio_dd = cx.entity().clone();
+        let audio_group = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(format!("{}:", t(lang, "player.audioDevice"))),
+            )
+            .child(dropdown_trigger_button(
+                SharedString::from(format!("p-{instance_id}-adev-dd")),
+                selected_audio_device_label(lang, current_audio, &self.audio_devices),
+                open_dd == Some(PlayDropdownKind::AudioDevice),
+                Some(audio_dd_max_w),
+                theme,
+                move |x, y, win, cx| {
+                    e_audio_dd.update(cx, |this, cx| {
+                        this.toggle_play_dropdown(
+                            instance_id,
+                            PlayDropdownKind::AudioDevice,
+                            x,
+                            y,
+                            win,
+                            cx,
+                        );
+                    });
+                },
+            ))
+            .child(
+                button(
+                    SharedString::from(format!("p-{instance_id}-adev-refresh")),
+                    if self.audio_devices_loading {
+                        t(lang, "player.audioDevice.loading")
+                    } else {
+                        t(lang, "player.audioDevice.refresh")
+                    },
+                    ButtonVariant::Ghost,
+                    self.audio_devices_loading,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.refresh_audio_devices(cx);
+                    }),
+                )
+                .tooltip(text_tooltip(
+                    t(lang, "player.audioDevice.refresh.tooltip"),
+                    theme,
+                )),
+            );
+
+        let selectors_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .min_w_0()
+            .child(quality_group)
+            .child(sub_group)
+            .child(audio_group);
+
+        // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
+        let loop_mode = self.queue_store.loop_mode(instance_id);
+        let ab_state = self.ab_store.state_for(instance_id, &st.video_id);
+        let ab_busy = self.ab_in_flight.contains(&instance_id);
+        let carrying_queue = self.queue_store.queue_key_of_instance(instance_id);
+        let vid_for_ab = st.video_id.clone();
+        let vid_for_bm = st.video_id.clone();
+        let vid_for_chat = st.video_id.clone();
+        let vid_for_popout = st.video_id.clone();
+        let pos_for_bm = st.position;
+        let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
+        let chat_popup_open = self.has_open_chat_popup(&st.video_id);
+
+        let extra_actions_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                button(
+                    SharedString::from(format!("p-{instance_id}-queue")),
+                    t(lang, "queue.show"),
+                    if carrying_queue.is_some() {
+                        ButtonVariant::Selected
+                    } else {
+                        ButtonVariant::Default
+                    },
+                    false,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let target_key = this
+                            .queue_store
+                            .queue_key_of_instance(instance_id)
+                            .unwrap_or(None);
+                        this.open_queue_panel_for_key(target_key, cx);
+                        cx.notify();
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "player.queue.tooltip"), theme)),
+            )
+            .child(
+                button(
+                    SharedString::from(format!("p-{instance_id}-ab")),
+                    t(lang, ab_state.label_key()),
+                    if ab_state != AbState::Off {
+                        ButtonVariant::Selected
+                    } else {
+                        ButtonVariant::Default
+                    },
+                    ab_busy,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.cycle_player_ab(instance_id, vid_for_ab.clone(), cx);
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "player.ab.tooltip"), theme)),
+            )
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-bookmark")),
+                t(lang, "bookmark.add"),
+                ButtonVariant::Default,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.add_bookmark(vid_for_bm.clone(), pos_for_bm, cx);
+                }),
+            ))
+            .child(
+                button(
+                    SharedString::from(format!("p-{instance_id}-related")),
+                    if entry.related.open {
+                        t(lang, "related.hide")
+                    } else {
+                        t(lang, "related.show")
+                    },
+                    if entry.related.open {
+                        ButtonVariant::Selected
+                    } else {
+                        ButtonVariant::Default
+                    },
+                    false,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_related_panel(instance_id, cx);
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "player.related.tooltip"), theme)),
+            )
+            .child(
+                button(
+                    SharedString::from(format!("p-{instance_id}-chat")),
+                    if chat_open {
+                        t(lang, "chat.hide")
+                    } else {
+                        t(lang, "chat.show")
+                    },
+                    if chat_open {
+                        ButtonVariant::Selected
+                    } else {
+                        ButtonVariant::Default
+                    },
+                    false,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.toggle_chat_panel(instance_id, vid_for_chat.clone(), cx);
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "player.chat.tooltip"), theme)),
+            );
+
+        let narrow_card = player_is_narrow_layout(viewport_width, self.queue_store.panel_open);
+        let card_title_col = div()
+            .when(narrow_card, |el| el.w_full())
+            .when(!narrow_card, |el| el.flex_1())
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(theme.fg)
+                    .child(format!("#{instance_id} {display_title}")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(status_label)
+                    .when(st.fps.is_finite() && st.fps > 0.0, |el| {
+                        el.child(format!("{:.0} fps", st.fps))
+                    })
+                    .when(!channel_title.is_empty(), |el| {
+                        el.child(div().min_w_0().truncate().child(channel_title))
+                    }),
+            );
+        let card_header_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .min_w_0()
+            .child(
+                button(
+                    SharedString::from(format!("p-{instance_id}-loop")),
+                    t(lang, loop_mode.label_key()),
+                    if loop_mode != LoopMode::None {
+                        ButtonVariant::Selected
+                    } else {
+                        ButtonVariant::Default
+                    },
+                    false,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.cycle_player_loop(instance_id, cx);
+                    }),
+                )
+                .tooltip(text_tooltip(t(lang, "player.loop.tooltip"), theme)),
+            )
+            .when(can_subscribe || is_subscribed || entry.subscribing, |el| {
+                let label = if entry.subscribing {
+                    t(lang, "player.channel.subscribing")
+                } else if is_subscribed {
+                    t(lang, "player.channel.subscribed")
+                } else {
+                    t(lang, "player.channel.subscribe")
+                };
+                el.child(button(
+                    SharedString::from(format!("p-{instance_id}-subch")),
+                    label,
+                    ButtonVariant::Default,
+                    is_subscribed || entry.subscribing,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.subscribe_card_channel(instance_id, cx);
+                    }),
+                ))
+            })
+            .child(button(
+                SharedString::from(format!("p-{instance_id}-close")),
+                t(lang, "player.close"),
+                ButtonVariant::Danger,
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    this.close_player(instance_id, cx);
+                }),
+            ));
+        let card_header = if narrow_card {
+            div()
+                .flex()
+                .flex_col()
+                .items_stretch()
+                .gap_2()
+                .min_w_0()
+                .child(card_title_col)
+                .child(card_header_actions)
+        } else {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .min_w_0()
+                .child(card_title_col)
+                .child(card_header_actions)
+        };
+
+        let mut card = div()
+            .id(("ytb-player-card", instance_id as usize))
+            .min_w_0()
+            .p(px(metrics.row_pad_y + 4.0))
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            // タイトル + 状態バッジ + チャンネル購読
+            .child(card_header)
+            // 自前シークバー
+            .child(entry.seek_bar.clone())
+            // トランスポート・音量・コマ送り
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(button(
+                        SharedString::from(format!("p-{instance_id}-pause")),
+                        if st.pause {
+                            t(lang, "player.resume")
+                        } else {
+                            t(lang, "player.pause")
+                        },
+                        ButtonVariant::Primary,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.send_player_action(
+                                instance_id,
+                                PlayerAction::Pause { value: pause_next },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .when(should_show_jump_to_live_button(st), |el| {
+                        el.child(button(
+                            SharedString::from(format!("p-{instance_id}-live")),
+                            t(lang, "player.jumpToLive"),
+                            ButtonVariant::Default,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.send_player_action(instance_id, PlayerAction::JumpToLive, cx);
+                            }),
+                        ))
+                    })
+                    .child(
+                        button(
+                            SharedString::from(format!("p-{instance_id}-chat-popout")),
+                            t(lang, "player.chatPopout"),
+                            if chat_popup_open {
+                                ButtonVariant::Selected
+                            } else {
+                                ButtonVariant::Default
+                            },
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_chat_popup(instance_id, vid_for_popout.clone(), cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "player.chatPopout.tooltip"), theme)),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("p-{instance_id}-fb")),
+                            t(lang, "player.frameBack"),
+                            ButtonVariant::Default,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.send_player_action(
+                                    instance_id,
+                                    PlayerAction::FrameBackStep,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "player.frameBack.tooltip"), theme)),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("p-{instance_id}-ff")),
+                            t(lang, "player.frameForward"),
+                            ButtonVariant::Default,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.send_player_action(instance_id, PlayerAction::FrameStep, cx);
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "player.frameForward.tooltip"), theme)),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("p-{instance_id}-vdown")),
+                            format!("{} -10", t(lang, "player.volume")),
+                            ButtonVariant::Ghost,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.send_player_action(
+                                    instance_id,
+                                    PlayerAction::Volume { value: vol_down },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "player.volumeDown.tooltip"), theme)),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .text_xs()
+                            .text_color(theme.fg)
+                            .child(format!("{vol_pct}%")),
+                    )
+                    .child(
+                        button(
+                            SharedString::from(format!("p-{instance_id}-vup")),
+                            "+10",
+                            ButtonVariant::Ghost,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.send_player_action(
+                                    instance_id,
+                                    PlayerAction::Volume { value: vol_up },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .tooltip(text_tooltip(t(lang, "player.volumeUp.tooltip"), theme)),
+                    ),
+            )
+            // 再生設定とセレクタ
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border_row)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(speed_row)
+                    .child(selectors_row),
+            )
+            // ウィンドウと補助操作（前面化・スクショ・リンクコピー・概要欄・拡張アクション）
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border_row)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(button(
+                                SharedString::from(format!("p-{instance_id}-focus")),
+                                t(lang, "player.focus"),
+                                ButtonVariant::Default,
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.send_player_action(
+                                        instance_id,
+                                        PlayerAction::FocusWindow,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("p-{instance_id}-shot")),
+                                t(lang, "player.screenshot"),
+                                ButtonVariant::Default,
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.take_screenshot(instance_id, cx);
+                                }),
+                            ))
+                            .child(button(
+                                SharedString::from(format!("p-{instance_id}-copy")),
+                                t(lang, "player.copyLink"),
+                                ButtonVariant::Default,
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    let text = link_copy_text(&video_id_copy, &media_title_copy);
+                                    platform::write_clipboard_text(cx, text);
+                                    this.push_toast(
+                                        t(this.lang, "player.copyLink.done").to_string(),
+                                        ToastKind::Success,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(
+                                button(
+                                    SharedString::from(format!("p-{instance_id}-desc")),
+                                    if entry.desc_open {
+                                        t(lang, "player.desc.close")
+                                    } else {
+                                        t(lang, "player.desc.open")
+                                    },
+                                    if entry.desc_open {
+                                        ButtonVariant::Selected
+                                    } else {
+                                        ButtonVariant::Default
+                                    },
+                                    false,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_description(instance_id, cx);
+                                    }),
+                                )
+                                .tooltip(text_tooltip(t(lang, "player.desc.tooltip"), theme)),
+                            ),
+                    )
+                    .child(extra_actions_row),
+            );
+
+        if entry.desc_open {
+            card = card.child(self.render_desc_panel(instance_id, entry, cx));
+        }
+
+        if entry.related.open {
+            let active_trigger = match self.context_menu.target().map(|t| &t.trigger) {
+                Some(ContextMenuTrigger::ActionButton(k)) => Some(k.as_str()),
+                _ => None,
+            };
+            let selected_row = self.selected_related_row_for_instance(instance_id);
+            let source = ContextMenuSource::RelatedPanel { instance_id };
+
+            let e_play = cx.entity().clone();
+            let e_block = cx.entity().clone();
+            let e_fav = cx.entity().clone();
+            let e_pl_menu = cx.entity().clone();
+            let e_ctx = cx.entity().clone();
+            let e_wl = cx.entity().clone();
+            let e_qadd = cx.entity().clone();
+            let e_qnext = cx.entity().clone();
+            let e_lw = cx.entity().clone();
+
+            let related_actions_placement = if narrow_card {
+                crate::components::video_row::ActionsPlacement::FullWidthBelow
+            } else {
+                crate::components::video_row::ActionsPlacement::Below
+            };
+            card = card.child(render_related_panel(
+                instance_id,
+                &entry.related,
+                &self.image_cache,
+                &self.thumbs,
+                &self.live_wait_ids,
+                active_trigger,
+                selected_row,
+                related_actions_placement,
+                metrics,
+                theme,
+                lang,
+                RelatedPanelCallbacks {
+                    on_play: Rc::new(move |vid, _, cx| {
+                        e_play.update(cx, |this, cx| this.play_related_video(vid, cx));
+                    }),
+                    on_block: Rc::new(move |ch_id, ch_title, _, cx| {
+                        e_block.update(cx, |this, cx| {
+                            this.block_related_channel(instance_id, ch_id, ch_title, cx);
+                        });
+                    }),
+                    on_toggle_fav: Rc::new(move |video, faved, _, cx| {
+                        e_fav.update(cx, |this, cx| {
+                            this.toggle_favorite_for_source(source, video, faved, cx);
+                        });
+                    }),
+                    on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, win, cx| {
+                        e_pl_menu.update(cx, |this, cx| {
+                            this.toggle_video_context_menu_from_button(
+                                trigger_key,
+                                video,
+                                (x, y),
+                                source,
+                                win,
+                                cx,
+                            );
+                        });
+                    }),
+                    on_open_context_menu: Rc::new(move |video, x, y, win, cx| {
+                        e_ctx.update(cx, |this, cx| {
+                            this.open_video_context_menu(video, x, y, source, win, cx);
+                        });
+                    }),
+                    on_toggle_watch_later: Rc::new(move |video, wl, _, cx| {
+                        e_wl.update(cx, |this, cx| {
+                            this.toggle_watch_later_for_source(source, video, wl, cx);
+                        });
+                    }),
+                    on_queue_add: Rc::new(move |video, _, cx| {
+                        e_qadd.update(cx, |this, cx| this.queue_add_video_ref(video, cx));
+                    }),
+                    on_queue_play_next: Rc::new(move |video, _, cx| {
+                        e_qnext.update(cx, |this, cx| this.queue_play_next_video_ref(video, cx));
+                    }),
+                    on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
+                        e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
+                    }),
+                    autoscroll: Some(self.autoscroll_bind(
+                        ScrollTargetKey::RelatedPanel(u64::from(instance_id)),
+                        cx,
+                    )),
+                },
+                cx,
+            ));
+        }
+
+        if chat_open {
+            card = card.child(self.render_chat_panel(instance_id, &st.video_id, cx));
+        }
+
+        card
+    }
+}

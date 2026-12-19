@@ -1,0 +1,506 @@
+//! 再生画面 `/`・プレイヤーカード管理（状態同期・レジュームヒント・再生開始・エラー通知）。
+
+mod actions;
+mod render_card;
+mod render_tab;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{AppContext, Context, SharedString};
+use ytb_core::model::{normalize_video_id, PlayerAction, PlayerState};
+use ytb_core::workflow;
+
+use crate::components::related_panel::RelatedPanelState;
+use crate::components::seek_bar::{SeekBar, SeekBarEvent};
+use crate::components::toast::{ToastAction, ToastKind};
+use crate::i18n::{t, t_fmt};
+use crate::logic::deeplink::parse_time_param_from_str;
+use crate::logic::format::fmt_duration;
+use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
+use crate::logic::player::{player_card_display_changed, player_state_unchanged};
+use crate::logic::queue::apply_player_media_title_to_queue;
+use crate::logic::shell_notify::{should_notify_shell_on_player_state, PlayerStateNotifyInput};
+
+use super::{NavTab, PlayerCardEntry, ShellView};
+
+impl ShellView {
+    // =========================================================================
+    // 再生画面 `/`（150ms デバウンス＋世代管理レジュームヒント・再生開始）
+    // =========================================================================
+
+    pub(super) fn schedule_resume_hint(&mut self, cx: &mut Context<Self>) {
+        let query = self.play_input.read(cx).text().trim().to_string();
+        self.resume_req = self.resume_req.saturating_add(1);
+        let req = self.resume_req;
+        if query.is_empty() {
+            self.resume_hint = None;
+            cx.notify();
+            return;
+        }
+        // 入力の動画 ID が既存の resume_hint と一致しなくなったらデバウンス完了を待たず即クリアする
+        if let Some(hint) = &self.resume_hint {
+            if normalize_video_id(&query).as_deref() != Some(hint.video_id.as_str()) {
+                self.resume_hint = None;
+                cx.notify();
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.resume_req == req {
+                    view.fetch_resume_hint(req, query, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_resume_hint_now(&mut self, cx: &mut Context<Self>) {
+        let query = self.play_input.read(cx).text().trim().to_string();
+        self.resume_req = self.resume_req.saturating_add(1);
+        let req = self.resume_req;
+        if query.is_empty() {
+            self.resume_hint = None;
+            return;
+        }
+        self.fetch_resume_hint(req, query, cx);
+    }
+
+    fn fetch_resume_hint(&mut self, req: u64, query: String, cx: &mut Context<Self>) {
+        let Some(video_id) = normalize_video_id(&query) else {
+            self.resume_hint = None;
+            cx.notify();
+            return;
+        };
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || db.history_get(&video_id))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+            let _ = this.update(cx, |view, cx| {
+                if view.resume_req != req {
+                    return;
+                }
+                let current_query = view.play_input.read(cx).text().trim().to_string();
+                if current_query != query {
+                    return;
+                }
+                view.resume_hint = res.filter(|h| !h.completed && h.position_sec > 0);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_play_from_input(&mut self, resume: bool, cx: &mut Context<Self>) {
+        let query = self.play_input.read(cx).text().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let query_video_id = normalize_video_id(&query);
+        let resume_pos_if_applied = if resume && parse_time_param_from_str(&query).is_none() {
+            self.resume_hint
+                .as_ref()
+                .filter(|h| query_video_id.as_deref() == Some(h.video_id.as_str()))
+                .map(|h| h.position_sec as f64)
+        } else {
+            None
+        };
+        let players = Arc::clone(&self.players);
+        let db = self.db.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::player::play_video(&query, resume, None, None, &players, &db).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Ok(_)) => {
+                    if let Some(pos) = resume_pos_if_applied {
+                        let pos_str = fmt_duration(pos);
+                        view.push_toast(
+                            t_fmt(view.lang, "player.resumeApplied", &[("position", &pos_str)]),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                }
+                Ok(Err(e)) => {
+                    view.push_play_error_toast(&e, "player.error", cx);
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    view.push_toast(
+                        t_fmt(view.lang, "player.error", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    // =========================================================================
+    // プレイヤーカード管理・操作・再生窓整列・購読・概要欄
+    // =========================================================================
+
+    /// `player://state` を反映し、`ShellView` の再描画通知（`cx.notify()`）が必要かを返す。
+    ///
+    /// - `GPUI-OPT-14`: 既存カードと `PlayerState` が完全同値なら更新・通知をスキップする
+    ///   （チャットパネル整合 `reconcile_chat_panel_on_player_state` のみ維持）。
+    /// - `GPUI-OPT-04 第 1 段`: 非表示タブ（`active_tab != NavTab::Play`）時は内部状態更新・
+    ///   `reconcile_chat_panel_on_player_state`・`ab_store.drop_instance`・`SeekBar` 無通知同期を
+    ///   維持しつつ `false` を返して `ShellView::cx.notify()` をスキップする。
+    ///   `NavTab::Play` 時もカード表示項目（整数秒・一時停止・タイトル等）が不変なら `false` を返し
+    ///   `SeekBar` 側のみ更新する。毎ティックの `sponsor_segments` クローンも行わない。
+    pub(super) fn upsert_player_state(
+        &mut self,
+        state: PlayerState,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let instance_id = state.instance_id;
+        let video_id = state.video_id.clone();
+        let theme = self.theme;
+        let show_segments = self.sponsor_show_segments;
+        let active_tab = self.active_tab.to_shell_tab();
+        let on_play_tab = self.active_tab == NavTab::Play;
+
+        let mut need_channel_fetch = false;
+        let mut need_desc_fetch = false;
+        let mut prev_video_for_chat: Option<String> = None;
+
+        let (is_new_card, display_changed) = if let Some(entry) = self.cards.get_mut(&instance_id) {
+            if player_state_unchanged(&entry.state, &state) {
+                let had_panel = self.chat_panels.contains_key(&instance_id);
+                self.reconcile_chat_panel_on_player_state(instance_id, None, &video_id, cx);
+                let panel_changed = had_panel != self.chat_panels.contains_key(&instance_id);
+                return should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                    active_tab,
+                    queue_surface: self.queue_panel_surface(),
+                    is_new_card: false,
+                    state_unchanged: true,
+                    display_changed: false,
+                    chat_panel_changed: panel_changed,
+                    queue_title_changed: false,
+                });
+            }
+            let video_changed = entry.state.video_id != video_id;
+            let display_changed = player_card_display_changed(&entry.state, &state);
+            if video_changed {
+                prev_video_for_chat = Some(entry.state.video_id.clone());
+                self.ab_store.drop_instance(instance_id);
+            }
+            let segments_on_change = if video_changed {
+                Some(
+                    self.sponsor_segments
+                        .get(&instance_id)
+                        .filter(|(vid, _)| vid == &video_id)
+                        .map(|(_, segs)| segs.clone())
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            let pos = state.position;
+            let dur = state.duration;
+            entry.state = state;
+            entry.seek_bar.update(cx, |sb, cx| {
+                if on_play_tab {
+                    sb.update_state(pos, dur, theme, show_segments, cx);
+                    if let Some(segs) = segments_on_change {
+                        sb.set_segments(segs, cx);
+                    }
+                } else {
+                    sb.update_state_silent(pos, dur, theme, show_segments);
+                    if let Some(segs) = segments_on_change {
+                        sb.set_segments_silent(segs);
+                    }
+                }
+            });
+            if entry.channel_video_id != video_id {
+                entry.channel_video_id = video_id.clone();
+                entry.channel = None;
+                entry.subscribing = false;
+                need_channel_fetch = true;
+            }
+            if entry.desc_open && entry.desc_video_id != video_id {
+                need_desc_fetch = true;
+            }
+            (false, display_changed)
+        } else {
+            let cached_segments = self
+                .sponsor_segments
+                .get(&instance_id)
+                .filter(|(vid, _)| vid == &video_id)
+                .map(|(_, segs)| segs.clone());
+            let pos = state.position;
+            let dur = state.duration;
+            let seek_bar = cx.new(|cx| SeekBar::new(cx, theme, self.lang, show_segments));
+            seek_bar.update(cx, |sb, cx| {
+                if on_play_tab {
+                    sb.update_state(pos, dur, theme, show_segments, cx);
+                    if let Some(segs) = cached_segments {
+                        sb.set_segments(segs, cx);
+                    }
+                } else {
+                    sb.update_state_silent(pos, dur, theme, show_segments);
+                    if let Some(segs) = cached_segments {
+                        sb.set_segments_silent(segs);
+                    }
+                }
+            });
+            cx.subscribe(
+                &seek_bar,
+                move |this, _, event: &SeekBarEvent, cx| match *event {
+                    SeekBarEvent::Seek(seconds) => {
+                        this.send_player_action(instance_id, PlayerAction::Seek { seconds }, cx);
+                    }
+                    SeekBarEvent::Focus => {
+                        this.close_video_context_menu(cx);
+                        this.close_play_dropdown(cx);
+                    }
+                },
+            )
+            .detach();
+
+            self.cards.insert(
+                instance_id,
+                PlayerCardEntry {
+                    state,
+                    seek_bar,
+                    channel: None,
+                    channel_video_id: video_id.clone(),
+                    channel_req: 0,
+                    subscribing: false,
+                    desc_open: false,
+                    desc_loading: false,
+                    desc_text: None,
+                    desc_parsed: None,
+                    desc_error: None,
+                    desc_req: 0,
+                    desc_video_id: String::new(),
+                    related: RelatedPanelState::new_with_scrollbar(cx),
+                },
+            );
+            need_channel_fetch = true;
+            if !self.audio_devices_loaded && !self.audio_devices_loading {
+                self.refresh_audio_devices(cx);
+            }
+            (true, true)
+        };
+
+        let had_panel = self.chat_panels.contains_key(&instance_id);
+        self.reconcile_chat_panel_on_player_state(
+            instance_id,
+            prev_video_for_chat.as_deref(),
+            &video_id,
+            cx,
+        );
+        let chat_panel_changed = had_panel != self.chat_panels.contains_key(&instance_id);
+        if prev_video_for_chat.is_some() {
+            self.close_play_dropdown_for_instance(instance_id, cx);
+        }
+
+        if need_channel_fetch {
+            self.fetch_playing_channel(instance_id, video_id.clone(), cx);
+        }
+        if need_desc_fetch {
+            self.fetch_description_for_card(instance_id, video_id, cx);
+        }
+
+        // フォールバック表示のキュー項目を、再生で届いた実タイトルで補完する（仕様決定 BD）
+        let queue_surface = self.queue_panel_surface();
+        let mut queue_title_changed = false;
+        if let Some(entry) = self.cards.get(&instance_id) {
+            let vid = entry.state.video_id.clone();
+            let title = entry.state.media_title.clone();
+            let (q_fx, queue_panel_title_updated) =
+                apply_player_media_title_to_queue(&mut self.queue_store, &vid, &title);
+            queue_title_changed = queue_panel_title_updated;
+            self.apply_queue_effects(q_fx, cx);
+        }
+
+        should_notify_shell_on_player_state(PlayerStateNotifyInput {
+            active_tab,
+            queue_surface,
+            is_new_card,
+            state_unchanged: false,
+            display_changed,
+            chat_panel_changed,
+            queue_title_changed,
+        })
+    }
+
+    /// 再生開始エラー（`WorkflowError`）をトースト通知する。
+    /// バックエンド未検出・起動失敗・IPC タイムアウト時は FR-95 診断トースト（12 秒・設定誘導）を出す。
+    pub(super) fn push_play_error_toast(
+        &mut self,
+        err: &workflow::WorkflowError,
+        fallback_key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = err.to_string();
+        if let workflow::WorkflowError::Mpv(mpv_err) = err {
+            if mpv_err.is_backend_startup_error() {
+                self.push_toast_with_action(
+                    t_fmt(self.lang, "player.backendFailed", &[("message", &msg)]),
+                    ToastKind::Danger,
+                    Some(SharedString::from(
+                        t(self.lang, "player.failed.action.openDeps").to_string(),
+                    )),
+                    Some(ToastAction::OpenDeps),
+                    PLAYBACK_ERROR_TOAST_DURATION,
+                    cx,
+                );
+                return;
+            }
+        }
+        self.push_toast(
+            t_fmt(self.lang, fallback_key, &[("message", &msg)]),
+            ToastKind::Danger,
+            cx,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::queue_panel_surface_of;
+    use super::*;
+    use crate::logic::queue::{QueuePanelSideTab, QueueStore};
+    use crate::logic::shell_notify::{QueuePanelSurface, ShellTab};
+    use ytb_core::model::VideoRef;
+
+    fn seed_fallback_video(store: &mut QueueStore, video_id: &str) {
+        let _ = store.remember_meta(&VideoRef {
+            video_id: video_id.to_string(),
+            title: video_id.to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        });
+    }
+
+    /// PL-09: `apply_player_media_title_to_queue` と `should_notify_shell_on_player_state` の
+    /// 実結合契約を `NavTab` 変換 × 全 `QueuePanelSurface` × 経路別（新規/不変/変化）で検証する。
+    #[test]
+    fn pl_09_queue_title_enrichment_and_player_state_notify_contract() {
+        for nav_tab in NavTab::ALL {
+            let active_tab = nav_tab.to_shell_tab();
+            let on_play = nav_tab == NavTab::Play;
+            assert_eq!(active_tab == ShellTab::Play, on_play);
+
+            for (idx, (open, side_tab, expected_surface)) in [
+                (false, None, QueuePanelSurface::Closed),
+                (true, None, QueuePanelSurface::QueueList),
+                (
+                    true,
+                    Some(QueuePanelSideTab::Waits),
+                    QueuePanelSurface::Waits,
+                ),
+                (
+                    true,
+                    Some(QueuePanelSideTab::Bookmarks),
+                    QueuePanelSurface::Bookmarks,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut store = QueueStore::new();
+                store.panel_open = open;
+                store.panel_side_tab = side_tab;
+                let queue_surface = queue_panel_surface_of(&store);
+                assert_eq!(queue_surface, expected_surface);
+
+                // 1) フォールバック項目の初回実タイトル補完
+                let vid = format!("vidPl09_{idx:03}");
+                seed_fallback_video(&mut store, &vid);
+                let (_fx, queue_title_changed) =
+                    apply_player_media_title_to_queue(&mut store, &vid, "Resolved Title");
+                assert_eq!(
+                    queue_title_changed,
+                    expected_surface == QueuePanelSurface::QueueList
+                );
+
+                // 既存カード・表示変化なし: 非 Play タブでもキュー一覧表示中の実更新なら通知必須
+                assert_eq!(
+                    should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: false,
+                        display_changed: false,
+                        chat_panel_changed: false,
+                        queue_title_changed,
+                    }),
+                    expected_surface == QueuePanelSurface::QueueList
+                );
+
+                // 新規カード: Play タブまたはキュー一覧表示中の実更新なら通知必須
+                assert_eq!(
+                    should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: true,
+                        state_unchanged: false,
+                        display_changed: true,
+                        chat_panel_changed: false,
+                        queue_title_changed,
+                    }),
+                    on_play || expected_surface == QueuePanelSurface::QueueList
+                );
+
+                // 2) 同一タイトルの 2 回目は更新なし（非 Play タブでは通知されない）
+                let (_fx2, queue_title_changed_again) =
+                    apply_player_media_title_to_queue(&mut store, &vid, "Resolved Title");
+                assert!(!queue_title_changed_again);
+                assert!(!should_notify_shell_on_player_state(
+                    PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: false,
+                        display_changed: false,
+                        chat_panel_changed: false,
+                        queue_title_changed: queue_title_changed_again,
+                    }
+                ));
+
+                // 3) 早期復帰経路（state_unchanged）は Play タブかつチャットパネル変化時のみ通知
+                assert!(!should_notify_shell_on_player_state(
+                    PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: true,
+                        display_changed: false,
+                        chat_panel_changed: false,
+                        queue_title_changed: false,
+                    }
+                ));
+                assert_eq!(
+                    should_notify_shell_on_player_state(PlayerStateNotifyInput {
+                        active_tab,
+                        queue_surface,
+                        is_new_card: false,
+                        state_unchanged: true,
+                        display_changed: false,
+                        chat_panel_changed: true,
+                        queue_title_changed: false,
+                    }),
+                    on_play
+                );
+            }
+        }
+    }
+}
