@@ -20,13 +20,15 @@ pub use draft::{
     SettingsSavePlan, SettingsWriteOp,
 };
 pub use validation::{
-    can_edit_or_save_settings, effective_quality_format, is_settings_custom_quality_input_visible,
-    is_settings_section_input_visible, is_unsaved_leave_modal_active, is_valid_pip_geometry,
-    normalize_optional_raw, parse_feed_auto_read_days, parse_off_disabled_enabled,
-    parse_on_off_enabled, resolve_quality_to_apply, select_quality_apply_targets,
-    should_confirm_unsaved_leave, should_show_ytapi_test_result, ui_confirm_unsaved_enabled,
-    validate_auto_read_days, validate_non_negative_int_optional, validate_optional_range,
-    validate_wheel_delta, RangeResult, UnsavedLeaveModalFocusState, WheelDeltaResult,
+    can_edit_or_save_settings, decide_tab_switch, effective_quality_format,
+    is_settings_custom_quality_input_visible, is_settings_section_input_visible,
+    is_unsaved_leave_modal_active, is_valid_pip_geometry, normalize_optional_raw,
+    parse_feed_auto_read_days, parse_off_disabled_enabled, parse_on_off_enabled,
+    resolve_quality_to_apply, select_quality_apply_targets, should_confirm_unsaved_leave,
+    should_show_ytapi_test_result, ui_confirm_unsaved_enabled, validate_auto_read_days,
+    validate_non_negative_int_optional, validate_optional_range, validate_wheel_delta, RangeResult,
+    TabSwitchDecision, TabSwitchGuardInput, TabSwitchOrigin, UnsavedLeaveModalFocusState,
+    WheelDeltaResult,
 };
 
 /// カスタム画質式の選択肢値。

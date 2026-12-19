@@ -278,6 +278,74 @@ pub fn should_confirm_unsaved_leave(
     from_settings && !to_settings && !loading_or_uninitialized && confirm_unsaved && has_changes
 }
 
+/// タブ切替要求の発火経路（ナビゲーションバー操作か非 `Window` 自動遷移か）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabSwitchOrigin {
+    /// ナビゲーションバーからのユーザー操作（`request_switch_tab`）。
+    /// `/settings` 以外にいる場合でも設定保存中・運用処理中は切替をブロックする。
+    UserNavBar,
+    /// キュー開始・deep link・トースト再生等の自動遷移（`switch_tab_respecting_unsaved`）。
+    /// `/settings` から離脱する場合のみ設定保存中・運用処理中でブロックする。
+    Programmatic,
+}
+
+/// 未保存離脱ガード状態機械への入力スナップショット。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabSwitchGuardInput {
+    pub origin: TabSwitchOrigin,
+    pub update_locked: bool,
+    pub settings_saving: bool,
+    pub settings_ops_busy: bool,
+    pub loading_or_uninitialized: bool,
+    pub confirm_unsaved: bool,
+    pub has_changes: bool,
+    pub from_settings: bool,
+    pub to_settings: bool,
+}
+
+/// タブ切替要求に対する判定結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabSwitchDecision {
+    /// 更新適用中または設定保存/運用処理中のため切替を抑止する。
+    Blocked,
+    /// `/settings` の未保存変更破棄確認モーダルを開く。
+    ConfirmUnsavedLeave,
+    /// 即時にタブを切り替える。
+    Switch,
+}
+
+/// タブ切替要求をブロック・離脱確認・即時切替のいずれかへ振り分ける。
+pub fn decide_tab_switch(input: TabSwitchGuardInput) -> TabSwitchDecision {
+    if input.update_locked {
+        return TabSwitchDecision::Blocked;
+    }
+    let leaving_settings = input.from_settings && !input.to_settings;
+    let settings_busy = input.settings_saving || input.settings_ops_busy;
+    match input.origin {
+        TabSwitchOrigin::UserNavBar => {
+            if settings_busy {
+                return TabSwitchDecision::Blocked;
+            }
+        }
+        TabSwitchOrigin::Programmatic => {
+            if leaving_settings && settings_busy {
+                return TabSwitchDecision::Blocked;
+            }
+        }
+    }
+    if should_confirm_unsaved_leave(
+        input.loading_or_uninitialized,
+        input.confirm_unsaved,
+        input.has_changes,
+        input.from_settings,
+        input.to_settings,
+    ) {
+        TabSwitchDecision::ConfirmUnsavedLeave
+    } else {
+        TabSwitchDecision::Switch
+    }
+}
+
 /// `/settings` の節内 `TextInput` が現在画面へマウントされているか判定する。
 pub fn is_settings_section_input_visible(on_settings_tab: bool, section_visible: bool) -> bool {
     on_settings_tab && section_visible

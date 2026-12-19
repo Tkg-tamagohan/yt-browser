@@ -1056,3 +1056,132 @@ fn st_26_reconcile_settings_diff_expanded_resets_when_changes_empty() {
     assert!(diff_settings_form_state(&saved, &skipped_form, Language::Ja, &[]).is_empty());
     assert!(!reconcile_settings_diff_expanded(true, false));
 }
+
+/// ST-27: 未保存離脱ガード状態機械（更新ロック・保存中/運用中・経路差・離脱確認条件）を検証する。
+#[test]
+fn st_27_decide_tab_switch_state_machine() {
+    let base = TabSwitchGuardInput {
+        origin: TabSwitchOrigin::UserNavBar,
+        update_locked: false,
+        settings_saving: false,
+        settings_ops_busy: false,
+        loading_or_uninitialized: false,
+        confirm_unsaved: true,
+        has_changes: true,
+        from_settings: true,
+        to_settings: false,
+    };
+
+    // 1. 更新適用ロックは経路・タブを問わず最優先で Blocked
+    for origin in [TabSwitchOrigin::UserNavBar, TabSwitchOrigin::Programmatic] {
+        for from_settings in [false, true] {
+            assert_eq!(
+                decide_tab_switch(TabSwitchGuardInput {
+                    origin,
+                    update_locked: true,
+                    from_settings,
+                    ..base
+                }),
+                TabSwitchDecision::Blocked
+            );
+        }
+    }
+
+    // 2. /settings から別タブへの保存中・運用処理中は両経路とも Blocked
+    for origin in [TabSwitchOrigin::UserNavBar, TabSwitchOrigin::Programmatic] {
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput {
+                origin,
+                settings_saving: true,
+                ..base
+            }),
+            TabSwitchDecision::Blocked
+        );
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput {
+                origin,
+                settings_ops_busy: true,
+                ..base
+            }),
+            TabSwitchDecision::Blocked
+        );
+    }
+
+    // 3. 非 /settings からの保存中・運用処理中: UserNavBar は Blocked、Programmatic は Switch
+    assert_eq!(
+        decide_tab_switch(TabSwitchGuardInput {
+            origin: TabSwitchOrigin::UserNavBar,
+            from_settings: false,
+            settings_saving: true,
+            ..base
+        }),
+        TabSwitchDecision::Blocked
+    );
+    assert_eq!(
+        decide_tab_switch(TabSwitchGuardInput {
+            origin: TabSwitchOrigin::Programmatic,
+            from_settings: false,
+            settings_saving: true,
+            ..base
+        }),
+        TabSwitchDecision::Switch
+    );
+    assert_eq!(
+        decide_tab_switch(TabSwitchGuardInput {
+            origin: TabSwitchOrigin::Programmatic,
+            from_settings: true,
+            to_settings: true,
+            settings_ops_busy: true,
+            ..base
+        }),
+        TabSwitchDecision::Switch
+    );
+
+    // 4. 離脱確認条件（全成立で ConfirmUnsavedLeave、いずれか欠けたら Switch）
+    for origin in [TabSwitchOrigin::UserNavBar, TabSwitchOrigin::Programmatic] {
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput { origin, ..base }),
+            TabSwitchDecision::ConfirmUnsavedLeave
+        );
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput {
+                origin,
+                loading_or_uninitialized: true,
+                ..base
+            }),
+            TabSwitchDecision::Switch
+        );
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput {
+                origin,
+                confirm_unsaved: false,
+                ..base
+            }),
+            TabSwitchDecision::Switch
+        );
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput {
+                origin,
+                has_changes: false,
+                ..base
+            }),
+            TabSwitchDecision::Switch
+        );
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput {
+                origin,
+                to_settings: true,
+                ..base
+            }),
+            TabSwitchDecision::Switch
+        );
+        assert_eq!(
+            decide_tab_switch(TabSwitchGuardInput {
+                origin,
+                from_settings: false,
+                ..base
+            }),
+            TabSwitchDecision::Switch
+        );
+    }
+}

@@ -18,7 +18,11 @@ use crate::logic::library::{
     normalize_library_search_query, video_ref_from_favorite, video_ref_from_history,
     video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
 };
-use crate::logic::overlays::{select_escape_close_target, EscapeCloseTarget, EscapeOverlayState};
+use crate::logic::overlays::{
+    can_restore_seek_bar_focus, can_restore_text_input_focus, capture_modal_prev_focus_target,
+    promote_modal_prev_focus, select_escape_close_target, should_capture_mouse_down_prev_focus,
+    take_modal_prev_focus_if_all_closed, EscapeCloseTarget, EscapeOverlayState,
+};
 use crate::logic::playlist::video_ref_from_playlist_entry;
 use crate::logic::queue::QueuePanelSideTab;
 use crate::logic::settings::{filter_section_ids_with_category, SettingsSectionId};
@@ -283,7 +287,7 @@ impl ShellView {
     ///
     /// 同一クリックの `MouseUp`（`.on_click`）でモーダルが起動した際に直前フォーカスを引き継ぐためのスナップショット。
     pub(in crate::shell) fn capture_mouse_down_prev_focus(&mut self, window: &Window, cx: &App) {
-        if self.setup_open || self.is_modal_open() {
+        if !should_capture_mouse_down_prev_focus(self.setup_open, self.is_modal_open()) {
             self.mouse_down_prev_focus = None;
             return;
         }
@@ -293,11 +297,7 @@ impl ShellView {
     /// 非 `Window` 経路（トーストクリックからの `switch_tab_respecting_unsaved` 等）でモーダルを開く際、
     /// 直前の左 `MouseDown` スナップショットがあれば `modal_prev_focus` へ昇格する。
     pub(in crate::shell) fn promote_mouse_down_prev_focus(&mut self) {
-        if self.modal_prev_focus.is_none() {
-            self.modal_prev_focus = self.mouse_down_prev_focus.take();
-        } else {
-            self.mouse_down_prev_focus = None;
-        }
+        promote_modal_prev_focus(&mut self.modal_prev_focus, &mut self.mouse_down_prev_focus);
     }
 
     /// モーダル表示直前の非モーダルフォーカスを記録する（多重モーダル時は先着を保持する）。
@@ -305,16 +305,16 @@ impl ShellView {
     /// 左クリック起点では `MouseDown` 時点でルート `window.blur(cx)` が先行するため、
     /// ライブ走査が `None` の場合は同一クリックの `mouse_down_prev_focus` スナップショットへフォールバックする。
     pub(in crate::shell) fn capture_modal_prev_focus(&mut self, window: &Window, cx: &App) {
-        if self.modal_prev_focus.is_some() {
-            self.mouse_down_prev_focus = None;
-            return;
-        }
-        if let Some(live) = self.detect_current_non_modal_focus(window, cx) {
-            self.modal_prev_focus = Some(live);
-            self.mouse_down_prev_focus = None;
-        } else if let Some(from_mouse_down) = self.mouse_down_prev_focus.take() {
-            self.modal_prev_focus = Some(from_mouse_down);
-        }
+        let live = if self.modal_prev_focus.is_none() {
+            self.detect_current_non_modal_focus(window, cx)
+        } else {
+            None
+        };
+        capture_modal_prev_focus_target(
+            &mut self.modal_prev_focus,
+            &mut self.mouse_down_prev_focus,
+            live,
+        );
     }
 
     /// 全モーダル閉鎖の `window.blur(cx)` に続いて呼び出し、同タブ上でなお有効な直前フォーカスのみ安全復帰する。
@@ -325,31 +325,36 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.setup_open || self.is_modal_open() {
-            return;
-        }
-        let Some(ModalPrevFocus(prev)) = self.modal_prev_focus.take() else {
+        let Some(ModalPrevFocus(prev)) = take_modal_prev_focus_if_all_closed(
+            self.setup_open,
+            self.is_modal_open(),
+            &mut self.modal_prev_focus,
+        ) else {
             return;
         };
         match prev {
             ModalPrevFocusKind::TextInput(slot) => {
                 let settings_visible_sections = self.settings_visible_sections();
-                if self.is_text_input_slot_visible(slot, settings_visible_sections.as_ref()) {
+                let visible =
+                    self.is_text_input_slot_visible(slot, settings_visible_sections.as_ref());
+                if visible {
                     let text_input = self.text_input_entity(slot).read(cx);
-                    if !text_input.is_disabled() {
+                    if can_restore_text_input_focus(visible, text_input.is_disabled()) {
                         let fh = text_input.focus_handle(cx);
                         window.focus(&fh, cx);
                     }
                 }
             }
             ModalPrevFocusKind::Handle(fh) => {
-                if self.active_tab == NavTab::Play
-                    && self
+                let on_play_tab = self.active_tab == NavTab::Play;
+                if on_play_tab {
+                    let handle_alive = self
                         .cards
                         .values()
-                        .any(|entry| entry.seek_bar.read(cx).focus_handle(cx) == fh)
-                {
-                    window.focus(&fh, cx);
+                        .any(|entry| entry.seek_bar.read(cx).focus_handle(cx) == fh);
+                    if can_restore_seek_bar_focus(on_play_tab, handle_alive) {
+                        window.focus(&fh, cx);
+                    }
                 }
             }
         }
