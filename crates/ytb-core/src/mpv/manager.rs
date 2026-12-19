@@ -1,4 +1,5 @@
 //! 全 mpv インスタンスの管理（`PlayerManager`）と履歴の永続化。
+use super::manifest_cache::ManifestCache;
 use super::player::{
     prune_mpv_logs, screenshot_file_name, sync_wheel_lua, EndedSignal, EventPumpFn,
     FrameDropSnapshot, MpvPlayer, SpawnOptions, LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP,
@@ -97,6 +98,8 @@ pub struct PlayerManager {
     on_video_end: VideoEndHook,
     /// 動画開始時の上位通知フック（`mpv` から `innertube` 等への直接依存を避ける、仕様決定 DY）。
     on_video_start: VideoStartHook,
+    /// 全プレイヤー間で共有する VOD 限定マニフェストキャッシュ（CORE-OPT-09 Phase B）。
+    manifest_cache: Arc<ManifestCache>,
     event_pump_fn: EventPumpFn,
     #[cfg(test)]
     worker_resolver_override: Option<WorkerResolverFn>,
@@ -150,6 +153,7 @@ impl PlayerManager {
             http,
             on_video_end,
             on_video_start,
+            manifest_cache: Arc::new(ManifestCache::default()),
             event_pump_fn: super::event_pump_boxed,
             #[cfg(test)]
             worker_resolver_override: None,
@@ -318,6 +322,7 @@ impl PlayerManager {
             prefetch_ctx,
             explicit_format,
             None,
+            Arc::clone(&self.manifest_cache),
         )
         .await?;
         // 再生開始時点で履歴行を確保（タイトルは media-title 変化で追従）。

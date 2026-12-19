@@ -460,6 +460,16 @@ impl MpvPlayer {
             && lock(&self.load_retry).is_prefetched_manifest()
     }
 
+    /// `try_begin_load_retry` で確定した世代の対象 URL から動画 ID を取り出す。
+    /// `load_video_inner` 完了（`st.video_id` 更新）より先に `handle_load_error` が走っても
+    /// 失敗した実ロード対象を誤りなく Evict するために使う。
+    pub(super) fn load_retry_video_id(&self, retry_gen: u64) -> Option<String> {
+        let (url, _) = lock(&self.load_retry).spec_for(retry_gen)?;
+        url.strip_prefix("https://www.youtube.com/watch?v=")
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    }
+
     pub(super) fn end_loading(&self) {
         *lock(&self.loading_since) = None;
     }

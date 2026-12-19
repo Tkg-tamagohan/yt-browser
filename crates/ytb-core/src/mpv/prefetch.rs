@@ -11,11 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use tokio::process::Command;
 use tokio::sync::watch;
 
+pub(crate) use super::manifest_cache::{
+    is_vod_cacheable_manifest, IpcManifestPayload, IpcManifestStreamSource,
+    IpcManifestSubtitleSource, ManifestCache, PrefetchKey, PrefetchedManifest,
+};
 use super::{
     network_timeout_ms, PlayerBackend, DEFAULT_YTDL_FORMAT, SETTING_MPV_NETWORK_TIMEOUT_MS,
 };
@@ -38,15 +42,6 @@ const DNS_PREWARM_TIMEOUT: Duration = Duration::from_secs(2);
 const PREFETCH_PROCESS_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
 const PREFETCH_PROCESS_TIMEOUT_CEIL: Duration = Duration::from_secs(90);
 
-/// 先読み解決条件を一意に識別するキー。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PrefetchKey {
-    pub(crate) video_id: String,
-    pub(crate) ytdl_format: String,
-    pub(crate) po_token: Option<String>,
-    pub(crate) ytdlp_program: String,
-}
-
 /// `isolated_perf` シナリオ向けの先読み進捗スナップショット。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrefetchStatus {
@@ -54,66 +49,6 @@ pub enum PrefetchStatus {
     InFlight(String),
     Ready(String),
     Failed(String),
-}
-
-/// `ytb-player` の `IpcStreamSource` 互換ペイロード（任意メタヒント付き）。
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct IpcManifestStreamSource {
-    pub(crate) url: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) headers: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) ext: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) protocol: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) codec: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) width: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) height: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) fps: Option<f64>,
-}
-
-/// `ytb-player` の `IpcSubtitleSource` 互換ペイロード。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct IpcManifestSubtitleSource {
-    pub(crate) url: String,
-    pub(crate) language: String,
-    pub(crate) extension: String,
-    pub(crate) automatic: bool,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) headers: BTreeMap<String, String>,
-}
-
-/// `ytb-player` の `IpcStreamManifest` 互換ペイロード。
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct IpcManifestPayload {
-    pub(crate) video: IpcManifestStreamSource,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) audio: Option<IpcManifestStreamSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) duration_seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) is_live: Option<bool>,
-    pub(crate) subtitles: Vec<IpcManifestSubtitleSource>,
-    pub(crate) title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) source_url: Option<String>,
-}
-
-/// 先読み完了済みのマニフェストと有効期限。
-#[derive(Debug, Clone)]
-pub(crate) struct PrefetchedManifest {
-    pub(crate) manifest: IpcManifestPayload,
-    pub(crate) expires_at: Instant,
-}
-
-impl PrefetchedManifest {
-    pub(crate) fn is_expired_at(&self, now: Instant) -> bool {
-        now >= self.expires_at
-    }
 }
 
 /// 先読み解決の失敗種別。失敗時は呼び出し側が `loadfile` 経路へ安全にフォールバックする。
@@ -222,6 +157,7 @@ pub(crate) struct PrefetchController {
     fallback_network_timeout_ms: u64,
     fallback_ytdlp_program: String,
     resolver_override: Option<PrefetchResolverHook>,
+    manifest_cache: Arc<ManifestCache>,
 }
 
 impl PrefetchController {
@@ -234,6 +170,7 @@ impl PrefetchController {
         fallback_network_timeout_ms: u64,
         fallback_ytdlp_program: Option<String>,
         resolver_override: Option<PrefetchResolverHook>,
+        manifest_cache: Arc<ManifestCache>,
     ) -> Arc<Self> {
         let (status_tx, _) = watch::channel(PrefetchStatus::Idle);
         Arc::new(Self {
@@ -251,7 +188,23 @@ impl PrefetchController {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "yt-dlp".to_string()),
             resolver_override,
+            manifest_cache,
         })
+    }
+
+    pub(crate) fn get_cached_manifest(&self, key: &PrefetchKey) -> Option<Arc<PrefetchedManifest>> {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return None;
+        }
+        self.manifest_cache.get_at(key, Instant::now())
+    }
+
+    pub(crate) fn evict_cached_key(&self, key: &PrefetchKey) {
+        self.manifest_cache.evict_key(key);
+    }
+
+    pub(crate) fn evict_cached_video(&self, video_id: &str) {
+        self.manifest_cache.evict_video(video_id);
     }
 
     pub(crate) fn resolve_effective_params(
@@ -364,6 +317,17 @@ impl PrefetchController {
             let _ = self.status_tx.send(PrefetchStatus::Idle);
             return;
         }
+        // 共有 VOD キャッシュに未期限切れエントリがあれば yt-dlp を起動せず Ready へ昇格する。
+        if let Some(cached) = self.manifest_cache.get_at(&desired_key, now) {
+            *slot = PrefetchSlot::Ready {
+                key: desired_key.clone(),
+                entry: cached,
+            };
+            let _ = self
+                .status_tx
+                .send(PrefetchStatus::Ready(desired_key.video_id));
+            return;
+        }
         let my_gen = self.gen.load(Ordering::SeqCst);
         let (tx, rx) = watch::channel(None);
         let weak: Weak<Self> = Arc::downgrade(self);
@@ -398,7 +362,15 @@ impl PrefetchController {
             }
             match result {
                 Ok(prefetched) if !prefetched.is_expired_at(Instant::now()) => {
+                    let now_done = Instant::now();
                     let entry = Arc::new(prefetched);
+                    // 世代一致かつ未期限切れの解決結果のみ共有キャッシュへ登録する
+                    // （内部で vod_cacheable 厳格判定と TTL 45 分クランプを実施）。
+                    ctrl.manifest_cache.insert_at(
+                        key_for_task.clone(),
+                        Arc::clone(&entry),
+                        now_done,
+                    );
                     *slot = PrefetchSlot::Ready {
                         key: key_for_task.clone(),
                         entry: Arc::clone(&entry),
@@ -537,7 +509,10 @@ impl PrefetchController {
             }
         };
 
-        let mut rx = inflight_rx?;
+        let Some(mut rx) = inflight_rx else {
+            // 既存 PrefetchSlot の Ready / InFlight がミスした場合のみ共有 VOD キャッシュを照会する。
+            return self.manifest_cache.get_at(target_key, Instant::now());
+        };
         struct CoalesceResetGuard<'a> {
             ctrl: &'a PrefetchController,
             target_key: &'a PrefetchKey,
@@ -1077,6 +1052,13 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
         now_unix_secs,
     );
     let expires_at = now_instant + ttl;
+    let vod_cacheable = is_vod_cacheable_manifest(
+        raw.is_live,
+        raw.live_status.as_deref(),
+        duration_seconds,
+        &video.protocol,
+        audio.as_ref().map(|a| a.protocol.as_str()),
+    );
 
     Ok(PrefetchedManifest {
         manifest: IpcManifestPayload {
@@ -1089,6 +1071,7 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
             source_url: None,
         },
         expires_at,
+        vod_cacheable,
     })
 }
 
@@ -1551,12 +1534,13 @@ mod tests {
                 },
                 audio: None,
                 duration_seconds: Some(120.0),
-                is_live: None,
+                is_live: Some(false),
                 subtitles: Vec::new(),
                 title: "Test".to_string(),
                 source_url: None,
             },
             expires_at,
+            vod_cacheable: true,
         }
     }
 
@@ -1617,6 +1601,7 @@ mod tests {
             30_000,
             Some("yt-dlp".to_string()),
             Some(Arc::clone(&hook)),
+            Arc::new(ManifestCache::default()),
         );
         assert!(mpv_ctrl.subscribe_status().is_none());
         mpv_ctrl.sync_queue_head(true, Some("VID_B"), None);
@@ -1635,6 +1620,7 @@ mod tests {
             30_000,
             Some("yt-dlp".to_string()),
             Some(Arc::clone(&hook)),
+            Arc::new(ManifestCache::default()),
         );
         let mut status_rx = ctrl.subscribe_status().expect("ytb-player exposes status");
         ctrl.sync_queue_head(false, Some("VID_B"), None);
@@ -1771,6 +1757,7 @@ mod tests {
             30_000,
             Some("yt-dlp".to_string()),
             Some(hook),
+            Arc::new(ManifestCache::default()),
         );
         ctrl.sync_queue_head(true, Some("VID_COALESCE"), None);
         tokio::task::yield_now().await;
@@ -1862,6 +1849,7 @@ mod tests {
             30_000,
             Some("yt-dlp".to_string()),
             Some(hook),
+            Arc::new(ManifestCache::default()),
         );
         ctrl.sync_queue_head(true, Some("VID_COAL"), None);
         tokio::task::yield_now().await;
@@ -1966,5 +1954,224 @@ mod tests {
             parse_ytdlp_manifest_bytes(&bad_stream, 1_700_000_000, now, false),
             Err(PrefetchError::SecurityRejected(_))
         ));
+    }
+
+    #[test]
+    fn pc_01_parse_ytdlp_manifest_bytes_marks_vod_cacheable_strictly() {
+        let now = Instant::now();
+        let make_payload = |extra: Value| -> Vec<u8> {
+            let mut obj = json!({
+                "title": "Test Video",
+                "duration": 120.0,
+                "url": "https://rr1---sn-test.googlevideo.com/v.mp4",
+                "protocol": "https",
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "is_live": false,
+                "live_status": "not_live"
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                obj.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            serde_json::to_vec(&obj).unwrap()
+        };
+
+        // 許可: not_live / was_live / live_status 欠落（かつ is_live == Some(false)）
+        for extra in [
+            json!({ "live_status": "not_live" }),
+            json!({ "live_status": "was_live" }),
+            json!({ "live_status": null }),
+        ] {
+            let parsed =
+                parse_ytdlp_manifest_bytes(&make_payload(extra), 1_700_000_000, now, false)
+                    .expect("valid vod");
+            assert!(parsed.vod_cacheable);
+            assert_eq!(parsed.manifest.is_live, Some(false));
+        }
+
+        // 罠 1: is_upcoming は現行実装で manifest.is_live = Some(false) へ畳まれるが
+        // vod_cacheable は必ず false になること
+        let upcoming = parse_ytdlp_manifest_bytes(
+            &make_payload(json!({ "is_live": false, "live_status": "is_upcoming" })),
+            1_700_000_000,
+            now,
+            false,
+        )
+        .expect("upcoming parses");
+        assert_eq!(upcoming.manifest.is_live, Some(false));
+        assert!(!upcoming.vod_cacheable);
+
+        // その他非キャッシュ対象: is_live / post_live / is_live=null / duration=0 / m3u8
+        for extra in [
+            json!({ "is_live": true, "live_status": "is_live" }),
+            json!({ "is_live": false, "live_status": "post_live" }),
+            json!({ "is_live": null, "live_status": "not_live" }),
+            json!({ "duration": 0.0 }),
+            json!({ "duration": null }),
+            json!({ "protocol": "m3u8_native" }),
+        ] {
+            let parsed =
+                parse_ytdlp_manifest_bytes(&make_payload(extra), 1_700_000_000, now, false)
+                    .expect("parses");
+            assert!(!parsed.vod_cacheable, "should reject non-VOD manifest");
+        }
+    }
+
+    #[tokio::test]
+    async fn pc_02_shared_cache_promotes_ready_without_respawning_resolver_and_separates_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
+
+        let cache = Arc::new(ManifestCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook: PrefetchResolverHook = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |key, _timeout_ms| {
+                let calls = Arc::clone(&calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, AtomOrd::SeqCst);
+                    let mut entry = make_test_manifest(
+                        &format!("https://rr1---sn-test.googlevideo.com/{}", key.video_id),
+                        Instant::now() + Duration::from_secs(600),
+                    );
+                    if key.video_id == "VID_LIVE" {
+                        entry.vod_cacheable = false;
+                        entry.manifest.is_live = Some(true);
+                    }
+                    Ok(entry)
+                })
+            })
+        };
+
+        let producer = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            None,
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            Some(Arc::clone(&hook)),
+            Arc::clone(&cache),
+        );
+        let mut prod_rx = producer.subscribe_status().unwrap();
+        producer.sync_queue_head(true, Some("VID_VOD"), None);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *prod_rx.borrow() != PrefetchStatus::Ready("VID_VOD".to_string()) {
+                prod_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(AtomOrd::SeqCst), 1);
+
+        // 別コントローラ（共有キャッシュ）は yt-dlp 再起動なしで Ready へ昇格する
+        let consumer = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            None,
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            Some(Arc::clone(&hook)),
+            Arc::clone(&cache),
+        );
+        let cons_rx = consumer.subscribe_status().unwrap();
+        consumer.sync_queue_head(true, Some("VID_VOD"), None);
+        assert_eq!(
+            *cons_rx.borrow(),
+            PrefetchStatus::Ready("VID_VOD".to_string())
+        );
+        assert_eq!(calls.load(AtomOrd::SeqCst), 1);
+
+        // 空スロットまたは別キー破棄後の take_or_await_for_load も共有キャッシュからヒットする
+        let consumer_empty = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            None,
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            Some(Arc::clone(&hook)),
+            Arc::clone(&cache),
+        );
+        let base_key = PrefetchKey {
+            video_id: "VID_VOD".to_string(),
+            ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
+            po_token: None,
+            ytdlp_program: "yt-dlp".to_string(),
+        };
+        assert!(consumer_empty
+            .take_or_await_for_load(&base_key)
+            .await
+            .is_some());
+
+        // 画質変更キーは分離されてキャッシュミスし、resolver が起動される
+        let mut alt_fmt_key = base_key.clone();
+        alt_fmt_key.ytdl_format = "bv*[height<=720]+ba/b".to_string();
+        assert!(consumer_empty
+            .take_or_await_for_load(&alt_fmt_key)
+            .await
+            .is_none());
+
+        // 非 VOD (vod_cacheable == false) は共有キャッシュへ格納されない
+        producer.sync_queue_head(true, Some("VID_LIVE"), None);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *prod_rx.borrow() != PrefetchStatus::Ready("VID_LIVE".to_string()) {
+                prod_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(AtomOrd::SeqCst), 2);
+        assert!(cache
+            .get_at(
+                &PrefetchKey {
+                    video_id: "VID_LIVE".to_string(),
+                    ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
+                    po_token: None,
+                    ytdlp_program: "yt-dlp".to_string(),
+                },
+                Instant::now()
+            )
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn pc_03_stale_inflight_completion_does_not_populate_shared_cache() {
+        let cache = Arc::new(ManifestCache::default());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hook: PrefetchResolverHook = {
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            Arc::new(move |key, _timeout_ms| {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    started.notify_waiters();
+                    release.notified().await;
+                    Ok(make_test_manifest(
+                        &format!("https://rr1---sn-test.googlevideo.com/{}", key.video_id),
+                        Instant::now() + Duration::from_secs(600),
+                    ))
+                })
+            })
+        };
+
+        let ctrl = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            None,
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            Some(hook),
+            Arc::clone(&cache),
+        );
+        ctrl.sync_queue_head(true, Some("VID_STALE"), None);
+        started.notified().await;
+        ctrl.cancel_all();
+        release.notify_waiters();
+        tokio::task::yield_now().await;
+        assert_eq!(cache.len(), 0);
     }
 }

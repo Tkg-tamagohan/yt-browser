@@ -8,6 +8,7 @@ mod error_diag;
 mod foreground;
 mod ipc;
 mod manager;
+mod manifest_cache;
 pub(crate) mod player;
 mod player_args;
 mod prefetch;

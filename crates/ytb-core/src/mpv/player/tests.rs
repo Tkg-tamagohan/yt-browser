@@ -1418,6 +1418,7 @@ async fn v42_e2e_inflight_coalesce_resume_and_403_zero_wait_loadfile_fallback() 
                         source_url: None,
                     },
                     expires_at: Instant::now() + Duration::from_secs(600),
+                    vod_cacheable: true,
                 })
             })
         })
@@ -1614,6 +1615,7 @@ async fn v42_e2e_eof_keep_open_preserves_inflight_for_continue_video_coalescing(
                         source_url: None,
                     },
                     expires_at: Instant::now() + Duration::from_secs(600),
+                    vod_cacheable: true,
                 })
             })
         })
@@ -1744,6 +1746,7 @@ async fn v42_e2e_sync_invalid_parameter_on_load_manifest_recovers_via_loadfile_f
                     source_url: None,
                 },
                 expires_at: Instant::now() + Duration::from_secs(600),
+                vod_cacheable: true,
             })
         })
     });
@@ -1854,6 +1857,7 @@ async fn v42_e2e_global_quality_no_latch_and_load_manifest_syncs_ytdl() {
                         source_url: None,
                     },
                     expires_at: Instant::now() + Duration::from_secs(600),
+                    vod_cacheable: true,
                 })
             })
         })
@@ -2004,6 +2008,7 @@ async fn issue426_ready_prefetch_keep_open_eof_does_not_skip_track() {
                         source_url: None,
                     },
                     expires_at: Instant::now() + Duration::from_secs(600),
+                    vod_cacheable: true,
                 };
                 resolved_notify.notify_waiters();
                 Ok(manifest)
@@ -3299,4 +3304,481 @@ async fn core_opt_16_mutate_state_tracks_generation_and_arc_sub_tracks() {
     let roundtrip: crate::model::PlayerState =
         serde_json::from_value(json_val).expect("deserialize PlayerState");
     assert_eq!(roundtrip, snap_a);
+}
+
+fn make_vod_cache_entry(
+    video_id: &str,
+    expires_in: std::time::Duration,
+) -> std::sync::Arc<super::super::manifest_cache::PrefetchedManifest> {
+    std::sync::Arc::new(super::super::manifest_cache::PrefetchedManifest {
+        manifest: super::super::prefetch::IpcManifestPayload {
+            video: super::super::prefetch::IpcManifestStreamSource {
+                url: format!("https://rr1---sn-test.googlevideo.com/{video_id}"),
+                headers: std::collections::BTreeMap::new(),
+                ext: "mp4".to_string(),
+                protocol: "https".to_string(),
+                codec: "av01".to_string(),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(60.0),
+            },
+            audio: None,
+            duration_seconds: Some(120.0),
+            is_live: Some(false),
+            subtitles: Vec::new(),
+            title: video_id.to_string(),
+            source_url: None,
+        },
+        expires_at: std::time::Instant::now() + expires_in,
+        vod_cacheable: true,
+    })
+}
+
+fn make_vod_cache_key(video_id: &str, format: &str) -> super::super::prefetch::PrefetchKey {
+    super::super::prefetch::PrefetchKey {
+        video_id: video_id.to_string(),
+        ytdl_format: format.to_string(),
+        po_token: None,
+        ytdlp_program: "yt-dlp".to_string(),
+    }
+}
+
+/// MPV-MC-01: 共有 ManifestCache 経由で別プレイヤーインスタンスが yt-dlp 再起動なしに
+/// `load-manifest`（`source_url` 必須）を送信でき、画質変更時はキー分離で `loadfile` に落ちる。
+#[tokio::test]
+async fn mpv_mc_01_shared_cache_cross_player_switch_and_quality_key_separation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let shared_cache = std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let hook: super::super::prefetch::PrefetchResolverHook = {
+        let calls = std::sync::Arc::clone(&calls);
+        std::sync::Arc::new(move |key, _timeout_ms| {
+            let calls = std::sync::Arc::clone(&calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok((*make_vod_cache_entry(&key.video_id, Duration::from_secs(600))).clone())
+            })
+        })
+    };
+
+    let (ipc_a, ev_rx_a, _rec_a, push_tx_a, srv_a) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player_a = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc_a,
+        ev_rx_a,
+        None,
+        Some(hook),
+        std::sync::Arc::clone(&shared_cache),
+    )
+    .await;
+    let mut loaded_a = player_a.subscribe_file_loaded();
+    let mut prefetch_a = player_a.subscribe_prefetch_settled().unwrap();
+
+    assert!(player_a.set_queue(vec![arm(1, "VID_B")], false, None));
+    push_tx_a
+        .send(json!({"event":"file-loaded"}).to_string())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_a.borrow() < 1 {
+            loaded_a.changed().await.unwrap();
+        }
+        while *prefetch_a.borrow() != super::PrefetchStatus::Ready("VID_B".to_string()) {
+            prefetch_a.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 別プレイヤー B（resolver なし、共有キャッシュのみ）で VID_B へ切り替えると load-manifest が飛ぶ
+    let (ipc_b, ev_rx_b, rec_b, _push_tx_b, srv_b) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player_b = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc_b,
+        ev_rx_b,
+        None,
+        None,
+        std::sync::Arc::clone(&shared_cache),
+    )
+    .await;
+    player_b
+        .switch_video("VID_B", 12.0)
+        .await
+        .expect("warm cache hit switch_video");
+
+    let cmds = rec_b.lock().unwrap().clone();
+    let manifest_cmd = cmds
+        .iter()
+        .find(|c| c[0] == "load-manifest")
+        .expect("別インスタンス切替で load-manifest が送信されること");
+    assert_eq!(
+        manifest_cmd[1]["source_url"],
+        json!("https://www.youtube.com/watch?v=VID_B")
+    );
+    assert_eq!(manifest_cmd[3]["start"], json!("12"));
+    assert_eq!(cmds.iter().filter(|c| c[0] == "loadfile").count(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 画質変更キーは分離されてキャッシュミスし、loadfile へ落ちる
+    *crate::util::lock(&player_b.explicit_format) = Some("bv*[height<=720]+ba/b".to_string());
+    player_b
+        .switch_video("VID_B", 0.0)
+        .await
+        .expect("quality change falls back to loadfile");
+    let cmds_after = rec_b.lock().unwrap().clone();
+    assert_eq!(
+        cmds_after
+            .iter()
+            .filter(|c| c[0] == "load-manifest")
+            .count(),
+        1
+    );
+    assert_eq!(cmds_after.iter().filter(|c| c[0] == "loadfile").count(), 1);
+
+    player_a.abort_pump().await;
+    player_b.abort_pump().await;
+    drop(push_tx_a);
+    srv_a.abort();
+    srv_b.abort();
+}
+
+/// MPV-MC-02: `dispatch_ytb_player_batch_load` がワーカー拒否 (`IpcError::Mpv`) を受けた場合、
+/// 共有キャッシュの対象動画（全画質キー）だけを即座に Evict して他動画は温存し、
+/// 以降の `switch_video` は `loadfile` へ落ちる。
+#[tokio::test]
+async fn mpv_mc_02_dispatch_worker_reject_evicts_target_video_only_and_falls_back() {
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let shared_cache = std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
+    let k_b_1080 = make_vod_cache_key("VID_B", super::super::DEFAULT_YTDL_FORMAT);
+    let k_b_720 = make_vod_cache_key("VID_B", "bv*[height<=720]+ba/b");
+    let k_other = make_vod_cache_key("VID_OTHER", super::super::DEFAULT_YTDL_FORMAT);
+    assert!(shared_cache.insert_at(
+        k_b_1080.clone(),
+        make_vod_cache_entry("VID_B", Duration::from_secs(600)),
+        now,
+    ));
+    assert!(shared_cache.insert_at(
+        k_b_720.clone(),
+        make_vod_cache_entry("VID_B", Duration::from_secs(600)),
+        now,
+    ));
+    assert!(shared_cache.insert_at(
+        k_other.clone(),
+        make_vod_cache_entry("VID_OTHER", Duration::from_secs(600)),
+        now,
+    ));
+
+    let (ipc, ev_rx, received, push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::RejectInvalidParamWithEndFile).await;
+    let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        None,
+        None,
+        std::sync::Arc::clone(&shared_cache),
+    )
+    .await;
+    let mut loaded_rx = player.subscribe_file_loaded();
+
+    player
+        .switch_video("VID_B", 0.0)
+        .await
+        .expect("worker reject delegates to loadfile fallback");
+    // ここでは player.video_id() ではなく引数 video_id ("VID_B") が確実に Evict される
+    assert!(shared_cache.get_at(&k_b_1080, Instant::now()).is_none());
+    assert!(shared_cache.get_at(&k_b_720, Instant::now()).is_none());
+    assert!(shared_cache.get_at(&k_other, Instant::now()).is_some());
+
+    tokio::time::timeout(Duration::from_millis(900), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("loadfile fallback reaches file-loaded");
+
+    // 再切替では Evict 済みのため load-manifest を再送せず loadfile のみ送る
+    player
+        .switch_video("VID_B", 0.0)
+        .await
+        .expect("second switch uses loadfile");
+    let cmds = received.lock().unwrap().clone();
+    assert_eq!(cmds.iter().filter(|c| c[0] == "load-manifest").count(), 1);
+    assert_eq!(cmds.iter().filter(|c| c[0] == "loadfile").count(), 2);
+
+    player.abort_pump().await;
+    drop(push_tx);
+    srv.abort();
+}
+
+/// MPV-MC-03: 再生開始後エラー終了（`events.rs` の `loading_age().is_none()` 分岐）および
+/// `file-loaded` 前の `load-manifest` 失敗 `ManifestFallbackToLoadfile` で対象動画キャッシュを即 Evict する。
+#[tokio::test]
+async fn mpv_mc_03_runtime_error_and_manifest_fallback_evict_target_video() {
+    use std::time::{Duration, Instant};
+
+    // ケース A: 再生開始後の end-file("error") で snap.video_id ("VID_A") のみ Evict
+    {
+        let now = Instant::now();
+        let shared_cache =
+            std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
+        let k_a = make_vod_cache_key("VID_A", super::super::DEFAULT_YTDL_FORMAT);
+        let k_other = make_vod_cache_key("VID_OTHER", super::super::DEFAULT_YTDL_FORMAT);
+        assert!(shared_cache.insert_at(
+            k_a.clone(),
+            make_vod_cache_entry("VID_A", Duration::from_secs(600)),
+            now,
+        ));
+        assert!(shared_cache.insert_at(
+            k_other.clone(),
+            make_vod_cache_entry("VID_OTHER", Duration::from_secs(600)),
+            now,
+        ));
+
+        let (ipc, ev_rx, _rec, push_tx, srv) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+            std::sync::Arc::clone(&shared_cache),
+        )
+        .await;
+        let mut loaded_rx = player.subscribe_file_loaded();
+        let mut ended_rx = player.subscribe_ended();
+
+        push_tx
+            .send(json!({"event":"file-loaded"}).to_string())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *loaded_rx.borrow() < 1 {
+                loaded_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(player.loading_age().is_none());
+
+        push_tx
+            .send(json!({"event":"end-file","reason":"error"}).to_string())
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), ended_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.reason, "error");
+        assert!(shared_cache.get_at(&k_a, Instant::now()).is_none());
+        assert!(shared_cache.get_at(&k_other, Instant::now()).is_some());
+
+        player.abort_pump().await;
+        drop(push_tx);
+        srv.abort();
+    }
+
+    // ケース B: file-loaded 前の load-manifest 403 失敗 (ManifestFallbackToLoadfile) で VID_B を Evict
+    {
+        let now = Instant::now();
+        let shared_cache =
+            std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
+        let k_a = make_vod_cache_key("VID_A", super::super::DEFAULT_YTDL_FORMAT);
+        let k_b = make_vod_cache_key("VID_B", super::super::DEFAULT_YTDL_FORMAT);
+        let k_other = make_vod_cache_key("VID_OTHER", super::super::DEFAULT_YTDL_FORMAT);
+        assert!(shared_cache.insert_at(
+            k_a.clone(),
+            make_vod_cache_entry("VID_A", Duration::from_secs(600)),
+            now,
+        ));
+        assert!(shared_cache.insert_at(
+            k_b.clone(),
+            make_vod_cache_entry("VID_B", Duration::from_secs(600)),
+            now,
+        ));
+        assert!(shared_cache.insert_at(
+            k_other.clone(),
+            make_vod_cache_entry("VID_OTHER", Duration::from_secs(600)),
+            now,
+        ));
+
+        let (ipc, ev_rx, received, push_tx, srv) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Fail403Async).await;
+        let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+            std::sync::Arc::clone(&shared_cache),
+        )
+        .await;
+        let mut loaded_rx = player.subscribe_file_loaded();
+
+        player
+            .switch_video("VID_B", 0.0)
+            .await
+            .expect("switch_video sends load-manifest");
+        tokio::time::timeout(Duration::from_millis(900), async {
+            while *loaded_rx.borrow() < 1 {
+                loaded_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("ManifestFallbackToLoadfile recovers via loadfile");
+
+        assert!(shared_cache.get_at(&k_b, Instant::now()).is_none());
+        assert!(shared_cache.get_at(&k_a, Instant::now()).is_some());
+        assert!(shared_cache.get_at(&k_other, Instant::now()).is_some());
+        let cmds = received.lock().unwrap().clone();
+        assert_eq!(cmds.iter().filter(|c| c[0] == "load-manifest").count(), 1);
+        assert_eq!(cmds.iter().filter(|c| c[0] == "loadfile").count(), 1);
+
+        player.abort_pump().await;
+        drop(push_tx);
+        srv.abort();
+    }
+}
+
+/// MPV-MC-04: `MpvPlayer::spawn` の初回ロード（`load_initial_media`）で、
+/// (A) `YtbPlayer` ウォームヒット時の `load-manifest`（`source_url` 必須）送信、
+/// (B) ワーカー拒否時の `evict_cached_key` と `loadfile` 即時フォールバック、
+/// (C) 外部 `mpv` バックエンドでの非参照・`loadfile` 維持を検証する。
+#[tokio::test]
+async fn mpv_mc_04_load_initial_media_warm_hit_reject_evict_and_mpv_isolation() {
+    use std::time::{Duration, Instant};
+
+    // ケース A: YtbPlayer 初回ウォームヒット
+    {
+        let now = Instant::now();
+        let shared_cache =
+            std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
+        let k_a = make_vod_cache_key("VID_A", super::super::DEFAULT_YTDL_FORMAT);
+        assert!(shared_cache.insert_at(
+            k_a,
+            make_vod_cache_entry("VID_A", Duration::from_secs(600)),
+            now,
+        ));
+
+        let (ipc, ev_rx, received, push_tx, srv) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+            shared_cache,
+        )
+        .await;
+        player
+            .load_initial_media(super::PlayerBackend::YtbPlayer, 7.5)
+            .await
+            .expect("warm spawn load-manifest succeeds");
+        let cmds = received.lock().unwrap().clone();
+        let manifest_cmd = cmds
+            .iter()
+            .find(|c| c[0] == "load-manifest")
+            .expect("初回起動で load-manifest が送信されること");
+        assert_eq!(
+            manifest_cmd[1]["source_url"],
+            json!("https://www.youtube.com/watch?v=VID_A")
+        );
+        assert_eq!(manifest_cmd[3]["start"], json!("7.5"));
+        assert_eq!(cmds.iter().filter(|c| c[0] == "loadfile").count(), 0);
+
+        player.abort_pump().await;
+        drop(push_tx);
+        srv.abort();
+    }
+
+    // ケース B: YtbPlayer ワーカー拒否時は該当キーのみ Evict し loadfile へフォールバック
+    {
+        let now = Instant::now();
+        let shared_cache =
+            std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
+        let k_a_default = make_vod_cache_key("VID_A", super::super::DEFAULT_YTDL_FORMAT);
+        let k_a_720 = make_vod_cache_key("VID_A", "bv*[height<=720]+ba/b");
+        assert!(shared_cache.insert_at(
+            k_a_default.clone(),
+            make_vod_cache_entry("VID_A", Duration::from_secs(600)),
+            now,
+        ));
+        assert!(shared_cache.insert_at(
+            k_a_720.clone(),
+            make_vod_cache_entry("VID_A", Duration::from_secs(600)),
+            now,
+        ));
+
+        let (ipc, ev_rx, received, push_tx, srv) =
+            spawn_mock_ipc_worker(MockManifestBehavior::RejectInvalidParamWithEndFile).await;
+        let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+            super::PlayerBackend::YtbPlayer,
+            ipc,
+            ev_rx,
+            None,
+            None,
+            std::sync::Arc::clone(&shared_cache),
+        )
+        .await;
+        player
+            .load_initial_media(super::PlayerBackend::YtbPlayer, 0.0)
+            .await
+            .expect("worker reject falls back to loadfile");
+        assert!(shared_cache.get_at(&k_a_default, Instant::now()).is_none());
+        assert!(shared_cache.get_at(&k_a_720, Instant::now()).is_some());
+        let cmds = received.lock().unwrap().clone();
+        assert_eq!(cmds.iter().filter(|c| c[0] == "load-manifest").count(), 1);
+        assert_eq!(cmds.iter().filter(|c| c[0] == "loadfile").count(), 1);
+
+        player.abort_pump().await;
+        drop(push_tx);
+        srv.abort();
+    }
+
+    // ケース C: 外部 mpv バックエンドはキャッシュにヒットがあっても loadfile のみ送信
+    {
+        let now = Instant::now();
+        let shared_cache =
+            std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
+        let k_a = make_vod_cache_key("VID_A", super::super::DEFAULT_YTDL_FORMAT);
+        assert!(shared_cache.insert_at(
+            k_a.clone(),
+            make_vod_cache_entry("VID_A", Duration::from_secs(600)),
+            now,
+        ));
+
+        let (ipc, ev_rx, received, push_tx, srv) =
+            spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+        let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+            super::PlayerBackend::Mpv,
+            ipc,
+            ev_rx,
+            None,
+            None,
+            std::sync::Arc::clone(&shared_cache),
+        )
+        .await;
+        player
+            .load_initial_media(super::PlayerBackend::Mpv, 0.0)
+            .await
+            .expect("mpv backend uses loadfile");
+        let cmds = received.lock().unwrap().clone();
+        assert_eq!(cmds.iter().filter(|c| c[0] == "load-manifest").count(), 0);
+        assert_eq!(cmds.iter().filter(|c| c[0] == "loadfile").count(), 1);
+        assert!(shared_cache.get_at(&k_a, Instant::now()).is_some());
+
+        player.abort_pump().await;
+        drop(push_tx);
+        srv.abort();
+    }
 }
