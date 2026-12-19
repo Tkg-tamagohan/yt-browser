@@ -24,7 +24,7 @@ use crate::components::scrollbar::{
 use crate::components::text_input::TextInput;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::async_guard::RequestGeneration;
-use crate::logic::deps_install::DepsInstallState;
+use crate::logic::deps_install::{DepsInstallState, ManagedToolOverrides};
 use crate::logic::settings::{
     can_edit_or_save_settings, default_settings_form_state, diff_settings_form_state,
     filter_section_ids_with_category, is_settings_custom_quality_input_visible,
@@ -647,6 +647,7 @@ pub(super) struct SettingsSectionRenderCtx<'a> {
     pub deps_list: &'a [DepStatus],
     pub deps_loading: bool,
     pub deps_install: &'a DepsInstallState,
+    pub deps_overrides: ManagedToolOverrides,
     pub managed_bin_dir: &'a Path,
     pub ytdlp_updating: bool,
     pub notice_history: &'a NoticeHistoryStore,
@@ -792,6 +793,7 @@ pub fn render_settings_page(
     deps_list: &[DepStatus],
     deps_loading: bool,
     deps_install: &DepsInstallState,
+    deps_overrides: ManagedToolOverrides,
     managed_bin_dir: &Path,
     ytdlp_updating: bool,
     notice_history: &NoticeHistoryStore,
@@ -1086,6 +1088,7 @@ pub fn render_settings_page(
             deps_list,
             deps_loading,
             deps_install,
+            deps_overrides,
             managed_bin_dir,
             ytdlp_updating,
             notice_history,

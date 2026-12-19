@@ -223,6 +223,14 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ),
     ("deps.install.error.other", "導入処理に失敗しました。"),
     ("deps.install.errorDetail", "{summary}（{detail}）"),
+    (
+        "deps.install.overriddenBySetting",
+        "設定 {key} で上書き中のため自動導入は無効です。",
+    ),
+    (
+        "deps.install.overriddenByBundled",
+        "同梱バイナリが優先されるため自動導入は無効です。",
+    ),
     // ---- 再生画面 `/` ----
     ("play.title", "URL / 動画 ID で再生"),
     (
@@ -1238,6 +1246,14 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ),
     ("deps.install.error.other", "Installation failed."),
     ("deps.install.errorDetail", "{summary} ({detail})"),
+    (
+        "deps.install.overriddenBySetting",
+        "Auto-install is disabled while {key} overrides it.",
+    ),
+    (
+        "deps.install.overriddenByBundled",
+        "Auto-install is disabled while the bundled binary takes precedence.",
+    ),
     // ---- Play screen `/` ----
     ("play.title", "Play by URL / Video ID"),
     (

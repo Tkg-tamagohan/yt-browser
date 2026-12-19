@@ -926,6 +926,7 @@ impl ShellView {
             &self.deps_list,
             self.deps_loading,
             &self.deps_install,
+            self.deps_overrides,
             &self.paths.managed_bin_dir,
             self.ytdlp_updating,
             &self.notice_history,

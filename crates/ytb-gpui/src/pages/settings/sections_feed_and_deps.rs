@@ -11,8 +11,8 @@ use crate::components::toggle::toggle;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
 use crate::logic::deps_install::{
-    format_download_progress, is_path_in_managed_bin_dir, managed_tool_for_dep_name,
-    phase_label_key, ManagedInstallErrorKind, ToolInstallState,
+    format_download_progress, is_managed_tool_path, managed_tool_for_dep_name, phase_label_key,
+    ManagedInstallErrorKind, ManagedToolOverride, ToolInstallState,
 };
 use crate::logic::format::fmt_broadcast_datetime;
 use crate::logic::settings::{
@@ -174,6 +174,7 @@ pub(super) fn push_deps_and_diag_sections(
         deps_list,
         deps_loading,
         deps_install,
+        deps_overrides,
         managed_bin_dir,
         ytdlp_updating,
         tz_offset_minutes,
@@ -372,11 +373,11 @@ pub(super) fn push_deps_and_diag_sections(
                 } else {
                     (t(lang, "deps.missing"), theme.danger)
                 };
+                let tool = managed_tool_for_dep_name(&dep.name);
                 let is_managed = dep.detected
-                    && dep
-                        .path
-                        .as_deref()
-                        .is_some_and(|p| is_path_in_managed_bin_dir(Path::new(p), managed_bin_dir));
+                    && tool.zip(dep.path.as_deref()).is_some_and(|(t, p)| {
+                        is_managed_tool_path(t, Path::new(p), managed_bin_dir)
+                    });
                 let path_display = dep.path.clone().unwrap_or_else(|| "—".to_string());
                 let path_cell = div()
                     .id(("set-dep-path", idx))
@@ -439,7 +440,7 @@ pub(super) fn push_deps_and_diag_sections(
                     .child(path_cell);
 
                 let mut extra: Option<AnyElement> = None;
-                if let Some(tool) = managed_tool_for_dep_name(&dep.name) {
+                if let Some(tool) = tool {
                     match deps_install.tool_state(tool) {
                         ToolInstallState::Running {
                             phase,
@@ -475,16 +476,39 @@ pub(super) fn push_deps_and_diag_sections(
                             );
                         }
                         ToolInstallState::Idle | ToolInstallState::Failed { .. } => {
+                            let mut notes: Vec<AnyElement> = Vec::new();
                             if !dep.detected {
-                                let on_install = cb.on_install_managed_tool.clone();
-                                row = row.child(button(
-                                    ("set-deps-install", idx),
-                                    t(lang, "deps.install.button"),
-                                    ButtonVariant::Primary,
-                                    any_install_running,
-                                    theme,
-                                    move |_, win, cx| on_install(tool, win, cx),
-                                ));
+                                let tool_override = deps_overrides.for_tool(tool);
+                                if tool_override.is_active() {
+                                    let notice = match tool_override {
+                                        ManagedToolOverride::Setting(key) => t_fmt(
+                                            lang,
+                                            "deps.install.overriddenBySetting",
+                                            &[("key", key)],
+                                        ),
+                                        ManagedToolOverride::Bundled => {
+                                            t(lang, "deps.install.overriddenByBundled").to_string()
+                                        }
+                                        ManagedToolOverride::None => String::new(),
+                                    };
+                                    notes.push(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.fg_muted)
+                                            .child(notice)
+                                            .into_any_element(),
+                                    );
+                                } else {
+                                    let on_install = cb.on_install_managed_tool.clone();
+                                    row = row.child(button(
+                                        ("set-deps-install", idx),
+                                        t(lang, "deps.install.button"),
+                                        ButtonVariant::Primary,
+                                        any_install_running,
+                                        theme,
+                                        move |_, win, cx| on_install(tool, win, cx),
+                                    ));
+                                }
                             } else if is_managed {
                                 let on_install = cb.on_install_managed_tool.clone();
                                 row = row.child(button(
@@ -511,11 +535,21 @@ pub(super) fn push_deps_and_diag_sections(
                                         &[("summary", summary), ("detail", message)],
                                     )
                                 };
-                                extra = Some(
+                                notes.push(
                                     div()
                                         .text_xs()
                                         .text_color(theme.danger)
                                         .child(err_text)
+                                        .into_any_element(),
+                                );
+                            }
+                            if !notes.is_empty() {
+                                extra = Some(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .children(notes)
                                         .into_any_element(),
                                 );
                             }

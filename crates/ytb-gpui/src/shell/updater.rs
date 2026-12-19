@@ -104,9 +104,12 @@ impl ShellView {
 
     /// 更新モーダルの「更新する」押下: ダウンロード → minisign 署名検証 → NSIS 終了後起動予約 → `cx.quit()`。
     pub(super) fn updater_apply(&mut self, cx: &mut Context<Self>) {
+        let ops_busy = self.settings.mgmt.ops_busy.is_active()
+            || self.deps_install.is_any_running()
+            || self.ytdlp_updating;
         let Some(update) = self.app_update.begin_apply(
             self.settings.saving,
-            self.settings.mgmt.ops_busy.is_active(),
+            ops_busy,
             self.settings.mgmt.ops_dialog_open,
             self.is_settings_modal_open(),
         ) else {
@@ -185,9 +188,12 @@ impl ShellView {
         let Some(update) = self.app_update.pending.as_ref() else {
             return gpui::div().into_any_element();
         };
+        let ops_busy = self.settings.mgmt.ops_busy.is_active()
+            || self.deps_install.is_any_running()
+            || self.ytdlp_updating;
         let apply_disabled = !self.app_update.can_apply_update(
             self.settings.saving,
-            self.settings.mgmt.ops_busy.is_active(),
+            ops_busy,
             self.settings.mgmt.ops_dialog_open,
             self.is_settings_modal_open(),
         );

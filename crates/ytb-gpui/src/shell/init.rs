@@ -589,6 +589,7 @@ impl ShellView {
             deps_req: 0,
             deps_install: crate::logic::deps_install::DepsInstallState::new(),
             deps_install_cancel: None,
+            deps_overrides: crate::logic::deps_install::ManagedToolOverrides::default(),
             play_input,
             resume_hint: None,
             resume_req: 0,

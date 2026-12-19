@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 use ytb_core::deps::managed::{
-    ManagedInstallError, ManagedInstallEvent, ManagedInstallPhase, ManagedTool,
+    InstallCancel, ManagedInstallError, ManagedInstallEvent, ManagedInstallPhase, ManagedTool,
 };
 
 /// 導入イベント用有界チャネル容量。
@@ -322,36 +322,89 @@ fn is_url_delimiter(ch: char) -> bool {
         )
 }
 
-/// 候補パスが `managed_bin_dir` 配下に属する管理バイナリかを判定する。
+/// 上位解決元により管理ディレクトリが遮蔽されている理由。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManagedToolOverride {
+    #[default]
+    None,
+    /// 設定キー（`ytdlp.path` / `deno.path`）による明示パス指定。
+    Setting(&'static str),
+    /// 同梱バイナリ（`yt-dlp`）の優先。
+    Bundled,
+}
+
+impl ManagedToolOverride {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// 各管理ツールに対する上位解決元の遮蔽状態。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManagedToolOverrides {
+    pub yt_dlp: ManagedToolOverride,
+    pub deno: ManagedToolOverride,
+}
+
+impl ManagedToolOverrides {
+    pub fn for_tool(self, tool: ManagedTool) -> ManagedToolOverride {
+        match tool {
+            ManagedTool::YtDlp => self.yt_dlp,
+            ManagedTool::Deno => self.deno,
+        }
+    }
+}
+
+/// 明示パス設定が `managed_bin_dir` 内の管理ツール実体を遮蔽しているか判定する。
+pub fn setting_overrides_managed(
+    tool: ManagedTool,
+    setting: Option<&str>,
+    managed_bin_dir: &Path,
+) -> bool {
+    let Some(trimmed) = setting.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !is_managed_tool_path(tool, Path::new(trimmed), managed_bin_dir)
+}
+
+/// 候補パスが `managed_bin_dir` 内の対象管理ツール実体と一致するかを判定する。
 ///
-/// 文字列前方一致ではなくパス要素単位で比較し、`bin_old\yt-dlp.exe` 等の誤認や
-/// `..` によるディレクトリ脱出を防ぐ。
-pub fn is_path_in_managed_bin_dir(candidate: &Path, managed_bin_dir: &Path) -> bool {
-    is_path_in_dir_str(
+/// 文字列前方一致やディレクトリ配下判定ではなく、`tool.installed_path(managed_bin_dir)` と
+/// パス要素単位で正規化後の完全一致を比較し、別名ファイルや任意子孫、`..` による脱出、相対パスを拒否する。
+pub fn is_managed_tool_path(tool: ManagedTool, candidate: &Path, managed_bin_dir: &Path) -> bool {
+    let expected = tool.installed_path(managed_bin_dir);
+    is_managed_tool_path_str(
         &candidate.to_string_lossy(),
-        &managed_bin_dir.to_string_lossy(),
+        &expected.to_string_lossy(),
         cfg!(windows),
     )
 }
 
-fn is_path_in_dir_str(candidate: &str, managed_bin_dir: &str, windows_rules: bool) -> bool {
+fn is_managed_tool_path_str(candidate: &str, expected: &str, windows_rules: bool) -> bool {
     let Some((c_root, c_parts)) = normalize_lexical(candidate, windows_rules) else {
         return false;
     };
-    let Some((d_root, d_parts)) = normalize_lexical(managed_bin_dir, windows_rules) else {
+    let Some((e_root, e_parts)) = normalize_lexical(expected, windows_rules) else {
         return false;
     };
-    if d_root.is_empty() && d_parts.is_empty() {
+    if c_root.is_empty() || e_root.is_empty() {
         return false;
     }
-    if c_root != d_root {
+    if windows_rules && (c_root == "\\" || e_root == "\\") {
         return false;
     }
-    c_parts.len() > d_parts.len()
-        && d_parts
-            .iter()
-            .zip(c_parts.iter())
-            .all(|(dir_seg, cand_seg)| dir_seg == cand_seg)
+    c_root == e_root && !e_parts.is_empty() && c_parts == e_parts
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 fn normalize_lexical(raw: &str, windows_rules: bool) -> Option<(String, Vec<String>)> {
@@ -367,7 +420,7 @@ fn normalize_lexical(raw: &str, windows_rules: bool) -> Option<(String, Vec<Stri
 
 fn normalize_windows_lexical(raw: &str) -> Option<(String, Vec<String>)> {
     let replaced = raw.replace('/', "\\");
-    let s = if let Some(unc) = replaced.strip_prefix(r"\\?\UNC\") {
+    let s = if let Some(unc) = strip_ascii_prefix_ignore_case(&replaced, r"\\?\UNC\") {
         format!(r"\\{unc}")
     } else if let Some(rest) = replaced.strip_prefix(r"\\?\") {
         rest.to_string()
@@ -441,16 +494,20 @@ struct ProgressSlot {
 }
 
 /// 導入イベント送出側。`Phase` は有界チャネルへそのまま送り、`Progress` は単一スロットへ合流する。
+/// 受信側が破棄されていた場合は `cancel` を発火して背景タスクを停止させる。
 pub struct InstallEventProducer {
     tx: mpsc::Sender<ManagedInstallEvent>,
     progress: Arc<Mutex<ProgressSlot>>,
+    cancel: InstallCancel,
 }
 
 impl InstallEventProducer {
     pub fn send(&self, event: ManagedInstallEvent) {
         match event {
             ManagedInstallEvent::Phase { .. } => {
-                let _ = self.tx.try_send(event);
+                if let Err(mpsc::error::TrySendError::Closed(_)) = self.tx.try_send(event) {
+                    self.cancel.cancel();
+                }
             }
             ManagedInstallEvent::Progress { .. } => {
                 let should_wake = {
@@ -463,9 +520,16 @@ impl InstallEventProducer {
                         true
                     }
                 };
-                if should_wake && self.tx.try_send(event).is_err() {
-                    let mut slot = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                    slot.queued = false;
+                if should_wake {
+                    if let Err(err) = self.tx.try_send(event) {
+                        let mut slot = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                        slot.queued = false;
+                        if matches!(err, mpsc::error::TrySendError::Closed(_)) {
+                            self.cancel.cancel();
+                        }
+                    }
+                } else if self.tx.is_closed() {
+                    self.cancel.cancel();
                 }
             }
             ManagedInstallEvent::Completed { .. } | ManagedInstallEvent::Failed { .. } => {
@@ -495,7 +559,9 @@ impl InstallEventConsumer {
 }
 
 /// 有界チャネルと合流スロットの組を生成する。
-pub fn install_event_channel() -> (
+pub fn install_event_channel(
+    cancel: InstallCancel,
+) -> (
     InstallEventProducer,
     InstallEventConsumer,
     mpsc::Receiver<ManagedInstallEvent>,
@@ -506,6 +572,7 @@ pub fn install_event_channel() -> (
         InstallEventProducer {
             tx,
             progress: Arc::clone(&progress),
+            cancel,
         },
         InstallEventConsumer { progress },
         rx,
@@ -603,52 +670,170 @@ mod tests {
     }
 
     #[test]
-    fn managed_dir_check_handles_windows_case_separators_and_prefix_collision() {
-        let dir = r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin";
-        assert!(is_path_in_dir_str(
+    fn managed_tool_path_requires_exact_match_and_normalizes_unc() {
+        let dir = Path::new(r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin");
+        let expected_ytdlp =
+            r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\yt-dlp.exe";
+        let expected_deno =
+            r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\deno.exe";
+        if cfg!(windows) {
+            assert!(is_managed_tool_path(
+                ManagedTool::YtDlp,
+                Path::new(
+                    r"c:/users/DEV/appdata/local/io.github.tkg-tamagohan.yt-browser/bin/YT-DLP.EXE"
+                ),
+                dir,
+            ));
+            assert!(!is_managed_tool_path(
+                ManagedTool::YtDlp,
+                Path::new(
+                    r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\yt-dlp-nightly.exe"
+                ),
+                dir,
+            ));
+            assert!(!is_managed_tool_path(
+                ManagedTool::YtDlp,
+                Path::new(
+                    r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\deno.exe"
+                ),
+                dir,
+            ));
+            assert!(is_managed_tool_path(
+                ManagedTool::Deno,
+                Path::new(expected_deno),
+                dir,
+            ));
+            assert!(!is_managed_tool_path(
+                ManagedTool::Deno,
+                Path::new(r"bin\deno.exe"),
+                Path::new("bin"),
+            ));
+        }
+
+        // Windows 規則: 大小文字差・区切り差・`.`/`..` 正規化・小文字 `\\?\unc\` 一致
+        assert!(is_managed_tool_path_str(
             r"c:/users/DEV/appdata/local/io.github.tkg-tamagohan.yt-browser/bin/YT-DLP.EXE",
-            &format!(r"{dir}\"),
+            expected_ytdlp,
             true,
         ));
-        assert!(is_path_in_dir_str(
+        assert!(is_managed_tool_path_str(
             r"\\?\C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\.\yt-dlp.exe",
-            dir,
+            expected_ytdlp,
             true,
         ));
-        assert!(is_path_in_dir_str(
-            r"\\SERVER\Share\ytb\bin\deno.exe",
-            r"\\server\share\ytb\bin\",
+        assert!(is_managed_tool_path_str(
+            r"\\?\C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\other\..\bin\yt-dlp.exe",
+            expected_ytdlp,
             true,
         ));
-        // 前方一致誤認・同ディレクトリ・`..` 脱出・ドライブ相対はすべて拒否
-        assert!(!is_path_in_dir_str(
+        assert!(is_managed_tool_path_str(
+            r"\\?\unc\SERVER\Share\ytb\bin\deno.exe",
+            r"\\server\share\ytb\bin\deno.exe",
+            true,
+        ));
+        assert!(is_managed_tool_path_str(
+            r"\\?\UNC\server\share\ytb\bin\yt-dlp.exe",
+            r"\\?\unc\SERVER\SHARE\ytb\bin\YT-DLP.EXE",
+            true,
+        ));
+
+        // 別名ファイル・任意子孫・前方一致誤認・同ディレクトリ・`..` 脱出・相対パス・ドライブ相対はすべて拒否
+        assert!(!is_managed_tool_path_str(
+            r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\yt-dlp-nightly.exe",
+            expected_ytdlp,
+            true,
+        ));
+        assert!(!is_managed_tool_path_str(
+            r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\sub\yt-dlp.exe",
+            expected_ytdlp,
+            true,
+        ));
+        assert!(!is_managed_tool_path_str(
             r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin_old\yt-dlp.exe",
-            dir,
+            expected_ytdlp,
             true,
         ));
-        assert!(!is_path_in_dir_str(dir, dir, true));
-        assert!(!is_path_in_dir_str(
+        assert!(!is_managed_tool_path_str(
+            r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin",
+            expected_ytdlp,
+            true,
+        ));
+        assert!(!is_managed_tool_path_str(
             r"C:\Users\dev\AppData\Local\io.github.tkg-tamagohan.yt-browser\bin\..\bin_old\yt-dlp.exe",
-            dir,
+            expected_ytdlp,
             true,
         ));
-        assert!(!is_path_in_dir_str(r"C:bin\yt-dlp.exe", dir, true));
-        // POSIX モードは大小文字を区別する
-        assert!(is_path_in_dir_str(
+        assert!(!is_managed_tool_path_str(
+            r"C:bin\yt-dlp.exe",
+            expected_ytdlp,
+            true,
+        ));
+        assert!(!is_managed_tool_path_str(
+            r"bin\yt-dlp.exe",
+            r"bin\yt-dlp.exe",
+            true,
+        ));
+        assert!(!is_managed_tool_path_str(
+            r"\bin\yt-dlp.exe",
+            r"\bin\yt-dlp.exe",
+            true,
+        ));
+
+        // POSIX 規則は大小文字区別・別名/子孫/相対パス拒否
+        assert!(is_managed_tool_path_str(
             "/opt/ytb/bin/yt-dlp",
-            "/opt/ytb/bin/",
-            false
+            "/opt/ytb/bin/yt-dlp",
+            false,
         ));
-        assert!(!is_path_in_dir_str(
+        assert!(!is_managed_tool_path_str(
             "/opt/ytb/BIN/yt-dlp",
-            "/opt/ytb/bin",
-            false
+            "/opt/ytb/bin/yt-dlp",
+            false,
         ));
-        assert!(!is_path_in_dir_str(
-            "/opt/ytb/bin2/yt-dlp",
-            "/opt/ytb/bin",
-            false
+        assert!(!is_managed_tool_path_str(
+            "/opt/ytb/bin/yt-dlp-nightly",
+            "/opt/ytb/bin/yt-dlp",
+            false,
         ));
+        assert!(!is_managed_tool_path_str(
+            "/opt/ytb/bin/sub/yt-dlp",
+            "/opt/ytb/bin/yt-dlp",
+            false,
+        ));
+        assert!(!is_managed_tool_path_str("bin/yt-dlp", "bin/yt-dlp", false,));
+    }
+
+    #[test]
+    fn setting_overrides_managed_ignores_empty_and_exact_managed_path() {
+        let dir = Path::new(r"C:\Users\dev\AppData\Local\ytb\bin");
+        assert!(!setting_overrides_managed(ManagedTool::Deno, None, dir));
+        assert!(!setting_overrides_managed(
+            ManagedTool::Deno,
+            Some("   "),
+            dir
+        ));
+        assert!(setting_overrides_managed(
+            ManagedTool::Deno,
+            Some(r"C:\missing\deno.exe"),
+            dir
+        ));
+        assert!(setting_overrides_managed(
+            ManagedTool::Deno,
+            Some("custom-deno"),
+            dir
+        ));
+        if cfg!(windows) {
+            assert!(!setting_overrides_managed(
+                ManagedTool::Deno,
+                Some(r"c:/users/dev/appdata/local/ytb/bin/DENO.EXE"),
+                dir
+            ));
+            assert!(setting_overrides_managed(
+                ManagedTool::YtDlp,
+                Some(r"C:\Users\dev\AppData\Local\ytb\bin\yt-dlp-nightly.exe"),
+                dir
+            ));
+        }
     }
 
     #[test]
@@ -663,7 +848,8 @@ mod tests {
 
     #[tokio::test]
     async fn event_channel_coalesces_progress_and_keeps_all_phases() {
-        let (producer, consumer, mut rx) = install_event_channel();
+        let cancel = InstallCancel::new();
+        let (producer, consumer, mut rx) = install_event_channel(cancel.clone());
         producer.send(ManagedInstallEvent::Phase {
             tool: ManagedTool::YtDlp,
             phase: ManagedInstallPhase::Downloading,
@@ -684,6 +870,7 @@ mod tests {
             phase: ManagedInstallPhase::Installing,
         });
         drop(producer);
+        assert!(!cancel.is_cancelled());
 
         let mut received = Vec::new();
         while let Some(ev) = rx.recv().await {
@@ -711,5 +898,47 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn event_channel_cancels_when_receiver_dropped() {
+        let cancel_phase = InstallCancel::new();
+        let (producer_phase, _consumer_phase, rx_phase) =
+            install_event_channel(cancel_phase.clone());
+        drop(rx_phase);
+        producer_phase.send(ManagedInstallEvent::Phase {
+            tool: ManagedTool::YtDlp,
+            phase: ManagedInstallPhase::Downloading,
+        });
+        assert!(cancel_phase.is_cancelled());
+
+        let cancel_progress = InstallCancel::new();
+        let (producer_progress, _consumer_progress, rx_progress) =
+            install_event_channel(cancel_progress.clone());
+        // 先行進捗が合流スロットに滞留した状態で rx を drop してもキャンセルされること
+        producer_progress.send(ManagedInstallEvent::Progress {
+            tool: ManagedTool::Deno,
+            downloaded: 1024,
+            total: Some(4096),
+        });
+        assert!(!cancel_progress.is_cancelled());
+        drop(rx_progress);
+        producer_progress.send(ManagedInstallEvent::Progress {
+            tool: ManagedTool::Deno,
+            downloaded: 2048,
+            total: Some(4096),
+        });
+        assert!(cancel_progress.is_cancelled());
+
+        let cancel_wake_progress = InstallCancel::new();
+        let (producer_wake, _consumer_wake, rx_wake) =
+            install_event_channel(cancel_wake_progress.clone());
+        drop(rx_wake);
+        producer_wake.send(ManagedInstallEvent::Progress {
+            tool: ManagedTool::Deno,
+            downloaded: 512,
+            total: None,
+        });
+        assert!(cancel_wake_progress.is_cancelled());
     }
 }

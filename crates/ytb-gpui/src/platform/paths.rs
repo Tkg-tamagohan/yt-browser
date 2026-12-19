@@ -1,6 +1,6 @@
 //! Windows データパス解決（Tauri 版互換 + `YB_DATA_DIR` + `isolated_perf`）。
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use ytb_core::deps::managed::managed_bin_dir_from;
@@ -37,6 +37,15 @@ pub fn resolve_app_paths() -> Result<AppPaths, String> {
     )
 }
 
+fn absolutize_env_dir(raw: Option<&OsStr>, name: &str) -> Result<Option<PathBuf>, String> {
+    let Some(val) = raw.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    std::path::absolute(val)
+        .map(Some)
+        .map_err(|e| format!("{name} の絶対パス化に失敗しました: {e}"))
+}
+
 /// テスト可能な純粋パス解決ロジック。
 pub fn resolve_app_paths_from(
     perf_enabled: bool,
@@ -52,18 +61,14 @@ pub fn resolve_app_paths_from(
         .map(PathBuf::from);
 
     if perf_enabled {
-        if let Some(perf_dir) = perf_data_dir
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
+        if let Some(perf_dir) = absolutize_env_dir(perf_data_dir.as_deref(), "YB_PERF_DATA_DIR")? {
             let log_dir = perf_dir.join("logs");
             let socket_dir = perf_dir.join("run");
             let thumb_cache_dir = perf_dir.join("cache").join("thumbs");
             let managed_bin_dir = managed_bin_dir_from(
                 perf_enabled,
-                perf_data_dir.as_deref(),
-                yb_data_dir.as_deref(),
+                Some(perf_dir.as_os_str()),
+                None,
                 local_appdata.as_deref(),
                 &perf_dir,
             );
@@ -80,18 +85,14 @@ pub fn resolve_app_paths_from(
         }
     }
 
-    if let Some(custom_dir) = yb_data_dir
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(custom_dir) = absolutize_env_dir(yb_data_dir.as_deref(), "YB_DATA_DIR")? {
         let log_dir = custom_dir.join("logs");
         let socket_dir = custom_dir.join("run");
         let thumb_cache_dir = custom_dir.join("cache").join("thumbs");
         let managed_bin_dir = managed_bin_dir_from(
-            perf_enabled,
-            perf_data_dir.as_deref(),
-            yb_data_dir.as_deref(),
+            false,
+            None,
+            Some(custom_dir.as_os_str()),
             local_appdata.as_deref(),
             &custom_dir,
         );
@@ -252,5 +253,45 @@ mod tests {
             PathBuf::from(r"C:\tmp\perf\cache\thumbs")
         );
         assert_eq!(enabled.managed_bin_dir, PathBuf::from(r"C:\tmp\perf\bin"));
+    }
+
+    #[test]
+    fn relative_env_dirs_are_absolutized() {
+        let rel_dev = PathBuf::from("nonexistent_rel_dev").join("sub");
+        let expected_dev = std::path::absolute(&rel_dev).unwrap();
+        let dev_paths = resolve_app_paths_from(
+            false,
+            None,
+            Some(rel_dev.into_os_string()),
+            Some(OsString::from(r"C:\Users\dev\AppData\Roaming")),
+            Some(OsString::from(r"C:\Users\dev\AppData\Local")),
+        )
+        .unwrap();
+        assert!(dev_paths.data_dir.is_absolute());
+        assert!(dev_paths.managed_bin_dir.is_absolute());
+        assert_eq!(dev_paths.data_dir, expected_dev);
+        assert_eq!(dev_paths.log_dir, expected_dev.join("logs"));
+        assert_eq!(dev_paths.socket_dir, expected_dev.join("run"));
+        assert_eq!(
+            dev_paths.thumb_cache_dir,
+            expected_dev.join("cache").join("thumbs")
+        );
+        assert_eq!(dev_paths.managed_bin_dir, expected_dev.join("bin"));
+
+        let rel_perf = PathBuf::from("nonexistent_rel_perf").join("run1");
+        let expected_perf = std::path::absolute(&rel_perf).unwrap();
+        let perf_paths = resolve_app_paths_from(
+            true,
+            Some(rel_perf.into_os_string()),
+            Some(OsString::from("relative_ignored_dev")),
+            Some(OsString::from(r"C:\Users\dev\AppData\Roaming")),
+            None,
+        )
+        .unwrap();
+        assert!(perf_paths.isolated_perf);
+        assert!(perf_paths.data_dir.is_absolute());
+        assert!(perf_paths.managed_bin_dir.is_absolute());
+        assert_eq!(perf_paths.data_dir, expected_perf);
+        assert_eq!(perf_paths.managed_bin_dir, expected_perf.join("bin"));
     }
 }

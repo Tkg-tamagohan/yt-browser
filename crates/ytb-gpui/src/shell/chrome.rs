@@ -17,9 +17,9 @@ use crate::components::button::{button, ButtonVariant};
 use crate::components::toast::{ToastAction, ToastKind};
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::deps_install::{
-    format_download_progress, install_event_channel, is_path_in_managed_bin_dir,
-    managed_tool_for_dep_name, phase_label_key, sanitize_error_message, ManagedInstallErrorKind,
-    ToolInstallState,
+    format_download_progress, install_event_channel, is_managed_tool_path,
+    managed_tool_for_dep_name, phase_label_key, sanitize_error_message, setting_overrides_managed,
+    ManagedInstallErrorKind, ManagedToolOverride, ManagedToolOverrides, ToolInstallState,
 };
 use crate::logic::settings_mgmt::{now_epoch_ms, NoticeHistoryEntry};
 use crate::nav_icons::{self, nav_icon_source};
@@ -249,10 +249,47 @@ impl ShellView {
         self.deps_loading = true;
         let db = self.db.clone();
         let resolver = self.ytdlp_resolver.clone();
+        let managed_bin_dir = self.paths.managed_bin_dir.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { collect_deps_status(&db, &resolver).await })
+                .spawn(async move {
+                    let list = collect_deps_status(&db, &resolver).await;
+                    let overrides = tokio::task::spawn_blocking(move || {
+                        let ytdlp_setting = db.setting_get(yt::SETTING_YTDLP_PATH).ok().flatten();
+                        let deno_setting = db.setting_get(yt::SETTING_DENO_PATH).ok().flatten();
+                        let bundled_ytdlp = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(Path::to_path_buf))
+                            .is_some_and(|dir| {
+                                yt::managed_executable(&dir, yt::YTDLP_PROGRAM).is_some()
+                            });
+                        let yt_dlp = if setting_overrides_managed(
+                            ManagedTool::YtDlp,
+                            ytdlp_setting.as_deref(),
+                            &managed_bin_dir,
+                        ) {
+                            ManagedToolOverride::Setting(yt::SETTING_YTDLP_PATH)
+                        } else if bundled_ytdlp {
+                            ManagedToolOverride::Bundled
+                        } else {
+                            ManagedToolOverride::None
+                        };
+                        let deno = if setting_overrides_managed(
+                            ManagedTool::Deno,
+                            deno_setting.as_deref(),
+                            &managed_bin_dir,
+                        ) {
+                            ManagedToolOverride::Setting(yt::SETTING_DENO_PATH)
+                        } else {
+                            ManagedToolOverride::None
+                        };
+                        ManagedToolOverrides { yt_dlp, deno }
+                    })
+                    .await
+                    .unwrap_or_default();
+                    (list, overrides)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.deps_req != req {
@@ -260,8 +297,9 @@ impl ShellView {
                 }
                 view.deps_loading = false;
                 match res {
-                    Ok(list) => {
+                    Ok((list, overrides)) => {
                         view.deps_list = list;
+                        view.deps_overrides = overrides;
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -325,7 +363,8 @@ impl ShellView {
                     let Some(path) = resolver.resolve(&db).await else {
                         return YtDlpUpdateOutcome::Updated(Err(yt::YtError::NotFound));
                     };
-                    if is_path_in_managed_bin_dir(Path::new(&path), &managed_bin_dir) {
+                    if is_managed_tool_path(ManagedTool::YtDlp, Path::new(&path), &managed_bin_dir)
+                    {
                         return YtDlpUpdateOutcome::DelegateManaged;
                     }
                     YtDlpUpdateOutcome::Updated(yt::update(&path).await)
@@ -339,6 +378,7 @@ impl ShellView {
                         return;
                     }
                     Ok(YtDlpUpdateOutcome::Updated(Ok(out))) => {
+                        view.players.refresh_prefetch_all();
                         view.push_toast(
                             t_fmt(view.lang, "ytdlp.updated", &[("output", &out)]),
                             ToastKind::Success,
@@ -376,8 +416,8 @@ impl ShellView {
         if self.ytdlp_updating || !self.deps_install.begin(tool) {
             return;
         }
-        let (producer, consumer, mut rx) = install_event_channel();
         let cancel = InstallCancel::new();
+        let (producer, consumer, mut rx) = install_event_channel(cancel.clone());
         self.deps_install_cancel = Some(cancel.clone());
         let cancel_worker = cancel.clone();
         let http = self.http_clients.clone();
@@ -435,6 +475,7 @@ impl ShellView {
         match res {
             Ok(Ok(path)) => {
                 self.deps_install.finish_ok(tool);
+                self.players.refresh_prefetch_all();
                 let path_s = path.display().to_string();
                 self.push_toast(
                     t_fmt(
@@ -649,9 +690,10 @@ impl ShellView {
             } else {
                 theme.danger
             };
+            let tool = managed_tool_for_dep_name(&dep.name);
             let is_managed = dep.detected
-                && dep.path.as_deref().is_some_and(|p| {
-                    is_path_in_managed_bin_dir(Path::new(p), &self.paths.managed_bin_dir)
+                && tool.zip(dep.path.as_deref()).is_some_and(|(t, p)| {
+                    is_managed_tool_path(t, Path::new(p), &self.paths.managed_bin_dir)
                 });
             let detail = match (&dep.version, &dep.path) {
                 (Some(v), Some(p)) => format!("{v} — {p}"),
@@ -717,7 +759,7 @@ impl ShellView {
                         .child(badges),
                 );
 
-            if let Some(tool) = managed_tool_for_dep_name(&dep.name) {
+            if let Some(tool) = tool {
                 match self.deps_install.tool_state(tool) {
                     ToolInstallState::Running {
                         phase,
@@ -775,16 +817,34 @@ impl ShellView {
                                 .child(div().text_xs().text_color(theme.danger).child(err_text));
                         }
                         if !dep.detected {
-                            item = item.child(div().flex().justify_end().child(button(
-                                ("deps-install", idx),
-                                t(lang, "deps.install.button"),
-                                ButtonVariant::Primary,
-                                any_install_running,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.start_managed_tool_install(tool, cx);
-                                }),
-                            )));
+                            let tool_override = self.deps_overrides.for_tool(tool);
+                            if tool_override.is_active() {
+                                let notice = match tool_override {
+                                    ManagedToolOverride::Setting(key) => t_fmt(
+                                        lang,
+                                        "deps.install.overriddenBySetting",
+                                        &[("key", key)],
+                                    ),
+                                    ManagedToolOverride::Bundled => {
+                                        t(lang, "deps.install.overriddenByBundled").to_string()
+                                    }
+                                    ManagedToolOverride::None => String::new(),
+                                };
+                                item = item.child(
+                                    div().text_xs().text_color(theme.fg_muted).child(notice),
+                                );
+                            } else {
+                                item = item.child(div().flex().justify_end().child(button(
+                                    ("deps-install", idx),
+                                    t(lang, "deps.install.button"),
+                                    ButtonVariant::Primary,
+                                    any_install_running,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.start_managed_tool_install(tool, cx);
+                                    }),
+                                )));
+                            }
                         } else if is_managed {
                             item = item.child(div().flex().justify_end().child(button(
                                 ("deps-install", idx),
