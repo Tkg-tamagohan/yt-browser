@@ -152,10 +152,7 @@ impl VideoPlaybackShared {
 
     /// 逆コマ送り用フレームキャッシュを破棄し、内部バッファ容量も解放する。
     pub fn clear_frame_cache(&self) {
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .clear();
+        crate::sync::lock_or_recover(&self.frame_cache).clear();
     }
 
     /// 未圧縮映像キューの上限枚数を返す。
@@ -169,10 +166,7 @@ impl VideoPlaybackShared {
     }
 
     pub fn color_metadata(&self) -> VideoColorMetadata {
-        *self
-            .color_metadata
-            .lock()
-            .expect("video color metadata poisoned")
+        *crate::sync::lock_or_recover(&self.color_metadata)
     }
 
     pub fn ensure_measured_peak_nits(&self, frame: &TimedYuv420Frame) -> Option<f64> {
@@ -208,25 +202,18 @@ impl VideoPlaybackShared {
         if !self.color_metadata().is_hdr() || transfer_epoch != self.transfer_epoch() {
             return;
         }
-        *self
-            .last_gpu_async_peak_nits
-            .lock()
-            .expect("last gpu async peak nits poisoned") =
+        *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) =
             Some((decode_generation, transfer_epoch, nits));
     }
 
     pub fn measured_peak_nits(&self) -> Option<f64> {
         // step_frame / last_presented は短いロック区間で clone して即解放し、
         // decode_write や color_metadata との逆順ロック（AB-BA デッドロック）を防ぐ。
-        let step_frame = self.step_frame.lock().expect("step frame poisoned").clone();
+        let step_frame = crate::sync::lock_or_recover(&self.step_frame).clone();
         if let Some(frame) = step_frame {
             return self.ensure_measured_peak_nits(&frame);
         }
-        let last_presented = self
-            .last_presented
-            .lock()
-            .expect("last presented poisoned")
-            .clone();
+        let last_presented = crate::sync::lock_or_recover(&self.last_presented).clone();
         if let Some(frame) = last_presented {
             if let Some(peak) = self.ensure_measured_peak_nits(&frame) {
                 return Some(peak);
@@ -237,10 +224,8 @@ impl VideoPlaybackShared {
             {
                 let current_gen = self.decode_generation();
                 let current_epoch = self.transfer_epoch();
-                if let Some((recorded_gen, recorded_epoch, nits)) = *self
-                    .last_gpu_async_peak_nits
-                    .lock()
-                    .expect("last gpu async peak nits poisoned")
+                if let Some((recorded_gen, recorded_epoch, nits)) =
+                    *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits)
                 {
                     if recorded_gen == current_gen
                         && recorded_epoch == current_epoch
@@ -258,10 +243,7 @@ impl VideoPlaybackShared {
     pub fn set_hdr_compute_peak(&self, enabled: bool) {
         self.hdr_compute_peak.store(enabled, Ordering::Release);
         if !enabled {
-            *self
-                .last_gpu_async_peak_nits
-                .lock()
-                .expect("last gpu async peak nits poisoned") = None;
+            *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) = None;
         }
     }
 
@@ -270,36 +252,22 @@ impl VideoPlaybackShared {
     }
 
     pub fn set_frame_arrival_notify(&self, callback: Option<FrameArrivalNotify>) {
-        *self
-            .frame_arrival_notify
-            .lock()
-            .expect("frame arrival notify poisoned") = callback;
+        *crate::sync::lock_or_recover(&self.frame_arrival_notify) = callback;
     }
 
     pub fn set_session_state_notify(&self, callback: Option<FrameArrivalNotify>) {
-        *self
-            .session_state_notify
-            .lock()
-            .expect("session state notify poisoned") = callback;
+        *crate::sync::lock_or_recover(&self.session_state_notify) = callback;
     }
 
     pub(super) fn notify_frame_arrival(&self) {
-        let callback = self
-            .frame_arrival_notify
-            .lock()
-            .expect("frame arrival notify poisoned")
-            .clone();
+        let callback = crate::sync::lock_or_recover(&self.frame_arrival_notify).clone();
         if let Some(callback) = callback {
             callback();
         }
     }
 
     pub(super) fn notify_session_state(&self) {
-        let callback = self
-            .session_state_notify
-            .lock()
-            .expect("session state notify poisoned")
-            .clone();
+        let callback = crate::sync::lock_or_recover(&self.session_state_notify).clone();
         if let Some(callback) = callback {
             callback();
         }
@@ -316,18 +284,12 @@ impl VideoPlaybackShared {
     }
 
     pub(super) fn decode_color_metadata(&self) -> VideoColorMetadata {
-        *self
-            .decode_color_metadata
-            .lock()
-            .expect("decode video color metadata poisoned")
+        *crate::sync::lock_or_recover(&self.decode_color_metadata)
     }
 
     pub(super) fn update_color_metadata(&self, metadata: VideoColorMetadata) {
         let decode_transfer_changed = {
-            let mut decode_current = self
-                .decode_color_metadata
-                .lock()
-                .expect("decode video color metadata poisoned");
+            let mut decode_current = crate::sync::lock_or_recover(&self.decode_color_metadata);
             let changed = decode_current.transfer != metadata.transfer;
             *decode_current = metadata;
             changed
@@ -346,20 +308,14 @@ impl VideoPlaybackShared {
         frame_epoch: u64,
     ) {
         let transfer_changed = {
-            let mut current = self
-                .color_metadata
-                .lock()
-                .expect("video color metadata poisoned");
+            let mut current = crate::sync::lock_or_recover(&self.color_metadata);
             let changed = current.transfer != metadata.transfer;
             *current = metadata;
             changed
         };
         let prev_epoch = self.transfer_epoch.swap(frame_epoch, Ordering::AcqRel);
         if transfer_changed || prev_epoch != frame_epoch {
-            *self
-                .last_gpu_async_peak_nits
-                .lock()
-                .expect("last gpu async peak nits poisoned") = None;
+            *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) = None;
         }
     }
 
@@ -373,10 +329,7 @@ impl VideoPlaybackShared {
     ) -> Option<u64> {
         let _guard = self.decode_write_guard(generation)?;
         let transfer_changed = {
-            let mut decode_current = self
-                .decode_color_metadata
-                .lock()
-                .expect("decode video color metadata poisoned");
+            let mut decode_current = crate::sync::lock_or_recover(&self.decode_color_metadata);
             let changed = decode_current.transfer != metadata.transfer;
             *decode_current = metadata;
             changed
@@ -390,17 +343,11 @@ impl VideoPlaybackShared {
     }
 
     pub(crate) fn decode_generation(&self) -> u64 {
-        *self
-            .decode_write
-            .lock()
-            .expect("decode write generation poisoned")
+        *crate::sync::lock_or_recover(&self.decode_write)
     }
 
     pub(super) fn block_decode_generation(&self) {
-        let mut write = self
-            .decode_write
-            .lock()
-            .expect("decode write generation poisoned");
+        let mut write = crate::sync::lock_or_recover(&self.decode_write);
         if *write != u64::MAX {
             self.last_active_decode_generation
                 .store(*write, Ordering::Release);
@@ -409,20 +356,14 @@ impl VideoPlaybackShared {
     }
 
     pub(super) fn block_decode_permanently(&self) {
-        let mut write = self
-            .decode_write
-            .lock()
-            .expect("decode write generation poisoned");
+        let mut write = crate::sync::lock_or_recover(&self.decode_write);
         self.last_active_decode_generation
             .store(u64::MAX, Ordering::Release);
         *write = u64::MAX;
     }
 
     pub(super) fn set_decode_generation(&self, generation: u64) {
-        let mut write = self
-            .decode_write
-            .lock()
-            .expect("decode write generation poisoned");
+        let mut write = crate::sync::lock_or_recover(&self.decode_write);
         *write = generation;
         if generation != u64::MAX {
             self.last_active_decode_generation
@@ -431,10 +372,7 @@ impl VideoPlaybackShared {
     }
 
     pub(super) fn advance_decode_generation_from_worker(&self, next_generation: u64) {
-        let mut write = self
-            .decode_write
-            .lock()
-            .expect("decode write generation poisoned");
+        let mut write = crate::sync::lock_or_recover(&self.decode_write);
         if *write == u64::MAX {
             if next_generation > self.last_active_decode_generation.load(Ordering::Acquire) {
                 *write = next_generation;
@@ -452,10 +390,7 @@ impl VideoPlaybackShared {
         &self,
         generation: u64,
     ) -> Option<std::sync::MutexGuard<'_, u64>> {
-        let guard = self
-            .decode_write
-            .lock()
-            .expect("decode write generation poisoned");
+        let guard = crate::sync::lock_or_recover(&self.decode_write);
         (*guard == generation).then_some(guard)
     }
 
@@ -491,16 +426,13 @@ impl VideoPlaybackShared {
             return;
         };
         {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             queue.clear_and_shrink();
         }
         self.queue_bytes.store(0, Ordering::Release);
         self.queue_space_available.notify_all();
         let presented_meta = self.color_metadata();
-        *self
-            .decode_color_metadata
-            .lock()
-            .expect("decode video color metadata poisoned") = presented_meta;
+        *crate::sync::lock_or_recover(&self.decode_color_metadata) = presented_meta;
         self.decode_transfer_epoch
             .store(self.transfer_epoch(), Ordering::Release);
     }
@@ -546,24 +478,19 @@ impl VideoPlaybackShared {
 
     /// 逆コマ送り用キャッシュから目標時刻以前で最も近いフレームを返す。
     pub fn cache_lookup(&self, target: f64, tolerance: f64) -> Option<TimedYuv420Frame> {
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
+        crate::sync::lock_or_recover(&self.frame_cache)
             .lookup(target, tolerance)
             .cloned()
     }
 
     /// キャッシュ内フレーム数。逆コマ送りの検証と診断に使う。
     pub fn cache_len(&self) -> usize {
-        self.frame_cache.lock().expect("frame cache poisoned").len()
+        crate::sync::lock_or_recover(&self.frame_cache).len()
     }
 
     /// キャッシュの総バイト数。メモリ上限の検証と診断に使う。
     pub fn cache_total_bytes(&self) -> usize {
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .total_bytes()
+        crate::sync::lock_or_recover(&self.frame_cache).total_bytes()
     }
 
     /// 指定時刻に表示されるフレームを返す。
@@ -587,18 +514,15 @@ impl VideoPlaybackShared {
         target: f64,
         tolerance: f64,
     ) -> Option<TimedYuv420Frame> {
-        let step_frame = self.step_frame.lock().expect("step frame poisoned").clone();
+        let step_frame = crate::sync::lock_or_recover(&self.step_frame).clone();
         if let Some(frame) = step_frame {
             return Some(self.prepare_display_frame(frame));
         }
-        let cache_frame = self
-            .frame_cache
-            .lock()
-            .expect("frame cache poisoned")
+        let cache_frame = crate::sync::lock_or_recover(&self.frame_cache)
             .lookup(target, tolerance)
             .cloned();
         let (queue_frame, has_future_frame) = {
-            let queue = self.queue.lock().expect("video queue poisoned");
+            let queue = crate::sync::lock_or_recover(&self.queue);
             (
                 queue
                     .frames
@@ -635,43 +559,31 @@ impl VideoPlaybackShared {
                 return Some(self.prepare_display_frame(frame));
             }
         }
-        let last_presented = self
-            .last_presented
-            .lock()
-            .expect("last presented poisoned")
-            .clone();
+        let last_presented = crate::sync::lock_or_recover(&self.last_presented).clone();
         last_presented.map(|frame| self.prepare_display_frame(frame))
     }
 
     /// コマ送りで提示するフレームを差し込む。次の take_due_frame で最優先される。
     pub fn present_step_frame(&self, frame: TimedYuv420Frame) {
-        *self.pixel_format.lock().expect("pixel format poisoned") = frame.frame.pixel_format_name();
-        *self.step_frame.lock().expect("step frame poisoned") = Some(frame);
+        *crate::sync::lock_or_recover(&self.pixel_format) = frame.frame.pixel_format_name();
+        *crate::sync::lock_or_recover(&self.step_frame) = Some(frame);
         self.notify_frame_arrival();
     }
 
     pub fn has_step_frame(&self) -> bool {
-        self.step_frame
-            .lock()
-            .expect("step frame poisoned")
-            .is_some()
+        crate::sync::lock_or_recover(&self.step_frame).is_some()
     }
 
     /// 現在画面へ提示中（または差し込み済み `step_frame`）のフレーム PTS を返す。
     /// 複数ロックを同時に保持しないリーフロック規律を守る。
     pub fn presented_pts_seconds(&self) -> Option<f64> {
-        if let Some(pts) = self
-            .step_frame
-            .lock()
-            .expect("step frame poisoned")
+        if let Some(pts) = crate::sync::lock_or_recover(&self.step_frame)
             .as_ref()
             .map(|frame| frame.pts_seconds)
         {
             return Some(pts);
         }
-        self.last_presented
-            .lock()
-            .expect("last presented poisoned")
+        crate::sync::lock_or_recover(&self.last_presented)
             .as_ref()
             .map(|frame| frame.pts_seconds)
     }
@@ -687,43 +599,28 @@ impl VideoPlaybackShared {
                 best = Some(pts);
             }
         };
-        if let Some(frame) = self
-            .step_frame
-            .lock()
-            .expect("step frame poisoned")
-            .as_ref()
-        {
+        if let Some(frame) = crate::sync::lock_or_recover(&self.step_frame).as_ref() {
             consider(frame.pts_seconds);
         }
-        if let Some(frame) = self
-            .frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .lookup(target, tolerance)
+        if let Some(frame) =
+            crate::sync::lock_or_recover(&self.frame_cache).lookup(target, tolerance)
         {
             consider(frame.pts_seconds);
         }
         {
-            let queue = self.queue.lock().expect("video queue poisoned");
+            let queue = crate::sync::lock_or_recover(&self.queue);
             for frame in queue.frames.iter() {
                 consider(frame.pts_seconds);
             }
         }
-        if let Some(frame) = self
-            .last_presented
-            .lock()
-            .expect("last presented poisoned")
-            .as_ref()
-        {
+        if let Some(frame) = crate::sync::lock_or_recover(&self.last_presented).as_ref() {
             consider(frame.pts_seconds);
         }
         best
     }
 
     pub fn front_pts_seconds(&self) -> Option<f64> {
-        self.queue
-            .lock()
-            .expect("video queue poisoned")
+        crate::sync::lock_or_recover(&self.queue)
             .frames
             .front()
             .map(|frame| frame.pts_seconds)
@@ -747,11 +644,7 @@ impl VideoPlaybackShared {
     }
 
     pub fn queue_len(&self) -> usize {
-        self.queue
-            .lock()
-            .expect("video queue poisoned")
-            .frames
-            .len()
+        crate::sync::lock_or_recover(&self.queue).frames.len()
     }
 
     pub fn is_eof(&self) -> bool {
@@ -763,11 +656,11 @@ impl VideoPlaybackShared {
     }
 
     pub fn pixel_format(&self) -> &'static str {
-        *self.pixel_format.lock().expect("pixel format poisoned")
+        *crate::sync::lock_or_recover(&self.pixel_format)
     }
 
     pub(super) fn set_pixel_format(&self, pixel_format: &'static str) -> bool {
-        let mut current = self.pixel_format.lock().expect("pixel format poisoned");
+        let mut current = crate::sync::lock_or_recover(&self.pixel_format);
         if *current == pixel_format {
             return false;
         }
@@ -776,7 +669,7 @@ impl VideoPlaybackShared {
     }
 
     pub fn failure(&self) -> Option<StreamFailure> {
-        self.error.lock().expect("video error poisoned").clone()
+        crate::sync::lock_or_recover(&self.error).clone()
     }
 
     pub fn error(&self) -> Option<String> {
@@ -797,14 +690,14 @@ impl VideoPlaybackShared {
         if let Some(anchor) = &self.live_pts_anchor {
             anchor.update_master_seconds(master_seconds);
         }
-        let step_frame = self.step_frame.lock().expect("step frame poisoned").take();
+        let step_frame = crate::sync::lock_or_recover(&self.step_frame).take();
         if let Some(frame) = step_frame {
             let frame = self.prepare_display_frame(frame);
-            *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
+            *crate::sync::lock_or_recover(&self.last_presented) = Some(frame.clone());
             return Some(frame);
         }
         let (selection, popped_meta) = {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             let selection = select_due_frame(
                 &mut queue.frames,
                 master_seconds,
@@ -825,22 +718,19 @@ impl VideoPlaybackShared {
             self.apply_presented_frame_metadata(meta, selection.frame.transfer_epoch());
         }
         let frame = self.prepare_display_frame(selection.frame);
-        *self.last_presented.lock().expect("last presented poisoned") = Some(frame.clone());
+        *crate::sync::lock_or_recover(&self.last_presented) = Some(frame.clone());
         Some(frame)
     }
 
     pub fn cache_capacity_bytes(&self) -> usize {
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .capacity_bytes()
+        crate::sync::lock_or_recover(&self.frame_cache).capacity_bytes()
     }
 
     /// 前進コマ送り用に、既にデコード済みの次フレームを queue から取り出す。
     /// 取得できた場合は demux/decoder へ一切制御を送らない。
     pub fn take_forward_step_frame(&self, target_seconds: f64) -> Option<TimedYuv420Frame> {
         let (selection, popped_meta) = {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             let selection = select_forward_step_frame(
                 &mut queue.frames,
                 target_seconds,
@@ -865,36 +755,27 @@ impl VideoPlaybackShared {
     /// 表示キューを通さずキャッシュへだけ積む。シーク目標より前の
     /// GOP 先行フレームを逆コマ送り用に保持するために使う。
     pub fn cache_only_frame(&self, frame: TimedYuv420Frame) {
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .push(frame);
+        crate::sync::lock_or_recover(&self.frame_cache).push(frame);
     }
 
     /// 表示キューと step フレームだけをクリアし、フレームキャッシュは保持する。
     /// コマ送りのパイプライン再整列用。通常のシークでは使わない。
     pub fn clear_queue_keep_cache(&self) {
         {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             queue.clear_and_shrink();
         }
         self.queue_bytes.store(0, Ordering::Release);
         self.queue_space_available.notify_all();
-        *self.step_frame.lock().expect("step frame poisoned") = None;
-        *self.last_presented.lock().expect("last presented poisoned") = None;
-        *self
-            .last_gpu_async_peak_nits
-            .lock()
-            .expect("last gpu async peak nits poisoned") = None;
+        *crate::sync::lock_or_recover(&self.step_frame) = None;
+        *crate::sync::lock_or_recover(&self.last_presented) = None;
+        *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) = None;
         let presented_meta = self.color_metadata();
-        *self
-            .decode_color_metadata
-            .lock()
-            .expect("decode video color metadata poisoned") = presented_meta;
+        *crate::sync::lock_or_recover(&self.decode_color_metadata) = presented_meta;
         self.decode_transfer_epoch
             .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
-        *self.error.lock().expect("video error poisoned") = None;
+        *crate::sync::lock_or_recover(&self.error) = None;
     }
 
     /// D3D11 デバイスロスト時に待機キュー・`step_frame`・`last_presented` に残る
@@ -902,13 +783,13 @@ impl VideoPlaybackShared {
     /// `clear_queue_keep_cache()` と異なり、セッション制御用の `eof_reached` と `error` は保持する。
     pub fn evict_gpu_frames_on_device_lost(&self) {
         {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             queue.clear_and_shrink();
         }
         self.queue_bytes.store(0, Ordering::Release);
         self.queue_space_available.notify_all();
         {
-            let mut step = self.step_frame.lock().expect("step frame poisoned");
+            let mut step = crate::sync::lock_or_recover(&self.step_frame);
             if step
                 .as_ref()
                 .is_some_and(|frame| frame.frame.is_gpu_zero_copy())
@@ -917,7 +798,7 @@ impl VideoPlaybackShared {
             }
         }
         {
-            let mut last = self.last_presented.lock().expect("last presented poisoned");
+            let mut last = crate::sync::lock_or_recover(&self.last_presented);
             if last
                 .as_ref()
                 .is_some_and(|frame| frame.frame.is_gpu_zero_copy())
@@ -925,10 +806,7 @@ impl VideoPlaybackShared {
                 *last = None;
             }
         }
-        *self
-            .last_gpu_async_peak_nits
-            .lock()
-            .expect("last gpu async peak nits poisoned") = None;
+        *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) = None;
     }
 
     #[cfg(test)]
@@ -949,15 +827,12 @@ impl VideoPlaybackShared {
         self.queue_bytes
             .fetch_add(frame.frame.plane_bytes() as u64, Ordering::AcqRel);
         if self.frame_cache_enabled.load(Ordering::Acquire) {
-            self.frame_cache
-                .lock()
-                .expect("frame cache poisoned")
-                .push(frame.clone());
+            crate::sync::lock_or_recover(&self.frame_cache).push(frame.clone());
         }
         let frame_id = frame.frame_id();
         let frame_epoch = frame.transfer_epoch();
         let woke_empty_queue = {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             let was_empty = queue.frames.is_empty();
             if let Some(meta) = metadata {
                 queue.frame_metadata.insert(frame_id, meta);
@@ -967,11 +842,8 @@ impl VideoPlaybackShared {
         };
         if woke_empty_queue {
             if let Some(meta) = metadata {
-                let not_presented_yet = self
-                    .last_presented
-                    .lock()
-                    .expect("last presented poisoned")
-                    .is_none();
+                let not_presented_yet =
+                    crate::sync::lock_or_recover(&self.last_presented).is_none();
                 if not_presented_yet {
                     self.apply_presented_frame_metadata(meta, frame_epoch);
                 }
@@ -985,30 +857,21 @@ impl VideoPlaybackShared {
 
     pub(super) fn clear(&self) {
         {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             queue.clear_and_shrink();
         }
         self.queue_bytes.store(0, Ordering::Release);
         self.queue_space_available.notify_all();
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .clear();
-        *self.step_frame.lock().expect("step frame poisoned") = None;
-        *self.last_presented.lock().expect("last presented poisoned") = None;
-        *self
-            .last_gpu_async_peak_nits
-            .lock()
-            .expect("last gpu async peak nits poisoned") = None;
+        crate::sync::lock_or_recover(&self.frame_cache).clear();
+        *crate::sync::lock_or_recover(&self.step_frame) = None;
+        *crate::sync::lock_or_recover(&self.last_presented) = None;
+        *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) = None;
         let presented_meta = self.color_metadata();
-        *self
-            .decode_color_metadata
-            .lock()
-            .expect("decode video color metadata poisoned") = presented_meta;
+        *crate::sync::lock_or_recover(&self.decode_color_metadata) = presented_meta;
         self.decode_transfer_epoch
             .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
-        *self.error.lock().expect("video error poisoned") = None;
+        *crate::sync::lock_or_recover(&self.error) = None;
     }
 
     /// ライブ最新位置復帰向けのキュー破棄。
@@ -1016,7 +879,7 @@ impl VideoPlaybackShared {
     /// 再接続完了までの再生窓の暗転を防ぐ。
     pub(super) fn clear_for_live_jump(&self) {
         {
-            let mut queue = self.queue.lock().expect("video queue poisoned");
+            let mut queue = crate::sync::lock_or_recover(&self.queue);
             queue.clear_and_shrink();
         }
         self.queue_bytes.store(0, Ordering::Release);
@@ -1024,24 +887,15 @@ impl VideoPlaybackShared {
         // ライブ再生中にコマ送り等で有効化されたキャッシュフラグを戻し、
         // 再開後の D3D11VA ゼロコピー経路が無効化されたまま残留するのを防ぐ。
         self.set_frame_cache_enabled(false);
-        self.frame_cache
-            .lock()
-            .expect("frame cache poisoned")
-            .clear();
-        *self.step_frame.lock().expect("step frame poisoned") = None;
-        *self
-            .last_gpu_async_peak_nits
-            .lock()
-            .expect("last gpu async peak nits poisoned") = None;
+        crate::sync::lock_or_recover(&self.frame_cache).clear();
+        *crate::sync::lock_or_recover(&self.step_frame) = None;
+        *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) = None;
         let presented_meta = self.color_metadata();
-        *self
-            .decode_color_metadata
-            .lock()
-            .expect("decode video color metadata poisoned") = presented_meta;
+        *crate::sync::lock_or_recover(&self.decode_color_metadata) = presented_meta;
         self.decode_transfer_epoch
             .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
-        *self.error.lock().expect("video error poisoned") = None;
+        *crate::sync::lock_or_recover(&self.error) = None;
     }
 
     pub(super) fn set_eof(&self) {
@@ -1050,7 +904,7 @@ impl VideoPlaybackShared {
         }
     }
 
-    pub(super) fn set_error(&self, error: String) -> bool {
+    pub(crate) fn set_error(&self, error: String) -> bool {
         self.set_failure(StreamErrorStage::Demux, error)
     }
 
@@ -1062,7 +916,7 @@ impl VideoPlaybackShared {
     /// 一次原因を保護するため先勝ちでエラーを格納し、初回格納時のみ `true` を返す。
     fn set_failure(&self, stage: StreamErrorStage, message: String) -> bool {
         let stored = {
-            let mut guard = self.error.lock().expect("video error poisoned");
+            let mut guard = crate::sync::lock_or_recover(&self.error);
             if guard.is_none() {
                 *guard = Some(StreamFailure { stage, message });
                 true

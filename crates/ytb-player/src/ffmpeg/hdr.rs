@@ -317,12 +317,14 @@ pub(super) fn color_metadata_from_parts(
 
 fn read_ne_i32(data: &[u8], offset: usize) -> Option<i32> {
     data.get(offset..offset + 4)
-        .map(|bytes| i32::from_ne_bytes(bytes.try_into().expect("4 bytes")))
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(i32::from_ne_bytes)
 }
 
 fn read_ne_u32(data: &[u8], offset: usize) -> Option<u32> {
     data.get(offset..offset + 4)
-        .map(|bytes| u32::from_ne_bytes(bytes.try_into().expect("4 bytes")))
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_ne_bytes)
 }
 
 fn read_rational_f64(data: &[u8], offset: usize) -> Option<f64> {
@@ -362,26 +364,23 @@ pub(super) fn convert_frame_to_yuv420(
         return copy_yuv420_frame(frame, output, fallback_sar, plane_pool);
     }
     let key = (frame.format(), frame.width(), frame.height());
-    if scaler_state
-        .as_ref()
-        .is_none_or(|state| (state.src_format, state.width, state.height) != key)
-    {
-        let scaler = ffmpeg::software::converter(
-            (frame.width(), frame.height()),
-            frame.format(),
-            output.pixel,
-        )?;
-        *scaler_state = Some(VideoScalerState {
-            src_format: frame.format(),
-            width: frame.width(),
-            height: frame.height(),
-            scaler,
-            converted: Video::empty(),
-        });
-    }
-    let state = scaler_state
-        .as_mut()
-        .expect("scaler は直前に初期化されていること");
+    let state = match scaler_state.as_mut() {
+        Some(state) if (state.src_format, state.width, state.height) == key => state,
+        _ => {
+            let scaler = ffmpeg::software::converter(
+                (frame.width(), frame.height()),
+                frame.format(),
+                output.pixel,
+            )?;
+            scaler_state.insert(VideoScalerState {
+                src_format: frame.format(),
+                width: frame.width(),
+                height: frame.height(),
+                scaler,
+                converted: Video::empty(),
+            })
+        }
+    };
     let effective_sar = effective_frame_sample_aspect_ratio(frame, fallback_sar);
     state.scaler.run(frame, &mut state.converted)?;
     copy_yuv420_frame(&state.converted, output, effective_sar, plane_pool)

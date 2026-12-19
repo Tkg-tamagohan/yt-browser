@@ -47,19 +47,16 @@ impl LivePtsAnchor {
         if !master_seconds.is_finite() || master_seconds < 0.0 {
             return;
         }
-        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         state.last_master_seconds = master_seconds;
     }
 
     pub fn master_seconds(&self) -> f64 {
-        self.state
-            .lock()
-            .expect("live pts anchor poisoned")
-            .last_master_seconds
+        crate::sync::lock_or_recover(&self.state).last_master_seconds
     }
 
     pub fn epoch(&self) -> u64 {
-        self.state.lock().expect("live pts anchor poisoned").epoch
+        crate::sync::lock_or_recover(&self.state).epoch
     }
 
     /// raw PTS（秒）を現在のエポックで正規化し、`Some((epoch, normalized_seconds))` を返す。
@@ -69,7 +66,7 @@ impl LivePtsAnchor {
         if !raw_pts_seconds.is_finite() {
             return None;
         }
-        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         let anchor = *state.anchor_raw_pts.get_or_insert(raw_pts_seconds);
         let normalized = state.base_master_seconds + (raw_pts_seconds - anchor);
         Some((state.epoch, normalized))
@@ -78,7 +75,7 @@ impl LivePtsAnchor {
     /// 再接続時など、次に到達する有効パケットの raw PTS を基準マスター位置へ再紐付けするため
     /// エポックを進めてアンカーを未確定へ戻す。
     pub fn begin_resync(&self, target_master_seconds: Option<f64>) -> u64 {
-        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         state.epoch = state.epoch.saturating_add(1);
         state.base_master_seconds = target_master_seconds
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -95,7 +92,7 @@ impl LivePtsAnchor {
         jump_id: u64,
         target_master_seconds: Option<f64>,
     ) -> (u64, bool) {
-        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         if jump_id == 0 || state.last_jump_id == jump_id {
             return (state.epoch, false);
         }
@@ -121,7 +118,7 @@ impl LivePtsAnchor {
         if !raw_pts_seconds.is_finite() {
             return None;
         }
-        let mut state = self.state.lock().expect("live pts anchor poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         if state.epoch == expected_epoch {
             state.epoch = state.epoch.saturating_add(1);
             state.base_master_seconds = state.last_master_seconds;
@@ -183,7 +180,7 @@ impl SharedPacketMemory {
         overflow_capacity: Option<usize>,
         allow_if_stream_empty: bool,
     ) -> bool {
-        let mut guard = self.state.lock().expect("packet memory poisoned");
+        let mut guard = crate::sync::lock_or_recover(&self.state);
         loop {
             if cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
                 return false;
@@ -197,7 +194,7 @@ impl SharedPacketMemory {
                 *guard = (used + bytes, capacity);
                 return true;
             }
-            guard = self.available.wait(guard).expect("packet memory poisoned");
+            guard = crate::sync::wait_or_recover(&self.available, guard);
         }
     }
 
@@ -206,7 +203,7 @@ impl SharedPacketMemory {
             return;
         }
         {
-            let mut guard = self.state.lock().expect("packet memory poisoned");
+            let mut guard = crate::sync::lock_or_recover(&self.state);
             guard.0 = guard.0.saturating_sub(bytes);
         }
         self.available.notify_all();
@@ -214,7 +211,7 @@ impl SharedPacketMemory {
 
     pub(crate) fn wake(&self) {
         // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
-        let _guard = self.state.lock().expect("packet memory poisoned");
+        let _guard = crate::sync::lock_or_recover(&self.state);
         drop(_guard);
         self.available.notify_all();
     }
@@ -274,7 +271,7 @@ impl DemuxPacketStream {
         if ignore_stream_limit {
             return true;
         }
-        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        let mut inner = crate::sync::lock_or_recover(&self.inner);
         #[cfg(test)]
         let mut counted_waiter = false;
         let allowed = loop {
@@ -290,10 +287,7 @@ impl DemuxPacketStream {
                 counted_waiter = true;
                 self.budget_wait_entered.notify_all();
             }
-            inner = self
-                .space_available
-                .wait(inner)
-                .expect("packet queue poisoned");
+            inner = crate::sync::wait_or_recover(&self.space_available, inner);
         };
         #[cfg(test)]
         if counted_waiter {
@@ -311,7 +305,7 @@ impl DemuxPacketStream {
         timeout: Duration,
     ) -> bool {
         let deadline = std::time::Instant::now() + timeout;
-        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        let mut inner = crate::sync::lock_or_recover(&self.inner);
         while inner.stream_budget_waiters < expected {
             if inner.closed || aborted.load(Ordering::Acquire) {
                 return false;
@@ -320,10 +314,8 @@ impl DemuxPacketStream {
                 return false;
             };
             let wait_for = remaining.min(Duration::from_millis(50));
-            let (next_guard, _) = self
-                .budget_wait_entered
-                .wait_timeout(inner, wait_for)
-                .expect("packet queue poisoned");
+            let (next_guard, _) =
+                crate::sync::wait_timeout_or_recover(&self.budget_wait_entered, inner, wait_for);
             inner = next_guard;
         }
         true
@@ -331,7 +323,7 @@ impl DemuxPacketStream {
 
     #[cfg(test)]
     pub(super) fn notify_budget_wait_observer(&self) {
-        let _guard = self.inner.lock().expect("packet queue poisoned");
+        let _guard = crate::sync::lock_or_recover(&self.inner);
         self.budget_wait_entered.notify_all();
     }
 
@@ -347,7 +339,7 @@ impl DemuxPacketStream {
             return false;
         }
         let stream_empty = {
-            let inner = self.inner.lock().expect("packet queue poisoned");
+            let inner = crate::sync::lock_or_recover(&self.inner);
             inner.used_bytes == 0
         };
         if !self
@@ -356,7 +348,7 @@ impl DemuxPacketStream {
         {
             return false;
         }
-        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        let mut inner = crate::sync::lock_or_recover(&self.inner);
         if inner.closed {
             drop(inner);
             self.memory.release(bytes);
@@ -370,7 +362,7 @@ impl DemuxPacketStream {
     }
 
     pub(super) fn push_control(&self, event: DemuxEvent) {
-        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        let mut inner = crate::sync::lock_or_recover(&self.inner);
         if inner.closed {
             return;
         }
@@ -382,7 +374,7 @@ impl DemuxPacketStream {
     pub(super) fn clear(&self) {
         let mut released = 0;
         {
-            let mut inner = self.inner.lock().expect("packet queue poisoned");
+            let mut inner = crate::sync::lock_or_recover(&self.inner);
             for (_, bytes) in inner.events.drain(..) {
                 released += bytes;
             }
@@ -396,15 +388,11 @@ impl DemuxPacketStream {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.inner
-            .lock()
-            .expect("packet queue poisoned")
-            .events
-            .is_empty()
+        crate::sync::lock_or_recover(&self.inner).events.is_empty()
     }
 
     pub fn pop(&self) -> Option<DemuxEvent> {
-        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        let mut inner = crate::sync::lock_or_recover(&self.inner);
         loop {
             if let Some((event, bytes)) = inner.events.pop_front() {
                 inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
@@ -418,7 +406,7 @@ impl DemuxPacketStream {
             if inner.closed {
                 return None;
             }
-            inner = self.woke.wait(inner).expect("packet queue poisoned");
+            inner = crate::sync::wait_or_recover(&self.woke, inner);
         }
     }
 
@@ -426,14 +414,17 @@ impl DemuxPacketStream {
     /// 先頭が `DemuxEvent::Packet` の間は pop せずメモリ予算を保持することで、
     /// 一時停止中などのバックプレッシャ喪失による無制限 HTTP ダウンロードと CPU 空転を防ぐ。
     pub fn pop_control_or_wait(&self, cancel: &AtomicBool) -> Option<DemuxEvent> {
-        let mut inner = self.inner.lock().expect("packet queue poisoned");
+        let mut inner = crate::sync::lock_or_recover(&self.inner);
         loop {
             if cancel.load(Ordering::Acquire) {
                 return None;
             }
-            if let Some((front, _)) = inner.events.front() {
-                if !matches!(front, DemuxEvent::Packet(_)) {
-                    let (event, bytes) = inner.events.pop_front().expect("front checked");
+            if inner
+                .events
+                .front()
+                .is_some_and(|(front, _)| !matches!(front, DemuxEvent::Packet(_)))
+            {
+                if let Some((event, bytes)) = inner.events.pop_front() {
                     inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
                     drop(inner);
                     self.memory.release(bytes);
@@ -446,13 +437,13 @@ impl DemuxPacketStream {
             if inner.closed {
                 return None;
             }
-            inner = self.woke.wait(inner).expect("packet queue poisoned");
+            inner = crate::sync::wait_or_recover(&self.woke, inner);
         }
     }
 
     pub(crate) fn close(&self) {
         let released = {
-            let mut inner = self.inner.lock().expect("packet queue poisoned");
+            let mut inner = crate::sync::lock_or_recover(&self.inner);
             inner.closed = true;
             inner.used_bytes = 0;
             let total = inner
@@ -472,7 +463,7 @@ impl DemuxPacketStream {
 
     pub(super) fn wake(&self) {
         // cancel/interrupt 更新と Condvar 待機突入の間の Lost-Wakeup を防ぐ Mutex バリア。
-        let _inner = self.inner.lock().expect("packet queue poisoned");
+        let _inner = crate::sync::lock_or_recover(&self.inner);
         drop(_inner);
         self.woke.notify_all();
         self.space_available.notify_all();
@@ -503,11 +494,7 @@ impl DemuxPacketStream {
 
     #[cfg(test)]
     pub(crate) fn queued_events_len_for_test(&self) -> usize {
-        self.inner
-            .lock()
-            .expect("packet queue poisoned")
-            .events
-            .len()
+        crate::sync::lock_or_recover(&self.inner).events.len()
     }
 }
 

@@ -269,29 +269,20 @@ impl WindowPlaybackLink {
 
     pub fn set_renderer_ready(&self, renderer: Arc<GpuYuvRenderer>) {
         self.clear_render_failure();
-        let mut state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.renderer_state);
         *state = RendererReadyState::Ready(renderer);
         self.renderer_ready.notify_all();
     }
 
     /// デバイスロスト復旧中であることを示し、旧 `Arc<GpuYuvRenderer>` の参照を手放す。
     pub fn set_renderer_recovering(&self) {
-        let mut state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.renderer_state);
         *state = RendererReadyState::Pending;
         self.renderer_ready.notify_all();
     }
 
     pub fn set_renderer_unavailable(&self) {
-        let mut state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.renderer_state);
         *state = RendererReadyState::Unavailable;
         self.renderer_ready.notify_all();
     }
@@ -299,10 +290,7 @@ impl WindowPlaybackLink {
     /// 復旧不能な描画エラーを first-write-wins で記録し、セッションを起床させる。
     pub fn report_render_failure(&self, message: String) {
         let updated = {
-            let mut slot = self
-                .render_failure
-                .lock()
-                .expect("window render failure poisoned");
+            let mut slot = crate::sync::lock_or_recover(&self.render_failure);
             if slot.is_none() {
                 *slot = Some(StreamFailure {
                     stage: StreamErrorStage::Render,
@@ -319,36 +307,24 @@ impl WindowPlaybackLink {
     }
 
     pub fn render_failure(&self) -> Option<StreamFailure> {
-        self.render_failure
-            .lock()
-            .expect("window render failure poisoned")
-            .clone()
+        crate::sync::lock_or_recover(&self.render_failure).clone()
     }
 
     pub fn clear_render_failure(&self) {
-        *self
-            .render_failure
-            .lock()
-            .expect("window render failure poisoned") = None;
+        *crate::sync::lock_or_recover(&self.render_failure) = None;
     }
 
     /// `wait_for_renderer` の待機スレッドを Mutex バリア経由で起床させる。
     /// `active_load_cancel` や `shutdown` 設定直後に呼ぶことで 20ms ポーリングなしで
     /// 即座に待機解除し、Lost-Wakeup を構造的に防ぐ。
     pub fn notify_renderer_waiters(&self) {
-        let _state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let _state = crate::sync::lock_or_recover(&self.renderer_state);
         drop(_state);
         self.renderer_ready.notify_all();
     }
 
     pub fn renderer(&self) -> Option<Arc<GpuYuvRenderer>> {
-        let state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let state = crate::sync::lock_or_recover(&self.renderer_state);
         match &*state {
             RendererReadyState::Ready(renderer) => Some(Arc::clone(renderer)),
             RendererReadyState::Pending | RendererReadyState::Unavailable => None,
@@ -363,10 +339,7 @@ impl WindowPlaybackLink {
         cancel: Option<&AtomicBool>,
     ) -> Option<Arc<GpuYuvRenderer>> {
         let deadline = Instant::now() + timeout;
-        let mut state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.renderer_state);
         loop {
             match &*state {
                 RendererReadyState::Ready(renderer) => return Some(Arc::clone(renderer)),
@@ -379,10 +352,8 @@ impl WindowPlaybackLink {
                 return None;
             }
             let remaining = deadline.checked_duration_since(Instant::now())?;
-            let (next_state, wait_result) = self
-                .renderer_ready
-                .wait_timeout(state, remaining)
-                .expect("renderer ready state poisoned");
+            let (next_state, wait_result) =
+                crate::sync::wait_timeout_or_recover(&self.renderer_ready, state, remaining);
             state = next_state;
             if wait_result.timed_out() {
                 if let RendererReadyState::Ready(renderer) = &*state {
@@ -404,10 +375,7 @@ impl WindowPlaybackLink {
         cancel: Option<&AtomicBool>,
     ) -> Option<Arc<GpuYuvRenderer>> {
         let deadline = Instant::now() + timeout;
-        let mut state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.renderer_state);
         loop {
             match &*state {
                 RendererReadyState::Ready(renderer)
@@ -426,10 +394,8 @@ impl WindowPlaybackLink {
             let remaining = deadline.checked_duration_since(Instant::now())?;
             #[cfg(test)]
             self.renderer_waiters.fetch_add(1, Ordering::Release);
-            let (next_state, wait_result) = self
-                .renderer_ready
-                .wait_timeout(state, remaining)
-                .expect("renderer ready state poisoned");
+            let (next_state, wait_result) =
+                crate::sync::wait_timeout_or_recover(&self.renderer_ready, state, remaining);
             #[cfg(test)]
             self.renderer_waiters.fetch_sub(1, Ordering::Release);
             state = next_state;
@@ -450,7 +416,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
-        *self.tone_mapping.lock().expect("tone mapping poisoned") = tone_mapping;
+        *crate::sync::lock_or_recover(&self.tone_mapping) = tone_mapping;
         self.hdr_compute_peak
             .store(hdr_compute_peak, Ordering::Release);
         self.notify_wake();
@@ -458,57 +424,37 @@ impl WindowPlaybackLink {
 
     pub fn hdr_options(&self) -> (ToneMapping, bool) {
         (
-            *self.tone_mapping.lock().expect("tone mapping poisoned"),
+            *crate::sync::lock_or_recover(&self.tone_mapping),
             self.hdr_compute_peak.load(Ordering::Acquire),
         )
     }
 
     /// 入力イベント到着を上位層へ知らせるコールバックを登録する。
     pub fn set_input_notify(&self, callback: Option<WindowInputNotify>) {
-        *self
-            .input_notify
-            .lock()
-            .expect("window input notify poisoned") = callback;
+        *crate::sync::lock_or_recover(&self.input_notify) = callback;
     }
 
     /// イベントループを即時起床させるコールバックを登録する。
     pub fn set_wake_notify(&self, callback: Option<WindowWakeNotify>) {
-        *self
-            .wake_notify
-            .lock()
-            .expect("window wake notify poisoned") = callback;
+        *crate::sync::lock_or_recover(&self.wake_notify) = callback;
     }
 
     /// 映像フレーム到着時にイベントループの起床スケジュール再評価だけを促すコールバックを登録する。
     pub(super) fn set_frame_wake_notify(&self, callback: Option<WindowWakeNotify>) {
-        *self
-            .frame_wake_notify
-            .lock()
-            .expect("window frame wake notify poisoned") = callback;
+        *crate::sync::lock_or_recover(&self.frame_wake_notify) = callback;
     }
 
     /// 再生状態変化（キャッシュ待機・EOF 等）時に再描画を伴わずイベントループを再評価させるコールバックを登録する。
     pub(super) fn set_state_wake_notify(&self, callback: Option<WindowWakeNotify>) {
-        *self
-            .state_wake_notify
-            .lock()
-            .expect("window state wake notify poisoned") = callback;
+        *crate::sync::lock_or_recover(&self.state_wake_notify) = callback;
     }
 
     pub fn set_session_notify(&self, callback: Option<WindowWakeNotify>) {
-        *self
-            .session_notify
-            .lock()
-            .expect("window session notify poisoned") = callback;
+        *crate::sync::lock_or_recover(&self.session_notify) = callback;
     }
 
     fn notify_window_state_change(&self) {
-        if let Some(callback) = self
-            .state_wake_notify
-            .lock()
-            .expect("window state wake notify poisoned")
-            .clone()
-        {
+        if let Some(callback) = crate::sync::lock_or_recover(&self.state_wake_notify).clone() {
             callback();
         }
     }
@@ -545,25 +491,16 @@ impl WindowPlaybackLink {
     }
 
     pub(super) fn notify_session(&self) {
-        if let Some(callback) = self
-            .session_notify
-            .lock()
-            .expect("window session notify poisoned")
-            .clone()
-        {
+        if let Some(callback) = crate::sync::lock_or_recover(&self.session_notify).clone() {
             callback();
         }
     }
 
     pub(super) fn notify_wake(&self) {
         self.notify_session();
-        for callback in [self
-            .wake_notify
-            .lock()
-            .expect("window wake notify poisoned")
-            .clone()]
-        .into_iter()
-        .flatten()
+        for callback in [crate::sync::lock_or_recover(&self.wake_notify).clone()]
+            .into_iter()
+            .flatten()
         {
             callback();
         }
@@ -580,29 +517,19 @@ impl WindowPlaybackLink {
         if paused_for_cache || video_only_eof_wait || first_frame_pending {
             self.notify_session();
         }
-        let frame_cb = self
-            .frame_wake_notify
-            .lock()
-            .expect("window frame wake notify poisoned")
-            .clone();
+        let frame_cb = crate::sync::lock_or_recover(&self.frame_wake_notify).clone();
         if let Some(callback) = frame_cb {
             callback();
             return;
         }
-        let wake_cb = self
-            .wake_notify
-            .lock()
-            .expect("window wake notify poisoned")
-            .clone();
+        let wake_cb = crate::sync::lock_or_recover(&self.wake_notify).clone();
         if let Some(callback) = wake_cb {
             callback();
         }
     }
 
     pub(crate) fn playback_paused(&self) -> bool {
-        self.state
-            .lock()
-            .expect("window playback state poisoned")
+        crate::sync::lock_or_recover(&self.state)
             .fallback_clock
             .map(|(_, _, paused, _, _)| paused)
             .unwrap_or(true)
@@ -610,10 +537,7 @@ impl WindowPlaybackLink {
 
     pub(crate) fn push_input_event(&self, event: WindowInputEvent) {
         {
-            let mut events = self
-                .input_events
-                .lock()
-                .expect("window input events poisoned");
+            let mut events = crate::sync::lock_or_recover(&self.input_events);
             let mut coalesced = false;
             match event {
                 WindowInputEvent::AdjustVolumeTicks(ticks) => {
@@ -648,20 +572,14 @@ impl WindowPlaybackLink {
                 events.push_back(event);
             }
         }
-        let callback = self
-            .input_notify
-            .lock()
-            .expect("window input notify poisoned")
-            .clone();
+        let callback = crate::sync::lock_or_recover(&self.input_notify).clone();
         if let Some(callback) = callback {
             callback();
         }
     }
 
     pub fn drain_input_events(&self) -> Vec<WindowInputEvent> {
-        self.input_events
-            .lock()
-            .expect("window input events poisoned")
+        crate::sync::lock_or_recover(&self.input_events)
             .drain(..)
             .collect()
     }
@@ -676,7 +594,7 @@ impl WindowPlaybackLink {
     ) {
         let has_video = video.is_some();
         let has_audio = audio.is_some();
-        let mut state = self.state.lock().expect("window playback state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         if generation < state.generation {
             return;
         }
@@ -709,7 +627,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn notify_seek(&self, seconds: f64, generation: u64) {
-        let mut state = self.state.lock().expect("window playback state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         if generation != state.generation {
             return;
         }
@@ -733,12 +651,10 @@ impl WindowPlaybackLink {
 
     /// 倍速をフォールバッククロックへ反映する。位置の連続性を保つため基準を畳み込む。
     pub fn set_speed(&self, speed: f64) {
-        if let Some((instant, base, paused, duration, current)) = self
-            .state
-            .lock()
-            .expect("window playback state poisoned")
-            .fallback_clock
-            .as_mut()
+        if let Some((instant, base, paused, duration, current)) =
+            crate::sync::lock_or_recover(&self.state)
+                .fallback_clock
+                .as_mut()
         {
             if !*paused {
                 *base = clamp_media_seconds(
@@ -754,12 +670,10 @@ impl WindowPlaybackLink {
 
     pub fn set_paused(&self, paused: bool) {
         let mut fallback_changed = false;
-        if let Some((instant, base, current, duration, speed)) = self
-            .state
-            .lock()
-            .expect("window playback state poisoned")
-            .fallback_clock
-            .as_mut()
+        if let Some((instant, base, current, duration, speed)) =
+            crate::sync::lock_or_recover(&self.state)
+                .fallback_clock
+                .as_mut()
         {
             if paused != *current {
                 if paused {
@@ -775,10 +689,7 @@ impl WindowPlaybackLink {
             }
         }
         let snapshot_changed = {
-            let mut snap = self
-                .overlay_snapshot
-                .lock()
-                .expect("overlay snapshot poisoned");
+            let mut snap = crate::sync::lock_or_recover(&self.overlay_snapshot);
             if snap.pause != paused {
                 snap.pause = paused;
                 self.overlay_snapshot_revision
@@ -794,9 +705,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn fallback_seconds(&self) -> f64 {
-        self.state
-            .lock()
-            .expect("window playback state poisoned")
+        crate::sync::lock_or_recover(&self.state)
             .fallback_clock
             .map(|(instant, base, paused, _duration, speed)| {
                 if paused {
@@ -809,9 +718,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn playback_speed(&self) -> f64 {
-        self.state
-            .lock()
-            .expect("window playback state poisoned")
+        crate::sync::lock_or_recover(&self.state)
             .fallback_clock
             .map(|(_, _, _, _, speed)| speed)
             .unwrap_or(1.0)
@@ -824,12 +731,12 @@ impl WindowPlaybackLink {
         Option<Arc<PlaybackShared>>,
         u64,
     ) {
-        let state = self.state.lock().expect("window playback state poisoned");
+        let state = crate::sync::lock_or_recover(&self.state);
         (state.video.clone(), state.audio.clone(), state.generation)
     }
 
     pub fn clear_playback(&self, generation: u64) {
-        let mut state = self.state.lock().expect("window playback state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.state);
         state.generation = state.generation.max(generation);
         state.video = None;
         state.audio = None;
@@ -846,7 +753,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn configure_window_control(&self, state: WindowControlState) {
-        *self.window_control.lock().expect("window control poisoned") = state;
+        *crate::sync::lock_or_recover(&self.window_control) = state;
         self.geometry_revision.fetch_add(1, Ordering::AcqRel);
         self.window_control_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
@@ -870,35 +777,30 @@ impl WindowPlaybackLink {
         property: &'static str,
         _control: &mut WindowControlState,
     ) {
-        self.window_notifications
-            .lock()
-            .expect("window notifications poisoned")
+        crate::sync::lock_or_recover(&self.window_notifications)
             .retain(|(queued, _)| *queued != property);
     }
 
     pub fn window_control_state(&self) -> WindowControlState {
-        self.window_control
-            .lock()
-            .expect("window control poisoned")
-            .clone()
+        crate::sync::lock_or_recover(&self.window_control).clone()
     }
 
     pub fn set_fullscreen(&self, fullscreen: bool) {
-        let mut control = self.window_control.lock().expect("window control poisoned");
+        let mut control = crate::sync::lock_or_recover(&self.window_control);
         control.fullscreen = fullscreen;
         self.bump_window_control_revision();
         self.remove_pending_window_notification_locked("fullscreen", &mut control);
     }
 
     pub fn set_maximized(&self, maximized: bool) {
-        let mut control = self.window_control.lock().expect("window control poisoned");
+        let mut control = crate::sync::lock_or_recover(&self.window_control);
         control.maximized = maximized;
         self.bump_window_control_revision();
         self.remove_pending_window_notification_locked("window-maximized", &mut control);
     }
 
     pub fn set_ontop(&self, ontop: bool) {
-        let mut control = self.window_control.lock().expect("window control poisoned");
+        let mut control = crate::sync::lock_or_recover(&self.window_control);
         control.ontop = ontop;
         self.bump_window_control_revision();
         self.remove_pending_window_notification_locked("ontop", &mut control);
@@ -907,13 +809,10 @@ impl WindowPlaybackLink {
     /// 窓 UI 起点でフルスクリーン状態を切り替え、IPC observer 通知もキューする。
     pub fn set_fullscreen_from_ui(&self, fullscreen: bool) {
         {
-            let mut control = self.window_control.lock().expect("window control poisoned");
+            let mut control = crate::sync::lock_or_recover(&self.window_control);
             control.fullscreen = fullscreen;
             self.window_control_revision.fetch_add(1, Ordering::AcqRel);
-            let mut notifications = self
-                .window_notifications
-                .lock()
-                .expect("window notifications poisoned");
+            let mut notifications = crate::sync::lock_or_recover(&self.window_notifications);
             notifications.retain(|(queued, _)| *queued != "fullscreen");
             notifications.push(("fullscreen", WindowPropertyValue::Bool(fullscreen)));
         }
@@ -924,13 +823,10 @@ impl WindowPlaybackLink {
     /// 窓 UI 起点で常時最前面状態を切り替え、IPC observer 通知もキューする。
     pub fn set_ontop_from_ui(&self, ontop: bool) {
         {
-            let mut control = self.window_control.lock().expect("window control poisoned");
+            let mut control = crate::sync::lock_or_recover(&self.window_control);
             control.ontop = ontop;
             self.window_control_revision.fetch_add(1, Ordering::AcqRel);
-            let mut notifications = self
-                .window_notifications
-                .lock()
-                .expect("window notifications poisoned");
+            let mut notifications = crate::sync::lock_or_recover(&self.window_notifications);
             notifications.retain(|(queued, _)| *queued != "ontop");
             notifications.push(("ontop", WindowPropertyValue::Bool(ontop)));
         }
@@ -939,7 +835,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_media_title(&self, title: Option<String>) {
-        let mut current = self.media_title.lock().expect("media title poisoned");
+        let mut current = crate::sync::lock_or_recover(&self.media_title);
         if *current != title {
             *current = title;
             drop(current);
@@ -948,19 +844,13 @@ impl WindowPlaybackLink {
     }
 
     pub fn media_title(&self) -> Option<String> {
-        self.media_title
-            .lock()
-            .expect("media title poisoned")
-            .clone()
+        crate::sync::lock_or_recover(&self.media_title).clone()
     }
 
     pub fn set_is_live(&self, is_live: bool) {
         let changed = self.is_live.swap(is_live, Ordering::AcqRel) != is_live;
         let snapshot_changed = {
-            let mut snap = self
-                .overlay_snapshot
-                .lock()
-                .expect("overlay snapshot poisoned");
+            let mut snap = crate::sync::lock_or_recover(&self.overlay_snapshot);
             if snap.is_live != is_live {
                 snap.is_live = is_live;
                 self.overlay_snapshot_revision
@@ -981,10 +871,7 @@ impl WindowPlaybackLink {
 
     /// オーバーレイ描画用スナップショットの現在値を取得する。
     pub fn overlay_snapshot(&self) -> WindowOverlaySnapshot {
-        self.overlay_snapshot
-            .lock()
-            .expect("overlay snapshot poisoned")
-            .clone()
+        crate::sync::lock_or_recover(&self.overlay_snapshot).clone()
     }
 
     /// オーバーレイ描画用スナップショットの更新世代を返す。
@@ -998,10 +885,7 @@ impl WindowPlaybackLink {
         F: FnOnce(&mut WindowOverlaySnapshot),
     {
         let changed = {
-            let mut snap = self
-                .overlay_snapshot
-                .lock()
-                .expect("overlay snapshot poisoned");
+            let mut snap = crate::sync::lock_or_recover(&self.overlay_snapshot);
             let before = snap.clone();
             update(&mut snap);
             let live_flag = snap.is_live;
@@ -1020,24 +904,18 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_border(&self, border: bool) {
-        self.window_control
-            .lock()
-            .expect("window control poisoned")
-            .border = border;
+        crate::sync::lock_or_recover(&self.window_control).border = border;
         self.bump_window_control_revision();
     }
 
     pub fn set_geometry(&self, geometry: Option<String>) {
-        self.window_control
-            .lock()
-            .expect("window control poisoned")
-            .geometry = geometry;
+        crate::sync::lock_or_recover(&self.window_control).geometry = geometry;
         self.geometry_revision.fetch_add(1, Ordering::AcqRel);
         self.bump_window_control_revision();
     }
 
     pub fn set_window_id(&self, window_id: u64) {
-        let mut current = self.window_id.lock().expect("window id poisoned");
+        let mut current = crate::sync::lock_or_recover(&self.window_id);
         if *current != Some(window_id) {
             *current = Some(window_id);
             self.queue_window_notification("window-id", WindowPropertyValue::U64(window_id));
@@ -1052,15 +930,12 @@ impl WindowPlaybackLink {
         maximized: bool,
         expected_revision: u64,
     ) -> bool {
-        let mut control = self.window_control.lock().expect("window control poisoned");
+        let mut control = crate::sync::lock_or_recover(&self.window_control);
         if self.window_control_revision() != expected_revision {
             return false;
         }
         let changed = {
-            let mut notifications = self
-                .window_notifications
-                .lock()
-                .expect("window notifications poisoned");
+            let mut notifications = crate::sync::lock_or_recover(&self.window_notifications);
             let mut changed = false;
             if control.fullscreen != fullscreen {
                 control.fullscreen = fullscreen;
@@ -1084,10 +959,7 @@ impl WindowPlaybackLink {
     }
 
     pub fn queue_window_notification(&self, property: &'static str, value: WindowPropertyValue) {
-        let mut notifications = self
-            .window_notifications
-            .lock()
-            .expect("window notifications poisoned");
+        let mut notifications = crate::sync::lock_or_recover(&self.window_notifications);
         notifications.retain(|(queued, _)| *queued != property);
         notifications.push((property, value));
         drop(notifications);
@@ -1095,24 +967,18 @@ impl WindowPlaybackLink {
     }
 
     pub fn drain_window_notifications(&self) -> Vec<(&'static str, WindowPropertyValue)> {
-        std::mem::take(
-            &mut *self
-                .window_notifications
-                .lock()
-                .expect("window notifications poisoned"),
-        )
+        std::mem::take(&mut *crate::sync::lock_or_recover(
+            &self.window_notifications,
+        ))
     }
 
     pub fn window_id(&self) -> Option<u64> {
-        *self.window_id.lock().expect("window id poisoned")
+        *crate::sync::lock_or_recover(&self.window_id)
     }
 
     pub fn set_window_mode(&self, enabled: bool) {
         self.window_mode.store(enabled, Ordering::Release);
-        let mut state = self
-            .renderer_state
-            .lock()
-            .expect("renderer ready state poisoned");
+        let mut state = crate::sync::lock_or_recover(&self.renderer_state);
         if enabled && matches!(*state, RendererReadyState::Unavailable) {
             *state = RendererReadyState::Pending;
         } else if !enabled && matches!(*state, RendererReadyState::Pending) {
@@ -1129,10 +995,7 @@ impl WindowPlaybackLink {
         self.shutdown.store(true, Ordering::Release);
         self.notify_renderer_waiters();
         self.notify_wake();
-        self.input_notify
-            .lock()
-            .expect("window input notify poisoned")
-            .take();
+        crate::sync::lock_or_recover(&self.input_notify).take();
     }
 
     pub fn is_shutdown(&self) -> bool {

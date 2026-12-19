@@ -279,9 +279,7 @@ impl PlayerSession {
                 let Some(value) = command.get(3).and_then(Value::as_str) else {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 };
-                self.core
-                    .lock()
-                    .expect("session core poisoned")
+                crate::sync::lock_or_recover(&self.core)
                     .ytdl_raw_options
                     .push(value.to_string());
                 outcome(CommandResponse::success(None, request_id))
@@ -290,7 +288,7 @@ impl PlayerSession {
                 let Some(value) = command.get(3).and_then(Value::as_str) else {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 };
-                let mut core = self.core.lock().expect("session core poisoned");
+                let mut core = crate::sync::lock_or_recover(&self.core);
                 core.ytdl_raw_options.clear();
                 if !value.trim().is_empty() {
                     core.ytdl_raw_options.push(value.to_string());
@@ -303,9 +301,7 @@ impl PlayerSession {
                 {
                     return outcome(CommandResponse::invalid_parameter(request_id));
                 }
-                self.core
-                    .lock()
-                    .expect("session core poisoned")
+                crate::sync::lock_or_recover(&self.core)
                     .ytdl_raw_options
                     .clear();
                 outcome(CommandResponse::success(None, request_id))
@@ -352,7 +348,7 @@ impl PlayerSession {
             }
         }
         let (_had_file, generation) = self.stop_current_playback_for_load_and_start(url, false);
-        let resume_paused = self.core.lock().expect("session core poisoned").pause;
+        let resume_paused = crate::sync::lock_or_recover(&self.core).pause;
         self.spawn_load(generation, url.to_string(), start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
     }
@@ -407,12 +403,12 @@ impl PlayerSession {
             }
         };
         if should_resolve_with_ytdl(&manifest.original_url, self.ytdl_options.enabled) {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation == generation {
                 core.source_url = Some(manifest.original_url.clone());
             }
         }
-        let resume_paused = self.core.lock().expect("session core poisoned").pause;
+        let resume_paused = crate::sync::lock_or_recover(&self.core).pause;
         self.spawn_manifest_load(generation, manifest, start, resume_paused);
         outcome(CommandResponse::success(None, request_id))
     }

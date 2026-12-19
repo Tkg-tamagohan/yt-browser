@@ -272,7 +272,7 @@ impl StreamingPcmBuffer {
     pub fn clear(&self) {
         self.ring.clear();
         self.eof.store(false, Ordering::Release);
-        *self.error.lock().expect("streaming pcm error poisoned") = None;
+        *crate::sync::lock_or_recover(&self.error) = None;
     }
 
     pub fn buffered_frames(&self) -> usize {
@@ -306,7 +306,7 @@ impl StreamingPcmBuffer {
 
     /// 一次原因を保護するため先勝ちでエラーを格納し、初回格納時のみ `true` を返す。
     fn set_failure(&self, stage: StreamErrorStage, message: String) -> bool {
-        let mut guard = self.error.lock().expect("streaming pcm error poisoned");
+        let mut guard = crate::sync::lock_or_recover(&self.error);
         let stored = if guard.is_none() {
             *guard = Some(StreamFailure { stage, message });
             true
@@ -319,10 +319,7 @@ impl StreamingPcmBuffer {
     }
 
     pub fn failure(&self) -> Option<StreamFailure> {
-        self.error
-            .lock()
-            .expect("streaming pcm error poisoned")
-            .clone()
+        crate::sync::lock_or_recover(&self.error).clone()
     }
 
     pub fn error(&self) -> Option<String> {
@@ -369,7 +366,7 @@ impl PlaneBufferPool {
         if exact_len == 0 {
             return Vec::new();
         }
-        let mut buckets = self.buckets.lock().expect("plane buffer pool poisoned");
+        let mut buckets = crate::sync::lock_or_recover(&self.buckets);
         if let Some((_, list)) = buckets.iter_mut().find(|(len, _)| *len == exact_len) {
             if let Some(mut buf) = list.pop() {
                 buf.clear();
@@ -386,7 +383,7 @@ impl PlaneBufferPool {
             return;
         }
         buf.clear();
-        let mut buckets = self.buckets.lock().expect("plane buffer pool poisoned");
+        let mut buckets = crate::sync::lock_or_recover(&self.buckets);
         if let Some((_, list)) = buckets.iter_mut().find(|(len, _)| *len == exact_len) {
             if list.len() < MAX_POOLED_PLANES_PER_BUCKET {
                 list.push(buf);
@@ -401,9 +398,7 @@ impl PlaneBufferPool {
 
     /// テスト・診断用: 現在プール内に待機中のバッファ総数を返す。
     pub fn pooled_count(&self) -> usize {
-        self.buckets
-            .lock()
-            .expect("plane buffer pool poisoned")
+        crate::sync::lock_or_recover(&self.buckets)
             .iter()
             .map(|(_, list)| list.len())
             .sum()
@@ -1093,18 +1088,12 @@ impl TimedYuv420Frame {
     }
 
     pub fn measured_peak_nits(&self) -> Option<f64> {
-        let cache = *self
-            .measured_peak_nits
-            .lock()
-            .expect("measured peak cache poisoned");
+        let cache = *crate::sync::lock_or_recover(&self.measured_peak_nits);
         cache.flatten()
     }
 
     pub fn set_measured_peak_nits(&self, peak_nits: Option<f64>) {
-        *self
-            .measured_peak_nits
-            .lock()
-            .expect("measured peak cache poisoned") = Some(peak_nits);
+        *crate::sync::lock_or_recover(&self.measured_peak_nits) = Some(peak_nits);
     }
 
     /// 未計算なら `compute` を 1 回だけ評価し、clone 間で共有されるキャッシュへ保存する。
@@ -1112,10 +1101,7 @@ impl TimedYuv420Frame {
         &self,
         compute: impl FnOnce() -> Option<f64>,
     ) -> Option<f64> {
-        let mut cache = self
-            .measured_peak_nits
-            .lock()
-            .expect("measured peak cache poisoned");
+        let mut cache = crate::sync::lock_or_recover(&self.measured_peak_nits);
         if cache.is_none() {
             *cache = Some(compute());
         }
@@ -1254,7 +1240,10 @@ fn select_due_frame_with_drop_limit(
         if next.pts_seconds > drop_limit_seconds {
             break;
         }
-        selected = queue.pop_front().expect("front verified");
+        let Some(frame) = queue.pop_front() else {
+            break;
+        };
+        selected = frame;
         dropped += 1;
     }
     Some(DueFrameSelection {

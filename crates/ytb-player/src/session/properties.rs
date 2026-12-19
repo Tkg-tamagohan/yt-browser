@@ -84,7 +84,7 @@ define_observable_properties! {
 impl ObservableProperty {
     /// セッションの現在状態からこのプロパティの値を読み出す。
     pub fn read_value(self, session: &PlayerSession) -> Option<Value> {
-        let core = session.core.lock().expect("session core poisoned");
+        let core = crate::sync::lock_or_recover(&session.core);
         match self {
             Self::MpvVersion => Some(Value::String(format!(
                 "ytb-player {}",
@@ -206,7 +206,7 @@ impl PlayerSession {
             return outcome(CommandResponse::property_unavailable(request_id));
         };
         {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             let entries = core.observers.entry(client_id).or_default();
             entries.retain(|(existing_id, _)| *existing_id != id);
             entries.push((id, observable));
@@ -231,10 +231,7 @@ impl PlayerSession {
         id: u64,
         request_id: Option<u64>,
     ) -> CommandOutcome {
-        if let Some(entries) = self
-            .core
-            .lock()
-            .expect("session core poisoned")
+        if let Some(entries) = crate::sync::lock_or_recover(&self.core)
             .observers
             .get_mut(&client_id)
         {
@@ -255,7 +252,7 @@ impl PlayerSession {
         if !LEVELS.contains(&level) {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
-        let mut core = self.core.lock().expect("session core poisoned");
+        let mut core = crate::sync::lock_or_recover(&self.core);
         if matches!(level, "no" | "silent") {
             core.log_levels.remove(&client_id);
         } else {
@@ -268,12 +265,7 @@ impl PlayerSession {
         if diagnostics.is_empty() {
             return Vec::new();
         }
-        let subscriptions = self
-            .core
-            .lock()
-            .expect("session core poisoned")
-            .log_levels
-            .clone();
+        let subscriptions = crate::sync::lock_or_recover(&self.core).log_levels.clone();
         let mut events = Vec::new();
         for (client_id, minimum_level) in subscriptions {
             let Some(minimum_rank) = log_level_rank(&minimum_level) else {
@@ -310,12 +302,7 @@ impl PlayerSession {
         if lines.is_empty() {
             return Vec::new();
         }
-        let subscriptions = self
-            .core
-            .lock()
-            .expect("session core poisoned")
-            .log_levels
-            .clone();
+        let subscriptions = crate::sync::lock_or_recover(&self.core).log_levels.clone();
         let Some(error_rank) = log_level_rank("error") else {
             return Vec::new();
         };
@@ -360,7 +347,7 @@ impl PlayerSession {
         let valid = match observable {
             ObservableProperty::Pause => value.as_bool().map(|pause| {
                 let (playback, video, became_paused) = {
-                    let mut core = self.core.lock().expect("session core poisoned");
+                    let mut core = crate::sync::lock_or_recover(&self.core);
                     let became_paused = pause && !core.pause;
                     if became_paused {
                         core.fallback_base = fallback_position(&core);
@@ -399,7 +386,7 @@ impl PlayerSession {
                     .filter(|volume| volume.is_finite())
                     .map(|volume| {
                         let playback = {
-                            let mut core = self.core.lock().expect("session core poisoned");
+                            let mut core = crate::sync::lock_or_recover(&self.core);
                             core.volume = volume;
                             core.playback.clone()
                         };
@@ -410,7 +397,7 @@ impl PlayerSession {
             }
             ObservableProperty::Mute => parse_mpv_bool(&value).map(|mute| {
                 let playback = {
-                    let mut core = self.core.lock().expect("session core poisoned");
+                    let mut core = crate::sync::lock_or_recover(&self.core);
                     core.mute = mute;
                     core.playback.clone()
                 };
@@ -423,7 +410,7 @@ impl PlayerSession {
                 .filter(|device| !device.is_empty())
                 .and_then(|device| self.switch_audio_device(device).then_some(())),
             ObservableProperty::YtdlFormat => value.as_str().map(|format| {
-                self.core.lock().expect("session core poisoned").ytdl_format = format.to_string();
+                crate::sync::lock_or_recover(&self.core).ytdl_format = format.to_string();
             }),
             ObservableProperty::Speed => value
                 .as_f64()
@@ -431,7 +418,7 @@ impl PlayerSession {
                 .map(|speed| {
                     let clamped = speed.clamp(0.1, 16.0);
                     let playback = {
-                        let mut core = self.core.lock().expect("session core poisoned");
+                        let mut core = crate::sync::lock_or_recover(&self.core);
                         core.fallback_base = fallback_position(&core);
                         core.fallback_started = Instant::now();
                         core.speed = clamped;
@@ -474,18 +461,13 @@ impl PlayerSession {
                     .and_then(ToneMapping::parse)
                     .map(|tone_mapping| {
                         let hdr_compute_peak = {
-                            let mut core = self.core.lock().expect("session core poisoned");
+                            let mut core = crate::sync::lock_or_recover(&self.core);
                             core.tone_mapping = tone_mapping;
                             core.hdr_compute_peak
                         };
                         self.window_link
                             .set_hdr_options(tone_mapping, hdr_compute_peak);
-                        if let Some(video) = self
-                            .core
-                            .lock()
-                            .expect("session core poisoned")
-                            .video
-                            .as_ref()
+                        if let Some(video) = crate::sync::lock_or_recover(&self.core).video.as_ref()
                         {
                             video.shared().set_hdr_compute_peak(hdr_compute_peak);
                         }
@@ -493,25 +475,19 @@ impl PlayerSession {
             }
             ObservableProperty::HdrComputePeak => value.as_bool().map(|hdr_compute_peak| {
                 let tone_mapping = {
-                    let mut core = self.core.lock().expect("session core poisoned");
+                    let mut core = crate::sync::lock_or_recover(&self.core);
                     core.hdr_compute_peak = hdr_compute_peak;
                     core.tone_mapping
                 };
                 self.window_link
                     .set_hdr_options(tone_mapping, hdr_compute_peak);
-                if let Some(video) = self
-                    .core
-                    .lock()
-                    .expect("session core poisoned")
-                    .video
-                    .as_ref()
-                {
+                if let Some(video) = crate::sync::lock_or_recover(&self.core).video.as_ref() {
                     video.shared().set_hdr_compute_peak(hdr_compute_peak);
                 }
             }),
             ObservableProperty::Hwdec => {
                 value.as_str().and_then(HwDecodeMode::parse).map(|hwdec| {
-                    self.core.lock().expect("session core poisoned").hwdec = hwdec;
+                    crate::sync::lock_or_recover(&self.core).hwdec = hwdec;
                 })
             }
             _ => None,
@@ -527,7 +503,7 @@ impl PlayerSession {
         let mut events = self.observer_events(observable, notify_value);
         if observable == ObservableProperty::Pause {
             let (cache_update, time_pos_update) = {
-                let mut core = self.core.lock().expect("session core poisoned");
+                let mut core = crate::sync::lock_or_recover(&self.core);
                 let cache_paused = paused_for_cache(&core);
                 self.window_link.set_session_paused_for_cache(cache_paused);
                 let cache_update = if cache_paused != core.paused_for_cache {
@@ -576,7 +552,7 @@ impl PlayerSession {
         let Some(selection) = selection else {
             return false;
         };
-        let mut core = self.core.lock().expect("session core poisoned");
+        let mut core = crate::sync::lock_or_recover(&self.core);
         if let SidSelection::Track(id) = selection {
             let Some(track) = core.subtitles.iter().find(|track| track.id == id) else {
                 return false;
@@ -588,7 +564,7 @@ impl PlayerSession {
     }
 
     pub(super) fn set_ab_loop_value(&self, value: Value, is_a: bool) -> bool {
-        let mut core = self.core.lock().expect("session core poisoned");
+        let mut core = crate::sync::lock_or_recover(&self.core);
         if value.as_str() == Some("no") || value.is_null() {
             if is_a {
                 core.ab_loop_a = None;
@@ -616,7 +592,7 @@ impl PlayerSession {
         property: ObservableProperty,
         value: Value,
     ) -> Vec<SessionEvent> {
-        let core = self.core.lock().expect("session core poisoned");
+        let core = crate::sync::lock_or_recover(&self.core);
         let mut events = Vec::new();
         for (client_id, registrations) in &core.observers {
             for (id, registered_property) in registrations {

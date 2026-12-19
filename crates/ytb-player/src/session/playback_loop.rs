@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::error::YtbError;
 use crate::model::{StreamErrorStage, StreamFailure};
 use crate::protocol::CommandResponse;
 use crate::subtitle::SubtitleRenderer;
@@ -32,7 +33,7 @@ enum JumpToLiveAction {
 
 impl PlayerSession {
     pub(super) fn position_notifier_active(&self) -> bool {
-        let core = self.core.lock().expect("session core poisoned");
+        let core = crate::sync::lock_or_recover(&self.core);
         position_notifier_active(core.pause, core.playback.is_some() || core.video.is_some())
     }
 
@@ -88,10 +89,7 @@ impl PlayerSession {
         if !seconds.is_finite() || seconds < 0.0 {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         self.seek_to_locked(seconds, request_id, false)
     }
 
@@ -104,7 +102,7 @@ impl PlayerSession {
         keep_cache: bool,
     ) -> CommandOutcome {
         let (generation, playback, streaming_audio, video, has_media, duration, is_live) = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             (
                 core.generation,
                 core.playback.clone(),
@@ -122,7 +120,7 @@ impl PlayerSession {
             .filter(|duration| duration.is_finite() && *duration > 0.0)
             .map_or(seconds, |duration| seconds.min(duration));
         let cache_was_paused = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             core.seek_seq = core.seek_seq.wrapping_add(1);
             core.seek_in_progress = true;
             if let Some(progress) = core.stream_retry_recovery.as_mut() {
@@ -148,7 +146,7 @@ impl PlayerSession {
         match (&video, &streaming_audio, shared_demuxer) {
             // 分離 DASH（2 本の独立 demuxer）は映像/音声シークを並列実行してシーク RTT を短縮する。
             (Some(video), Some(streaming), false) => {
-                seek_split_streams_in_parallel(
+                let (video_ok, audio_ok) = seek_split_streams_in_parallel(
                     || {
                         if keep_cache {
                             video.seek_keep_cache(target);
@@ -160,6 +158,17 @@ impl PlayerSession {
                         if let Err(error) = streaming.seek(target) {
                             tracing::warn!(%error, "音声ストリームのシークに失敗");
                         }
+                    },
+                );
+                // パニック吸収時に遮断済みのデコード世代・音声出力フラグが無エラーで残留しないようエラー経路へ合流させる。
+                record_split_seek_outcome(
+                    video_ok.is_some(),
+                    audio_ok.is_some(),
+                    |message| {
+                        let _ = video.shared().set_error(message.to_string());
+                    },
+                    |message| {
+                        let _ = streaming.buffer().set_error(message.to_string());
                     },
                 );
             }
@@ -178,7 +187,7 @@ impl PlayerSession {
             (None, _, _) => {}
         }
         {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation {
                 if let Some(playback) = &playback {
                     playback.finish_seek(target);
@@ -221,10 +230,7 @@ impl PlayerSession {
     /// 既存接続の再オープン失敗かつ `source_url` 解決可能な場合は `playback_operation` ロック外で再解決へフォールバックする。
     pub(super) fn jump_to_live(self: &Arc<Self>, request_id: Option<u64>) -> CommandOutcome {
         let action = {
-            let _operation = self
-                .playback_operation
-                .lock()
-                .expect("playback operation poisoned");
+            let _operation = crate::sync::lock_or_recover(&self.playback_operation);
             self.jump_to_live_locked(request_id)
         };
         match action {
@@ -276,7 +282,7 @@ impl PlayerSession {
             cache_was_paused,
             jump_id,
         ) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             let has_media = core.playback.is_some() || core.video.is_some();
             if !has_media || !core.is_live {
                 return JumpToLiveAction::Done(outcome(CommandResponse::success(None, request_id)));
@@ -333,8 +339,16 @@ impl PlayerSession {
                     let a_task =
                         scope.spawn(|| streaming.prepare_live_jump_demuxer(jump_id, current_pos));
                     (
-                        v_task.join().expect("video live jump thread panicked"),
-                        a_task.join().expect("audio live jump thread panicked"),
+                        v_task.join().unwrap_or_else(|_| {
+                            Err(YtbError::Ffmpeg(
+                                "映像ライブ復帰準備スレッドが異常終了しました".into(),
+                            ))
+                        }),
+                        a_task.join().unwrap_or_else(|_| {
+                            Err(YtbError::Ffmpeg(
+                                "音声ライブ復帰準備スレッドが異常終了しました".into(),
+                            ))
+                        }),
                     )
                 });
                 match (v_res, a_res) {
@@ -343,8 +357,16 @@ impl PlayerSession {
                             let vc = scope.spawn(|| v_prepared.commit());
                             let ac = scope.spawn(|| a_prepared.commit());
                             (
-                                vc.join().expect("video live jump commit panicked"),
-                                ac.join().expect("audio live jump commit panicked"),
+                                vc.join().unwrap_or_else(|_| {
+                                    Err(YtbError::Ffmpeg(
+                                        "映像ライブ復帰確定スレッドが異常終了しました".into(),
+                                    ))
+                                }),
+                                ac.join().unwrap_or_else(|_| {
+                                    Err(YtbError::Ffmpeg(
+                                        "音声ライブ復帰確定スレッドが異常終了しました".into(),
+                                    ))
+                                }),
                             )
                         });
                         match (v_commit, a_commit) {
@@ -398,7 +420,7 @@ impl PlayerSession {
                 .is_some_and(|url| should_resolve_with_ytdl(url, self.ytdl_options.enabled));
             if can_fallback {
                 let fallback = {
-                    let mut core = self.core.lock().expect("session core poisoned");
+                    let mut core = crate::sync::lock_or_recover(&self.core);
                     if core.generation != generation {
                         if let Some(playback) = &playback {
                             playback.finish_seek(current_pos);
@@ -441,7 +463,7 @@ impl PlayerSession {
                 streaming.restore_after_failed_live_jump();
             }
             {
-                let mut core = self.core.lock().expect("session core poisoned");
+                let mut core = crate::sync::lock_or_recover(&self.core);
                 if let Some(playback) = &playback {
                     playback.finish_seek(current_pos);
                 }
@@ -462,7 +484,7 @@ impl PlayerSession {
         }
 
         let resumed_from_pause = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation {
                 if let Some(playback) = &playback {
                     playback.finish_seek(current_pos);
@@ -517,7 +539,7 @@ impl PlayerSession {
         request_id: Option<u64>,
     ) -> CommandOutcome {
         let (video, position, sid, tracks, cancel, generation, before_track_list) = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             let position = core
                 .playback
                 .as_ref()
@@ -535,16 +557,10 @@ impl PlayerSession {
         };
         let lines = selected_subtitle_lines(sid, &tracks, position, cancel.as_ref());
         let result = (|| -> Result<(), crate::error::YtbError> {
-            let _screenshot_operation = self
-                .screenshot_operation
-                .lock()
-                .expect("screenshot operation poisoned");
-            let _operation = self
-                .playback_operation
-                .lock()
-                .expect("playback operation poisoned");
+            let _screenshot_operation = crate::sync::lock_or_recover(&self.screenshot_operation);
+            let _operation = crate::sync::lock_or_recover(&self.playback_operation);
             {
-                let core = self.core.lock().expect("session core poisoned");
+                let core = crate::sync::lock_or_recover(&self.core);
                 if core.generation != generation {
                     return Err(crate::error::YtbError::InvalidInput(
                         "screenshot 実行中に再生対象が変更されました".to_string(),
@@ -565,7 +581,7 @@ impl PlayerSession {
                     )
                 })?;
             let (tone_mapping, hdr_compute_peak) = {
-                let core = self.core.lock().expect("session core poisoned");
+                let core = crate::sync::lock_or_recover(&self.core);
                 (core.tone_mapping, core.hdr_compute_peak)
             };
             let metadata = video.shared().color_metadata();
@@ -606,17 +622,12 @@ impl PlayerSession {
             let mut rgba = if let Some(window_renderer) = window_renderer {
                 window_renderer.render_offscreen_with_options(&frame.frame, &options)?
             } else {
-                let mut renderer_guard = self
-                    .offscreen_renderer
-                    .lock()
-                    .expect("offscreen renderer poisoned");
-                if renderer_guard.is_none() {
-                    *renderer_guard = Some(crate::render::GpuYuvRenderer::new_headless()?);
-                }
-                renderer_guard
-                    .as_ref()
-                    .expect("offscreen renderer は初期化済み")
-                    .render_offscreen_with_options(&frame.frame, &options)?
+                let mut renderer_guard = crate::sync::lock_or_recover(&self.offscreen_renderer);
+                let renderer = match renderer_guard.as_ref() {
+                    Some(existing) => existing,
+                    None => renderer_guard.insert(crate::render::GpuYuvRenderer::new_headless()?),
+                };
+                renderer.render_offscreen_with_options(&frame.frame, &options)?
             };
             if !lines.is_empty() {
                 SubtitleRenderer::system_default()?.render(&mut rgba, &lines)?;
@@ -639,7 +650,7 @@ impl PlayerSession {
         })();
         let events = {
             let (same_generation, after_track_list) = {
-                let core = self.core.lock().expect("session core poisoned");
+                let core = crate::sync::lock_or_recover(&self.core);
                 (core.generation == generation, track_list_json(&core))
             };
             if !same_generation || after_track_list == before_track_list {
@@ -668,12 +679,9 @@ impl PlayerSession {
     /// 無音コマ送り。一時停止へ移行し、1 フレーム分期間だけ前後へ移動する。
     /// 逆方向はまずフレームキャッシュを引き、命中しなければシークによる GOP 遡及再デコードへ退避する。
     pub(super) fn frame_step(&self, direction: i32, request_id: Option<u64>) -> CommandOutcome {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let (playback, video, duration, is_live, was_paused, generation, core_speed) = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             (
                 core.playback.clone(),
                 core.video.clone(),
@@ -693,7 +701,7 @@ impl PlayerSession {
             .map(|playback| playback.control().speed)
             .unwrap_or(core_speed);
         let position = {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             playback
                 .as_ref()
                 .map(|playback| playback.position_seconds())
@@ -726,7 +734,7 @@ impl PlayerSession {
         let mut events = Vec::new();
         if !was_paused {
             let cache_was_paused = {
-                let mut core = self.core.lock().expect("session core poisoned");
+                let mut core = crate::sync::lock_or_recover(&self.core);
                 core.fallback_base = fallback_position(&core);
                 core.pause = true;
                 core.last_time_pos_emitted_at = None;
@@ -781,7 +789,7 @@ impl PlayerSession {
                 }
                 {
                     {
-                        let mut core = self.core.lock().expect("session core poisoned");
+                        let mut core = crate::sync::lock_or_recover(&self.core);
                         core.eof_reached = false;
                         core.last_time_pos = Some(frame_position);
                         core.last_time_pos_emitted_at = None;
@@ -834,12 +842,9 @@ impl PlayerSession {
         generation: u64,
         expected_seek_seq: u64,
     ) -> bool {
-        let _operation = self
-            .playback_operation
-            .lock()
-            .expect("playback operation poisoned");
+        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         {
-            let core = self.core.lock().expect("session core poisoned");
+            let core = crate::sync::lock_or_recover(&self.core);
             // seek_seq の一致も確認する。発火後に手動シークが完了していると
             // generation・pause・ループ値は変わらないため、これがないと
             // ユーザーの手動シーク結果をループで上書きしてしまう。
@@ -909,7 +914,7 @@ impl PlayerSession {
         let mut frame_drop_event = None;
         let mut pixel_format_changed = false;
         let (position, time_pos_changed) = {
-            let mut core = self.core.lock().expect("session core poisoned");
+            let mut core = crate::sync::lock_or_recover(&self.core);
             if core.seek_in_progress {
                 return None;
             }
@@ -943,22 +948,25 @@ impl PlayerSession {
                 if let Some(progress) = core.stream_retry_recovery.as_mut() {
                     progress.pause_tracking();
                 }
-                let retryable = failure.stage == StreamErrorStage::Demux
+                if failure.stage == StreamErrorStage::Demux
                     && !core.stream_retry_used
                     && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
-                    && core.source_url.as_ref().is_some_and(|url| {
-                        should_resolve_with_ytdl(url, self.ytdl_options.enabled)
-                    });
-                if retryable {
-                    let url = core.source_url.clone().expect("retryable URL は存在する");
-                    let resume_position = if core.is_live { 0.0 } else { current_position };
-                    return Some(PositionNotifierAction::RetryFailedStream {
-                        url,
-                        position: resume_position,
-                        generation: core.generation,
-                        resume_paused: core.pause,
-                        failure,
-                    });
+                {
+                    if let Some(url) = core
+                        .source_url
+                        .as_ref()
+                        .filter(|url| should_resolve_with_ytdl(url, self.ytdl_options.enabled))
+                    {
+                        let url = url.clone();
+                        let resume_position = if core.is_live { 0.0 } else { current_position };
+                        return Some(PositionNotifierAction::RetryFailedStream {
+                            url,
+                            position: resume_position,
+                            generation: core.generation,
+                            resume_paused: core.pause,
+                            failure,
+                        });
+                    }
                 }
                 return Some(PositionNotifierAction::FailActiveStream {
                     generation: core.generation,
@@ -1157,7 +1165,10 @@ fn combine_active_stream_failure(
 }
 
 /// 分離 DASH の映像/音声シークを `std::thread::scope` で並列実行する。
-pub(super) fn seek_split_streams_in_parallel<V, A, RV, RA>(video_seek: V, audio_seek: A) -> (RV, RA)
+pub(super) fn seek_split_streams_in_parallel<V, A, RV, RA>(
+    video_seek: V,
+    audio_seek: A,
+) -> (Option<RV>, Option<RA>)
 where
     V: FnOnce() -> RV + Send,
     A: FnOnce() -> RA + Send,
@@ -1167,11 +1178,30 @@ where
     std::thread::scope(|scope| {
         let video_task = scope.spawn(video_seek);
         let audio_task = scope.spawn(audio_seek);
-        (
-            video_task.join().expect("video seek thread panicked"),
-            audio_task.join().expect("audio seek thread panicked"),
-        )
+        let video_result = video_task.join().ok().or_else(|| {
+            tracing::error!("映像シークスレッドが異常終了しました");
+            None
+        });
+        let audio_result = audio_task.join().ok().or_else(|| {
+            tracing::error!("音声シークスレッドが異常終了しました");
+            None
+        });
+        (video_result, audio_result)
     })
+}
+
+pub(super) fn record_split_seek_outcome(
+    video_ok: bool,
+    audio_ok: bool,
+    on_video_panic: impl FnOnce(&'static str),
+    on_audio_panic: impl FnOnce(&'static str),
+) {
+    if !video_ok {
+        on_video_panic("映像シークスレッドが異常終了しました");
+    }
+    if !audio_ok {
+        on_audio_panic("音声シークスレッドが異常終了しました");
+    }
 }
 
 pub(super) fn position_notifier_active(paused: bool, loaded: bool) -> bool {
@@ -1214,7 +1244,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
-    use super::seek_split_streams_in_parallel;
+    use super::{record_split_seek_outcome, seek_split_streams_in_parallel};
 
     #[test]
     fn split_dash_seek_runs_video_and_audio_in_parallel() {
@@ -1235,10 +1265,30 @@ mod tests {
                 "audio"
             },
         );
-        assert_eq!((video_done, audio_done), ("video", "audio"));
+        assert_eq!((video_done, audio_done), (Some("video"), Some("audio")));
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "分離 DASH シークが直列化または異常遅延していないこと"
         );
+    }
+
+    /// SEEK-PANIC-01: 分離 DASH 並列シークで片側がパニックした際にエラー記録コールバックが発火すること。
+    #[test]
+    fn split_dash_seek_reports_panic_for_failed_stream_only() {
+        let (video_ok, audio_ok) =
+            seek_split_streams_in_parallel(|| panic!("intentional video seek panic"), || "audio");
+        assert!(video_ok.is_none());
+        assert_eq!(audio_ok, Some("audio"));
+
+        let mut video_error = None;
+        let mut audio_error = None;
+        record_split_seek_outcome(
+            video_ok.is_some(),
+            audio_ok.is_some(),
+            |msg| video_error = Some(msg),
+            |msg| audio_error = Some(msg),
+        );
+        assert!(video_error.is_some());
+        assert!(audio_error.is_none());
     }
 }

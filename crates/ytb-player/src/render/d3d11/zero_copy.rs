@@ -62,6 +62,8 @@ impl ReentrantDeviceLock {
 
     pub fn lock_raw(&self) {
         let current = thread::current().id();
+        // 意図的フェイルストップ: state は単一 ID3D11DeviceContext の排他と再入深度を保持し、
+        // 汚染時に into_inner() で継続すると二重解放・永久デッドロック・データ競合を招く。
         let mut state = self.state.lock().expect("d3d11 device lock poisoned");
         loop {
             match state.0 {
@@ -75,6 +77,7 @@ impl ReentrantDeviceLock {
                     return;
                 }
                 Some(_) => {
+                    // 意図的フェイルストップ: 同上（D3D11 コンテキスト競合防止のため継続しない）。
                     state = self
                         .released
                         .wait(state)
@@ -86,6 +89,7 @@ impl ReentrantDeviceLock {
 
     pub fn unlock_raw(&self) {
         let current = thread::current().id();
+        // 意図的フェイルストップ: 同上（D3D11 コンテキスト競合防止のため継続しない）。
         let mut state = self.state.lock().expect("d3d11 device lock poisoned");
         if state.0 == Some(current) && state.1 > 0 {
             state.1 -= 1;
@@ -97,10 +101,7 @@ impl ReentrantDeviceLock {
     }
 
     fn register_ring_pool(&self, pool: &Arc<RingPoolInner>) {
-        let mut pools = self
-            .ring_pools
-            .lock()
-            .expect("d3d11 ring pool registry poisoned");
+        let mut pools = crate::sync::lock_or_recover(&self.ring_pools);
         pools.retain(|entry| entry.strong_count() > 0);
         pools.push(Arc::downgrade(pool));
     }
@@ -109,18 +110,12 @@ impl ReentrantDeviceLock {
     /// Mutex バリア経由で起床させる。
     pub fn wake_ring_waiters(&self) {
         let live_pools: Vec<Arc<RingPoolInner>> = {
-            let mut pools = self
-                .ring_pools
-                .lock()
-                .expect("d3d11 ring pool registry poisoned");
+            let mut pools = crate::sync::lock_or_recover(&self.ring_pools);
             pools.retain(|entry| entry.strong_count() > 0);
             pools.iter().filter_map(Weak::upgrade).collect()
         };
         for pool in live_pools {
-            let _free = pool
-                .free_indices
-                .lock()
-                .expect("d3d11 ring free list poisoned");
+            let _free = crate::sync::lock_or_recover(&pool.free_indices);
             drop(_free);
             pool.slot_available.notify_all();
         }
@@ -128,10 +123,7 @@ impl ReentrantDeviceLock {
 
     #[cfg(test)]
     pub(super) fn ring_waiter_count(&self) -> usize {
-        let pools = self
-            .ring_pools
-            .lock()
-            .expect("d3d11 ring pool registry poisoned");
+        let pools = crate::sync::lock_or_recover(&self.ring_pools);
         pools
             .iter()
             .filter_map(Weak::upgrade)
@@ -301,20 +293,26 @@ impl D3d11ZeroCopyRing {
         }
         let aligned_w = visible_width.next_multiple_of(2).max(2);
         let aligned_h = visible_height.next_multiple_of(2).max(2);
-        let needs_rebuild = self.pool.as_ref().is_none_or(|p| {
-            p.width != aligned_w || p.height != aligned_h || p.is_10bit != is_10bit
-        });
-        if needs_rebuild {
-            let new_pool = Arc::new(create_ring_pool(
-                self.shared.device(),
-                aligned_w,
-                aligned_h,
-                is_10bit,
-            )?);
-            self.shared.device_lock().register_ring_pool(&new_pool);
-            self.pool = Some(new_pool);
-        }
-        let pool = Arc::clone(self.pool.as_ref().expect("ring pool initialized"));
+        let pool = match self.pool.as_ref() {
+            Some(existing)
+                if existing.width == aligned_w
+                    && existing.height == aligned_h
+                    && existing.is_10bit == is_10bit =>
+            {
+                Arc::clone(existing)
+            }
+            _ => {
+                let new_pool = Arc::new(create_ring_pool(
+                    self.shared.device(),
+                    aligned_w,
+                    aligned_h,
+                    is_10bit,
+                )?);
+                self.shared.device_lock().register_ring_pool(&new_pool);
+                self.pool = Some(Arc::clone(&new_pool));
+                new_pool
+            }
+        };
         let Some(slot_index) = acquire_ring_slot(&pool, cancel, &self.shared.device_invalidated)
         else {
             if self.shared.is_invalidated() && !cancel.load(Ordering::Acquire) {
@@ -325,10 +323,7 @@ impl D3d11ZeroCopyRing {
             return Ok(None);
         };
         if self.shared.is_invalidated() {
-            let mut free = pool
-                .free_indices
-                .lock()
-                .expect("d3d11 ring free list poisoned");
+            let mut free = crate::sync::lock_or_recover(&pool.free_indices);
             free.push(slot_index);
             pool.slot_available.notify_one();
             return Err(YtbError::Render(
@@ -382,11 +377,7 @@ pub(super) struct D3d11RingSlotLease {
 
 impl Drop for D3d11RingSlotLease {
     fn drop(&mut self) {
-        let mut free = self
-            .pool
-            .free_indices
-            .lock()
-            .expect("d3d11 ring free list poisoned");
+        let mut free = crate::sync::lock_or_recover(&self.pool.free_indices);
         free.push(self.slot_index);
         self.pool.slot_available.notify_one();
     }
@@ -603,10 +594,7 @@ fn acquire_ring_slot(
     cancel: &AtomicBool,
     invalidated: &AtomicBool,
 ) -> Option<usize> {
-    let mut free = pool
-        .free_indices
-        .lock()
-        .expect("d3d11 ring free list poisoned");
+    let mut free = crate::sync::lock_or_recover(&pool.free_indices);
     loop {
         if cancel.load(Ordering::Acquire) || invalidated.load(Ordering::Acquire) {
             return None;
@@ -616,10 +604,7 @@ fn acquire_ring_slot(
         }
         #[cfg(test)]
         pool.waiters.fetch_add(1, Ordering::Release);
-        free = pool
-            .slot_available
-            .wait(free)
-            .expect("d3d11 ring free list poisoned");
+        free = crate::sync::wait_or_recover(&pool.slot_available, free);
         #[cfg(test)]
         pool.waiters.fetch_sub(1, Ordering::Release);
     }
