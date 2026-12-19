@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn windows_dpapi_roundtrip_and_invalid_ciphertext_errors() {
         let protector = PlatformSecretProtector;
-        let sample = "AIzaSyDPAPI_UNIT_TEST_VALUE_日本語";
+        let sample = "dummy-dpapi-value-日本語";
         let sealed = protector.seal(sample).expect("DPAPI seal must succeed");
         assert!(sealed.starts_with(DPAPI_PREFIX));
         assert!(!sealed.contains(sample));

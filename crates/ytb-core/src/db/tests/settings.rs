@@ -127,7 +127,7 @@ fn pseudo_protector_encrypts_secrets_keeps_empty_and_preserves_raw_settings_list
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("pseudo_secret.db");
     let protector = FakeProtector::new("k1");
-    let api_plain = "AIzaSyFAKE_API_KEY_123";
+    let api_plain = "dummy-api-key-1";
     let po_plain = "web.gvs+FAKE_PO_TOKEN";
 
     {
@@ -496,7 +496,7 @@ fn import_dump_does_not_leak_raw_sql_inserted_encrypted_setting_into_cache() {
 fn windows_dpapi_db_roundtrip_migration_and_corrupt_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("win_dpapi.db");
-    let api_plain = "AIzaSyWIN_REAL_DPAPI_KEY";
+    let api_plain = "dummy-api-key-win";
     let po_plain = "web.gvs+WIN_REAL_DPAPI_PO_TOKEN";
 
     // 1. 実 DPAPI 暗号化保存と再接続復号。
@@ -526,7 +526,7 @@ fn windows_dpapi_db_roundtrip_migration_and_corrupt_fallback() {
     }
 
     // 2. 平文直接投入からの透過マイグレーション。
-    let legacy_plain = "AIzaSyWIN_LEGACY_PLAIN";
+    let legacy_plain = "dummy-api-key-legacy";
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute(
@@ -572,15 +572,15 @@ fn windows_dpapi_db_roundtrip_migration_and_corrupt_fallback() {
             Some(corrupt_blob.as_str())
         );
 
-        db.setting_set("youtube.api_key", "AIzaSyWIN_RECOVERED")
+        db.setting_set("youtube.api_key", "dummy-api-key-recovered")
             .unwrap();
         assert_eq!(
             db.setting_state("youtube.api_key").unwrap(),
-            SecretSettingState::Present("AIzaSyWIN_RECOVERED".to_string())
+            SecretSettingState::Present("dummy-api-key-recovered".to_string())
         );
         assert!(db.unreadable_secret_settings().unwrap().is_empty());
     }
     let recovered_raw = read_raw_setting(&db_path, "youtube.api_key").unwrap();
     assert!(recovered_raw.starts_with(DPAPI_PREFIX));
-    assert!(!recovered_raw.contains("AIzaSyWIN_RECOVERED"));
+    assert!(!recovered_raw.contains("dummy-api-key-recovered"));
 }
