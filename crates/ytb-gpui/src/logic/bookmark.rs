@@ -100,6 +100,19 @@ impl BookmarkEditState {
             false
         }
     }
+
+    /// 一覧再取得後に編集中ブックマークが消滅していれば編集解除すべきと判定する。
+    pub fn should_cancel_for_list(&self, remaining_ids: impl IntoIterator<Item = i64>) -> bool {
+        let Some(editing_id) = self.editing_id else {
+            return false;
+        };
+        !remaining_ids.into_iter().any(|id| id == editing_id)
+    }
+
+    /// 指定 ID のブックマーク削除時に編集中対象と一致すれば編集解除すべきと判定する。
+    pub const fn should_cancel_for_removed(&self, removed_id: i64) -> bool {
+        matches!(self.editing_id, Some(editing_id) if editing_id == removed_id)
+    }
 }
 
 #[cfg(test)]
@@ -225,5 +238,35 @@ mod tests {
     fn bm_07_begin_save_requires_active_edit() {
         let mut st = BookmarkEditState::default();
         assert_eq!(st.begin_save(), None);
+    }
+
+    /// BM-08: `should_cancel_for_list` / `should_cancel_for_removed` の全 5 分岐
+    /// （既存 `BM-05`..`BM-07` と重複しないため `BM-08` を採番）。
+    #[test]
+    fn bm_08_should_cancel_for_list_and_removed() {
+        let mut st = BookmarkEditState::default();
+
+        // 1) 未編集時は一覧が空でも解除不要
+        assert!(!st.should_cancel_for_list(std::iter::empty()));
+        assert!(!st.should_cancel_for_list([10, 20]));
+
+        // 4) 未編集時の削除通知は解除不要
+        assert!(!st.should_cancel_for_removed(10));
+
+        // 編集開始後は対象 ID 基準で判定する
+        assert!(st.begin_edit(20));
+
+        // 2) 一覧に残存していれば維持
+        assert!(!st.should_cancel_for_list([10, 20, 30]));
+
+        // 3) 一覧から消滅（空一覧含む）していれば解除
+        assert!(st.should_cancel_for_list([10, 30]));
+        assert!(st.should_cancel_for_list(std::iter::empty()));
+
+        // 4) 他 ID の削除なら維持
+        assert!(!st.should_cancel_for_removed(10));
+
+        // 5) 編集中 ID の削除なら解除
+        assert!(st.should_cancel_for_removed(20));
     }
 }
