@@ -965,6 +965,9 @@ pub struct OpenedDemuxer {
     pub duration_seconds: f64,
 }
 
+#[cfg(test)]
+type AfterReopenForReconnectHook = Arc<dyn Fn(&DemuxThreadState) + Send + Sync>;
+
 struct DemuxThreadState {
     input: MediaInput,
     cancel: Arc<AtomicBool>,
@@ -981,6 +984,8 @@ struct DemuxThreadState {
     audio_time_base: Option<ffmpeg::Rational>,
     last_seek_target_seconds: Mutex<f64>,
     stream_positions: Mutex<(Option<f64>, Option<f64>)>,
+    #[cfg(test)]
+    after_reopen_for_reconnect_hook: Option<AfterReopenForReconnectHook>,
 }
 
 /// 単一 Input 接続を維持し、映像・音声 packet queue へ振り分ける常駐 demuxer。
@@ -1159,6 +1164,8 @@ impl SharedPacketDemuxer {
             audio_time_base: audio.as_ref().map(|stream| stream.time_base),
             last_seek_target_seconds: Mutex::new(0.0),
             stream_positions: Mutex::new((None, None)),
+            #[cfg(test)]
+            after_reopen_for_reconnect_hook: None,
         };
         let join = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
         let demuxer = Arc::new(Self {
@@ -1428,7 +1435,7 @@ struct ReopenFailure {
 }
 
 fn reopen_input_for_reconnect(state: &DemuxThreadState) -> Result<Input, ReopenFailure> {
-    open_media_input_with_interrupts_ffmpeg(
+    let reopened = open_media_input_with_interrupts_ffmpeg(
         &state.input,
         Arc::clone(&state.cancel),
         Arc::clone(&state.interrupt),
@@ -1441,7 +1448,12 @@ fn reopen_input_for_reconnect(state: &DemuxThreadState) -> Result<Input, ReopenF
             permanent_http_client_error,
             message: format!("入力の再オープンに失敗: {sanitized}"),
         }
-    })
+    })?;
+    #[cfg(test)]
+    if let Some(hook) = state.after_reopen_for_reconnect_hook.as_ref() {
+        hook(state);
+    }
+    Ok(reopened)
 }
 
 fn reopen_input(state: &DemuxThreadState) -> Result<Input, String> {
@@ -1951,10 +1963,11 @@ fn attempt_reconnect_episode(
                 if state.cancel.load(Ordering::Acquire) {
                     return ReconnectEpisodeOutcome::Cancelled;
                 }
-                if state.interrupt.load(Ordering::Acquire) {
+                if state.interrupt.load(Ordering::Acquire)
+                    || !clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls)
+                {
                     return ReconnectEpisodeOutcome::Interrupted;
                 }
-                state.interrupt.store(false, Ordering::Release);
                 if state.is_live {
                     // ライブ配信では過去位置へシークせずライブエッジから再開する。
                     // 共有 LivePtsAnchor の再同期エポック更新は帯域外で行わず、
@@ -4618,5 +4631,392 @@ mod tests {
         pending_controls.store(0, Ordering::SeqCst);
         assert!(clear_interrupt_if_no_pending(&interrupt, &pending_controls));
         assert!(!interrupt.load(Ordering::Acquire));
+    }
+
+    fn build_i512_reconnect_test_state(
+        input: MediaInput,
+    ) -> (DemuxThreadState, Arc<DemuxPacketStream>) {
+        let memory = Arc::new(SharedPacketMemory::new(64 * 1024));
+        let video_stream = Arc::new(DemuxPacketStream::new(memory, None));
+        let state = DemuxThreadState {
+            input,
+            cancel: Arc::new(AtomicBool::new(false)),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            pending_controls: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
+            video_stream: Some((0, Arc::clone(&video_stream))),
+            audio_stream: None,
+            origin_seconds: 0.0,
+            duration_seconds: 0.2,
+            is_live: false,
+            forward_capacity_bytes: 64 * 1024,
+            video_time_base: None,
+            audio_time_base: None,
+            last_seek_target_seconds: Mutex::new(0.0),
+            stream_positions: Mutex::new((None, None)),
+            after_reopen_for_reconnect_hook: None,
+        };
+        (state, video_stream)
+    }
+
+    #[test]
+    fn i512_attempt_reconnect_episode_preserves_interrupt_and_returns_interrupted_on_pending_controls(
+    ) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let local_input = MediaInput::local(clip.path());
+
+        // ケース 1: cancel=false, interrupt=false, pending_controls=1 のとき
+        // reopen 成功後の 2 段ガードで clear_interrupt_if_no_pending が false を返し、
+        // Reconnect を配信せず Interrupted を返すこと。
+        let (state, video_stream) = build_i512_reconnect_test_state(local_input.clone());
+        state.pending_controls.store(1, Ordering::SeqCst);
+        let mut ictx = open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期ローカルオープンに成功すること");
+        let outcome = attempt_reconnect_episode(&mut ictx, &state, "simulated eof", 0.0, 1);
+        assert_eq!(outcome, ReconnectEpisodeOutcome::Interrupted);
+        assert!(
+            video_stream
+                .inner
+                .lock()
+                .expect("queue lock")
+                .events
+                .is_empty(),
+            "pending_controls > 0 のとき DemuxEvent::Reconnect を配信してはならない"
+        );
+
+        // ケース 2: reopen_input_for_reconnect が Ok(reopened) を返す直前に
+        // pending_controls.fetch_add(1, SeqCst) と interrupt.store(true, SeqCst) が競合注入された場合、
+        // Ok(mut reopened) 分岐の 2 段ガードへ確定到達して Interrupted を返し、
+        // interrupt == true を保持したまま Reconnect を配信しないこと。
+        let (mut post_reopen_state, post_reopen_video_stream) =
+            build_i512_reconnect_test_state(local_input.clone());
+        let post_reopen_hook_fired = Arc::new(AtomicBool::new(false));
+        let post_reopen_hook_fired_clone = Arc::clone(&post_reopen_hook_fired);
+        post_reopen_state.after_reopen_for_reconnect_hook = Some(Arc::new(move |st| {
+            st.pending_controls.fetch_add(1, Ordering::SeqCst);
+            st.interrupt.store(true, Ordering::SeqCst);
+            post_reopen_hook_fired_clone.store(true, Ordering::Release);
+        }));
+        let mut post_reopen_ictx = open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期ローカルオープンに成功すること");
+        let post_reopen_outcome = attempt_reconnect_episode(
+            &mut post_reopen_ictx,
+            &post_reopen_state,
+            "simulated eof",
+            0.0,
+            1,
+        );
+        assert!(
+            post_reopen_hook_fired.load(Ordering::Acquire),
+            "Ok(reopened) 直前フックが発火していること"
+        );
+        assert_eq!(post_reopen_outcome, ReconnectEpisodeOutcome::Interrupted);
+        assert!(
+            post_reopen_state.interrupt.load(Ordering::Acquire),
+            "Ok(mut reopened) 競合割り込み後に interrupt == true が保持されること"
+        );
+        assert!(
+            post_reopen_video_stream
+                .inner
+                .lock()
+                .expect("queue lock")
+                .events
+                .is_empty(),
+            "Ok(mut reopened) 競合割り込み時に DemuxEvent::Reconnect を配信してはならない"
+        );
+
+        // ケース 3: reopen_input_for_reconnect 実行中（HTTP 200 応答送出前）の AVIOInterruptCB 中断検証。
+        // 別スレッドから pending_controls.fetch_add(1, SeqCst) と interrupt.store(true, SeqCst) を投入したとき、
+        // Err(reopen_failure) 分岐経由でも Interrupted を返し interrupt == true を保持したまま
+        // Reconnect を配信しないこと。
+        let payload = std::fs::read(clip.path()).expect("read clip");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let (req_seen_tx, req_seen_rx) = mpsc::channel::<()>();
+        let (injected_tx, injected_rx) = mpsc::channel::<()>();
+
+        let remote_input = MediaInput::remote(
+            format!("http://{addr}/clip.mkv"),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let (http_state, http_video_stream) = build_i512_reconnect_test_state(remote_input);
+        let injector_pending = Arc::clone(&http_state.pending_controls);
+        let injector_interrupt = Arc::clone(&http_state.interrupt);
+        let injector_join = thread::spawn(move || {
+            if req_seen_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                injector_pending.fetch_add(1, Ordering::SeqCst);
+                injector_interrupt.store(true, Ordering::SeqCst);
+                let _ = injected_tx.send(());
+                return true;
+            }
+            false
+        });
+
+        let stop_clone = Arc::clone(&stop_server);
+        let server_join = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if stop_clone.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let _ = req_seen_tx.send(());
+                let _ = injected_rx.recv_timeout(Duration::from_secs(5));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        });
+
+        let mut http_ictx = open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期オープンに成功すること");
+        let http_outcome =
+            attempt_reconnect_episode(&mut http_ictx, &http_state, "simulated http eof", 0.0, 1);
+
+        stop_server.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        server_join.join().expect("server thread join");
+        assert!(
+            injector_join.join().expect("injector thread join"),
+            "HTTP サーバ受信後に pending_controls/interrupt 競合注入が発火していること"
+        );
+
+        assert_eq!(http_outcome, ReconnectEpisodeOutcome::Interrupted);
+        assert!(
+            http_state.interrupt.load(Ordering::Acquire),
+            "競合割り込み後に interrupt == true が保持されること"
+        );
+        assert!(
+            http_video_stream
+                .inner
+                .lock()
+                .expect("queue lock")
+                .events
+                .is_empty(),
+            "競合割り込み時に DemuxEvent::Reconnect を配信してはならない"
+        );
+    }
+
+    #[test]
+    fn i512_attempt_reconnect_episode_respects_standalone_interrupt_and_succeeds_when_clear() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let clip = TempTestFile::new("mkv");
+        generate_av_clip(clip.path());
+        let local_input = MediaInput::local(clip.path());
+
+        // ケース 1: pending_controls=0, interrupt=true, cancel=false（事前設定時）
+        // wait_reconnect_backoff で単独 interrupt を検知し、true のまま Interrupted を返すこと。
+        let (state_interrupted, video_interrupted) =
+            build_i512_reconnect_test_state(local_input.clone());
+        state_interrupted.interrupt.store(true, Ordering::SeqCst);
+        let mut ictx_interrupted = open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期オープンに成功すること");
+        let outcome_interrupted = attempt_reconnect_episode(
+            &mut ictx_interrupted,
+            &state_interrupted,
+            "simulated eof",
+            0.0,
+            1,
+        );
+        assert_eq!(outcome_interrupted, ReconnectEpisodeOutcome::Interrupted);
+        assert!(
+            state_interrupted.interrupt.load(Ordering::Acquire),
+            "単独 interrupt は解除されず true のまま維持されること"
+        );
+        assert!(
+            video_interrupted
+                .inner
+                .lock()
+                .expect("queue lock")
+                .events
+                .is_empty(),
+            "単独 interrupt 時に DemuxEvent::Reconnect を配信してはならない"
+        );
+
+        // ケース 2: reopen_input_for_reconnect が Ok(reopened) を返す直前に
+        // pending_controls=0 のまま単独 interrupt=true が投入された場合、
+        // Ok(mut reopened) 分岐の 2 段ガード前段（state.interrupt.load(Ordering::Acquire)）へ確定到達し、
+        // Interrupted を返して interrupt == true を維持すること（単純置換退行防止）。
+        let (mut post_reopen_state, post_reopen_video) =
+            build_i512_reconnect_test_state(local_input.clone());
+        let post_reopen_hook_fired = Arc::new(AtomicBool::new(false));
+        let post_reopen_hook_fired_clone = Arc::clone(&post_reopen_hook_fired);
+        post_reopen_state.after_reopen_for_reconnect_hook = Some(Arc::new(move |st| {
+            st.interrupt.store(true, Ordering::SeqCst);
+            post_reopen_hook_fired_clone.store(true, Ordering::Release);
+        }));
+        let mut post_reopen_ictx = open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期オープンに成功すること");
+        let post_reopen_outcome = attempt_reconnect_episode(
+            &mut post_reopen_ictx,
+            &post_reopen_state,
+            "simulated eof",
+            0.0,
+            1,
+        );
+        assert!(
+            post_reopen_hook_fired.load(Ordering::Acquire),
+            "Ok(reopened) 直前フックが発火していること"
+        );
+        assert_eq!(post_reopen_outcome, ReconnectEpisodeOutcome::Interrupted);
+        assert!(
+            post_reopen_state.interrupt.load(Ordering::Acquire),
+            "Ok(mut reopened) 分岐の単独 interrupt が解除されず true のまま維持されること"
+        );
+        assert!(
+            post_reopen_video
+                .inner
+                .lock()
+                .expect("queue lock")
+                .events
+                .is_empty(),
+            "Ok(mut reopened) 分岐の単独 interrupt 時に DemuxEvent::Reconnect を配信してはならない"
+        );
+
+        // ケース 3: reopen_input_for_reconnect 実行中（HTTP 200 応答送出前）の AVIOInterruptCB 中断検証。
+        // pending_controls=0 のまま単独 interrupt=true が投入された場合、
+        // Err(reopen_failure) 分岐経由でも Interrupted を返し interrupt == true を維持すること。
+        let payload = std::fs::read(clip.path()).expect("read clip");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let (req_seen_tx, req_seen_rx) = mpsc::channel::<()>();
+        let (injected_tx, injected_rx) = mpsc::channel::<()>();
+
+        let remote_input = MediaInput::remote(
+            format!("http://{addr}/standalone-interrupt.mkv"),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let (http_state, http_video_stream) = build_i512_reconnect_test_state(remote_input);
+        let injector_interrupt = Arc::clone(&http_state.interrupt);
+        let injector_join = thread::spawn(move || {
+            if req_seen_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                injector_interrupt.store(true, Ordering::SeqCst);
+                let _ = injected_tx.send(());
+                return true;
+            }
+            false
+        });
+
+        let stop_clone = Arc::clone(&stop_server);
+        let server_join = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if stop_clone.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let _ = req_seen_tx.send(());
+                let _ = injected_rx.recv_timeout(Duration::from_secs(5));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        });
+
+        let mut http_ictx = open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期オープンに成功すること");
+        let http_outcome =
+            attempt_reconnect_episode(&mut http_ictx, &http_state, "simulated http eof", 0.0, 1);
+
+        stop_server.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        server_join.join().expect("server thread join");
+        assert!(
+            injector_join.join().expect("injector thread join"),
+            "HTTP サーバ受信後に単独 interrupt 注入が発火していること"
+        );
+
+        assert_eq!(http_outcome, ReconnectEpisodeOutcome::Interrupted);
+        assert!(
+            http_state.interrupt.load(Ordering::Acquire),
+            "reopen 中の単独 interrupt も解除されず true のまま維持されること"
+        );
+        assert!(
+            http_video_stream
+                .inner
+                .lock()
+                .expect("queue lock")
+                .events
+                .is_empty(),
+            "reopen 中の単独 interrupt 時に DemuxEvent::Reconnect を配信してはならない"
+        );
+
+        // ケース 4: pending_controls=0, interrupt=false, cancel=false の正常再接続
+        let (state_clear, video_clear) = build_i512_reconnect_test_state(local_input.clone());
+        let mut ictx_clear = open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期オープンに成功すること");
+        let outcome_clear =
+            attempt_reconnect_episode(&mut ictx_clear, &state_clear, "simulated eof", 0.0, 1);
+        assert_eq!(outcome_clear, ReconnectEpisodeOutcome::Reconnected);
+        assert!(
+            !state_clear.interrupt.load(Ordering::Acquire),
+            "正常再接続後は interrupt が false であること"
+        );
+        assert!(
+            matches!(
+                video_clear.pop(),
+                Some(DemuxEvent::Reconnect {
+                    discard_before_seconds: Some(_)
+                })
+            ),
+            "正常再接続時に DemuxEvent::Reconnect が配信されること"
+        );
+        assert!(
+            video_clear
+                .inner
+                .lock()
+                .expect("queue lock")
+                .events
+                .is_empty(),
+            "正常再接続時の配信イベントは DemuxEvent::Reconnect 1 件のみであること"
+        );
     }
 }
