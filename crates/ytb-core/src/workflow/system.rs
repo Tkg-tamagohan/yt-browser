@@ -91,13 +91,14 @@ pub async fn settings_set(
         ytapi.on_key_changed(Some(value));
     }
 
-    // 先読み条件（画質・PO Token・yt-dlp パス・タイムアウト・バックエンド）の変更時は
-    // 稼働中インスタンスの旧先読みを即時破棄して新条件で再評価する（Phase 4B-4 / Issue #352）。
+    // 先読み条件（画質・PO Token・yt-dlp パス・deno パス・タイムアウト・バックエンド）の変更時は
+    // 稼働中インスタンスの旧先読みを即時破棄して新条件で再評価する（Phase 4B-4 / Issue #352・#537）。
     if matches!(
         key,
         crate::yt::SETTING_QUALITY_FORMAT
             | crate::yt::SETTING_PO_TOKEN
             | crate::yt::SETTING_YTDLP_PATH
+            | crate::yt::SETTING_DENO_PATH
             | crate::mpv::SETTING_MPV_NETWORK_TIMEOUT_MS
             | crate::mpv::SETTING_PLAYER_BACKEND
     ) {
@@ -646,5 +647,148 @@ mod tests {
         db_vacuum(&db).await.expect("db_vacuum");
         let removed = db_cleanup_orphans(&db).await.expect("db_cleanup_orphans");
         assert_eq!(removed, 0);
+    }
+
+    /// SYS-13: `deno.path` 保存・クリア時に `settings://changed` を非マスク送出し、
+    /// `players.refresh_prefetch_all()` で稼働中インスタンスの先読み条件が即時再評価される。
+    #[tokio::test]
+    async fn sys_13_deno_path_change_refreshes_prefetch_and_emits_changed() {
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+
+        use crate::model::QueueArmItem;
+        use crate::mpv::player::MpvPlayer;
+        use crate::mpv::{
+            IpcManifestPayload, IpcManifestStreamSource, PrefetchContext, PrefetchKey,
+            PrefetchResolverHook, PrefetchedManifest,
+        };
+
+        let (db, players, ytapi, sink) = test_fixtures();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let managed_bin = dir.path().join("managed_bin");
+        std::fs::create_dir_all(&managed_bin).unwrap();
+        let custom_deno = dir
+            .path()
+            .join(crate::yt::executable_file_name("custom_deno"));
+        let managed_deno = managed_bin.join(crate::yt::executable_file_name("deno"));
+
+        let seen: Arc<Mutex<Vec<PrefetchKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook: PrefetchResolverHook = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |key: PrefetchKey, _timeout_ms: u64| {
+                let seen = Arc::clone(&seen);
+                Box::pin(async move {
+                    let vid = key.video_id.clone();
+                    seen.lock().unwrap().push(key);
+                    Ok(PrefetchedManifest {
+                        manifest: IpcManifestPayload {
+                            video: IpcManifestStreamSource {
+                                url: format!("https://rr1---sn-test.googlevideo.com/{vid}"),
+                                headers: BTreeMap::new(),
+                                ext: "mp4".to_string(),
+                                protocol: "https".to_string(),
+                                codec: "av01".to_string(),
+                                width: Some(1920),
+                                height: Some(1080),
+                                fps: Some(30.0),
+                            },
+                            audio: None,
+                            duration_seconds: Some(120.0),
+                            is_live: Some(false),
+                            subtitles: Vec::new(),
+                            title: "Test".to_string(),
+                            source_url: None,
+                        },
+                        expires_at: Instant::now() + Duration::from_secs(600),
+                        vod_cacheable: true,
+                        evicted: Arc::default(),
+                    })
+                })
+            })
+        };
+
+        let ctx = PrefetchContext {
+            db: db.clone(),
+            ytdlp_resolver: YtDlpResolver::new(None).with_managed_bin_dir(Some(managed_bin)),
+        };
+        let player = MpvPlayer::new_for_prefetch_refresh_test(1, ctx, hook).await;
+        players.insert_test_player(Arc::clone(&player));
+
+        let wait_seen_len = |expected: usize| {
+            let seen = Arc::clone(&seen);
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while seen.lock().unwrap().len() < expected {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("prefetch key should be resolved");
+            }
+        };
+
+        // 1. キュー先頭をセットして初期先読み（js_runtime_deno=None）を完了させる
+        player.set_queue(
+            vec![QueueArmItem {
+                uid: 1,
+                video_id: "VID_NEXT".to_string(),
+            }],
+            false,
+            None,
+        );
+        wait_seen_len(1).await;
+        assert_eq!(seen.lock().unwrap()[0].js_runtime_deno, None);
+
+        // 2. settings_set(deno.path, custom_deno) で即時再評価＋非マスクイベント送出
+        let custom_str = custom_deno.display().to_string();
+        settings_set(
+            &db,
+            &players,
+            &ytapi,
+            sink.as_ref(),
+            crate::yt::SETTING_DENO_PATH,
+            &custom_str,
+        )
+        .await
+        .expect("settings_set deno.path");
+        wait_seen_len(2).await;
+        assert_eq!(
+            seen.lock().unwrap()[1].js_runtime_deno,
+            Some(custom_deno.clone())
+        );
+        let events = sink.take();
+        assert!(events.iter().any(|ev| {
+            matches!(
+                ev.as_ref(),
+                AppEvent::SettingsChanged(SettingChanged { key, value })
+                    if key == crate::yt::SETTING_DENO_PATH && value == &custom_str
+            )
+        }));
+
+        // 3. deno.path クリア後、管理下 deno が配置されていれば refresh_prefetch_all で再評価される
+        std::fs::write(&managed_deno, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&managed_deno, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        settings_set(
+            &db,
+            &players,
+            &ytapi,
+            sink.as_ref(),
+            crate::yt::SETTING_DENO_PATH,
+            "",
+        )
+        .await
+        .expect("clear deno.path");
+        wait_seen_len(3).await;
+        assert_eq!(
+            seen.lock().unwrap()[2].js_runtime_deno,
+            Some(managed_deno.clone())
+        );
+
+        players.remove_test_player(1);
     }
 }

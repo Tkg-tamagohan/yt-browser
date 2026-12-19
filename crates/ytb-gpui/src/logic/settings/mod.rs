@@ -123,7 +123,7 @@ pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
 
 /// `/settings` で読み書きする全 37 設定キー。
-pub const SETTING_KEYS: &[&str; 37] = &[
+pub const SETTING_KEYS: &[&str; 38] = &[
     "quality.format",
     "quality.custom_format",
     "sponsor.categories",
@@ -159,6 +159,7 @@ pub const SETTING_KEYS: &[&str; 37] = &[
     "mpv.demuxer_max_bytes",
     "mpv.demuxer_max_back_bytes",
     "ytdlp.path",
+    "deno.path",
     "ytdlp.po_token",
     "youtube.api_key",
 ];
@@ -485,12 +486,15 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
         label_keys: &[
             "settings.deps.title",
             "settings.deps.ytdlpPath",
+            "settings.deps.denoPath",
             "settings.deps.poToken",
             "settings.deps.youtubeApiKey",
         ],
         extra_labels: &[
             "yt-dlp",
             "ytdlp.path",
+            "deno",
+            "deno.path",
             "ytdlp.po_token",
             "po token",
             "youtube.api_key",

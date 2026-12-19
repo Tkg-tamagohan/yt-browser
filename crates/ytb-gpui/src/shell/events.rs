@@ -117,6 +117,17 @@ fn to_toast_kind(kind: OpenUrlToastKind) -> ToastKind {
     }
 }
 
+/// `AppEvent::SettingsChanged` のキーが依存コマンド状態（`refresh_deps_status`）の
+/// 再評価対象かを判定する純粋述語。
+pub(super) fn should_refresh_deps_on_setting_changed(key: &str) -> bool {
+    matches!(
+        key,
+        ytb_core::yt::SETTING_YTDLP_PATH
+            | ytb_core::yt::SETTING_DENO_PATH
+            | ytb_core::mpv::SETTING_PLAYER_BACKEND
+    )
+}
+
 impl ShellView {
     // =========================================================================
     // コアイベント処理
@@ -402,10 +413,7 @@ impl ShellView {
                         self.custom_quality_format = Some(cf);
                         return true;
                     }
-                } else if ev.key == ytb_core::yt::SETTING_YTDLP_PATH
-                    || ev.key == ytb_core::yt::SETTING_DENO_PATH
-                    || ev.key == ytb_core::mpv::SETTING_PLAYER_BACKEND
-                {
+                } else if should_refresh_deps_on_setting_changed(&ev.key) {
                     self.refresh_deps_status(cx);
                     if ev.key == ytb_core::yt::SETTING_YTDLP_PATH {
                         self.refresh_ytdlp_status(cx);
@@ -714,5 +722,22 @@ mod tests {
             state_ev(1, "vidA", 1.5),
         ];
         assert_eq!(coalesce_event_batch(global_batch).len(), 3);
+    }
+
+    #[test]
+    fn settings_changed_triggers_deps_refresh_for_deno_path_and_related_keys() {
+        assert!(super::should_refresh_deps_on_setting_changed(
+            ytb_core::yt::SETTING_DENO_PATH
+        ));
+        assert!(super::should_refresh_deps_on_setting_changed(
+            ytb_core::yt::SETTING_YTDLP_PATH
+        ));
+        assert!(super::should_refresh_deps_on_setting_changed(
+            ytb_core::mpv::SETTING_PLAYER_BACKEND
+        ));
+        assert!(!super::should_refresh_deps_on_setting_changed("ui.theme"));
+        assert!(!super::should_refresh_deps_on_setting_changed(
+            ytb_core::yt::SETTING_PO_TOKEN
+        ));
     }
 }

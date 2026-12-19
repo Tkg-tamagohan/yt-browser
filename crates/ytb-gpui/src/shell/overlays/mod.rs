@@ -256,7 +256,7 @@ mod tests {
 
     use super::focus_and_thumbnails::TextInputSlotId;
 
-    /// TIR-02: マクロ生成された `TextInputSlotId::all()` に重複がなく、直接 13 スロット + `/settings` 16 スロットの全 29 要素を 1 対 1 で網羅していることを検証する。
+    /// TIR-02: マクロ生成された `TextInputSlotId::all()` に重複がなく、直接 13 スロット + `/settings` 17 スロットの全 30 要素を 1 対 1 で網羅していることを検証する。
     #[test]
     fn tir_02_text_input_slot_id_all_is_unique_and_exhaustive() {
         let all = TextInputSlotId::all();
@@ -266,9 +266,9 @@ mod tests {
             all.len(),
             TextInputSlotId::DIRECT_SLOTS.len() + SettingsTextInputSlot::ALL.len()
         );
-        assert_eq!(all.len(), 29);
+        assert_eq!(all.len(), 30);
 
-        // 直接スロットと `/settings` の全 16 スロットが 1 対 1 で含まれること
+        // 直接スロットと `/settings` の全 17 スロットが 1 対 1 で含まれること
         for slot in TextInputSlotId::DIRECT_SLOTS {
             assert!(unique.contains(&slot));
         }

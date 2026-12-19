@@ -308,6 +308,7 @@ impl MpvPlayer {
 
     /// 同梱 `ytb-player` 向けの先読みマニフェスト消費と `load-manifest` 拡張 IPC コマンド生成。
     /// 外部 `mpv` は `load-manifest` 非対応のため常に `None` を返す。
+    #[allow(clippy::too_many_arguments)]
     async fn try_build_prefetched_manifest_command(
         &self,
         video_id: &str,
@@ -316,6 +317,7 @@ impl MpvPlayer {
         ytdl_format: &str,
         po_token: Option<&str>,
         ytdlp_program: &str,
+        js_runtime_deno: Option<&std::path::Path>,
     ) -> Option<Vec<serde_json::Value>> {
         match self.backend {
             PlayerBackend::YtbPlayer => {
@@ -324,6 +326,7 @@ impl MpvPlayer {
                     ytdl_format: ytdl_format.to_string(),
                     po_token: po_token.map(str::to_string),
                     ytdlp_program: ytdlp_program.to_string(),
+                    js_runtime_deno: js_runtime_deno.map(std::path::Path::to_path_buf),
                 };
                 self.prefetch
                     .take_or_await_for_load(&target_key)
@@ -499,6 +502,7 @@ impl MpvPlayer {
                 &params.ytdl_format,
                 params.po_token.as_deref(),
                 &params.ytdlp_program,
+                params.js_runtime_deno.as_deref(),
             )
             .await;
 

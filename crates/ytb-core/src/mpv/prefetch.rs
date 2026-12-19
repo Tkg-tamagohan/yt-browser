@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -141,6 +142,7 @@ pub(crate) struct EffectiveYtdlParams {
     pub(crate) po_token: Option<String>,
     pub(crate) network_timeout_ms: u64,
     pub(crate) ytdlp_program: String,
+    pub(crate) js_runtime_deno: Option<PathBuf>,
 }
 
 /// プレイヤーインスタンス単位の `load-manifest` 先読み調停器。
@@ -156,6 +158,7 @@ pub(crate) struct PrefetchController {
     fallback_po_token: Option<String>,
     fallback_network_timeout_ms: u64,
     fallback_ytdlp_program: String,
+    fallback_js_runtime_deno: Option<PathBuf>,
     resolver_override: Option<PrefetchResolverHook>,
     manifest_cache: Arc<ManifestCache>,
 }
@@ -169,6 +172,7 @@ impl PrefetchController {
         fallback_po_token: Option<String>,
         fallback_network_timeout_ms: u64,
         fallback_ytdlp_program: Option<String>,
+        fallback_js_runtime_deno: Option<PathBuf>,
         resolver_override: Option<PrefetchResolverHook>,
         manifest_cache: Arc<ManifestCache>,
     ) -> Arc<Self> {
@@ -187,6 +191,7 @@ impl PrefetchController {
             fallback_ytdlp_program: fallback_ytdlp_program
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "yt-dlp".to_string()),
+            fallback_js_runtime_deno,
             resolver_override,
             manifest_cache,
         })
@@ -236,11 +241,13 @@ impl PrefetchController {
                 .ytdlp_resolver
                 .resolve_sync(&ctx.db)
                 .unwrap_or_else(|| self.fallback_ytdlp_program.clone());
+            let js_runtime_deno = ctx.ytdlp_resolver.js_runtime_deno_sync(&ctx.db);
             EffectiveYtdlParams {
                 ytdl_format,
                 po_token,
                 network_timeout_ms: timeout_ms,
                 ytdlp_program,
+                js_runtime_deno,
             }
         } else {
             let ytdl_format = explicit_format
@@ -253,6 +260,7 @@ impl PrefetchController {
                 po_token: self.fallback_po_token.clone(),
                 network_timeout_ms: self.fallback_network_timeout_ms,
                 ytdlp_program: self.fallback_ytdlp_program.clone(),
+                js_runtime_deno: self.fallback_js_runtime_deno.clone(),
             }
         }
     }
@@ -290,6 +298,7 @@ impl PrefetchController {
             ytdl_format: params.ytdl_format,
             po_token: params.po_token,
             ytdlp_program: params.ytdlp_program,
+            js_runtime_deno: params.js_runtime_deno,
         };
         let now = Instant::now();
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1138,6 +1147,7 @@ pub(crate) fn build_prefetch_ytdlp_args(key: &PrefetchKey, network_timeout_ms: u
         args.push(secs.to_string());
     }
     args.extend(crate::yt::po_token_args(key.po_token.as_deref()));
+    args.extend(crate::yt::js_runtime_args(key.js_runtime_deno.as_deref()));
     args.push("--".to_string());
     args.push(format!("https://www.youtube.com/watch?v={}", key.video_id));
     args
@@ -1515,6 +1525,7 @@ mod tests {
             ytdl_format: "bv*[height<=1080]+ba/b".to_string(),
             po_token: Some("web.gvs+TOKEN123".to_string()),
             ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
         };
         let args = build_prefetch_ytdlp_args(&key, 12_500);
         assert!(args
@@ -1524,10 +1535,38 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["--extractor-args", "youtube:po_token=web.gvs+TOKEN123"]));
+        assert!(!args.iter().any(|a| a == "--js-runtimes"));
         assert_eq!(
             args.last().map(String::as_str),
             Some("https://www.youtube.com/watch?v=YE7VzlLtp-4")
         );
+    }
+
+    #[test]
+    fn build_prefetch_ytdlp_args_includes_js_runtime_deno_when_absolute() {
+        let deno_path = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\dev\AppData\Local\yt-browser\bin\deno.exe")
+        } else {
+            PathBuf::from("/opt/yt-browser/bin/deno")
+        };
+        let expected = format!("deno:{}", deno_path.display());
+        let key = PrefetchKey {
+            video_id: "YE7VzlLtp-4".to_string(),
+            ytdl_format: "bv*[height<=1080]+ba/b".to_string(),
+            po_token: None,
+            ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: Some(deno_path),
+        };
+        let args = build_prefetch_ytdlp_args(&key, 0);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--js-runtimes", expected.as_str()]),
+            "args={args:?}"
+        );
+        // `--` より前に配置されること
+        let js_idx = args.iter().position(|a| a == "--js-runtimes").unwrap();
+        let sep_idx = args.iter().position(|a| a == "--").unwrap();
+        assert!(js_idx < sep_idx);
     }
 
     fn make_test_manifest(video_url: &str, expires_at: Instant) -> PrefetchedManifest {
@@ -1612,6 +1651,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(Arc::clone(&hook)),
             Arc::new(ManifestCache::default()),
         );
@@ -1631,6 +1671,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(Arc::clone(&hook)),
             Arc::new(ManifestCache::default()),
         );
@@ -1727,6 +1768,7 @@ mod tests {
             ytdl_format: "bv*[height<=720]+ba/b".to_string(),
             po_token: Some("web.gvs+NEWTOKEN".to_string()),
             ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
         };
         *ctrl.slot.lock().unwrap() = PrefetchSlot::Ready {
             key: expired_key.clone(),
@@ -1768,6 +1810,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(hook),
             Arc::new(ManifestCache::default()),
         );
@@ -1780,6 +1823,7 @@ mod tests {
             ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
             po_token: None,
             ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
         };
         let waiter = {
             let ctrl = Arc::clone(&ctrl);
@@ -1860,6 +1904,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(hook),
             Arc::new(ManifestCache::default()),
         );
@@ -1871,6 +1916,7 @@ mod tests {
             ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
             po_token: None,
             ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
         };
         let waiter = {
             let ctrl = Arc::clone(&ctrl);
@@ -2091,6 +2137,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(Arc::clone(&hook)),
             Arc::clone(&cache),
         );
@@ -2113,6 +2160,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(Arc::clone(&hook)),
             Arc::clone(&cache),
         );
@@ -2132,6 +2180,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(Arc::clone(&hook)),
             Arc::clone(&cache),
         );
@@ -2140,6 +2189,7 @@ mod tests {
             ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
             po_token: None,
             ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
         };
         assert!(consumer_empty
             .take_or_await_for_load(&base_key)
@@ -2172,6 +2222,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(Arc::clone(&hook)),
             Arc::clone(&cache),
         );
@@ -2224,6 +2275,7 @@ mod tests {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             Some(hook),
             Arc::clone(&cache),
         );
@@ -2233,5 +2285,123 @@ mod tests {
         release.notify_waiters();
         tokio::task::yield_now().await;
         assert_eq!(cache.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn pc_04_deno_path_and_managed_install_separate_prefetch_key_and_invalidate_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed_bin = dir.path().join("managed_bin");
+        std::fs::create_dir_all(&managed_bin).unwrap();
+        let deno_setting_a = dir
+            .path()
+            .join(crate::yt::executable_file_name("deno_setting_a"));
+        let deno_setting_b = dir
+            .path()
+            .join(crate::yt::executable_file_name("deno_setting_b"));
+        let managed_deno = managed_bin.join(crate::yt::executable_file_name("deno"));
+
+        let db = Db::connect_in_memory().unwrap();
+        let resolver = YtDlpResolver::new(None).with_managed_bin_dir(Some(managed_bin));
+        let seen: Arc<Mutex<Vec<PrefetchKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook: PrefetchResolverHook = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |key: PrefetchKey, _timeout_ms: u64| {
+                let seen = Arc::clone(&seen);
+                Box::pin(async move {
+                    let vid = key.video_id.clone();
+                    seen.lock().unwrap().push(key);
+                    Ok(make_test_manifest(
+                        &format!("https://rr1---sn-test.googlevideo.com/{vid}"),
+                        Instant::now() + Duration::from_secs(600),
+                    ))
+                })
+            })
+        };
+        let cache = Arc::new(ManifestCache::default());
+        let ctrl = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            Some(PrefetchContext {
+                db: db.clone(),
+                ytdlp_resolver: resolver,
+            }),
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            None,
+            Some(hook),
+            Arc::clone(&cache),
+        );
+
+        let status_rx = ctrl.subscribe_status().unwrap();
+        async fn wait_ready_with_seen_len(
+            seen: &Arc<Mutex<Vec<PrefetchKey>>>,
+            status_rx: &watch::Receiver<PrefetchStatus>,
+            expected: usize,
+        ) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let done = seen.lock().unwrap().len() >= expected
+                        && *status_rx.borrow() == PrefetchStatus::Ready("VID_DENO".to_string());
+                    if done {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        // 1. 初期状態（deno.path 未設定・管理下 deno なし）は js_runtime_deno=None で解決される
+        ctrl.sync_queue_head(true, Some("VID_DENO"), None);
+        wait_ready_with_seen_len(&seen, &status_rx, 1).await;
+        assert_eq!(seen.lock().unwrap()[0].js_runtime_deno, None);
+
+        // 2. deno.path 設定後は旧キャッシュと分離され、新しい js_runtime_deno で再解決される
+        db.setting_set(
+            crate::yt::SETTING_DENO_PATH,
+            &deno_setting_a.display().to_string(),
+        )
+        .unwrap();
+        ctrl.sync_queue_head(true, Some("VID_DENO"), None);
+        wait_ready_with_seen_len(&seen, &status_rx, 2).await;
+        let key_a = seen.lock().unwrap()[1].clone();
+        assert_eq!(key_a.js_runtime_deno, Some(deno_setting_a.clone()));
+
+        // 3. deno.path を別パスへ変更すると再びキャッシュ分離され再解決される
+        db.setting_set(
+            crate::yt::SETTING_DENO_PATH,
+            &deno_setting_b.display().to_string(),
+        )
+        .unwrap();
+        ctrl.sync_queue_head(true, Some("VID_DENO"), None);
+        wait_ready_with_seen_len(&seen, &status_rx, 3).await;
+        assert_eq!(
+            seen.lock().unwrap()[2].js_runtime_deno,
+            Some(deno_setting_b.clone())
+        );
+
+        // 4. deno.path クリア後に管理下 deno を配置して再評価すると管理下 deno パスで解決される
+        db.setting_set(crate::yt::SETTING_DENO_PATH, "").unwrap();
+        std::fs::write(&managed_deno, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&managed_deno, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        ctrl.sync_queue_head(true, Some("VID_DENO"), None);
+        wait_ready_with_seen_len(&seen, &status_rx, 4).await;
+        assert_eq!(
+            seen.lock().unwrap()[3].js_runtime_deno,
+            Some(managed_deno.clone())
+        );
+
+        // 5. 共有キャッシュ上のキー分離: 旧 deno_setting_a と未解決パスは別エントリとして扱われる
+        let mut key_missing = key_a.clone();
+        key_missing.js_runtime_deno = Some(dir.path().join("other_deno.exe"));
+        assert!(ctrl.get_cached_manifest(&key_a).is_some());
+        assert!(ctrl.get_cached_manifest(&key_missing).is_none());
     }
 }

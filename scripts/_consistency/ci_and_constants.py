@@ -298,14 +298,35 @@ def derive_extension_id(pubkey_b64: str) -> str:
 def check_extension_constants(
     manifest_path: Path | None = None,
     native_host_path: Path | None = None,
+    managed_mod_path: Path | None = None,
+    paths_rs_path: Path | None = None,
 ) -> Findings:
     f = Findings([])
-    paths_rs = read_text(SRC_YTB_GPUI / "platform" / "paths.rs")
-    m_id = re.search(r'APP_IDENTIFIER\s*:\s*&str\s*=\s*"([^"]+)"', paths_rs)
+    managed_file = managed_mod_path or (SRC_YTB_CORE / "deps" / "managed" / "mod.rs")
+    managed_rs = read_text(managed_file)
+    m_id = re.search(
+        r'\bpub\s+const\s+APP_IDENTIFIER\s*:\s*&str\s*=\s*"([^"]+)"', managed_rs
+    )
     if not m_id:
-        f.error("crates/ytb-gpui/src/platform/paths.rs の APP_IDENTIFIER を読めない")
+        f.error("crates/ytb-core/src/deps/managed/mod.rs の APP_IDENTIFIER を読めない")
         return f
     identifier = m_id.group(1)
+
+    gpui_paths_file = paths_rs_path or (SRC_YTB_GPUI / "platform" / "paths.rs")
+    gpui_paths_rs = read_text(gpui_paths_file)
+    if re.search(r'\bconst\s+APP_IDENTIFIER\s*:\s*&str\s*=', gpui_paths_rs):
+        f.error(
+            "crates/ytb-gpui/src/platform/paths.rs に APP_IDENTIFIER の重複定義がある"
+            "（ytb_core::deps::managed::APP_IDENTIFIER を pub use すること）"
+        )
+    elif not re.search(
+        r'\bpub\s+use\s+ytb_core::deps::managed::APP_IDENTIFIER\b',
+        gpui_paths_rs,
+    ):
+        f.error(
+            "crates/ytb-gpui/src/platform/paths.rs に "
+            "`pub use ytb_core::deps::managed::APP_IDENTIFIER;` が無い"
+        )
     host_name_expected = identifier.replace("-", "_")
 
     nh_file = native_host_path or (SRC_YTB_CORE / "native_host.rs")

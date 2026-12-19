@@ -57,7 +57,7 @@ macro_rules! define_text_input_slot_ids {
         impl TextInputSlotId {
             pub(super) const DIRECT_SLOTS: [Self; $count] = [$(Self::$variant),+];
 
-            /// 全 29 スロット（直接管理 13 スロット + `/settings` 16 スロット）を単一順序で列挙する。
+            /// 全 30 スロット（直接管理 13 スロット + `/settings` 17 スロット）を単一順序で列挙する。
             pub(super) fn all() -> [Self; $count + SettingsTextInputSlot::ALL.len()] {
                 let mut out = [Self::PlayUrl; $count + SettingsTextInputSlot::ALL.len()];
                 let mut idx = 0;
@@ -192,7 +192,7 @@ impl ShellView {
         }
     }
 
-    /// 全 29 `TextInput`（直接管理 13 スロット + `/settings` 16 スロット）と可視条件の組を
+    /// 全 30 `TextInput`（直接管理 13 スロット + `/settings` 17 スロット）と可視条件の組を
     /// 1 箇所から列挙する単一レジストリ。
     fn visit_text_inputs(&self, mut f: impl FnMut(TextInputSlotId, &Entity<TextInput>, bool)) {
         let settings_visible_sections = self.settings_visible_sections();

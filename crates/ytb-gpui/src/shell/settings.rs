@@ -877,6 +877,13 @@ impl ShellView {
                 this.settings.form.confirm_unsaved = !this.settings.form.confirm_unsaved;
                 cx.notify();
             }),
+            on_clear_deno_path: mk_unit(|this, _, cx| {
+                this.settings.form.deno_path.clear();
+                this.settings
+                    .deno_path_input
+                    .update(cx, |i, cx| i.set_text("", cx));
+                cx.notify();
+            }),
             on_toggle_show_po_token: mk_unit(|this, _, cx| {
                 this.settings.show_po_token = !this.settings.show_po_token;
                 let masked = !this.settings.show_po_token;

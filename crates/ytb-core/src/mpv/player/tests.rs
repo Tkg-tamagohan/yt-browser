@@ -3366,6 +3366,7 @@ fn make_vod_cache_key(video_id: &str, format: &str) -> super::super::prefetch::P
         ytdl_format: format.to_string(),
         po_token: None,
         ytdlp_program: "yt-dlp".to_string(),
+        js_runtime_deno: None,
     }
 }
 

@@ -6,9 +6,8 @@ use std::path::PathBuf;
 use ytb_core::deps::managed::managed_bin_dir_from;
 
 /// 既存インストールと互換性を保つアプリケーション識別子（データ・ログディレクトリ名に使用）。
-/// C-04 整合チェックが本ファイル内のリテラルを参照するため定義を維持し、
-/// `ytb_core::deps::managed::APP_IDENTIFIER` との一致を単体テストで固定する。
-pub const APP_IDENTIFIER: &str = "io.github.tkg-tamagohan.yt-browser";
+/// 単一定義元である `ytb_core::deps::managed::APP_IDENTIFIER` を再公開する。
+pub use ytb_core::deps::managed::APP_IDENTIFIER;
 
 /// アプリが使用する各ディレクトリ群と隔離モード情報。
 #[derive(Clone, Debug, PartialEq, Eq)]

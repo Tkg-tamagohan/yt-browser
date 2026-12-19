@@ -5,6 +5,7 @@
 //! 参照・挿入時の期限判定のみで期限切れエントリを回収する（M5 == 0.0 回/分維持）。
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ pub(crate) struct PrefetchKey {
     pub(crate) ytdl_format: String,
     pub(crate) po_token: Option<String>,
     pub(crate) ytdlp_program: String,
+    pub(crate) js_runtime_deno: Option<PathBuf>,
 }
 
 /// `ytb-player` の `IpcStreamSource` 互換ペイロード（任意メタヒント付き）。
@@ -234,7 +236,7 @@ impl ManifestCache {
         state.entries.len() != before
     }
 
-    /// 指定 `video_id` に紐づく全エントリ（画質・PO Token・`yt-dlp` パス違いを含む）を
+    /// 指定 `video_id` に紐づく全エントリ（画質・PO Token・`yt-dlp` パス・`deno` パス違いを含む）を
     /// 失効印付きで破棄する。配布済みの `PrefetchSlot::Ready` も即座に無効化される。
     pub(crate) fn evict_video(&self, video_id: &str) -> usize {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -270,6 +272,7 @@ mod tests {
             ytdl_format: format.to_string(),
             po_token: None,
             ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
         }
     }
 

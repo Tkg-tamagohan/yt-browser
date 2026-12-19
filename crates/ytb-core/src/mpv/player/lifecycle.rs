@@ -143,6 +143,7 @@ impl MpvPlayer {
             normalized_po_token.clone(),
             opts.network_timeout_ms,
             opts.ytdlp_path.clone(),
+            opts.js_runtime_deno.clone(),
             prefetch_resolver_override,
             manifest_cache,
         );
@@ -258,6 +259,7 @@ impl MpvPlayer {
                 ytdl_format: params.ytdl_format.clone(),
                 po_token: params.po_token.clone(),
                 ytdlp_program: params.ytdlp_program,
+                js_runtime_deno: params.js_runtime_deno,
             };
             let cached_manifest_cmd =
                 self.prefetch
@@ -568,6 +570,7 @@ impl MpvPlayer {
             30_000,
             Some("yt-dlp".to_string()),
             None,
+            None,
             Arc::new(ManifestCache::default()),
         );
         let opts = SpawnOptions {
@@ -660,6 +663,167 @@ impl MpvPlayer {
         })
     }
 
+    /// テスト用: 設定変更による `refresh_prefetch_all` 再評価を検証するための
+    /// `YtbPlayer` バックエンド・`file_loaded=true` の軽量 `MpvPlayer` を構築する。
+    #[cfg(test)]
+    pub(crate) async fn new_for_prefetch_refresh_test(
+        instance_id: u32,
+        prefetch_ctx: PrefetchContext,
+        prefetch_resolver: PrefetchResolverHook,
+    ) -> Arc<Self> {
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        #[cfg(windows)]
+        let ipc = {
+            use std::sync::atomic::AtomicU32 as TestSeq;
+            use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+            static SEQ: TestSeq = TestSeq::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let pipe = PathBuf::from(format!(
+                r"\\.\pipe\yt-browser-prefetch-refresh-test-{}-{instance_id}-{seq}",
+                std::process::id()
+            ));
+            let server = ServerOptions::new().create(&pipe).expect("test pipe");
+            let client = ClientOptions::new().open(&pipe).expect("test pipe client");
+            tokio::spawn(async move {
+                let _ = server.connect().await;
+                let (mut r, _w) = tokio::io::split(server);
+                let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
+            });
+            IpcClient::from_stream(client, ev_tx)
+        };
+        #[cfg(unix)]
+        let ipc = {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock = dir
+                .path()
+                .join(format!("prefetch-refresh-test-{instance_id}.sock"));
+            let listener = tokio::net::UnixListener::bind(&sock).expect("unix listener");
+            let stream = tokio::net::UnixStream::connect(&sock)
+                .await
+                .expect("unix client");
+            tokio::spawn(async move {
+                let _keep_dir = dir;
+                if let Ok((s, _)) = listener.accept().await {
+                    let (mut r, _w) = s.into_split();
+                    let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
+                }
+            });
+            IpcClient::from_stream(stream, ev_tx)
+        };
+
+        let mut dummy = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "exit", "0"]);
+            c
+        } else {
+            tokio::process::Command::new("true")
+        };
+        let child = dummy
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dummy child spawn");
+        let (ended_tx, _) = broadcast::channel(8);
+        let (ytdl_signal_tx, _) = watch::channel(0u64);
+        let (file_loaded_tx, _) = watch::channel(1u64);
+        let default_fmt = DEFAULT_YTDL_FORMAT.to_string();
+        let prefetch = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            Some(prefetch_ctx),
+            default_fmt.clone(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            None,
+            Some(prefetch_resolver),
+            Arc::new(ManifestCache::default()),
+        );
+        let opts = SpawnOptions {
+            backend: PlayerBackend::YtbPlayer,
+            worker_program: PathBuf::from("dummy"),
+            video_id: "VID_CUR".to_string(),
+            start_sec: 0.0,
+            ytdl_format: default_fmt.clone(),
+            ytdlp_path: Some("yt-dlp".to_string()),
+            po_token: None,
+            js_runtime_deno: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            window_geometry: DEFAULT_PIP_GEOMETRY.to_string(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 30_000,
+            hwdec: "auto-safe".to_string(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+        };
+        Arc::new(Self {
+            instance_id,
+            ipc: RwLock::new(ipc),
+            pump: tokio::sync::Mutex::new(None),
+            event_pump_fn: super::event_pump_boxed,
+            child: tokio::sync::Mutex::new(child),
+            socket_path: PathBuf::from("dummy-prefetch-refresh-sock"),
+            spawn_opts: Mutex::new(opts),
+            spawn_gen: AtomicU32::new(1),
+            restarts: AtomicU32::new(0),
+            last_healthy: Mutex::new(None),
+            loading_since: Mutex::new(None),
+            play_requested_at: Mutex::new(None),
+            file_loaded_tx,
+            load_retry: Mutex::new(LoadRetryState::default()),
+            ytdl_errors: Mutex::new(YtdlErrorBuffer::default()),
+            runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
+            ytdl_signal_tx,
+            ytdl_verbose_enabled: AtomicBool::new(false),
+            load_gen: AtomicU64::new(0),
+            respawn_op: tokio::sync::Mutex::new(()),
+            state: GuardedPlayerState::new(PlayerState {
+                instance_id,
+                video_id: "VID_CUR".to_string(),
+                pause: false,
+                position: 5.0,
+                duration: 120.0,
+                fps: 30.0,
+                state: PlayStatus::Playing,
+                volume: 100.0,
+                mute: false,
+                speed: 1.0,
+                media_title: String::new(),
+                format: default_fmt.clone(),
+                audio_device: "auto".to_string(),
+                sub_tracks: Arc::from([]),
+                sid: "no".to_string(),
+                is_live: false,
+            }),
+            state_dirty: Arc::new(tokio::sync::Notify::new()),
+            ended_tx,
+            terminal: TerminalTracker::default(),
+            events: Arc::new(crate::ports::NoopEventSink),
+            sponsor: Mutex::new(SponsorState::default()),
+            fs_track: Mutex::new(FullscreenTrackState::default()),
+            video_aspect: Mutex::new(None),
+            tile_op: tokio::sync::Mutex::new(()),
+            sponsor_gen: AtomicU64::new(0),
+            video_switch_op: tokio::sync::Mutex::new(()),
+            armed: Mutex::new(ArmedQueue::default()),
+            backend: PlayerBackend::YtbPlayer,
+            explicit_format: Mutex::new(None),
+            applied_ytdl_format: Mutex::new(default_fmt),
+            applied_po_token: Mutex::new(None),
+            applied_js_runtime_raw: Mutex::new(None),
+            current_file_loaded: AtomicBool::new(true),
+            eof_reached: AtomicBool::new(false),
+            prefetch,
+            has_wheel_script: false,
+        })
+    }
+
     /// 結合テスト用: 既存の `IpcClient` + `event_pump` に接続された `MpvPlayer` を構築する。
     #[cfg(test)]
     pub(super) async fn new_for_ipc_test(
@@ -712,6 +876,7 @@ impl MpvPlayer {
             None,
             30_000,
             Some("yt-dlp".to_string()),
+            None,
             prefetch_resolver,
             manifest_cache,
         );
