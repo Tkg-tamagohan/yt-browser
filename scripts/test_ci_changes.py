@@ -85,14 +85,18 @@ class TestCiChanges(unittest.TestCase):
                     self._flags(run_windows=True, run_windows_signing=True),
                 )
 
-        # 3. CI 判定本体・ワークフローは全 5 フラグ True
+        # 3. CI 判定本体・ワークフロー・ローカルアクションは全 5 フラグ True
         for ci_path in (
             "scripts/ci_changes.py",
             ".github/workflows/ci.yml",
             ".github/workflows/release.yml",
+            ".github/actions/setup-msvc/action.yml",
         ):
             with self.subTest(path=ci_path):
                 self.assertEqual(ci_changes.classify_paths([ci_path]), all_true)
+        self.assertIsNone(
+            ci_changes.select_player_integration_tests([".github/actions/setup-msvc/action.yml"])
+        )
 
         # 4. Rust ワークスペース共通基盤（ytb-core / ytb-gpui / ytb-player 全クレートへ波及）
         rust_common_expected = self._flags(
@@ -854,7 +858,7 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
         self.assertGreaterEqual(checked_cache_files, 1)
 
     def test_sc11_ci_player_cargo_steps_do_not_use_bash_on_windows_msvc(self) -> None:
-        """SC-11: ilammy/msvc-dev-cmd を使う player ジョブの cargo 実行ステップは shell: bash を禁止する。
+        """SC-11: Windows MSVC 環境セットアップを使う player ジョブの cargo 実行ステップは shell: bash を禁止する。
 
         Windows の Git Bash は /usr/bin/link.exe（GNU coreutils）を PATH 先頭へ挿入するため、
         MSVC link.exe を使う cargo clippy / cargo test ステップに shell: bash を付けると
@@ -870,7 +874,7 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
         )
         player_lines = lines[start:end]
         player_block = "\n".join(player_lines)
-        self.assertIn("ilammy/msvc-dev-cmd@v1", player_block)
+        self.assertIn("./.github/actions/setup-msvc", player_block)
         self.assertIn("steps.player-args.outputs.args", player_block)
 
         # ステップ単位へ分割（`      - ` が各ステップの開始）

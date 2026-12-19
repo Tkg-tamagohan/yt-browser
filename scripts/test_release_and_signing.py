@@ -567,13 +567,14 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "choco install nsis",
             "scripts/download_ffmpeg.py",
             "LIBCLANG_PATH",
-            "ilammy/msvc-dev-cmd@v1",
+            "./.github/actions/setup-msvc",
             "verify-dry-run:",
             'endswith(".AppImage")',
             'endswith(".deb")',
             'endswith(".rpm")',
         ):
             self.assertIn(token, release_yml, f"release.yml に {token} がありません")
+        self.assertNotIn("msvc-dev-cmd", release_yml)
         verify_dry_run_sec = release_yml.split("verify-dry-run:", 1)[1]
         self.assertNotIn("gh release", verify_dry_run_sec)
         self.assertNotIn("contents: write", verify_dry_run_sec)
@@ -609,6 +610,51 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIn("$global:LASTEXITCODE = 0", test_ps1)
         self.assertIn("function global:Import-PfxCertificate", test_ps1)
         self.assertIn("WIN-SIGN-13", test_ps1)
+
+    def test_sc10_setup_msvc_composite_action(self) -> None:
+        """SC-10: ローカル composite action setup-msvc が JS Action 非依存で MSVC 差分出力要件を満たすこと。"""
+        action_path = REPO_ROOT / ".github" / "actions" / "setup-msvc" / "action.yml"
+        self.assertTrue(action_path.is_file(), f"{action_path} が存在しません")
+        action_yml = action_path.read_text(encoding="utf-8")
+
+        for token in (
+            "using: composite",
+            "vswhere.exe",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "vcvars64.bat",
+            "GITHUB_ENV",
+            "GITHUB_PATH",
+            "$ErrorActionPreference = 'Stop'",
+            "$LASTEXITCODE",
+            "OrdinalIgnoreCase",
+            "$addedPaths.Reverse()",
+        ):
+            self.assertIn(token, action_yml, f"setup-msvc/action.yml に {token} がありません")
+
+        # shell: powershell run: ブロックが ASCII のみであること（BOM なし一時 .ps1 の誤読防止）
+        ps_blocks = self._extract_powershell_run_blocks(action_yml)
+        self.assertEqual(len(ps_blocks), 1)
+        non_ascii = [ch for ch in ps_blocks[0] if ord(ch) > 127]
+        self.assertEqual(
+            non_ascii,
+            [],
+            f"setup-msvc/action.yml の shell: powershell run ブロックに非 ASCII 文字が含まれています: {non_ascii[:5]}",
+        )
+
+        self.assertNotRegex(action_yml, r"(?i)using:\s*node\d*")
+        self.assertNotIn("node20", action_yml.lower())
+        self.assertNotIn("msvc-dev-cmd", action_yml.lower())
+
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("msvc-dev-cmd", ci_yml.lower())
+        self.assertRegex(
+            ci_yml,
+            r"(?m)^\s*-\s*uses:\s*\./\.github/actions/setup-msvc\r?\n\s*if:\s*runner\.os\s*==\s*'Windows'$",
+        )
+
+        release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("msvc-dev-cmd", release_yml.lower())
+        self.assertIn("./.github/actions/setup-msvc", release_yml)
 
     def test_sc10_prepare_windows_licenses_bundle(self) -> None:
         """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Apache-2.0/Notice/Third-Party の 7 ファイル一式を生成し異常入力を拒否すること。"""

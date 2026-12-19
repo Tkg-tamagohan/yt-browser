@@ -157,7 +157,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ./.github/actions/setup-msvc
         if: runner.os == 'Windows'
       - uses: Swatinem/rust-cache@v2
         with:
