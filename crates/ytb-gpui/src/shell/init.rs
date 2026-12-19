@@ -587,6 +587,8 @@ impl ShellView {
             deps_list: Vec::new(),
             deps_loading: false,
             deps_req: 0,
+            deps_install: crate::logic::deps_install::DepsInstallState::new(),
+            deps_install_cancel: None,
             play_input,
             resume_hint: None,
             resume_req: 0,

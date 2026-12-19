@@ -1,12 +1,19 @@
 //! `/settings` のフィード・カテゴリ・ライブ待機・依存コマンド・PO Token・YouTube API・診断セクション描画。
 
+use std::path::Path;
+
 use gpui::{div, prelude::*, px, AnyElement};
+use ytb_core::deps::managed::ManagedInstallPhase;
 use ytb_core::model::{YtApiAvailability, YtApiStatus};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toggle::toggle;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt};
+use crate::logic::deps_install::{
+    format_download_progress, is_path_in_managed_bin_dir, managed_tool_for_dep_name,
+    phase_label_key, ManagedInstallErrorKind, ToolInstallState,
+};
 use crate::logic::format::fmt_broadcast_datetime;
 use crate::logic::settings::{
     live_wait_action_label_key, should_show_ytapi_test_result, SettingsSectionId, LIVE_WAIT_ACTIONS,
@@ -166,6 +173,9 @@ pub(super) fn push_deps_and_diag_sections(
         visible,
         deps_list,
         deps_loading,
+        deps_install,
+        managed_bin_dir,
+        ytdlp_updating,
         tz_offset_minutes,
         busy,
         pad,
@@ -346,6 +356,7 @@ pub(super) fn push_deps_and_diag_sections(
     // ---- 14. diag（依存診断） ----
     if visible.contains(&SettingsSectionId::Diag) {
         let on_refresh_deps = cb.on_refresh_deps.clone();
+        let any_install_running = deps_install.is_any_running() || ytdlp_updating;
         let mut list = div().flex().flex_col().gap_1p5();
         if deps_loading && deps_list.is_empty() {
             list = list.child(
@@ -361,6 +372,11 @@ pub(super) fn push_deps_and_diag_sections(
                 } else {
                     (t(lang, "deps.missing"), theme.danger)
                 };
+                let is_managed = dep.detected
+                    && dep
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| is_path_in_managed_bin_dir(Path::new(p), managed_bin_dir));
                 let path_display = dep.path.clone().unwrap_or_else(|| "—".to_string());
                 let path_cell = div()
                     .id(("set-dep-path", idx))
@@ -375,39 +391,149 @@ pub(super) fn push_deps_and_diag_sections(
                     }
                     _ => path_cell,
                 };
+                let mut row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .child(dep.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(56.0))
+                                    .text_color(status_color)
+                                    .child(status_text.to_string()),
+                            )
+                            .when(is_managed, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_color(theme.fg_muted)
+                                        .child(t(lang, "deps.managedBadge").to_string()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(150.0))
+                            .text_color(theme.fg_muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(dep.version.clone().unwrap_or_else(|| "—".to_string())),
+                    )
+                    .child(path_cell);
+
+                let mut extra: Option<AnyElement> = None;
+                if let Some(tool) = managed_tool_for_dep_name(&dep.name) {
+                    match deps_install.tool_state(tool) {
+                        ToolInstallState::Running {
+                            phase,
+                            downloaded,
+                            total,
+                            cancel_requested,
+                        } => {
+                            let mut status = t(lang, phase_label_key(*phase)).to_string();
+                            if *phase == ManagedInstallPhase::Downloading {
+                                status.push(' ');
+                                status.push_str(&format_download_progress(*downloaded, *total));
+                            }
+                            let cancel_label = if *cancel_requested {
+                                t(lang, "deps.install.cancelling")
+                            } else {
+                                t(lang, "deps.install.cancel")
+                            };
+                            let on_cancel = cb.on_cancel_managed_tool.clone();
+                            row = row.child(button(
+                                ("set-deps-cancel", idx),
+                                cancel_label,
+                                ButtonVariant::Ghost,
+                                *cancel_requested,
+                                theme,
+                                move |_, win, cx| on_cancel(tool, win, cx),
+                            ));
+                            extra = Some(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.fg_dim)
+                                    .child(status)
+                                    .into_any_element(),
+                            );
+                        }
+                        ToolInstallState::Idle | ToolInstallState::Failed { .. } => {
+                            if !dep.detected {
+                                let on_install = cb.on_install_managed_tool.clone();
+                                row = row.child(button(
+                                    ("set-deps-install", idx),
+                                    t(lang, "deps.install.button"),
+                                    ButtonVariant::Primary,
+                                    any_install_running,
+                                    theme,
+                                    move |_, win, cx| on_install(tool, win, cx),
+                                ));
+                            } else if is_managed {
+                                let on_install = cb.on_install_managed_tool.clone();
+                                row = row.child(button(
+                                    ("set-deps-install", idx),
+                                    t(lang, "deps.install.reinstall"),
+                                    ButtonVariant::Ghost,
+                                    any_install_running,
+                                    theme,
+                                    move |_, win, cx| on_install(tool, win, cx),
+                                ));
+                            }
+                            if let ToolInstallState::Failed { kind, message } =
+                                deps_install.tool_state(tool)
+                            {
+                                let summary = t(lang, kind.i18n_key());
+                                let err_text = if *kind == ManagedInstallErrorKind::ReplaceBusy
+                                    || message.is_empty()
+                                {
+                                    summary.to_string()
+                                } else {
+                                    t_fmt(
+                                        lang,
+                                        "deps.install.errorDetail",
+                                        &[("summary", summary), ("detail", message)],
+                                    )
+                                };
+                                extra = Some(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.danger)
+                                        .child(err_text)
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                    }
+                }
+
                 list = list.child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_x_2()
-                        .gap_y_1()
+                        .flex_col()
+                        .gap_1()
                         .py_1()
                         .border_t_1()
                         .border_color(theme.border_row)
                         .text_xs()
-                        .child(
-                            div()
-                                .w(px(72.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .child(dep.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(72.0))
-                                .text_color(status_color)
-                                .child(status_text.to_string()),
-                        )
-                        .child(
-                            div()
-                                .w(px(150.0))
-                                .text_color(theme.fg_muted)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(dep.version.clone().unwrap_or_else(|| "—".to_string())),
-                        )
-                        .child(path_cell),
+                        .child(row)
+                        .when_some(extra, |el, extra_el| el.child(extra_el)),
                 );
             }
         }

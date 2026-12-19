@@ -8,6 +8,7 @@ pub mod bookmark;
 pub mod chat;
 pub mod context_menu;
 pub mod deeplink;
+pub mod deps_install;
 pub mod desc;
 pub mod feed;
 pub mod format;

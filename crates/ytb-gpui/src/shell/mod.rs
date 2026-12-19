@@ -38,6 +38,7 @@ use tokio::sync::{broadcast, oneshot};
 use ytb_core::chat::ChatPoller;
 use ytb_core::db::Db;
 use ytb_core::deep_link::PendingOpenUrls;
+use ytb_core::deps::managed::InstallCancel;
 use ytb_core::feed::FeedPoller;
 use ytb_core::filter::NgMatcher;
 use ytb_core::innertube::InnerTube;
@@ -71,6 +72,7 @@ use crate::image_cache::{ImageCache, ImageDecoder};
 use crate::logic::ab::AbStore;
 use crate::logic::bookmark::BookmarkEditState;
 use crate::logic::deeplink::{OpenTarget, SeqDeduper};
+use crate::logic::deps_install::DepsInstallState;
 use crate::logic::feed::FeedKindFilter;
 use crate::logic::library::LibraryTab;
 use crate::logic::queue::{
@@ -367,6 +369,8 @@ pub struct ShellView {
     deps_list: Vec<DepStatus>,
     deps_loading: bool,
     deps_req: u64,
+    deps_install: DepsInstallState,
+    deps_install_cancel: Option<InstallCancel>,
 
     // 再生画面 `/`
     play_input: Entity<TextInput>,

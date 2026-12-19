@@ -2,9 +2,13 @@
 //!
 //! 兄弟モジュールへの直接参照を避け、親 `shell/mod.rs` の共通型および `impl ShellView` メソッド経由で連携する。
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{div, img, prelude::*, px, Context, IntoElement, SharedString, Window};
+use ytb_core::deps::managed::{
+    install_managed_tool, InstallCancel, ManagedInstallError, ManagedInstallPhase, ManagedTool,
+};
 use ytb_core::deps::{collect_deps_status, SETTING_SETUP_DEPS_SHOWN};
 use ytb_core::model::YtDlpStatus;
 use ytb_core::yt;
@@ -12,6 +16,11 @@ use ytb_core::yt;
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toast::{ToastAction, ToastKind};
 use crate::i18n::{t, t_fmt, Language};
+use crate::logic::deps_install::{
+    format_download_progress, install_event_channel, is_path_in_managed_bin_dir,
+    managed_tool_for_dep_name, phase_label_key, sanitize_error_message, ManagedInstallErrorKind,
+    ToolInstallState,
+};
 use crate::logic::settings_mgmt::{now_epoch_ms, NoticeHistoryEntry};
 use crate::nav_icons::{self, nav_icon_source};
 use crate::platform;
@@ -298,33 +307,48 @@ impl ShellView {
     }
 
     pub(super) fn run_ytdlp_update(&mut self, cx: &mut Context<Self>) {
-        if self.ytdlp_updating {
+        if self.ytdlp_updating || self.deps_install.is_any_running() {
             return;
+        }
+        enum YtDlpUpdateOutcome {
+            DelegateManaged,
+            Updated(Result<String, yt::YtError>),
         }
         self.ytdlp_updating = true;
         let db = self.db.clone();
         let resolver = self.ytdlp_resolver.clone();
+        let managed_bin_dir = self.paths.managed_bin_dir.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let path = resolver.resolve(&db).await.ok_or(yt::YtError::NotFound)?;
-                    yt::update(&path).await
+                    let Some(path) = resolver.resolve(&db).await else {
+                        return YtDlpUpdateOutcome::Updated(Err(yt::YtError::NotFound));
+                    };
+                    if is_path_in_managed_bin_dir(Path::new(&path), &managed_bin_dir) {
+                        return YtDlpUpdateOutcome::DelegateManaged;
+                    }
+                    YtDlpUpdateOutcome::Updated(yt::update(&path).await)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.ytdlp_updating = false;
                 match res {
-                    Ok(Ok(out)) => {
+                    Ok(YtDlpUpdateOutcome::DelegateManaged) => {
+                        view.start_managed_tool_install(ManagedTool::YtDlp, cx);
+                        return;
+                    }
+                    Ok(YtDlpUpdateOutcome::Updated(Ok(out))) => {
                         view.push_toast(
                             t_fmt(view.lang, "ytdlp.updated", &[("output", &out)]),
                             ToastKind::Success,
                             cx,
                         );
                         view.refresh_ytdlp_status(cx);
+                        view.refresh_deps_status(cx);
                     }
-                    Ok(Err(e)) => {
-                        let msg = e.to_string();
+                    Ok(YtDlpUpdateOutcome::Updated(Err(e))) => {
+                        let msg = sanitize_error_message(&e.to_string());
                         view.push_toast(
                             t_fmt(view.lang, "ytdlp.updateFailed", &[("message", &msg)]),
                             ToastKind::Danger,
@@ -332,7 +356,7 @@ impl ShellView {
                         );
                     }
                     Err(e) => {
-                        let msg = e.to_string();
+                        let msg = sanitize_error_message(&e.to_string());
                         view.push_toast(
                             t_fmt(view.lang, "ytdlp.updateFailed", &[("message", &msg)]),
                             ToastKind::Danger,
@@ -344,6 +368,144 @@ impl ShellView {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// ユーザーの明示操作から `yt-dlp` / `deno` の管理導入・更新を開始する。
+    pub(super) fn start_managed_tool_install(&mut self, tool: ManagedTool, cx: &mut Context<Self>) {
+        if self.ytdlp_updating || !self.deps_install.begin(tool) {
+            return;
+        }
+        let (producer, consumer, mut rx) = install_event_channel();
+        let cancel = InstallCancel::new();
+        self.deps_install_cancel = Some(cancel.clone());
+        let cancel_worker = cancel.clone();
+        let http = self.http_clients.clone();
+        let bin_dir = self.paths.managed_bin_dir.clone();
+        let rt = self.rt_handle.clone();
+        let install_task = rt.spawn(async move {
+            let on_event = |ev| producer.send(ev);
+            let res = install_managed_tool(&http, tool, &bin_dir, &on_event, &cancel_worker).await;
+            drop(producer);
+            res
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let resolved = consumer.resolve(ev);
+                let updated = this.update(cx, |view, cx| {
+                    view.deps_install.apply_event(&resolved);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    cancel.cancel();
+                    break;
+                }
+            }
+            let res = install_task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_managed_tool_install(tool, res, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 進行中の管理導入へキャンセルを指示する。
+    pub(super) fn cancel_managed_tool_install(
+        &mut self,
+        tool: ManagedTool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deps_install.request_cancel(tool) {
+            if let Some(cancel) = &self.deps_install_cancel {
+                cancel.cancel();
+            }
+            cx.notify();
+        }
+    }
+
+    fn finish_managed_tool_install(
+        &mut self,
+        tool: ManagedTool,
+        res: Result<Result<PathBuf, ManagedInstallError>, tokio::task::JoinError>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.deps_install_cancel.take();
+        match res {
+            Ok(Ok(path)) => {
+                self.deps_install.finish_ok(tool);
+                let path_s = path.display().to_string();
+                self.push_toast(
+                    t_fmt(
+                        self.lang,
+                        "deps.install.succeeded",
+                        &[("tool", tool.program()), ("path", &path_s)],
+                    ),
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Ok(Err(err)) => {
+                let kind = ManagedInstallErrorKind::from_error(&err);
+                let msg = sanitize_error_message(&err.to_string());
+                self.deps_install.finish_err(tool, kind, &msg);
+                match kind {
+                    ManagedInstallErrorKind::Cancelled => {
+                        self.push_toast(
+                            t_fmt(
+                                self.lang,
+                                "deps.install.cancelled",
+                                &[("tool", tool.program())],
+                            ),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    ManagedInstallErrorKind::ReplaceBusy => {
+                        self.push_toast(
+                            t_fmt(
+                                self.lang,
+                                "deps.install.replaceBusyToast",
+                                &[("tool", tool.program())],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    _ => {
+                        self.push_toast(
+                            t_fmt(
+                                self.lang,
+                                "deps.install.failed",
+                                &[("tool", tool.program()), ("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+            }
+            Err(join_err) => {
+                let msg = sanitize_error_message(&join_err.to_string());
+                self.deps_install
+                    .finish_err(tool, ManagedInstallErrorKind::Other, &msg);
+                self.push_toast(
+                    t_fmt(
+                        self.lang,
+                        "deps.install.failed",
+                        &[("tool", tool.program()), ("message", &msg)],
+                    ),
+                    ToastKind::Danger,
+                    cx,
+                );
+            }
+        }
+        // 成功・失敗・キャンセルを問わず依存検出を再評価し、yt-dlp 時は再生タブ状態も更新する
+        self.refresh_deps_status(cx);
+        if tool == ManagedTool::YtDlp {
+            self.refresh_ytdlp_status(cx);
+        }
         cx.notify();
     }
 
@@ -465,9 +627,10 @@ impl ShellView {
     pub(super) fn render_deps_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let lang = self.lang;
+        let any_install_running = self.deps_install.is_any_running() || self.ytdlp_updating;
 
         let mut container = div().flex().flex_col().gap_2();
-        if self.deps_loading {
+        if self.deps_loading && self.deps_list.is_empty() {
             return container.child(
                 div()
                     .text_xs()
@@ -475,7 +638,7 @@ impl ShellView {
                     .child(t(lang, "deps.loading").to_string()),
             );
         }
-        for dep in &self.deps_list {
+        for (idx, dep) in self.deps_list.iter().enumerate() {
             let badge_text = if dep.detected {
                 t(lang, "deps.ok")
             } else {
@@ -486,47 +649,166 @@ impl ShellView {
             } else {
                 theme.danger
             };
+            let is_managed = dep.detected
+                && dep.path.as_deref().is_some_and(|p| {
+                    is_path_in_managed_bin_dir(Path::new(p), &self.paths.managed_bin_dir)
+                });
             let detail = match (&dep.version, &dep.path) {
                 (Some(v), Some(p)) => format!("{v} — {p}"),
                 (Some(v), None) => v.clone(),
                 (None, Some(p)) => p.clone(),
                 (None, None) => "-".to_string(),
             };
-            container = container.child(
+            let mut badges = div().flex().items_center().gap_1p5().flex_shrink_0();
+            if is_managed {
+                badges = badges.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(t(lang, "deps.managedBadge").to_string()),
+                );
+            }
+            badges = badges.child(
                 div()
-                    .p_2()
+                    .px_2()
+                    .py_0p5()
                     .rounded_sm()
-                    .bg(theme.bg_inset)
                     .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(div().text_sm().text_color(theme.fg).child(dep.name.clone()))
-                            .child(div().text_xs().text_color(theme.fg_muted).child(detail)),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(badge_color)
-                            .text_xs()
-                            .text_color(badge_color)
-                            .child(badge_text.to_string()),
-                    ),
+                    .border_color(badge_color)
+                    .text_xs()
+                    .text_color(badge_color)
+                    .child(badge_text.to_string()),
             );
+
+            let mut item = div()
+                .p_2()
+                .rounded_sm()
+                .bg(theme.bg_inset)
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(div().text_sm().text_color(theme.fg).child(dep.name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.fg_muted)
+                                        .truncate()
+                                        .child(detail),
+                                ),
+                        )
+                        .child(badges),
+                );
+
+            if let Some(tool) = managed_tool_for_dep_name(&dep.name) {
+                match self.deps_install.tool_state(tool) {
+                    ToolInstallState::Running {
+                        phase,
+                        downloaded,
+                        total,
+                        cancel_requested,
+                    } => {
+                        let mut status_text = t(lang, phase_label_key(*phase)).to_string();
+                        if *phase == ManagedInstallPhase::Downloading {
+                            status_text.push(' ');
+                            status_text.push_str(&format_download_progress(*downloaded, *total));
+                        }
+                        let cancel_label = if *cancel_requested {
+                            t(lang, "deps.install.cancelling")
+                        } else {
+                            t(lang, "deps.install.cancel")
+                        };
+                        item = item.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().text_xs().text_color(theme.fg_dim).child(status_text))
+                                .child(button(
+                                    ("deps-cancel", idx),
+                                    cancel_label,
+                                    ButtonVariant::Ghost,
+                                    *cancel_requested,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.cancel_managed_tool_install(tool, cx);
+                                    }),
+                                )),
+                        );
+                    }
+                    ToolInstallState::Idle | ToolInstallState::Failed { .. } => {
+                        if let ToolInstallState::Failed { kind, message } =
+                            self.deps_install.tool_state(tool)
+                        {
+                            let summary = t(lang, kind.i18n_key());
+                            let err_text = if *kind == ManagedInstallErrorKind::ReplaceBusy
+                                || message.is_empty()
+                            {
+                                summary.to_string()
+                            } else {
+                                t_fmt(
+                                    lang,
+                                    "deps.install.errorDetail",
+                                    &[("summary", summary), ("detail", message)],
+                                )
+                            };
+                            item = item
+                                .child(div().text_xs().text_color(theme.danger).child(err_text));
+                        }
+                        if !dep.detected {
+                            item = item.child(div().flex().justify_end().child(button(
+                                ("deps-install", idx),
+                                t(lang, "deps.install.button"),
+                                ButtonVariant::Primary,
+                                any_install_running,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.start_managed_tool_install(tool, cx);
+                                }),
+                            )));
+                        } else if is_managed {
+                            item = item.child(div().flex().justify_end().child(button(
+                                ("deps-install", idx),
+                                t(lang, "deps.install.reinstall"),
+                                ButtonVariant::Ghost,
+                                any_install_running,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.start_managed_tool_install(tool, cx);
+                                }),
+                            )));
+                        }
+                    }
+                }
+            }
+            container = container.child(item);
         }
         container.child(div().flex().justify_end().child(button(
             "deps-recheck",
-            t(lang, "deps.recheck"),
+            if self.deps_loading {
+                t(lang, "deps.loading")
+            } else {
+                t(lang, "deps.recheck")
+            },
             ButtonVariant::Ghost,
             self.deps_loading,
             theme,
