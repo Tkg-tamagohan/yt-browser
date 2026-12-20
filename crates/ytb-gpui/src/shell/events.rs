@@ -33,34 +33,39 @@ use crate::theme::{
 
 use super::{NavTab, ShellView};
 
-/// イベントバッチの `AppEvent::PlayerState` 連続更新を順序厳守で畳み込む（`GPUI-OPT-13` / `CORE-OPT-10`）。
+/// イベントバッチの `AppEvent::PlayerState` 連続更新を順序厳守で畳み込む（`GPUI-OPT-13` / `GPUI-NEW-03` / `CORE-OPT-10`）。
 ///
-/// 同一 `instance_id` かつ同一 `video_id` であり、間に当該 `instance_id` の境界イベント
-/// （`PlayerEnded`・`PlayerClosed`・`PlayerRestarted`・`SponsorSegments`・
-/// `SponsorSkipped`・`ChatOpenPanel` 等）やグローバルイベントを一切跨がない
-/// 連続更新のみ最新ペイロードへ畳み込む。
+/// `ports.rs` の全 20 バリアントを網羅分類し、同一 `instance_id` かつ同一 `video_id` であり、
+/// 間に当該 `instance_id` の境界イベント 7 種（`PlayerEnded`・`PlayerClosed`・
+/// `PlayerRestarted`・`PlayerMediaAction`・`ChatOpenPanel`・`SponsorSegments`・
+/// `SponsorSkipped`）やグローバル境界イベント 3 種（`OpenUrl`・`SettingsChanged`・
+/// `ChatReset`）を跨がない連続更新のみ最新ペイロードへ畳み込む。
+/// 非境界イベント 9 種（`LiveWaitChanged`・`LiveWaitStatus`・`LibraryPlaylistsChanged`・
+/// `FeedNewItems`・`FeedStatus`・`FeedKindUpdated`・`FeedReadUpdated`・`ChatMessage`・
+/// `ChatStatus`）はスロットを無効化せず、順序のみ保持して通過させる。
 pub(super) fn coalesce_event_batch(batch: Vec<Arc<AppEvent>>) -> Vec<Arc<AppEvent>> {
     if batch.len() <= 1 {
         return batch;
     }
     let mut out: Vec<Arc<AppEvent>> = Vec::with_capacity(batch.len());
-    // instance_id -> (out 内インデックス, video_id)
-    let mut active_state_slots: HashMap<u32, (usize, String)> = HashMap::new();
+    // instance_id -> out 内インデックス（対象要素は必ず AppEvent::PlayerState）
+    let mut active_state_slots: HashMap<u32, usize> = HashMap::new();
 
     for ev in batch {
         match ev.as_ref() {
             AppEvent::PlayerState(st) => {
-                if let Some((slot_idx, prev_vid)) = active_state_slots.get(&st.instance_id) {
-                    if prev_vid == &st.video_id {
-                        out[*slot_idx] = ev;
-                        continue;
+                if let Some(&slot_idx) = active_state_slots.get(&st.instance_id) {
+                    if let AppEvent::PlayerState(prev) = out[slot_idx].as_ref() {
+                        if prev.video_id.as_str() == st.video_id.as_str() {
+                            out[slot_idx] = ev;
+                            continue;
+                        }
                     }
                 }
                 let idx = out.len();
                 let inst_id = st.instance_id;
-                let video_id_owned = st.video_id.clone();
                 out.push(ev);
-                active_state_slots.insert(inst_id, (idx, video_id_owned));
+                active_state_slots.insert(inst_id, idx);
             }
             AppEvent::PlayerEnded(e) => {
                 active_state_slots.remove(&e.instance_id);
@@ -81,9 +86,13 @@ pub(super) fn coalesce_event_batch(batch: Vec<Arc<AppEvent>>) -> Vec<Arc<AppEven
                 active_state_slots.remove(&s.instance_id);
                 out.push(ev);
             }
-            // グローバルイベントは全スロットを無効化する
-            AppEvent::OpenUrl(_)
-            | AppEvent::LiveWaitChanged(_)
+            // グローバル境界イベント 3 種は全スロットを無効化する
+            AppEvent::OpenUrl(_) | AppEvent::SettingsChanged(_) | AppEvent::ChatReset(_) => {
+                active_state_slots.clear();
+                out.push(ev);
+            }
+            // 非境界イベント 9 種は PlayerState 畳み込みスロットを無効化しない
+            AppEvent::LiveWaitChanged(_)
             | AppEvent::LiveWaitStatus(_)
             | AppEvent::LibraryPlaylistsChanged(_)
             | AppEvent::FeedNewItems(_)
@@ -91,10 +100,7 @@ pub(super) fn coalesce_event_batch(batch: Vec<Arc<AppEvent>>) -> Vec<Arc<AppEven
             | AppEvent::FeedKindUpdated(_)
             | AppEvent::FeedReadUpdated(_)
             | AppEvent::ChatMessage(_)
-            | AppEvent::ChatStatus(_)
-            | AppEvent::ChatReset(_)
-            | AppEvent::SettingsChanged(_) => {
-                active_state_slots.clear();
+            | AppEvent::ChatStatus(_) => {
                 out.push(ev);
             }
         }
@@ -600,8 +606,12 @@ impl ShellView {
 mod tests {
     use std::sync::Arc;
 
-    use ytb_core::model::{PlayStatus, PlayerEnded, PlayerState, SegmentsPayload, SettingChanged};
-    use ytb_core::ports::AppEvent;
+    use ytb_core::model::{
+        ChatReset, ChatStatus, FeedNewItems, FeedReadUpdated, FeedStatus, LiveWaitChanged,
+        LiveWaitStatus, OpenUrlItem, PlayStatus, PlayerEnded, PlayerState, SegmentsPayload,
+        SettingChanged, SkippedPayload,
+    };
+    use ytb_core::ports::{AppEvent, MediaTransportAction};
 
     use super::coalesce_event_batch;
 
@@ -750,5 +760,311 @@ mod tests {
         assert!(!super::should_refresh_deps_on_setting_changed(
             ytb_core::yt::SETTING_PO_TOKEN
         ));
+    }
+
+    /// EV-COAL-01: 空バッチと単一要素バッチはそのまま素通しされること。
+    #[test]
+    fn ev_coal_01_empty_and_single_batch_passthrough() {
+        assert!(coalesce_event_batch(Vec::new()).is_empty());
+
+        let single = state_ev(1, "vidA", 3.5);
+        let single_clone = Arc::clone(&single);
+        let out = coalesce_event_batch(vec![single]);
+        assert_eq!(out.len(), 1);
+        assert!(Arc::ptr_eq(&out[0], &single_clone));
+    }
+
+    /// EV-COAL-02: 非境界イベント 9 種はどのインスタンスの畳み込みスロットも無効化しないこと。
+    #[test]
+    fn ev_coal_02_non_boundary_events_preserve_coalescing_for_all_9_variants() {
+        let non_boundaries: Vec<(&str, Arc<AppEvent>)> = vec![
+            (
+                "livewait://changed",
+                Arc::new(AppEvent::LiveWaitChanged(LiveWaitChanged {
+                    video_id: Some("vidA".to_string()),
+                })),
+            ),
+            (
+                "livewait://status",
+                Arc::new(AppEvent::LiveWaitStatus(LiveWaitStatus {
+                    video_id: Some("vidA".to_string()),
+                    level: "info".to_string(),
+                    message: "waiting".to_string(),
+                })),
+            ),
+            (
+                "library://playlists_changed",
+                Arc::new(AppEvent::LibraryPlaylistsChanged(None)),
+            ),
+            (
+                "feed://new_items",
+                Arc::new(AppEvent::FeedNewItems(FeedNewItems { count: 2 })),
+            ),
+            (
+                "feed://status",
+                Arc::new(AppEvent::FeedStatus(FeedStatus {
+                    channel_id: None,
+                    level: "info".to_string(),
+                    message: "ok".to_string(),
+                })),
+            ),
+            (
+                "feed://kind_updated",
+                Arc::new(AppEvent::FeedKindUpdated(FeedNewItems { count: 1 })),
+            ),
+            (
+                "feed://read_updated",
+                Arc::new(AppEvent::FeedReadUpdated(FeedReadUpdated { count: 1 })),
+            ),
+            (
+                "chat://message",
+                Arc::new(AppEvent::ChatMessage(Vec::new())),
+            ),
+            (
+                "chat://status",
+                Arc::new(AppEvent::ChatStatus(ChatStatus {
+                    video_id: Some("vidA".to_string()),
+                    level: "info".to_string(),
+                    message: "connected".to_string(),
+                })),
+            ),
+        ];
+        assert_eq!(non_boundaries.len(), 9);
+
+        for (expected_name, ev) in non_boundaries {
+            let s1_old = state_ev(1, "vidA", 1.0);
+            let s2_old = state_ev(2, "vidB", 2.0);
+            let s1_new = state_ev(1, "vidA", 1.5);
+            let s2_new = state_ev(2, "vidB", 2.5);
+            let out = coalesce_event_batch(vec![
+                s1_old,
+                s2_old,
+                Arc::clone(&ev),
+                Arc::clone(&s1_new),
+                Arc::clone(&s2_new),
+            ]);
+            assert_eq!(out.len(), 3, "non-boundary {expected_name}");
+            assert!(Arc::ptr_eq(&out[0], &s1_new), "{expected_name}");
+            assert_eq!(as_state(&out[0]).position, 1.5, "{expected_name}");
+            assert!(Arc::ptr_eq(&out[1], &s2_new), "{expected_name}");
+            assert_eq!(as_state(&out[1]).position, 2.5, "{expected_name}");
+            assert_eq!(out[2].event_name(), expected_name);
+            assert!(Arc::ptr_eq(&out[2], &ev), "{expected_name}");
+        }
+    }
+
+    /// EV-COAL-03: インスタンス境界イベント 7 種は対象インスタンスのみ無効化し他インスタンスを維持すること。
+    #[test]
+    fn ev_coal_03_instance_boundary_events_isolate_target_instance_for_all_7_variants() {
+        let boundaries: Vec<(&str, Arc<AppEvent>)> = vec![
+            (
+                "player://ended",
+                Arc::new(AppEvent::PlayerEnded(PlayerEnded {
+                    instance_id: 1,
+                    video_id: "vidA".to_string(),
+                    reason: "eof".to_string(),
+                    continued: false,
+                    continued_video_id: None,
+                    continued_uid: None,
+                    armed_seq: 0,
+                    closed: false,
+                    error_kind: None,
+                    error_detail: None,
+                })),
+            ),
+            (
+                "player://closed",
+                Arc::new(AppEvent::PlayerClosed { instance_id: 1 }),
+            ),
+            (
+                "player://restarted",
+                Arc::new(AppEvent::PlayerRestarted {
+                    instance_id: 1,
+                    video_id: "vidA".to_string(),
+                    attempt: Some(1),
+                }),
+            ),
+            (
+                "player://media_action",
+                Arc::new(AppEvent::PlayerMediaAction {
+                    instance_id: 1,
+                    action: MediaTransportAction::Next,
+                }),
+            ),
+            (
+                "chat://open_panel",
+                Arc::new(AppEvent::ChatOpenPanel {
+                    instance_id: 1,
+                    video_id: "vidA".to_string(),
+                }),
+            ),
+            (
+                "sponsor://segments",
+                Arc::new(AppEvent::SponsorSegments(SegmentsPayload {
+                    instance_id: 1,
+                    video_id: "vidA".to_string(),
+                    segments: Vec::new(),
+                })),
+            ),
+            (
+                "sponsor://skipped",
+                Arc::new(AppEvent::SponsorSkipped(SkippedPayload {
+                    instance_id: 1,
+                    video_id: "vidA".to_string(),
+                    category: "sponsor".to_string(),
+                    segment: [10.0, 20.0],
+                    action: "skip",
+                })),
+            ),
+        ];
+        assert_eq!(boundaries.len(), 7);
+
+        for (expected_name, boundary) in boundaries {
+            let s1_old = state_ev(1, "vidA", 1.0);
+            let s2_old = state_ev(2, "vidB", 2.0);
+            let s1_new = state_ev(1, "vidA", 1.5);
+            let s2_new = state_ev(2, "vidB", 2.5);
+            let out = coalesce_event_batch(vec![
+                Arc::clone(&s1_old),
+                s2_old,
+                Arc::clone(&boundary),
+                Arc::clone(&s1_new),
+                Arc::clone(&s2_new),
+            ]);
+            assert_eq!(out.len(), 4, "instance boundary {expected_name}");
+            assert!(Arc::ptr_eq(&out[0], &s1_old), "{expected_name}");
+            assert_eq!(as_state(&out[0]).position, 1.0, "{expected_name}");
+            assert!(Arc::ptr_eq(&out[1], &s2_new), "{expected_name}");
+            assert_eq!(as_state(&out[1]).position, 2.5, "{expected_name}");
+            assert_eq!(out[2].event_name(), expected_name);
+            assert!(Arc::ptr_eq(&out[2], &boundary), "{expected_name}");
+            assert!(Arc::ptr_eq(&out[3], &s1_new), "{expected_name}");
+            assert_eq!(as_state(&out[3]).position, 1.5, "{expected_name}");
+        }
+    }
+
+    /// EV-COAL-04: グローバル境界イベント 3 種は全インスタンスの畳み込みスロットを無効化すること。
+    #[test]
+    fn ev_coal_04_global_boundary_events_block_all_instances_for_all_3_variants() {
+        let globals: Vec<(&str, Arc<AppEvent>)> = vec![
+            (
+                "app://open_url",
+                Arc::new(AppEvent::OpenUrl(OpenUrlItem {
+                    seq: 1,
+                    url: "ytb://watch?v=vidA".to_string(),
+                })),
+            ),
+            (
+                "settings://changed",
+                Arc::new(AppEvent::SettingsChanged(SettingChanged {
+                    key: "sponsor.show_segments".to_string(),
+                    value: "false".to_string(),
+                })),
+            ),
+            (
+                "chat://reset",
+                Arc::new(AppEvent::ChatReset(ChatReset {
+                    video_id: "vidA".to_string(),
+                })),
+            ),
+        ];
+        assert_eq!(globals.len(), 3);
+
+        for (expected_name, boundary) in globals {
+            let s1_old = state_ev(1, "vidA", 1.0);
+            let s2_old = state_ev(2, "vidB", 2.0);
+            let s1_new = state_ev(1, "vidA", 1.5);
+            let s2_new = state_ev(2, "vidB", 2.5);
+            let out = coalesce_event_batch(vec![
+                Arc::clone(&s1_old),
+                Arc::clone(&s2_old),
+                Arc::clone(&boundary),
+                Arc::clone(&s1_new),
+                Arc::clone(&s2_new),
+            ]);
+            assert_eq!(out.len(), 5, "global boundary {expected_name}");
+            assert!(Arc::ptr_eq(&out[0], &s1_old), "{expected_name}");
+            assert!(Arc::ptr_eq(&out[1], &s2_old), "{expected_name}");
+            assert_eq!(out[2].event_name(), expected_name);
+            assert!(Arc::ptr_eq(&out[2], &boundary), "{expected_name}");
+            assert!(Arc::ptr_eq(&out[3], &s1_new), "{expected_name}");
+            assert!(Arc::ptr_eq(&out[4], &s2_new), "{expected_name}");
+        }
+    }
+
+    /// EV-COAL-05: 同一インスタンスで `A -> B -> A` と動画 ID が遷移した場合に全遷移を保持すること。
+    #[test]
+    fn ev_coal_05_video_id_transitions_and_aba_preserved() {
+        let a1_old = state_ev(1, "vidA", 1.0);
+        let a1_new = state_ev(1, "vidA", 1.5);
+        let b_old = state_ev(1, "vidB", 0.0);
+        let b_new = state_ev(1, "vidB", 0.5);
+        let a2_old = state_ev(1, "vidA", 2.0);
+        let a2_new = state_ev(1, "vidA", 2.5);
+
+        let out = coalesce_event_batch(vec![
+            a1_old,
+            Arc::clone(&a1_new),
+            b_old,
+            Arc::clone(&b_new),
+            a2_old,
+            Arc::clone(&a2_new),
+        ]);
+        assert_eq!(out.len(), 3);
+        assert!(Arc::ptr_eq(&out[0], &a1_new));
+        assert_eq!(as_state(&out[0]).video_id, "vidA");
+        assert_eq!(as_state(&out[0]).position, 1.5);
+        assert!(Arc::ptr_eq(&out[1], &b_new));
+        assert_eq!(as_state(&out[1]).video_id, "vidB");
+        assert_eq!(as_state(&out[1]).position, 0.5);
+        assert!(Arc::ptr_eq(&out[2], &a2_new));
+        assert_eq!(as_state(&out[2]).video_id, "vidA");
+        assert_eq!(as_state(&out[2]).position, 2.5);
+    }
+
+    /// EV-COAL-06: 非境界・インスタンス境界・グローバル境界の混在バッチでスロット再利用と順序が厳守されること。
+    #[test]
+    fn ev_coal_06_mixed_batch_preserves_order_and_arc_identity() {
+        let s1_a = state_ev(1, "vidA", 1.0);
+        let s2_b = state_ev(2, "vidB", 10.0);
+        let chat_msg = Arc::new(AppEvent::ChatMessage(Vec::new()));
+        let s1_b = state_ev(1, "vidA", 2.0);
+        let media_act = Arc::new(AppEvent::PlayerMediaAction {
+            instance_id: 1,
+            action: MediaTransportAction::Previous,
+        });
+        let s1_c = state_ev(1, "vidA", 3.0);
+        let feed_new = Arc::new(AppEvent::FeedNewItems(FeedNewItems { count: 3 }));
+        let s2_c = state_ev(2, "vidB", 11.0);
+        let reset = Arc::new(AppEvent::ChatReset(ChatReset {
+            video_id: "vidB".to_string(),
+        }));
+        let s1_d = state_ev(1, "vidA", 4.0);
+        let s2_d = state_ev(2, "vidB", 12.0);
+
+        let out = coalesce_event_batch(vec![
+            s1_a,
+            s2_b,
+            Arc::clone(&chat_msg),
+            Arc::clone(&s1_b),
+            Arc::clone(&media_act),
+            Arc::clone(&s1_c),
+            Arc::clone(&feed_new),
+            Arc::clone(&s2_c),
+            Arc::clone(&reset),
+            Arc::clone(&s1_d),
+            Arc::clone(&s2_d),
+        ]);
+
+        assert_eq!(out.len(), 9);
+        assert!(Arc::ptr_eq(&out[0], &s1_b));
+        assert!(Arc::ptr_eq(&out[1], &s2_c));
+        assert!(Arc::ptr_eq(&out[2], &chat_msg));
+        assert!(Arc::ptr_eq(&out[3], &media_act));
+        assert!(Arc::ptr_eq(&out[4], &s1_c));
+        assert!(Arc::ptr_eq(&out[5], &feed_new));
+        assert!(Arc::ptr_eq(&out[6], &reset));
+        assert!(Arc::ptr_eq(&out[7], &s1_d));
+        assert!(Arc::ptr_eq(&out[8], &s2_d));
     }
 }
