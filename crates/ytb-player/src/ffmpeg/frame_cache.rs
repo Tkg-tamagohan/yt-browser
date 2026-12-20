@@ -678,6 +678,11 @@ impl VideoPlaybackShared {
         crate::sync::lock_or_recover(&self.error).clone()
     }
 
+    /// エラー文字列を複製せずに失敗有無のみを返す。
+    pub fn has_failure(&self) -> bool {
+        crate::sync::lock_or_recover(&self.error).is_some()
+    }
+
     pub fn error(&self) -> Option<String> {
         self.failure().map(|failure| failure.message)
     }

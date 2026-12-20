@@ -410,6 +410,7 @@ impl PlayerSession {
             core.retry_origin_failure.take()
         };
         let sanitized_error = redact_manifest_error_text(&error);
+        let is_retry_failure = retry_origin.is_some();
         let mut events = Vec::new();
         if let Some(origin) = retry_origin {
             let origin_line = origin.format_log_line();
@@ -436,6 +437,10 @@ impl PlayerSession {
             let core = crate::sync::lock_or_recover(&self.core);
             core.playback.is_some() || core.video.is_some()
         };
+        self.window_link.set_session_reconnecting(false);
+        if is_retry_failure || !has_active_media {
+            self.window_link.set_session_playback_error(true);
+        }
         if !has_active_media {
             self.sink.release_idle_stream();
         }
@@ -1046,6 +1051,7 @@ impl PlayerSession {
         // `stop_current_playback_locked` は他経路での残留を防ぐため常に `retry_origin_failure` を
         // クリアする。同一 `playback_operation` ロック配下のここで再設定して再解決失敗へ引き継ぐ。
         crate::sync::lock_or_recover(&self.core).retry_origin_failure = Some(failure.clone());
+        self.window_link.set_session_reconnecting(true);
         tracing::warn!(
             source = failure.source,
             stage = failure.stage.as_str(),
@@ -1075,6 +1081,8 @@ impl PlayerSession {
         else {
             return;
         };
+        self.window_link.set_session_reconnecting(false);
+        self.window_link.set_session_playback_error(true);
         let log_line = failure.format_log_line();
         tracing::warn!(
             source = failure.source,

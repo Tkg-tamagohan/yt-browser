@@ -2198,3 +2198,474 @@ fn ovl_key_cache_03_invalidation_on_seek_fill_scale_title_snapshot_and_hover() {
     assert_ne!(app.cached_overlay_keys_gen, prev_gen);
     assert_eq!(app.cached_overlay_keys, OverlayFrameVisualKeys::default());
 }
+
+#[test]
+fn cur_hide_01_should_hide_os_cursor_truth_table() {
+    for focused in [false, true] {
+        for hidden in [false, true] {
+            for overlay_visible in [false, true] {
+                for cursor_in_window in [false, true] {
+                    for is_dragging in [false, true] {
+                        for has_active_interaction in [false, true] {
+                            for has_status_badge in [false, true] {
+                                let expected = focused
+                                    && !hidden
+                                    && !overlay_visible
+                                    && cursor_in_window
+                                    && !is_dragging
+                                    && !has_active_interaction
+                                    && !has_status_badge;
+                                assert_eq!(
+                                    should_hide_os_cursor(
+                                        focused,
+                                        hidden,
+                                        overlay_visible,
+                                        cursor_in_window,
+                                        is_dragging,
+                                        has_active_interaction,
+                                        has_status_badge,
+                                    ),
+                                    expected,
+                                    "focused={focused} hidden={hidden} overlay={overlay_visible} in_win={cursor_in_window} drag={is_dragging} inter={has_active_interaction} badge={has_status_badge}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cur_hide_02_clear_without_repaint_and_all_restore_paths() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "cursor-test".to_string(), None);
+
+    // 1) clear_overlay_state_without_repaint() 単体では OS カーソルを非表示へ倒さない。
+    assert!(app.cursor_visible);
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((200.0, 120.0));
+    app.clear_overlay_state_without_repaint();
+    assert!(!app.overlay_visible);
+    assert!(app.cursor_visible);
+
+    // 2) overlay_hide_deadline 満了時のみ条件充足で非表示になる。
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((200.0, 120.0));
+    app.window_focused = true;
+    app.hide_overlay_on_deadline_expired(false);
+    assert!(!app.overlay_visible);
+    assert!(!app.cursor_visible);
+
+    // 3) handle_cursor_moved による復帰（window=None でも内部状態は即時復帰）。
+    app.handle_cursor_moved(PhysicalPosition::new(100.0, 100.0));
+    assert!(app.cursor_visible);
+
+    // 4) handle_cursor_left による復帰。
+    app.set_os_cursor_visible(false);
+    app.handle_cursor_left();
+    assert!(app.cursor_visible);
+
+    // 5) Focused(false) および Focused(true) 分岐による復帰とフォーカス状態更新。
+    app.set_os_cursor_visible(false);
+    app.handle_window_focused(false);
+    assert!(!app.window_focused);
+    assert!(app.cursor_visible);
+    app.set_os_cursor_visible(false);
+    app.handle_window_focused(true);
+    assert!(app.window_focused);
+    assert!(app.cursor_visible);
+
+    // 6) hidden 遷移による復帰。
+    app.set_os_cursor_visible(false);
+    app.handle_window_hidden_if_needed(true);
+    assert!(app.cursor_visible);
+
+    // 7) CloseRequested / Destroyed 共通後処理による復帰。
+    app.set_os_cursor_visible(false);
+    app.restore_cursor_and_release_interaction();
+    assert!(app.cursor_visible);
+
+    // 8) Drop 経由での復帰（drop 完了前に cursor_visible = true へ戻ること）。
+    app.set_os_cursor_visible(false);
+    drop(app);
+}
+
+#[test]
+fn cur_hide_03_deadline_convergence_keeps_zero_hz_wait() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "cursor-wait".to_string(), None);
+    let t0 = Instant::now();
+    let deadline = t0 + OVERLAY_AUTO_HIDE_DELAY;
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((320.0, 180.0));
+    app.overlay_hide_deadline = Some(deadline);
+
+    let merged = merge_overlay_hide_schedule(
+        deadline,
+        false,
+        WindowWakeSchedule::Wait,
+        app.overlay_hide_deadline,
+    );
+    assert!(merged.expired);
+    assert_eq!(merged.remaining_deadline, None);
+    assert_eq!(merged.schedule, WindowWakeSchedule::Wait);
+    app.overlay_hide_deadline = merged.remaining_deadline;
+    app.hide_overlay_on_deadline_expired(false);
+    assert!(!app.overlay_visible);
+    assert!(!app.cursor_visible);
+
+    // Focused(true) / Focused(false) 後も新規タイマーを作らず Wait (0.0 Hz) を維持する。
+    app.handle_window_focused(false);
+    assert!(app.cursor_visible);
+    assert_eq!(app.overlay_hide_deadline, None);
+    app.handle_window_focused(true);
+    assert!(app.cursor_visible);
+    assert_eq!(app.overlay_hide_deadline, None);
+    let steady = merge_overlay_hide_schedule(
+        t0,
+        false,
+        WindowWakeSchedule::Wait,
+        app.overlay_hide_deadline,
+    );
+    assert_eq!(steady.schedule, WindowWakeSchedule::Wait);
+    assert!(!steady.expired);
+}
+
+#[test]
+fn status_badge_01_priority_order_error_reconnecting_buffering_none() {
+    let cases = [
+        (false, false, false, PlaybackStatusBadge::None),
+        (false, false, true, PlaybackStatusBadge::Buffering),
+        (false, true, false, PlaybackStatusBadge::Reconnecting),
+        (false, true, true, PlaybackStatusBadge::Reconnecting),
+        (true, false, false, PlaybackStatusBadge::Error),
+        (true, false, true, PlaybackStatusBadge::Error),
+        (true, true, false, PlaybackStatusBadge::Error),
+        (true, true, true, PlaybackStatusBadge::Error),
+    ];
+    for (has_error, reconnecting, buffering, expected) in cases {
+        assert_eq!(
+            PlaybackStatusBadge::resolve(has_error, reconnecting, buffering),
+            expected,
+            "error={has_error} reconnecting={reconnecting} buffering={buffering}"
+        );
+    }
+    assert_eq!(PlaybackStatusBadge::None.label(), None);
+    assert!(PlaybackStatusBadge::Buffering.label().is_some());
+    assert!(PlaybackStatusBadge::Reconnecting.label().is_some());
+    assert!(PlaybackStatusBadge::Error.label().is_some());
+}
+
+#[test]
+fn status_badge_02_link_bridge_flags_and_single_static_raster() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let app = PlayerWindowApp::new(Arc::clone(&link), "badge-test".to_string(), None);
+
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    link.set_session_paused_for_cache(true);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Buffering);
+    link.set_session_reconnecting(true);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    link.set_session_playback_error(true);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+
+    // clear_playback でセッション橋渡しフラグが一括クリアされること。
+    link.clear_playback(1);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+
+    // render_failure も Error 優先へ反映され、set_playback でクリアされること。
+    link.report_render_failure("render failed".to_string());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+    link.set_playback(None, None, 0.0, 60.0, 2);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+
+    // 状態変化時のみ 1 回だけ静的ラスタライズし、同一状態ではキャッシュ命中すること。
+    let mut cache = ControlBarOverlayCache::new();
+    let mut base_key = ControlBarVisualKey {
+        surface_width: 640,
+        surface_height: 360,
+        bar_height_px: 64,
+        scale_milli: 1000,
+        paused: false,
+        is_live: false,
+        position_sec: 10,
+        duration_sec: Some(120),
+        seek_fill_px: 32,
+        hover_preview_sec: None,
+        hover_x_px: None,
+        volume_percent: 100,
+        muted: false,
+        speed_centi: 100,
+        subtitle_active: false,
+        open_popover: None,
+        fullscreen: false,
+        hovered_widget: None,
+        pressed_widget: None,
+        seeking: false,
+        status_badge: PlaybackStatusBadge::None,
+    };
+    let _ = cache.ensure_rendered(base_key.clone()).expect("none");
+    assert_eq!(cache.static_rasterize_count(), 1);
+    let _ = cache.ensure_rendered(base_key.clone()).expect("none hit");
+    assert_eq!(cache.static_rasterize_count(), 1);
+
+    for (idx, badge) in [
+        PlaybackStatusBadge::Buffering,
+        PlaybackStatusBadge::Reconnecting,
+        PlaybackStatusBadge::Error,
+        PlaybackStatusBadge::None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        base_key.status_badge = badge;
+        let _ = cache.ensure_rendered(base_key.clone()).expect("badge");
+        assert_eq!(
+            cache.static_rasterize_count(),
+            idx as u64 + 2,
+            "状態遷移ごとに 1 回だけ再ラスタライズされること ({badge:?})"
+        );
+        // 同一状態での再描画はキャッシュ命中（増分 0）。
+        let _ = cache.ensure_rendered(base_key.clone()).expect("badge hit");
+        assert_eq!(cache.static_rasterize_count(), idx as u64 + 2);
+    }
+
+    // 狭幅（AboveBar ヘッドルーム配置）かつ live 時もパニックせず、ベースバー上に重ならず描画完了すること。
+    let mut narrow_live_key = base_key;
+    narrow_live_key.surface_width = 360;
+    narrow_live_key.is_live = true;
+    narrow_live_key.status_badge = PlaybackStatusBadge::Reconnecting;
+    let rendered = cache.ensure_rendered(narrow_live_key).expect("narrow live");
+    assert_eq!(rendered.width, 360);
+    assert_eq!(
+        rendered.height,
+        64 + crate::overlay::control_bar_badge_headroom_px(1.0, 360, 64)
+    );
+}
+
+#[test]
+fn status_badge_03_suppresses_auto_hide_and_keeps_wait_zero_hz() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "badge-wait".to_string(), None);
+    let size = (640.0, 360.0);
+
+    // オーバーレイ非表示中でも状態バッジがあれば control_bar のみ構築され title_bar は出ない。
+    link.set_session_paused_for_cache(true);
+    app.overlay_visible = false;
+    app.ensure_overlay_visual_keys(640, 360);
+    assert!(app.cached_overlay_keys.title_bar.is_none());
+    assert!(app.cached_overlay_keys.control_bar.is_some());
+    assert_eq!(
+        app.cached_overlay_keys
+            .control_bar
+            .as_ref()
+            .map(|k| k.status_badge),
+        Some(PlaybackStatusBadge::Buffering)
+    );
+
+    // バッジ表示中は overlay_hide_deadline が必ず None となり Wait (0.0 Hz) へ収束する。
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((320.0, 180.0)); // VideoCanvas
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert_eq!(app.overlay_hide_deadline, None);
+    let merged = merge_overlay_hide_schedule(
+        Instant::now(),
+        false,
+        WindowWakeSchedule::Wait,
+        app.overlay_hide_deadline,
+    );
+    assert_eq!(merged.schedule, WindowWakeSchedule::Wait);
+    assert!(!merged.expired);
+
+    // バッジ表示中は自動非表示満了経路でも OS カーソルを隠さない。
+    app.hide_overlay_on_deadline_expired(false);
+    assert!(app.cursor_visible);
+
+    // バッジ解除後は VideoCanvas ホバー時に自動非表示タイマーが再設定される。
+    link.set_session_paused_for_cache(false);
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((320.0, 180.0));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert!(app.overlay_hide_deadline.is_some());
+}
+
+#[test]
+fn cur_hide_04_rearms_cursor_hide_after_buffering_clears_without_showing_overlay() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "cursor-rebuffer".to_string(), None);
+    let size = (640.0, 360.0);
+
+    // 1) 映像中央上で期限満了し、通常操作バー・OS カーソルとも非表示になる。
+    app.window_focused = true;
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((320.0, 180.0));
+    app.hide_overlay_on_deadline_expired(false);
+    assert!(!app.overlay_visible);
+    assert!(!app.cursor_visible);
+
+    // 2) バッファ待ち発生でバッジ表示・カーソル再表示（通常操作バーは非表示のまま）。
+    link.set_session_paused_for_cache(true);
+    app.overlay_hide_deadline = None;
+    app.set_os_cursor_visible(true);
+    assert!(!app.overlay_visible);
+    assert!(app.cursor_visible);
+
+    // 3) バッファ解除時に通常操作バーを再表示せずカーソル自動非表示期限だけ再開する。
+    link.set_session_paused_for_cache(false);
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert!(!app.overlay_visible);
+    assert!(app.cursor_visible);
+    let deadline = app
+        .overlay_hide_deadline
+        .expect("操作バー非表示中でもカーソル再非表示期限が再設定されること");
+
+    // 4) 再開後の期限満了で再びカーソルが非表示となり Wait (0.0 Hz) へ収束する。
+    let merged = merge_overlay_hide_schedule(
+        deadline,
+        false,
+        WindowWakeSchedule::Wait,
+        app.overlay_hide_deadline,
+    );
+    assert!(merged.expired);
+    assert_eq!(merged.schedule, WindowWakeSchedule::Wait);
+    app.overlay_hide_deadline = merged.remaining_deadline;
+    app.hide_overlay_on_deadline_expired(false);
+    assert!(!app.overlay_visible);
+    assert!(!app.cursor_visible);
+
+    // 5) 非フォーカス中・リサイズ帯上・窓離脱時は期限を再設定しない。
+    app.set_os_cursor_visible(true);
+    app.window_focused = false;
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert_eq!(app.overlay_hide_deadline, None);
+
+    app.window_focused = true;
+    app.last_cursor_logical = Some((2.0, 180.0)); // 左端リサイズ帯
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert_eq!(app.overlay_hide_deadline, None);
+
+    app.last_cursor_logical = None; // 窓外
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert_eq!(app.overlay_hide_deadline, None);
+}
+
+#[test]
+fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
+    use crate::overlay::{compute_status_badge_placement, PopoverKind, StatusBadgeSlot};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(300.0);
+        snap.sub_tracks = (1..=8)
+            .map(|id| OverlaySubTrack {
+                id,
+                language: format!("Track {id}"),
+                automatic: false,
+            })
+            .collect();
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "narrow-pop".to_string(), None);
+    app.overlay_visible = true;
+    app.open_popover = Some(PopoverKind::Subtitle);
+
+    // 1) 360x360 狭幅 + バッファ待ち（AboveBar）: 描画とヒットテストが同一の回避配置になり交差しない。
+    let size = (360.0, 360.0);
+    link.set_session_paused_for_cache(true);
+    let snap = link.overlay_snapshot();
+    let ctrl = compute_control_bar_layout(size, false, false).expect("360 ctrl");
+    let badge = compute_status_badge_placement(&ctrl).expect("badge");
+    assert_eq!(badge.slot, StatusBadgeSlot::AboveBar);
+
+    let pop = app
+        .current_popover_layout(size, &snap, false)
+        .expect("shifted popover");
+    assert!(
+        pop.rect.bottom() <= badge.rect.y,
+        "ポップオーバー ({:?}) と AboveBar バッジ ({:?}) が重なってはならない",
+        pop.rect,
+        badge.rect
+    );
+    let keys = app.build_overlay_visual_keys(360, 360);
+    let pop_key = keys.popover.expect("popover key");
+    assert_eq!(pop_key.y_px, pop.rect.y.round() as i32);
+
+    // ヒットテストも同じオフセット済み矩形を参照すること。
+    let first_item = pop.items[0].rect;
+    let hit = hit_test_window_with_context(
+        (
+            first_item.x + first_item.width * 0.5,
+            first_item.y + first_item.height * 0.5,
+        ),
+        &HitTestContext {
+            window_size_logical: size,
+            overlay_visible: true,
+            fullscreen: false,
+            maximized: false,
+            is_live: false,
+            has_hour: false,
+            popover: Some(&pop),
+        },
+    );
+    assert_eq!(hit, HitZone::PopoverItem(pop.items[0].id));
+
+    // 2) バッジ解除後は通常位置（バー上 6px）へ戻ること。
+    link.set_session_paused_for_cache(false);
+    let pop_normal = app
+        .current_popover_layout(size, &snap, false)
+        .expect("normal popover");
+    assert!((pop_normal.rect.bottom() - (ctrl.bar_rect.y - 6.0)).abs() < 1e-6);
+
+    // 3) 通常幅（640x360, StaticRow2）では追加オフセット 0 であること。
+    link.set_session_paused_for_cache(true);
+    let wide_ctrl = compute_control_bar_layout((640.0, 360.0), false, false).expect("640 ctrl");
+    let wide_pop = app
+        .current_popover_layout((640.0, 360.0), &snap, false)
+        .expect("wide popover");
+    assert!((wide_pop.rect.bottom() - (wide_ctrl.bar_rect.y - 6.0)).abs() < 1e-6);
+
+    // 4) 狭幅かつ短高（360x270）で AboveBar バッジ表示中は行数を縮小して非重複を維持すること。
+    let short_pop = app
+        .current_popover_layout((360.0, 270.0), &snap, false)
+        .expect("short shifted popover");
+    let short_ctrl = compute_control_bar_layout((360.0, 270.0), false, false).expect("360x270");
+    let short_badge = compute_status_badge_placement(&short_ctrl).expect("short badge");
+    assert!(short_pop.rect.bottom() <= short_badge.rect.y);
+    assert!(short_pop.visible_items >= 3);
+    assert!(short_pop.rect.y >= 40.0);
+
+    // 5) 極小高（360x196）で AboveBar バッジ表示中は 3 行未満となるため自動閉鎖（None）になること。
+    assert!(app
+        .current_popover_layout((360.0, 196.0), &snap, false)
+        .is_none());
+
+    // 6) 400x216 論理 px でバッファ待ち（AboveBar）表示中に、横方向に離れた再生速度メニューが
+    //    通常位置のまま Some(...) で開き、2D AABB でバッジ矩形と非交差であること。
+    let speed_size = (400.0, 216.0);
+    app.open_popover = Some(PopoverKind::Speed);
+    let speed_ctrl = compute_control_bar_layout(speed_size, false, false).expect("400x216 ctrl");
+    let speed_badge = compute_status_badge_placement(&speed_ctrl).expect("400x216 badge");
+    assert_eq!(speed_badge.slot, StatusBadgeSlot::AboveBar);
+    let speed_pop = app
+        .current_popover_layout(speed_size, &snap, false)
+        .expect("400x216 speed popover must stay open");
+    assert!(
+        (speed_pop.rect.bottom() - (speed_ctrl.bar_rect.y - 6.0)).abs() < 1e-6,
+        "横方向に非交差な再生速度メニューは不要な縦オフセットを受けないこと"
+    );
+    let speed_overlaps = speed_pop.rect.x < speed_badge.rect.right()
+        && speed_pop.rect.right() > speed_badge.rect.x
+        && speed_pop.rect.y < speed_badge.rect.bottom()
+        && speed_pop.rect.bottom() > speed_badge.rect.y;
+    assert!(
+        !speed_overlaps,
+        "再生速度メニュー ({:?}) と AboveBar バッジ ({:?}) が 2D AABB で交差してはならない",
+        speed_pop.rect, speed_badge.rect
+    );
+    let speed_keys = app.build_overlay_visual_keys(400, 216);
+    assert_eq!(
+        speed_keys.popover.expect("speed popover key").y_px,
+        speed_pop.rect.y.round() as i32
+    );
+}

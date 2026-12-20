@@ -24,6 +24,30 @@ pub const ALL_BUTTONS_MIN_WINDOW_WIDTH_LOGICAL: f64 = 106.0;
 
 /// 下部コントロールバーの論理高さ（px）。
 pub const CONTROL_BAR_HEIGHT_LOGICAL: f64 = 64.0;
+/// VOD ホバー時刻ピル表示時に下部バー描画クアッド上端へ付与する透明ヘッドルーム（論理 px）。
+pub const SEEK_PILL_HEADROOM_LOGICAL: f64 = 16.0;
+/// 静的状態バッジの論理幅（px）。
+pub const STATUS_BADGE_WIDTH_LOGICAL: f64 = 86.0;
+/// 静的状態バッジの論理高さ（px）。
+pub const STATUS_BADGE_HEIGHT_LOGICAL: f64 = 20.0;
+/// 狭幅時に静的状態バッジをコントロールバー上端の外側へ配置する透明ヘッドルーム（論理 px）。
+pub const STATUS_BADGE_HEADROOM_LOGICAL: f64 = 26.0;
+
+/// 静的状態バッジの描画レイヤ位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBadgeSlot {
+    /// 下段左右ボタン群の空き領域（静的ベース層内）。
+    StaticRow2,
+    /// 狭幅時に操作ボタン・シークバーとの重なりを避けるコントロールバー上端外の透明帯。
+    AboveBar,
+}
+
+/// 静的状態バッジの配置矩形と配置スロット。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusBadgePlacement {
+    pub rect: LogicalRect,
+    pub slot: StatusBadgeSlot,
+}
 /// 下部コントロールバーの上余白（px）。
 pub const CONTROL_BAR_TOP_PADDING_LOGICAL: f64 = 6.0;
 /// 下部コントロールバーの上段シーク行の論理高さ（px）。
@@ -679,6 +703,26 @@ pub fn compute_popover_layout(
     item_ids: &[PopoverItemId],
     scroll_offset: usize,
 ) -> Option<PopoverLayout> {
+    compute_popover_layout_for_status_badge(
+        kind,
+        window_size_logical,
+        control_layout,
+        item_ids,
+        scroll_offset,
+        false,
+    )
+}
+
+/// 状態バッジ表示有無を考慮し、`AboveBar` バッジ矩形と横方向に交差する場合のみ
+/// 縦オフセット（`STATUS_BADGE_HEADROOM_LOGICAL`）を適用する 2D AABB 非交差版ポップオーバー配置計算。
+pub fn compute_popover_layout_for_status_badge(
+    kind: PopoverKind,
+    window_size_logical: (f64, f64),
+    control_layout: &ControlBarLayout,
+    item_ids: &[PopoverItemId],
+    scroll_offset: usize,
+    has_status_badge: bool,
+) -> Option<PopoverLayout> {
     let (win_w, win_h) = window_size_logical;
     if !win_w.is_finite()
         || !win_h.is_finite()
@@ -695,8 +739,38 @@ pub fn compute_popover_layout(
     };
     let anchor = control_layout.widget_rect(anchor_widget)?;
 
+    // 縦オフセットは横位置・幅と独立に決まるため先に横方向を確定し、
+    // `AboveBar` バッジと横交差するときのみ縦オフセットを適用して不要な縮退・閉鎖を防ぐ。
+    let max_allowed_w = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL * 2.0).max(0.0);
+    let preferred_w = match kind {
+        PopoverKind::Speed => POPOVER_SPEED_WIDTH_LOGICAL,
+        PopoverKind::Subtitle => POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL,
+    };
+    let popover_w = preferred_w.min(max_allowed_w);
+    if popover_w < 40.0 {
+        return None;
+    }
+    let ideal_x = anchor.x + anchor.width * 0.5 - popover_w * 0.5;
+    let min_x = RESIZE_SIDE_BOTTOM_LOGICAL;
+    let max_x = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL - popover_w).max(min_x);
+    let x = ideal_x.clamp(min_x, max_x);
+
+    let extra_offset = if has_status_badge {
+        match compute_status_badge_placement(control_layout) {
+            Some(placement)
+                if placement.slot == StatusBadgeSlot::AboveBar
+                    && x < placement.rect.right()
+                    && x + popover_w > placement.rect.x =>
+            {
+                STATUS_BADGE_HEADROOM_LOGICAL
+            }
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
     let min_y = TITLE_BAR_HEIGHT_LOGICAL + POPOVER_GAP_BELOW_TITLE_LOGICAL;
-    let max_bottom = control_layout.bar_rect.y - POPOVER_GAP_ABOVE_BAR_LOGICAL;
+    let max_bottom = control_layout.bar_rect.y - POPOVER_GAP_ABOVE_BAR_LOGICAL - extra_offset;
     let available_h = max_bottom - min_y;
     if available_h <= POPOVER_PADDING_Y_LOGICAL * 2.0 {
         return None;
@@ -716,23 +790,9 @@ pub fn compute_popover_layout(
         return None;
     }
 
-    let max_allowed_w = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL * 2.0).max(0.0);
-    let preferred_w = match kind {
-        PopoverKind::Speed => POPOVER_SPEED_WIDTH_LOGICAL,
-        PopoverKind::Subtitle => POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL,
-    };
-    let popover_w = preferred_w.min(max_allowed_w);
-    if popover_w < 40.0 {
-        return None;
-    }
-
     let popover_h =
         visible_items as f64 * POPOVER_ROW_HEIGHT_LOGICAL + POPOVER_PADDING_Y_LOGICAL * 2.0;
     let y = (max_bottom - popover_h).max(min_y);
-    let ideal_x = anchor.x + anchor.width * 0.5 - popover_w * 0.5;
-    let min_x = RESIZE_SIDE_BOTTOM_LOGICAL;
-    let max_x = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL - popover_w).max(min_x);
-    let x = ideal_x.clamp(min_x, max_x);
 
     let max_scroll_offset = total_items.saturating_sub(visible_items);
     let clamped_scroll = scroll_offset.min(max_scroll_offset);
@@ -956,6 +1016,118 @@ pub fn title_bar_height_px(scale_factor: f64, surface_height: u32) -> u32 {
 /// 論理高さ `64 px` に対する下部コントロールバー物理ピクセル高さを算出する（サーフェス高さ上限へクランプ）。
 pub fn control_bar_height_px(scale_factor: f64, surface_height: u32) -> u32 {
     scaled_bar_height_px(CONTROL_BAR_HEIGHT_LOGICAL, scale_factor, surface_height)
+}
+
+/// ホバー時刻ピル表示時に下部バー描画クアッド上端へ付与する透明ヘッドルーム（物理 px）を算出する。
+pub fn control_bar_headroom_px(scale_factor: f64, surface_height: u32, bar_height_px: u32) -> u32 {
+    scaled_headroom_px(
+        SEEK_PILL_HEADROOM_LOGICAL,
+        scale_factor,
+        surface_height,
+        bar_height_px,
+    )
+}
+
+/// 狭幅時の静的状態バッジ用に下部バー描画クアッド上端へ付与する透明ヘッドルーム（物理 px）を算出する。
+pub fn control_bar_badge_headroom_px(
+    scale_factor: f64,
+    surface_height: u32,
+    bar_height_px: u32,
+) -> u32 {
+    scaled_headroom_px(
+        STATUS_BADGE_HEADROOM_LOGICAL,
+        scale_factor,
+        surface_height,
+        bar_height_px,
+    )
+}
+
+fn scaled_headroom_px(
+    logical_height: f64,
+    scale_factor: f64,
+    surface_height: u32,
+    bar_height_px: u32,
+) -> u32 {
+    if surface_height == 0 || bar_height_px == 0 {
+        return 0;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let raw = (logical_height * scale).round().max(1.0) as u32;
+    raw.min(surface_height.saturating_sub(bar_height_px))
+}
+
+/// 静的状態バッジの配置矩形と配置スロットを返す。
+/// - `StatusBadgeSlot::StaticRow2`: 下段左右グループ間の空き領域へ非重複で配置できる（静的層内）。
+/// - `StatusBadgeSlot::AboveBar`: 狭幅のため操作行の外側（バー上端の透明ヘッドルーム）へ配置し、
+///   「ライブ先頭へ」ボタンやシークバーとの重なりをゼロにする。
+pub fn compute_status_badge_placement(layout: &ControlBarLayout) -> Option<StatusBadgePlacement> {
+    let bar = layout.bar_rect;
+    let inner_left = CONTROL_BAR_PADDING_X_LOGICAL;
+    let inner_right = (bar.width - CONTROL_BAR_PADDING_X_LOGICAL).max(inner_left);
+    let inner_width = (inner_right - inner_left).max(0.0);
+    if inner_width < 24.0 {
+        return None;
+    }
+
+    let row1_y = bar.y + CONTROL_BAR_TOP_PADDING_LOGICAL;
+    let row2_y = row1_y + CONTROL_BAR_SEEK_ROW_HEIGHT_LOGICAL + CONTROL_BAR_ROW_GAP_LOGICAL;
+    let row2_h = CONTROL_BAR_BUTTON_ROW_HEIGHT_LOGICAL;
+
+    let mut left_end = inner_left;
+    let mut right_start = inner_right;
+    for item in &layout.widgets {
+        if item.rect.y < row2_y - 0.5 {
+            continue;
+        }
+        match item.widget {
+            ControlWidget::SpeedButton
+            | ControlWidget::SubtitleButton
+            | ControlWidget::Fullscreen => {
+                right_start = right_start.min(item.rect.x);
+            }
+            _ => {
+                left_end = left_end.max(item.rect.right());
+            }
+        }
+    }
+    if let Some(vol_rect) = layout.volume_label_rect {
+        if vol_rect.y >= row2_y - 0.5 {
+            left_end = left_end.max(vol_rect.right());
+        }
+    }
+
+    let gap = right_start - left_end;
+    let badge_h = STATUS_BADGE_HEIGHT_LOGICAL.min(row2_h);
+    if gap >= STATUS_BADGE_WIDTH_LOGICAL + 8.0 {
+        let rect = LogicalRect {
+            x: left_end + (gap - STATUS_BADGE_WIDTH_LOGICAL) * 0.5,
+            y: row2_y + (row2_h - badge_h) * 0.5,
+            width: STATUS_BADGE_WIDTH_LOGICAL,
+            height: badge_h,
+        };
+        return Some(StatusBadgePlacement {
+            rect,
+            slot: StatusBadgeSlot::StaticRow2,
+        });
+    }
+
+    let badge_w = STATUS_BADGE_WIDTH_LOGICAL.min(inner_width);
+    let badge_y =
+        bar.y - STATUS_BADGE_HEADROOM_LOGICAL + (STATUS_BADGE_HEADROOM_LOGICAL - badge_h) * 0.5;
+    let rect = LogicalRect {
+        x: inner_left + (inner_width - badge_w) * 0.5,
+        y: badge_y,
+        width: badge_w,
+        height: badge_h,
+    };
+    Some(StatusBadgePlacement {
+        rect,
+        slot: StatusBadgeSlot::AboveBar,
+    })
 }
 
 fn scaled_bar_height_px(logical_height: f64, scale_factor: f64, surface_height: u32) -> u32 {

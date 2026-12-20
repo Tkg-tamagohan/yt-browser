@@ -298,6 +298,8 @@ pub struct WindowPlaybackLink {
     window_id: Mutex<Option<u64>>,
     window_mode: AtomicBool,
     session_paused_for_cache: AtomicBool,
+    session_reconnecting: AtomicBool,
+    session_playback_error: AtomicBool,
     session_eof_reached: AtomicBool,
     first_frame_pending: AtomicBool,
     video_only_playback: AtomicBool,
@@ -344,6 +346,8 @@ impl WindowPlaybackLink {
             window_id: Mutex::new(None),
             window_mode: AtomicBool::new(false),
             session_paused_for_cache: AtomicBool::new(false),
+            session_reconnecting: AtomicBool::new(false),
+            session_playback_error: AtomicBool::new(false),
             session_eof_reached: AtomicBool::new(false),
             first_frame_pending: AtomicBool::new(true),
             video_only_playback: AtomicBool::new(false),
@@ -401,11 +405,17 @@ impl WindowPlaybackLink {
         };
         if updated {
             self.notify_session();
+            self.notify_window_state_change();
         }
     }
 
     pub fn render_failure(&self) -> Option<StreamFailure> {
         crate::sync::lock_or_recover(&self.render_failure).clone()
+    }
+
+    /// 描画エラー文字列を複製せずに失敗有無のみを返す。
+    pub fn has_render_failure(&self) -> bool {
+        crate::sync::lock_or_recover(&self.render_failure).is_some()
     }
 
     pub fn clear_render_failure(&self) {
@@ -573,6 +583,36 @@ impl WindowPlaybackLink {
         self.session_paused_for_cache.load(Ordering::Acquire)
     }
 
+    /// セッション側の再解決（再接続）試行中状態を共有し、値変化時は再描画なし起床を送る。
+    pub fn set_session_reconnecting(&self, reconnecting: bool) {
+        if self
+            .session_reconnecting
+            .swap(reconnecting, Ordering::AcqRel)
+            != reconnecting
+        {
+            self.notify_window_state_change();
+        }
+    }
+
+    pub fn session_reconnecting(&self) -> bool {
+        self.session_reconnecting.load(Ordering::Acquire)
+    }
+
+    /// セッション側の終端再生エラー状態を共有し、値変化時は再描画なし起床を送る。
+    pub fn set_session_playback_error(&self, has_error: bool) {
+        if self
+            .session_playback_error
+            .swap(has_error, Ordering::AcqRel)
+            != has_error
+        {
+            self.notify_window_state_change();
+        }
+    }
+
+    pub fn session_playback_error(&self) -> bool {
+        self.session_playback_error.load(Ordering::Acquire)
+    }
+
     /// セッション側の `eof-reached` 状態を共有し、値変化時は窓イベントループへ再描画なし起床を送る。
     pub fn set_session_eof_reached(&self, eof_reached: bool) {
         if self.session_eof_reached.swap(eof_reached, Ordering::AcqRel) != eof_reached {
@@ -705,6 +745,8 @@ impl WindowPlaybackLink {
             .store(has_video && !has_audio, Ordering::Release);
         self.first_frame_pending.store(has_video, Ordering::Release);
         self.session_eof_reached.store(false, Ordering::Release);
+        self.session_reconnecting.store(false, Ordering::Release);
+        self.session_playback_error.store(false, Ordering::Release);
         self.clear_render_failure();
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
         if let Some(video) = self.playback().0 {
@@ -844,6 +886,8 @@ impl WindowPlaybackLink {
         self.first_frame_pending.store(false, Ordering::Release);
         self.session_paused_for_cache
             .store(false, Ordering::Release);
+        self.session_reconnecting.store(false, Ordering::Release);
+        self.session_playback_error.store(false, Ordering::Release);
         self.session_eof_reached.store(false, Ordering::Release);
         self.clear_render_failure();
         self.seek_revision.fetch_add(1, Ordering::AcqRel);

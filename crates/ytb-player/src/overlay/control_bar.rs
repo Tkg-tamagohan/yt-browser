@@ -2,16 +2,136 @@
 
 use fontdue::Font;
 
+use crate::model::PlaybackStatusBadge;
 use crate::subtitle::shared_system_font_for_overlay;
 
 use super::layout::{
-    compute_control_bar_layout, ControlBarLayout, ControlWidget, PopoverKind, MAX_VOLUME_PERCENT,
+    compute_control_bar_layout, compute_status_badge_placement, control_bar_badge_headroom_px,
+    control_bar_headroom_px, ControlBarLayout, ControlWidget, PopoverKind, StatusBadgeSlot,
+    MAX_VOLUME_PERCENT,
 };
 use super::raster::{
     draw_circle_sdf, draw_fullscreen_icon, draw_pause_icon, draw_play_icon, draw_rounded_rect_sdf,
     draw_subtitle_icon, draw_text_in_box, draw_volume_icon, measure_text_width, TextAlign,
 };
 use super::RenderedOverlay;
+
+/// 下部コントロールバー背景縦グラデーション上端アルファ（純白背景上で `JumpToLive` 最小 4.55:1）。
+pub const CONTROL_BAR_BG_ALPHA_TOP: f32 = 0.68;
+/// 下部コントロールバー背景縦グラデーション下端アルファ。
+pub const CONTROL_BAR_BG_ALPHA_BOTTOM: f32 = 0.90;
+/// 静的状態バッジ背景色 `rgba(18, 18, 22, 0.92)`。
+pub const STATUS_BADGE_BG_RGBA: [f32; 4] = [18.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 0.92];
+/// 静的状態バッジ（エラー）前景色 `rgba(248, 113, 113, 1.0)`（白背景合成時 5.52:1）。
+pub const STATUS_BADGE_ERROR_TEXT_RGBA: [f32; 4] =
+    [248.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0, 1.0];
+/// 静的状態バッジ（再接続中）前景色 `rgba(251, 191, 36, 1.0)`（白背景合成時 9.15:1）。
+pub const STATUS_BADGE_RECONNECTING_TEXT_RGBA: [f32; 4] =
+    [251.0 / 255.0, 191.0 / 255.0, 36.0 / 255.0, 1.0];
+/// 静的状態バッジ（バッファ中）前景色 `rgba(245, 245, 250, 0.98)`（白背景合成時 13.55:1）。
+pub const STATUS_BADGE_BUFFERING_TEXT_RGBA: [f32; 4] =
+    [245.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0, 0.98];
+
+/// ホバー時刻ピルとシークバーつまみの縦配置幾何（描画クアッド上端基準・物理 px）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeekPillGeometry {
+    pub headroom_px: u32,
+    pub pill_y: f32,
+    pub pill_h: f32,
+    pub track_center_y: f32,
+    pub thumb_top_normal: f32,
+    pub thumb_top_active: f32,
+}
+
+/// ホバー時刻ピル表示時の透明ヘッドルームとピル・つまみの縦位置を単一ソースで算出する。
+pub fn compute_seek_hover_pill_geometry(
+    scale_milli: u32,
+    surface_height: u32,
+    bar_height_px: u32,
+    track_y_in_bar_px: f32,
+    track_h_px: f32,
+) -> SeekPillGeometry {
+    let scale = (f64::from(scale_milli) / 1000.0).max(0.25);
+    let s = scale as f32;
+    let headroom_px = control_bar_headroom_px(scale, surface_height, bar_height_px);
+    let track_center_y = headroom_px as f32 + track_y_in_bar_px + track_h_px * 0.5;
+    let thumb_r_normal = (4.0 * s).max(3.0);
+    let thumb_r_active = (5.5 * s).max(4.0);
+    let thumb_top_normal = track_center_y - thumb_r_normal;
+    let thumb_top_active = track_center_y - thumb_r_active;
+    let min_clearance = 2.0 * s;
+    let target_gap = min_clearance + 1.0;
+    let pill_h = (13.0 * s).max(11.0);
+    let max_pill_y_with_target = thumb_top_active - target_gap - pill_h;
+    let max_pill_y_min_clearance = thumb_top_active - min_clearance - pill_h;
+    let pill_y = if max_pill_y_with_target >= 0.0 {
+        max_pill_y_with_target
+    } else {
+        max_pill_y_min_clearance.max(0.0)
+    };
+    SeekPillGeometry {
+        headroom_px,
+        pill_y,
+        pill_h,
+        track_center_y,
+        thumb_top_normal,
+        thumb_top_active,
+    }
+}
+
+fn effective_control_bar_headroom_breakdown(key: &ControlBarVisualKey) -> (u32, u32) {
+    let scale = (f64::from(key.scale_milli) / 1000.0).max(0.25);
+    let avail = key.surface_height.saturating_sub(key.bar_height_px);
+    let want_badge = if key.status_badge != PlaybackStatusBadge::None {
+        let logical_w = f64::from(key.surface_width) / scale;
+        let logical_h = f64::from(key.surface_height) / scale;
+        let has_hour = key.position_sec >= 3600 || key.duration_sec.unwrap_or(0) >= 3600;
+        compute_control_bar_layout((logical_w, logical_h), key.is_live, has_hour)
+            .and_then(|layout| compute_status_badge_placement(&layout))
+            .is_some_and(|placement| placement.slot == StatusBadgeSlot::AboveBar)
+    } else {
+        false
+    };
+    let badge_headroom = if want_badge {
+        control_bar_badge_headroom_px(scale, key.surface_height, key.bar_height_px).min(avail)
+    } else {
+        0
+    };
+    let seek_headroom =
+        if !key.is_live && key.hover_preview_sec.is_some() && key.hover_x_px.is_some() {
+            control_bar_headroom_px(scale, key.surface_height, key.bar_height_px)
+                .min(avail.saturating_sub(badge_headroom))
+        } else {
+            0
+        };
+    (badge_headroom, seek_headroom)
+}
+
+/// フォントの全グリフ収録有無を判定し、日本語ラベル欠落時は収録確認済みの英語ラベルへ切り替える。
+pub(super) fn resolve_status_badge_label_with(
+    badge: PlaybackStatusBadge,
+    mut has_glyph: impl FnMut(char) -> bool,
+) -> Option<&'static str> {
+    let primary = badge.label()?;
+    if primary
+        .chars()
+        .all(|ch| ch.is_whitespace() || has_glyph(ch))
+    {
+        return Some(primary);
+    }
+    let fallback = badge.fallback_label()?;
+    fallback
+        .chars()
+        .all(|ch| ch.is_whitespace() || has_glyph(ch))
+        .then_some(fallback)
+}
+
+pub(super) fn resolve_status_badge_label(
+    badge: PlaybackStatusBadge,
+    font: &Font,
+) -> Option<&'static str> {
+    resolve_status_badge_label_with(badge, |ch| font.lookup_glyph_index(ch) != 0)
+}
 
 /// 下部コントロールバー描画内容の一意キー（量子化済み）。
 /// 生の `f64` を持たず、視覚的に変化したときのみ CPU ラスタライズと GPU 転送を行う。
@@ -37,6 +157,7 @@ pub struct ControlBarVisualKey {
     pub hovered_widget: Option<ControlWidget>,
     pub pressed_widget: Option<ControlWidget>,
     pub seeking: bool,
+    pub status_badge: PlaybackStatusBadge,
 }
 
 /// 経過秒数を 1 秒単位へ量子化する。
@@ -139,6 +260,7 @@ struct ControlBarStaticKey {
     fullscreen: bool,
     hovered_static_widget: Option<ControlWidget>,
     pressed_static_widget: Option<ControlWidget>,
+    status_badge: PlaybackStatusBadge,
     font_ready: bool,
 }
 
@@ -166,6 +288,7 @@ impl ControlBarStaticKey {
             pressed_static_widget: key
                 .pressed_widget
                 .filter(|w| *w != ControlWidget::SeekTrack),
+            status_badge: key.status_badge,
             font_ready,
         }
     }
@@ -244,37 +367,69 @@ impl ControlBarOverlayCache {
         }
         let raster_started = crate::model::perf_stages::start();
         let width = key.surface_width;
-        let height = key.bar_height_px;
-        let byte_len = width as usize * height as usize * 4;
+        let base_height = key.bar_height_px;
+        let (badge_headroom_px, seek_headroom_px) =
+            effective_control_bar_headroom_breakdown(key.as_ref());
+        let headroom_px = badge_headroom_px + seek_headroom_px;
+        let total_height = base_height + headroom_px;
+        let base_byte_len = width as usize * base_height as usize * 4;
+        let headroom_bytes = width as usize * headroom_px as usize * 4;
+        let total_byte_len = headroom_bytes + base_byte_len;
         let static_key = ControlBarStaticKey::from_visual_key(key.as_ref(), font_ready);
 
         let static_rebuilt = self.last_static_key.as_ref() != Some(&static_key)
-            || self.static_rgba.len() != byte_len
-            || self.rgba.len() != byte_len;
+            || self.static_rgba.len() != base_byte_len;
+        let rgba_resized = self.rgba.len() != total_byte_len;
 
         if static_rebuilt {
-            self.static_rgba.resize(byte_len, 0);
+            self.static_rgba.resize(base_byte_len, 0);
             self.dynamic_bottom_row =
                 rasterize_control_bar_static(&mut self.static_rgba, key.as_ref(), font.as_deref());
-            self.rgba.resize(byte_len, 0);
-            self.rgba.copy_from_slice(&self.static_rgba);
             self.last_static_key = Some(static_key);
             self.static_rasterize_count += 1;
-        } else if !key.is_live {
-            // ホバー時刻ピル消去時の残像を防ぐため、動的変更行帯（0..=max(seek_track_bottom, time_text_bottom)）
-            // を静的ベース RGBA から丸ごと復元してから動的要素を再描画する。
-            let restore_rows = (self.dynamic_bottom_row + 1).min(height as usize);
-            let restore_bytes = restore_rows * width as usize * 4;
-            self.rgba[..restore_bytes].copy_from_slice(&self.static_rgba[..restore_bytes]);
+        }
+
+        if static_rebuilt || rgba_resized {
+            self.rgba.resize(total_byte_len, 0);
+            if headroom_bytes > 0 {
+                self.rgba[..headroom_bytes].fill(0);
+            }
+            self.rgba[headroom_bytes..].copy_from_slice(&self.static_rgba);
+        } else {
+            // ホバー時刻ピル・狭幅バッジ消去時の残像を防ぐため、ヘッドルーム全体を透明化し、
+            // ベースバー内の動的変更行帯を静的ベース RGBA から丸ごと復元する。
+            if headroom_bytes > 0 {
+                self.rgba[..headroom_bytes].fill(0);
+            }
+            if !key.is_live {
+                let restore_rows = (self.dynamic_bottom_row + 1).min(base_height as usize);
+                let restore_bytes = restore_rows * width as usize * 4;
+                self.rgba[headroom_bytes..headroom_bytes + restore_bytes]
+                    .copy_from_slice(&self.static_rgba[..restore_bytes]);
+            }
         }
 
         if !key.is_live {
-            rasterize_control_bar_dynamic(&mut self.rgba, key.as_ref(), font.as_deref());
+            rasterize_control_bar_dynamic(
+                &mut self.rgba,
+                key.as_ref(),
+                font.as_deref(),
+                badge_headroom_px,
+                seek_headroom_px,
+            );
+        }
+        if key.status_badge != PlaybackStatusBadge::None && badge_headroom_px > 0 {
+            rasterize_status_badge_above_bar(
+                &mut self.rgba,
+                key.as_ref(),
+                font.as_deref(),
+                badge_headroom_px,
+            );
         }
 
         crate::model::perf_stages::record_overlay_raster(raster_started);
         self.width = width;
-        self.height = height;
+        self.height = total_height;
         self.revision = self.revision.wrapping_add(1).max(1);
         self.rasterize_count += 1;
         self.last_font_ready = font_ready;
@@ -305,11 +460,7 @@ fn compute_dynamic_bottom_row(
         let th = (track_rect.height * scale) as f32;
         let max_thumb_r = (5.5 * s).max(4.0);
         let thumb_bottom = ty + th * 0.5 + max_thumb_r + 1.5;
-        let pill_y = (1.0 * s).max(0.0);
-        let pill_h = (13.0 * s).clamp(11.0, (ty + th * 0.5 - 2.0).max(11.0));
-        let pill_bottom = pill_y + pill_h + 1.5;
-        let seek_track_bottom =
-            (ty + th).max(thumb_bottom).max(pill_bottom).ceil().max(0.0) as usize + 1;
+        let seek_track_bottom = (ty + th).max(thumb_bottom).ceil().max(0.0) as usize + 1;
         max_bottom = max_bottom.max(seek_track_bottom);
     }
     if let Some(time_rect) = layout.time_rect {
@@ -337,11 +488,13 @@ fn rasterize_control_bar_static(
     let logical_h = key.surface_height as f64 / scale;
     let s = scale as f32;
 
-    // 1) 背景縦グラデーション: 上端ほぼ透明 -> 下端 rgba(12, 12, 14, 215/255 ≈ 0.84)
+    // 1) 背景縦グラデーション: 上端 rgba(12, 12, 14, 0.68) -> 下端 rgba(12, 12, 14, 0.90)
     let denom = h.saturating_sub(1).max(1) as f32;
     for y in 0..h {
         let t = y as f32 / denom;
-        let alpha = ((0.10 * (1.0 - t) + (215.0 / 255.0) * t) * 255.0).round() as u8;
+        let alpha = ((CONTROL_BAR_BG_ALPHA_TOP * (1.0 - t) + CONTROL_BAR_BG_ALPHA_BOTTOM * t)
+            * 255.0)
+            .round() as u8;
         let row = &mut buf[y * w * 4..(y + 1) * w * 4];
         let pixel = [12, 12, 14, alpha];
         for px in row.as_chunks_mut::<4>().0 {
@@ -746,13 +899,143 @@ fn rasterize_control_bar_static(
         );
     }
 
+    if key.status_badge != PlaybackStatusBadge::None {
+        draw_status_badge(
+            buf,
+            w,
+            h,
+            &layout,
+            bar_top,
+            scale,
+            key.status_badge,
+            font,
+            StatusBadgeSlot::StaticRow2,
+            0.0,
+        );
+    }
+
     dynamic_bottom_row
 }
 
-/// 動的レイヤ（VOD のシークバー・つまみ・ホバー時刻ピル・経過/総尺テキスト）のみを描画する。
-fn rasterize_control_bar_dynamic(buf: &mut [u8], key: &ControlBarVisualKey, font: Option<&Font>) {
+fn status_badge_text_rgba(badge: PlaybackStatusBadge) -> [f32; 4] {
+    match badge {
+        PlaybackStatusBadge::Error => STATUS_BADGE_ERROR_TEXT_RGBA,
+        PlaybackStatusBadge::Reconnecting => STATUS_BADGE_RECONNECTING_TEXT_RGBA,
+        PlaybackStatusBadge::Buffering => STATUS_BADGE_BUFFERING_TEXT_RGBA,
+        PlaybackStatusBadge::None => STATUS_BADGE_BUFFERING_TEXT_RGBA,
+    }
+}
+
+/// 静的状態バッジ（アニメーションなし）を `StaticRow2`（静的層）または `AboveBar`（上端外透明帯）へ描画する。
+#[allow(clippy::too_many_arguments)]
+fn draw_status_badge(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    layout: &ControlBarLayout,
+    bar_top: f64,
+    scale: f64,
+    badge: PlaybackStatusBadge,
+    font: Option<&Font>,
+    target_slot: StatusBadgeSlot,
+    base_bar_y_offset_px: f32,
+) {
+    let Some(placement) = compute_status_badge_placement(layout) else {
+        return;
+    };
+    if placement.slot != target_slot {
+        return;
+    }
+    let rect = placement.rect;
+    let s = scale as f32;
+    let bx = (rect.x * scale) as f32;
+    let by = (((rect.y - bar_top) * scale) as f32 + base_bar_y_offset_px).max(0.0);
+    let bw = (rect.width * scale) as f32;
+    let bh = (rect.height * scale) as f32;
+    let fg = status_badge_text_rgba(badge);
+
+    draw_rounded_rect_sdf(
+        buf,
+        w,
+        h,
+        bx,
+        by,
+        bw,
+        bh,
+        (bh * 0.5).max(3.0 * s),
+        STATUS_BADGE_BG_RGBA,
+    );
+
+    let pad_x = (7.0 * s).max(4.0);
+    let dot_r = (3.0 * s).max(2.0);
+    let dot_cx = bx + pad_x + dot_r;
+    draw_circle_sdf(buf, w, h, dot_cx, by + bh * 0.5, dot_r, fg);
+
+    if let Some(font) = font {
+        if let Some(label) = resolve_status_badge_label(badge, font) {
+            let font_size = (10.5 * s).clamp(9.0, 24.0);
+            let text_x = dot_cx + dot_r + (4.0 * s).max(2.0);
+            let text_w = (bx + bw - pad_x * 0.7 - text_x).max(0.0);
+            draw_text_in_box(
+                buf,
+                w,
+                h,
+                font,
+                label,
+                font_size,
+                text_x,
+                by,
+                text_w,
+                bh,
+                TextAlign::Center,
+                fg,
+            );
+        }
+    }
+}
+
+fn rasterize_status_badge_above_bar(
+    buf: &mut [u8],
+    key: &ControlBarVisualKey,
+    font: Option<&Font>,
+    badge_headroom_px: u32,
+) {
     let w = key.surface_width as usize;
-    let h = key.bar_height_px as usize;
+    let h = badge_headroom_px as usize;
+    let scale = (key.scale_milli as f64 / 1000.0).max(0.25);
+    let logical_w = key.surface_width as f64 / scale;
+    let logical_h = key.surface_height as f64 / scale;
+    let has_hour = key.position_sec >= 3600 || key.duration_sec.unwrap_or(0) >= 3600;
+    let Some(layout) = compute_control_bar_layout((logical_w, logical_h), key.is_live, has_hour)
+    else {
+        return;
+    };
+    draw_status_badge(
+        buf,
+        w,
+        h,
+        &layout,
+        layout.bar_rect.y,
+        scale,
+        key.status_badge,
+        font,
+        StatusBadgeSlot::AboveBar,
+        badge_headroom_px as f32,
+    );
+}
+
+/// 動的レイヤ（VOD のシークバー・つまみ・ホバー時刻ピル・経過/総尺テキスト）のみを描画する。
+fn rasterize_control_bar_dynamic(
+    buf: &mut [u8],
+    key: &ControlBarVisualKey,
+    font: Option<&Font>,
+    badge_headroom_px: u32,
+    seek_headroom_px: u32,
+) {
+    let w = key.surface_width as usize;
+    let total_headroom_px = badge_headroom_px + seek_headroom_px;
+    let h = (key.bar_height_px + total_headroom_px) as usize;
+    let y_off = total_headroom_px as f32;
     let scale = (key.scale_milli as f64 / 1000.0).max(0.25);
     let logical_w = key.surface_width as f64 / scale;
     let logical_h = key.surface_height as f64 / scale;
@@ -766,7 +1049,8 @@ fn rasterize_control_bar_dynamic(buf: &mut [u8], key: &ControlBarVisualKey, font
 
     if let Some(track_rect) = layout.seek_track_rect {
         let tx = (track_rect.x * scale) as f32;
-        let ty = ((track_rect.y - bar_top) * scale) as f32;
+        let ty_in_bar = ((track_rect.y - bar_top) * scale) as f32;
+        let ty = ty_in_bar + y_off;
         let tw = (track_rect.width * scale) as f32;
         let th = (track_rect.height * scale) as f32;
         let active_seek = key.seeking
@@ -821,19 +1105,26 @@ fn rasterize_control_bar_dynamic(buf: &mut [u8], key: &ControlBarVisualKey, font
                 [1.0, 1.0, 1.0, 0.98],
             );
         }
-        // ホバー時刻プレビュー（VOD のみ）
+        // ホバー時刻プレビュー（VOD のみ・透明ヘッドルームでつまみとの縦重なりをゼロ化）
         if let (Some(preview_sec), Some(hover_x_px), Some(font)) =
             (key.hover_preview_sec, key.hover_x_px, font)
         {
+            let geom = compute_seek_hover_pill_geometry(
+                key.scale_milli,
+                key.surface_height,
+                key.bar_height_px,
+                ty_in_bar,
+                th,
+            );
             let label = format_timestamp_seconds(preview_sec);
             let font_size = (10.5 * s).clamp(9.0, 24.0);
             let label_w = measure_text_width(font, &label, font_size);
             let pad_x = (5.0 * s).max(3.0);
             let pill_w = (label_w + pad_x * 2.0).min(w as f32);
-            let pill_h = (13.0 * s).clamp(11.0, (ty + th * 0.5 - 2.0).max(11.0));
+            let pill_h = geom.pill_h;
             let pill_x =
                 (hover_x_px as f32 - pill_w * 0.5).clamp(2.0, (w as f32 - pill_w - 2.0).max(2.0));
-            let pill_y = (1.0 * s).max(0.0);
+            let pill_y = (badge_headroom_px as f32 + geom.pill_y).max(badge_headroom_px as f32);
             draw_rounded_rect_sdf(
                 buf,
                 w,
@@ -877,7 +1168,7 @@ fn rasterize_control_bar_dynamic(buf: &mut [u8], key: &ControlBarVisualKey, font
             &text,
             font_size,
             (time_rect.x * scale) as f32,
-            ((time_rect.y - bar_top) * scale) as f32,
+            ((time_rect.y - bar_top) * scale) as f32 + y_off,
             (time_rect.width * scale) as f32,
             (time_rect.height * scale) as f32,
             TextAlign::Right,

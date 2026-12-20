@@ -11,6 +11,11 @@ use super::raster::{
 };
 use super::RenderedOverlay;
 
+/// タイトルバー背景縦グラデーション上端アルファ（純白背景上で AA 4.5:1 以上を確保）。
+pub const TITLE_BAR_BG_ALPHA_TOP: f32 = 0.88;
+/// タイトルバー背景縦グラデーション下端アルファ（純白背景上で AA 4.5:1 以上を確保）。
+pub const TITLE_BAR_BG_ALPHA_BOTTOM: f32 = 0.68;
+
 /// タイトルバー描画内容の一意キー。変化したときのみ CPU ラスタライズと GPU 転送を行う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleBarVisualKey {
@@ -106,11 +111,12 @@ fn rasterize_title_bar(buf: &mut [u8], key: &TitleBarVisualKey, font: Option<&Fo
     let scale = (key.scale_milli as f64 / 1000.0).max(0.25);
     let logical_w = key.surface_width as f64 / scale;
 
-    // 1) 背景縦グラデーション: 上端 rgba(12, 12, 14, 0.82) -> 下端 rgba(12, 12, 14, 0.58)
+    // 1) 背景縦グラデーション: 上端 rgba(12, 12, 14, 0.88) -> 下端 rgba(12, 12, 14, 0.68)
     let denom = h.saturating_sub(1).max(1) as f32;
     for y in 0..h {
         let t = y as f32 / denom;
-        let alpha = ((0.82 * (1.0 - t) + 0.58 * t) * 255.0).round() as u8;
+        let alpha = ((TITLE_BAR_BG_ALPHA_TOP * (1.0 - t) + TITLE_BAR_BG_ALPHA_BOTTOM * t) * 255.0)
+            .round() as u8;
         let row = &mut buf[y * w * 4..(y + 1) * w * 4];
         for px in row.as_chunks_mut::<4>().0 {
             px[0] = 12;

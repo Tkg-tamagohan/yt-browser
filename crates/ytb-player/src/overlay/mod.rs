@@ -11,20 +11,24 @@ mod raster;
 mod title_bar;
 
 pub use control_bar::{
-    format_speed_label, format_time_display, format_timestamp_seconds, quantize_duration_sec,
-    quantize_position_sec, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
-    ControlBarOverlayCache, ControlBarVisualKey,
+    compute_seek_hover_pill_geometry, format_speed_label, format_time_display,
+    format_timestamp_seconds, quantize_duration_sec, quantize_position_sec, quantize_seek_fill_px,
+    quantize_speed_centi, quantize_volume_percent, ControlBarOverlayCache, ControlBarVisualKey,
+    SeekPillGeometry, CONTROL_BAR_BG_ALPHA_BOTTOM, CONTROL_BAR_BG_ALPHA_TOP, STATUS_BADGE_BG_RGBA,
+    STATUS_BADGE_BUFFERING_TEXT_RGBA, STATUS_BADGE_ERROR_TEXT_RGBA,
+    STATUS_BADGE_RECONNECTING_TEXT_RGBA,
 };
 pub use layout::{
-    compute_control_bar_layout, compute_popover_layout, compute_title_bar_layout,
-    control_bar_height_px, effective_overlay_scale, hit_test_window, hit_test_window_with_context,
-    is_pos_in_window, quantize_scale_milli, seek_ratio_at_x, title_bar_height_px,
-    volume_percent_at_x, ButtonLayout, ControlBarLayout, ControlWidget, ControlWidgetLayout,
-    HitTestContext, HitZone, LogicalRect, PopoverItemId, PopoverItemLayout, PopoverKind,
-    PopoverLayout, ResizeEdge, TitleBarButton, TitleBarLayout,
-    ALL_BUTTONS_MIN_WINDOW_WIDTH_LOGICAL, BUTTON_GAP_LOGICAL, BUTTON_HEIGHT_LOGICAL,
-    BUTTON_RIGHT_MARGIN_LOGICAL, BUTTON_TOP_MARGIN_LOGICAL, BUTTON_WIDTH_LOGICAL,
-    CONTROL_BAR_BOTTOM_MARGIN_LOGICAL, CONTROL_BAR_BUTTON_ROW_HEIGHT_LOGICAL,
+    compute_control_bar_layout, compute_popover_layout, compute_popover_layout_for_status_badge,
+    compute_status_badge_placement, compute_title_bar_layout, control_bar_badge_headroom_px,
+    control_bar_headroom_px, control_bar_height_px, effective_overlay_scale, hit_test_window,
+    hit_test_window_with_context, is_pos_in_window, quantize_scale_milli, seek_ratio_at_x,
+    title_bar_height_px, volume_percent_at_x, ButtonLayout, ControlBarLayout, ControlWidget,
+    ControlWidgetLayout, HitTestContext, HitZone, LogicalRect, PopoverItemId, PopoverItemLayout,
+    PopoverKind, PopoverLayout, ResizeEdge, StatusBadgePlacement, StatusBadgeSlot, TitleBarButton,
+    TitleBarLayout, ALL_BUTTONS_MIN_WINDOW_WIDTH_LOGICAL, BUTTON_GAP_LOGICAL,
+    BUTTON_HEIGHT_LOGICAL, BUTTON_RIGHT_MARGIN_LOGICAL, BUTTON_TOP_MARGIN_LOGICAL,
+    BUTTON_WIDTH_LOGICAL, CONTROL_BAR_BOTTOM_MARGIN_LOGICAL, CONTROL_BAR_BUTTON_ROW_HEIGHT_LOGICAL,
     CONTROL_BAR_HEIGHT_LOGICAL, CONTROL_BAR_MEDIUM_MIN_WIDTH_LOGICAL,
     CONTROL_BAR_NARROW_MIN_WIDTH_LOGICAL, CONTROL_BAR_NORMAL_MIN_WIDTH_LOGICAL,
     CONTROL_BAR_PADDING_X_LOGICAL, CONTROL_BAR_ROW_GAP_LOGICAL,
@@ -36,10 +40,12 @@ pub use layout::{
     POPOVER_SCROLLBAR_MARGIN_LOGICAL, POPOVER_SCROLLBAR_RESERVED_WIDTH_LOGICAL,
     POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL,
     POPOVER_SPEED_WIDTH_LOGICAL, POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL, RESIZE_CORNER_LOGICAL,
-    RESIZE_SIDE_BOTTOM_LOGICAL, RESIZE_TOP_LOGICAL, RIGHT_CLICK_SLOP_LOGICAL, SEEK_SKIP_SECONDS,
-    SKIP_BUTTON_WIDTH_LOGICAL, SPEED_BUTTON_WIDTH_LOGICAL, SUBTITLE_BUTTON_WIDTH_LOGICAL,
-    TITLE_BAR_HEIGHT_LOGICAL, TITLE_BUTTON_GAP_LOGICAL, TITLE_LEFT_MARGIN_LOGICAL,
-    TITLE_MIN_WINDOW_WIDTH_LOGICAL, VOLUME_LABEL_WIDTH_LOGICAL, VOLUME_TRACK_WIDTH_LOGICAL,
+    RESIZE_SIDE_BOTTOM_LOGICAL, RESIZE_TOP_LOGICAL, RIGHT_CLICK_SLOP_LOGICAL,
+    SEEK_PILL_HEADROOM_LOGICAL, SEEK_SKIP_SECONDS, SKIP_BUTTON_WIDTH_LOGICAL,
+    SPEED_BUTTON_WIDTH_LOGICAL, STATUS_BADGE_HEADROOM_LOGICAL, STATUS_BADGE_HEIGHT_LOGICAL,
+    STATUS_BADGE_WIDTH_LOGICAL, SUBTITLE_BUTTON_WIDTH_LOGICAL, TITLE_BAR_HEIGHT_LOGICAL,
+    TITLE_BUTTON_GAP_LOGICAL, TITLE_LEFT_MARGIN_LOGICAL, TITLE_MIN_WINDOW_WIDTH_LOGICAL,
+    VOLUME_LABEL_WIDTH_LOGICAL, VOLUME_TRACK_WIDTH_LOGICAL,
 };
 pub use popover::{
     build_popover_item_ids, build_popover_visual_key, format_subtitle_track_label,
@@ -47,7 +53,9 @@ pub use popover::{
     SPEED_PRESETS,
 };
 pub use raster::{measure_text_width, truncate_title_with_ellipsis};
-pub use title_bar::{TitleBarOverlayCache, TitleBarVisualKey};
+pub use title_bar::{
+    TitleBarOverlayCache, TitleBarVisualKey, TITLE_BAR_BG_ALPHA_BOTTOM, TITLE_BAR_BG_ALPHA_TOP,
+};
 
 /// ラスタライズ済みオーバーレイ画像への借用ビュー。
 #[derive(Debug, Clone, Copy)]
@@ -463,6 +471,7 @@ mod tests {
             hovered_widget: None,
             pressed_widget: None,
             seeking: false,
+            status_badge: crate::model::PlaybackStatusBadge::None,
         };
         let first = cache
             .ensure_rendered(key.clone())
@@ -861,6 +870,7 @@ mod tests {
             hovered_widget: None,
             pressed_widget: None,
             seeking: false,
+            status_badge: crate::model::PlaybackStatusBadge::None,
         };
         let layout = compute_control_bar_layout((640.0, 360.0), false, false).expect("layout");
         let sub_rect = layout
@@ -1194,6 +1204,7 @@ mod tests {
             hovered_widget: None,
             pressed_widget: None,
             seeking: false,
+            status_badge: crate::model::PlaybackStatusBadge::None,
         }
     }
 
@@ -1400,6 +1411,7 @@ mod tests {
                 hovered_widget: None,
                 pressed_widget: None,
                 seeking: false,
+                status_badge: crate::model::PlaybackStatusBadge::None,
             };
 
             let mut cache = ControlBarOverlayCache::new();
@@ -1478,6 +1490,7 @@ mod tests {
                 hovered_widget: None,
                 pressed_widget: None,
                 seeking: false,
+                status_badge: crate::model::PlaybackStatusBadge::None,
             };
 
             let mut cache = ControlBarOverlayCache::new();
@@ -1538,5 +1551,561 @@ mod tests {
                 "ホバー時刻ピル消去後に残像が 0 バイトであること ({w}x{h})"
             );
         }
+    }
+
+    #[test]
+    fn pill_geom_01_headroom_and_dpi_clearance() {
+        assert_eq!(CONTROL_BAR_HEIGHT_LOGICAL, 64.0);
+        assert_eq!(SEEK_PILL_HEADROOM_LOGICAL, 16.0);
+        for (scale_milli, surface_h) in [
+            (500_u32, 270_u32),
+            (1000, 360),
+            (1250, 450),
+            (1500, 540),
+            (1667, 600),
+            (2000, 720),
+        ] {
+            let scale = f64::from(scale_milli) / 1000.0;
+            let bar_h = control_bar_height_px(scale, surface_h);
+            let logical_h = f64::from(surface_h) / scale;
+            let layout = compute_control_bar_layout((640.0, logical_h), false, false)
+                .expect("control bar layout");
+            let track = layout.seek_track_rect.expect("seek track");
+            let ty_in_bar = ((track.y - layout.bar_rect.y) * scale) as f32;
+            let th = (track.height * scale) as f32;
+            let geom =
+                compute_seek_hover_pill_geometry(scale_milli, surface_h, bar_h, ty_in_bar, th);
+            let expected_headroom = (SEEK_PILL_HEADROOM_LOGICAL * scale).round().max(1.0) as u32;
+            assert_eq!(
+                geom.headroom_px, expected_headroom,
+                "headroom_px mismatch at scale_milli={scale_milli}"
+            );
+            let pill_bottom = geom.pill_y + geom.pill_h;
+            let min_clearance = 2.0 * scale as f32 - 1e-4;
+            assert!(
+                geom.thumb_top_normal - pill_bottom >= min_clearance,
+                "非ドラッグ時のクリアランス不足 (scale={scale}, gap={})",
+                geom.thumb_top_normal - pill_bottom
+            );
+            assert!(
+                geom.thumb_top_active - pill_bottom >= min_clearance,
+                "ドラッグ時のクリアランス不足 (scale={scale}, gap={})",
+                geom.thumb_top_active - pill_bottom
+            );
+            assert!(geom.pill_y >= 0.0, "ピル上端が描画領域外へはみ出さないこと");
+        }
+    }
+
+    #[test]
+    fn pill_geom_02_static_rgba_unchanged_transparent_headroom_zero_afterimage() {
+        use crate::model::PlaybackStatusBadge;
+
+        for (w, h, scale_milli) in [
+            (640_u32, 360_u32, 1000_u32),
+            (800, 450, 1250),
+            (960, 540, 1500),
+            (1067, 600, 1667),
+            (1280, 720, 2000),
+        ] {
+            let scale = f64::from(scale_milli) / 1000.0;
+            let bar_h = control_bar_height_px(scale, h);
+            let expected_headroom = control_bar_headroom_px(scale, h, bar_h);
+            let base_key = ControlBarVisualKey {
+                surface_width: w,
+                surface_height: h,
+                bar_height_px: bar_h,
+                scale_milli,
+                paused: false,
+                is_live: false,
+                position_sec: 90,
+                duration_sec: Some(600),
+                seek_fill_px: w / 3,
+                hover_preview_sec: None,
+                hover_x_px: None,
+                volume_percent: 80,
+                muted: false,
+                speed_centi: 100,
+                subtitle_active: false,
+                open_popover: None,
+                fullscreen: false,
+                hovered_widget: None,
+                pressed_widget: None,
+                seeking: false,
+                status_badge: PlaybackStatusBadge::None,
+            };
+
+            let mut cache = ControlBarOverlayCache::new();
+            let baseline_rendered = cache.ensure_rendered(base_key.clone()).expect("baseline");
+            assert_eq!(baseline_rendered.height, bar_h);
+            let baseline = baseline_rendered.rgba.to_vec();
+            assert_eq!(cache.static_rasterize_count(), 1);
+
+            let mut hover_key = base_key.clone();
+            hover_key.hovered_widget = Some(ControlWidget::SeekTrack);
+            hover_key.hover_preview_sec = Some(300);
+            hover_key.hover_x_px = Some(w / 2);
+            let hovered_rendered = cache.ensure_rendered(hover_key.clone()).expect("hovered");
+            assert_eq!(
+                hovered_rendered.height,
+                bar_h + expected_headroom,
+                "ホバー時のみ透明ヘッドルームが付与されること"
+            );
+            let hovered_rgba = hovered_rendered.rgba.to_vec();
+            assert_eq!(
+                cache.static_rasterize_count(),
+                1,
+                "ホバー開始で static_rgba が再ラスタライズされないこと"
+            );
+            // 左端（ピル外）のヘッドルーム領域は完全透明（alpha == 0）であること。
+            for y in 0..expected_headroom as usize {
+                let idx = (y * w as usize) * 4;
+                assert_eq!(
+                    hovered_rgba[idx + 3],
+                    0,
+                    "ヘッドルーム外縁ピクセルが透明であること (scale_milli={scale_milli}, y={y})"
+                );
+            }
+
+            // ドラッグ中（seeking=true）でも static_rgba 再ラスタライズ増分は 0、コールド描画と完全一致。
+            hover_key.seeking = true;
+            hover_key.hover_x_px = Some(w / 4);
+            let drag_rgba = cache
+                .ensure_rendered(hover_key.clone())
+                .expect("drag")
+                .rgba
+                .to_vec();
+            assert_eq!(cache.static_rasterize_count(), 1);
+            let mut cold = ControlBarOverlayCache::new();
+            let cold_drag = cold
+                .ensure_rendered(hover_key)
+                .expect("cold drag")
+                .rgba
+                .to_vec();
+            assert_eq!(drag_rgba, cold_drag);
+
+            // ホバー解除後は高さ・RGBA ともにベースラインと 1 バイトの残像もなく一致すること。
+            let cleared_rendered = cache.ensure_rendered(base_key).expect("cleared");
+            assert_eq!(cleared_rendered.height, bar_h);
+            assert_eq!(cleared_rendered.rgba, baseline.as_slice());
+            assert_eq!(cache.static_rasterize_count(), 1);
+        }
+    }
+
+    #[test]
+    fn pill_geom_03_popover_heights_270_196_180_regression() {
+        let sub_ids = build_popover_item_ids(
+            PopoverKind::Subtitle,
+            &(1..=10)
+                .map(|id| crate::model::OverlaySubTrack {
+                    id,
+                    language: format!("Lang {id}"),
+                    automatic: false,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let ctrl_270 = compute_control_bar_layout((480.0, 270.0), false, false).expect("270");
+        assert_eq!(ctrl_270.bar_rect.height, 64.0);
+        let pop_270 = compute_popover_layout(
+            PopoverKind::Subtitle,
+            (480.0, 270.0),
+            &ctrl_270,
+            &sub_ids,
+            0,
+        )
+        .expect("pop 270");
+        assert_eq!(pop_270.visible_items, 5);
+
+        let ctrl_196 = compute_control_bar_layout((480.0, 196.0), false, false).expect("196");
+        let pop_196 = compute_popover_layout(
+            PopoverKind::Subtitle,
+            (480.0, 196.0),
+            &ctrl_196,
+            &sub_ids,
+            0,
+        )
+        .expect("pop 196");
+        assert_eq!(pop_196.visible_items, 3);
+
+        let ctrl_180 = compute_control_bar_layout((480.0, 180.0), false, false).expect("180");
+        assert!(compute_popover_layout(
+            PopoverKind::Subtitle,
+            (480.0, 180.0),
+            &ctrl_180,
+            &sub_ids,
+            0
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ovl_contrast_01_white_background_wcag_aa_and_badge_colors() {
+        use crate::model::PlaybackStatusBadge;
+
+        fn srgb_to_linear(c: f64) -> f64 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn relative_luminance(rgb: [f64; 3]) -> f64 {
+            0.2126 * srgb_to_linear(rgb[0])
+                + 0.7152 * srgb_to_linear(rgb[1])
+                + 0.0722 * srgb_to_linear(rgb[2])
+        }
+        fn composite(fg: [f64; 3], alpha: f64, bg: [f64; 3]) -> [f64; 3] {
+            [
+                fg[0] * alpha + bg[0] * (1.0 - alpha),
+                fg[1] * alpha + bg[1] * (1.0 - alpha),
+                fg[2] * alpha + bg[2] * (1.0 - alpha),
+            ]
+        }
+        fn contrast_ratio(c1: [f64; 3], c2: [f64; 3]) -> f64 {
+            let l1 = relative_luminance(c1);
+            let l2 = relative_luminance(c2);
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+
+        let white = [1.0, 1.0, 1.0];
+        let bar_rgb = [12.0 / 255.0, 12.0 / 255.0, 14.0 / 255.0];
+
+        // タイトルバー実ラスタライズ上下端アルファ値確認（0.88 -> 0.68）
+        let mut title_cache = TitleBarOverlayCache::new();
+        let title_rendered = title_cache
+            .ensure_rendered(TitleBarVisualKey {
+                surface_width: 480,
+                bar_height_px: 36,
+                scale_milli: 1000,
+                title: String::new(),
+                ontop: false,
+                hovered_button: None,
+                pressed_button: None,
+            })
+            .expect("title bar");
+        assert_eq!(
+            title_rendered.rgba[3],
+            (TITLE_BAR_BG_ALPHA_TOP * 255.0).round() as u8
+        );
+        let title_last_row = (35 * 480) * 4;
+        assert_eq!(
+            title_rendered.rgba[title_last_row + 3],
+            (TITLE_BAR_BG_ALPHA_BOTTOM * 255.0).round() as u8
+        );
+
+        let title_bot_bg = composite(bar_rgb, f64::from(TITLE_BAR_BG_ALPHA_BOTTOM), white);
+        let title_fg = composite(
+            [242.0 / 255.0, 242.0 / 255.0, 246.0 / 255.0],
+            0.96,
+            title_bot_bg,
+        );
+        let title_icon = composite(
+            [236.0 / 255.0, 236.0 / 255.0, 240.0 / 255.0],
+            0.90,
+            title_bot_bg,
+        );
+        assert!(contrast_ratio(title_fg, title_bot_bg) >= 4.5);
+        assert!(contrast_ratio(title_icon, title_bot_bg) >= 4.5);
+
+        // コントロールバー実ラスタライズ上下端アルファ値確認（0.68 -> 0.90）
+        let mut bar_cache = ControlBarOverlayCache::new();
+        let bar_rendered = bar_cache
+            .ensure_rendered(ControlBarVisualKey {
+                surface_width: 480,
+                surface_height: 270,
+                bar_height_px: 64,
+                scale_milli: 1000,
+                paused: false,
+                is_live: true,
+                position_sec: 0,
+                duration_sec: None,
+                seek_fill_px: 0,
+                hover_preview_sec: None,
+                hover_x_px: None,
+                volume_percent: 100,
+                muted: false,
+                speed_centi: 100,
+                subtitle_active: false,
+                open_popover: None,
+                fullscreen: false,
+                hovered_widget: None,
+                pressed_widget: None,
+                seeking: false,
+                status_badge: PlaybackStatusBadge::None,
+            })
+            .expect("control bar");
+        assert_eq!(
+            bar_rendered.rgba[3],
+            (CONTROL_BAR_BG_ALPHA_TOP * 255.0).round() as u8
+        );
+        let bar_last_row = (63 * 480) * 4;
+        assert_eq!(
+            bar_rendered.rgba[bar_last_row + 3],
+            (CONTROL_BAR_BG_ALPHA_BOTTOM * 255.0).round() as u8
+        );
+
+        let bar_top_bg = composite(bar_rgb, f64::from(CONTROL_BAR_BG_ALPHA_TOP), white);
+        let jump_bg = composite(white, 0.16, bar_top_bg);
+        let jump_fg = composite(white, 0.98, jump_bg);
+        let jump_ratio = contrast_ratio(jump_fg, jump_bg);
+        assert!(
+            jump_ratio >= 4.54,
+            "JumpToLive コントラスト比が不足: {jump_ratio:.2}:1"
+        );
+        let live_fg = composite(
+            [245.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0],
+            0.96,
+            bar_top_bg,
+        );
+        let time_fg = composite(
+            [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0],
+            0.94,
+            bar_top_bg,
+        );
+        let skip_fg = composite(
+            [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0],
+            0.90,
+            bar_top_bg,
+        );
+        let vol_fg = composite(
+            [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0],
+            0.92,
+            bar_top_bg,
+        );
+        for (name, fg) in [
+            ("LIVE", live_fg),
+            ("time", time_fg),
+            ("skip", skip_fg),
+            ("vol", vol_fg),
+        ] {
+            let r = contrast_ratio(fg, bar_top_bg);
+            assert!(r >= 4.5, "{name} コントラスト比が不足: {r:.2}:1");
+        }
+
+        // 静的状態バッジ背景 rgba(18,18,22,0.92) の白背景合成時コントラスト比確認
+        let badge_bg = composite(
+            [
+                f64::from(STATUS_BADGE_BG_RGBA[0]),
+                f64::from(STATUS_BADGE_BG_RGBA[1]),
+                f64::from(STATUS_BADGE_BG_RGBA[2]),
+            ],
+            f64::from(STATUS_BADGE_BG_RGBA[3]),
+            white,
+        );
+        let recon_fg = composite(
+            [
+                f64::from(STATUS_BADGE_RECONNECTING_TEXT_RGBA[0]),
+                f64::from(STATUS_BADGE_RECONNECTING_TEXT_RGBA[1]),
+                f64::from(STATUS_BADGE_RECONNECTING_TEXT_RGBA[2]),
+            ],
+            f64::from(STATUS_BADGE_RECONNECTING_TEXT_RGBA[3]),
+            badge_bg,
+        );
+        let err_fg = composite(
+            [
+                f64::from(STATUS_BADGE_ERROR_TEXT_RGBA[0]),
+                f64::from(STATUS_BADGE_ERROR_TEXT_RGBA[1]),
+                f64::from(STATUS_BADGE_ERROR_TEXT_RGBA[2]),
+            ],
+            f64::from(STATUS_BADGE_ERROR_TEXT_RGBA[3]),
+            badge_bg,
+        );
+        let buf_fg = composite(
+            [
+                f64::from(STATUS_BADGE_BUFFERING_TEXT_RGBA[0]),
+                f64::from(STATUS_BADGE_BUFFERING_TEXT_RGBA[1]),
+                f64::from(STATUS_BADGE_BUFFERING_TEXT_RGBA[2]),
+            ],
+            f64::from(STATUS_BADGE_BUFFERING_TEXT_RGBA[3]),
+            badge_bg,
+        );
+        let recon_ratio = contrast_ratio(recon_fg, badge_bg);
+        let err_ratio = contrast_ratio(err_fg, badge_bg);
+        let buf_ratio = contrast_ratio(buf_fg, badge_bg);
+        assert!(
+            (recon_ratio - 9.15).abs() < 0.05 && recon_ratio >= 4.5,
+            "Reconnecting ratio={recon_ratio:.2}"
+        );
+        assert!(
+            (err_ratio - 5.52).abs() < 0.05 && err_ratio >= 4.5,
+            "Error ratio={err_ratio:.2}"
+        );
+        assert!(buf_ratio >= 4.5, "Buffering ratio={buf_ratio:.2}");
+    }
+
+    #[test]
+    fn status_badge_font_fallback_selects_english_when_cjk_missing() {
+        use super::control_bar::{resolve_status_badge_label, resolve_status_badge_label_with};
+        use crate::model::PlaybackStatusBadge;
+
+        // 決定論的テスト: 全文字あり → 日本語、ASCII のみ → 英語、欠落 → None
+        for badge in [
+            PlaybackStatusBadge::Buffering,
+            PlaybackStatusBadge::Reconnecting,
+            PlaybackStatusBadge::Error,
+        ] {
+            assert_eq!(
+                resolve_status_badge_label_with(badge, |_| true),
+                badge.label()
+            );
+            assert_eq!(
+                resolve_status_badge_label_with(badge, |ch| ch.is_ascii()),
+                badge.fallback_label()
+            );
+            assert_eq!(resolve_status_badge_label_with(badge, |_| false), None);
+        }
+        assert_eq!(
+            resolve_status_badge_label_with(PlaybackStatusBadge::None, |_| true),
+            None
+        );
+
+        // 実機フォント検証（Linux DejaVu Sans / Windows Arial が存在する場合にフォールバックと幅を確認）
+        let mut candidate_fonts: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            candidate_fonts.push(
+                std::path::PathBuf::from(windir)
+                    .join("Fonts")
+                    .join("arial.ttf"),
+            );
+        }
+        candidate_fonts.push(std::path::PathBuf::from(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ));
+        candidate_fonts.push(std::path::PathBuf::from(
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ));
+        for path in candidate_fonts {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+                .expect("latin font parse");
+            for badge in [
+                PlaybackStatusBadge::Buffering,
+                PlaybackStatusBadge::Reconnecting,
+                PlaybackStatusBadge::Error,
+            ] {
+                let resolved = resolve_status_badge_label(badge, &font);
+                assert_eq!(
+                    resolved,
+                    badge.fallback_label(),
+                    "日本語非収録フォント ({}) では英語ラベルへフォールバックすること",
+                    path.display()
+                );
+                let text = resolved.expect("fallback text");
+                let text_w = measure_text_width(&font, text, 10.5);
+                assert!(
+                    text_w <= STATUS_BADGE_WIDTH_LOGICAL as f32 - 20.0,
+                    "英語フォールバック文字列がバッジ幅内に収まること ({text}: {text_w:.1}px)"
+                );
+            }
+            break;
+        }
+    }
+
+    #[test]
+    fn status_badge_narrow_live_170px_avoids_jump_to_live_overlap() {
+        use crate::model::PlaybackStatusBadge;
+
+        let layout =
+            compute_control_bar_layout((170.0, 300.0), true, false).expect("170px live layout");
+        let jump_rect = layout
+            .widget_rect(ControlWidget::JumpToLive)
+            .expect("JumpToLive rect");
+        let placement = compute_status_badge_placement(&layout).expect("badge placement");
+        assert_eq!(placement.slot, StatusBadgeSlot::AboveBar);
+        assert!(
+            placement.rect.bottom() <= layout.bar_rect.y,
+            "170px ライブ窓ではバッジを操作バー上端の外側に配置すること"
+        );
+        let overlaps_jump = placement.rect.x < jump_rect.right()
+            && placement.rect.right() > jump_rect.x
+            && placement.rect.y < jump_rect.bottom()
+            && placement.rect.bottom() > jump_rect.y;
+        assert!(
+            !overlaps_jump,
+            "バッジ ({:?}) が JumpToLive ({:?}) と重なってはならない",
+            placement.rect, jump_rect
+        );
+
+        // 実ラスタライズでも「ライブ先頭へ」領域（ベースバー内）はバッジなし時と完全一致する。
+        let mut base_key = ControlBarVisualKey {
+            surface_width: 170,
+            surface_height: 300,
+            bar_height_px: 64,
+            scale_milli: 1000,
+            paused: false,
+            is_live: true,
+            position_sec: 0,
+            duration_sec: None,
+            seek_fill_px: 0,
+            hover_preview_sec: None,
+            hover_x_px: None,
+            volume_percent: 100,
+            muted: false,
+            speed_centi: 100,
+            subtitle_active: false,
+            open_popover: None,
+            fullscreen: false,
+            hovered_widget: None,
+            pressed_widget: None,
+            seeking: false,
+            status_badge: PlaybackStatusBadge::None,
+        };
+        let mut cache = ControlBarOverlayCache::new();
+        let plain = cache.ensure_rendered(base_key.clone()).expect("plain");
+        assert_eq!(plain.height, 64);
+        let plain_rgba = plain.rgba.to_vec();
+
+        base_key.status_badge = PlaybackStatusBadge::Buffering;
+        let with_badge = cache.ensure_rendered(base_key.clone()).expect("badge");
+        let expected_headroom = control_bar_badge_headroom_px(1.0, 300, 64);
+        assert_eq!(with_badge.height, 64 + expected_headroom);
+        let headroom_bytes = 170 * expected_headroom as usize * 4;
+        assert_eq!(
+            &with_badge.rgba[headroom_bytes..],
+            plain_rgba.as_slice(),
+            "上端外配置のため JumpToLive を含むベースバー画素が 1 バイトも覆われないこと"
+        );
+        // ヘッドルーム左端（バッジ外）は完全透明であること。
+        for y in 0..expected_headroom as usize {
+            assert_eq!(with_badge.rgba[y * 170 * 4 + 3], 0);
+        }
+
+        // バッジ解除後は元の高さ・画素へ完全復帰すること。
+        base_key.status_badge = PlaybackStatusBadge::None;
+        let cleared = cache.ensure_rendered(base_key).expect("cleared");
+        assert_eq!(cleared.height, 64);
+        assert_eq!(cleared.rgba, plain_rgba.as_slice());
+
+        // 狭幅 VOD でホバー時刻ピルと状態バッジが同時表示されても縦に重ならないこと。
+        let vod_key = ControlBarVisualKey {
+            surface_width: 360,
+            surface_height: 360,
+            bar_height_px: 64,
+            scale_milli: 1000,
+            paused: false,
+            is_live: false,
+            position_sec: 30,
+            duration_sec: Some(120),
+            seek_fill_px: 60,
+            hover_preview_sec: Some(60),
+            hover_x_px: Some(180),
+            volume_percent: 100,
+            muted: false,
+            speed_centi: 100,
+            subtitle_active: false,
+            open_popover: None,
+            fullscreen: false,
+            hovered_widget: Some(ControlWidget::SeekTrack),
+            pressed_widget: None,
+            seeking: false,
+            status_badge: PlaybackStatusBadge::Reconnecting,
+        };
+        let both = cache.ensure_rendered(vod_key).expect("vod badge+hover");
+        assert_eq!(
+            both.height,
+            64 + control_bar_badge_headroom_px(1.0, 360, 64)
+                + control_bar_headroom_px(1.0, 360, 64)
+        );
     }
 }
