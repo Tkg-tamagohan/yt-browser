@@ -122,8 +122,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         } else if let Some(value) = arg.strip_prefix("--ytdl-format=") {
             ytdl_format = value.to_string();
         } else if let Some(value) = arg.strip_prefix("--script-opts=") {
-            // `split_mpv_list` が引用符を除去済みのエントリを返すため二重剥離しない
-            for entry in crate::ytdl::split_mpv_list(value) {
+            // `split_script_opts` が引用符を除去済みのエントリを返すため二重剥離しない
+            for entry in split_script_opts(value) {
                 if let Some(path) = entry.strip_prefix("ytdl_hook-ytdl_path=") {
                     if !path.is_empty() {
                         ytdl_path = path.to_string();
@@ -219,6 +219,45 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
             lavf_options,
         },
     })))
+}
+
+/// `--script-opts=` の値をカンマ区切りエントリ列へ分割する。
+/// `ytb-core` の `split_extra_args` と同一規則（エントリ先頭または未引用の最初の `=` 直後の
+/// `"`/`'` のみ引用開始、未引用値途中の `'` はリテラル保持、バックスラッシュはエスケープしない）で解釈する。
+fn split_script_opts(input: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut seen_eq = false;
+    let mut after_first_eq = false;
+    for ch in input.chars() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        let can_open_quote = current.is_empty() || after_first_eq;
+        after_first_eq = false;
+        if (ch == '"' || ch == '\'') && can_open_quote {
+            quote = Some(ch);
+            continue;
+        }
+        if ch == ',' {
+            items.push(std::mem::take(&mut current));
+            seen_eq = false;
+        } else {
+            if ch == '=' && !seen_eq {
+                seen_eq = true;
+                after_first_eq = true;
+            }
+            current.push(ch);
+        }
+    }
+    items.push(current);
+    items
 }
 
 fn split_mpv_csv(value: &str) -> Vec<String> {
@@ -622,6 +661,16 @@ mod tests {
                 "'quoted'",
                 8.0,
             ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe,wheel-volume_delta=9"#,
+                r"C:\O'Brien\yt-dlp.exe",
+                9.0,
+            ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path=C:\tools\a='b',wheel-volume_delta=11"#,
+                r"C:\tools\a='b'",
+                11.0,
+            ),
         ] {
             let CliMode::Player(options) = parse_args(&[
                 "ytb-player".to_string(),
@@ -634,5 +683,19 @@ mod tests {
             assert_eq!(options.ytdl_options.executable, expected_path, "{raw}");
             assert_eq!(options.wheel_volume_delta, expected_delta, "{raw}");
         }
+
+        // 標準 `--script-opts` の後に追加引数として渡された未引用アポストロフィ入りパスで上書きできること
+        let CliMode::Player(overridden) = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            r#"--script-opts=ytdl_hook-ytdl_path="C:\standard\yt-dlp.exe",wheel-volume_delta=10"#
+                .to_string(),
+            r#"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe"#.to_string(),
+        ])
+        .unwrap() else {
+            panic!("player mode になること");
+        };
+        assert_eq!(overridden.ytdl_options.executable, r"C:\O'Brien\yt-dlp.exe");
+        assert_eq!(overridden.wheel_volume_delta, 10.0);
     }
 }

@@ -420,8 +420,53 @@ fn is_secret_setting(key: &str) -> bool {
     SECRET_SETTING_FRAGMENTS.iter().any(|f| k.contains(f))
 }
 
+/// `mpv.extra_args` 設定値を、`split_extra_args` と同一の引用規則で
+/// 各引数トークン範囲ごとに `masker.mask` へ通す（元の引用符と空白区切り構造を保持）。
+fn mask_extra_args_setting(value: &str, masker: &Masker) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut token_start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut prev_unquoted_eq = false;
+
+    for (idx, ch) in value.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                    prev_unquoted_eq = false;
+                }
+            }
+            None => {
+                if (ch == '"' || ch == '\'') && (token_start.is_none() || prev_unquoted_eq) {
+                    quote = Some(ch);
+                    if token_start.is_none() {
+                        token_start = Some(idx);
+                    }
+                    prev_unquoted_eq = false;
+                } else if ch.is_whitespace() {
+                    if let Some(start) = token_start.take() {
+                        out.push_str(&masker.mask(&value[start..idx]));
+                    }
+                    out.push(ch);
+                    prev_unquoted_eq = false;
+                } else {
+                    if token_start.is_none() {
+                        token_start = Some(idx);
+                    }
+                    prev_unquoted_eq = ch == '=';
+                }
+            }
+        }
+    }
+    if let Some(start) = token_start {
+        out.push_str(&masker.mask(&value[start..]));
+    }
+    out
+}
+
 /// `settings.json` の中身。`{キー: 値}` の JSON オブジェクトで、
-/// 秘匿系キーおよび `DPAPI_PREFIX` 付き暗号文の値は `"***"`、それ以外はテキストマスクを通した値。
+/// 秘匿系キーおよび `DPAPI_PREFIX` 付き暗号文の値は `"***"`、`mpv.extra_args` は
+/// 引数トークン単位マスク、それ以外はテキストマスクを通した値。
 fn settings_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<String, DiagError> {
     let settings = ctx.db.settings_list()?;
     let map: serde_json::Map<String, serde_json::Value> = settings
@@ -430,6 +475,8 @@ fn settings_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<String, DiagE
             let v =
                 if is_secret_setting(&key) || value.starts_with(crate::util::dpapi::DPAPI_PREFIX) {
                     "***".to_string()
+                } else if key == "mpv.extra_args" {
+                    mask_extra_args_setting(&value, masker)
                 } else {
                     masker.mask(&value)
                 };
@@ -1108,5 +1155,40 @@ mod tests {
         let unix_diff_case = m.mask("cfg=/home/alice/.config/ytb");
         assert!(!unix_diff_case.contains("<HOME>"), "{unix_diff_case}");
         assert_eq!(unix_diff_case, "cfg=/home/***/.config/ytb");
+    }
+
+    /// `mpv.extra_args` の診断マスクで、`split_extra_args` 準拠の引数境界・引用符・空白区切りを
+    /// 保持しつつ、後続オプションを残し空白を含む引用済みパスを伏せ字化することを検証する。
+    #[test]
+    fn settings_json_masks_mpv_extra_args_per_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect(&dir.path().join("diag_extra_args.db")).unwrap();
+        let raw_extra_args = concat!(
+            r"--screenshot-directory=C:\Users\Public  --volume=60 ",
+            r#"--icc-profile="C:\Users\Jane Doe\foo.icc" "#,
+            r"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe",
+        );
+        db.setting_set("mpv.extra_args", raw_extra_args).unwrap();
+
+        let resolver = YtDlpResolver::new(None);
+        let ctx = DiagContext {
+            db: &db,
+            ytdlp: &resolver,
+            log_dir: None,
+            data_dir: None,
+            config_dir: None,
+            home_dir: None,
+            windowing: "other",
+            runtime_version: "test",
+        };
+        let m = Masker::from_context(&ctx);
+        let json = settings_json(&ctx, &m).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let expected = concat!(
+            r"--screenshot-directory=C:\Users\***  --volume=60 ",
+            r#"--icc-profile="C:\Users\***\foo.icc" "#,
+            r"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe",
+        );
+        assert_eq!(v["mpv.extra_args"], expected);
     }
 }
