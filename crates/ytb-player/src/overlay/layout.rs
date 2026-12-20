@@ -24,6 +24,12 @@ pub const ALL_BUTTONS_MIN_WINDOW_WIDTH_LOGICAL: f64 = 106.0;
 
 /// 下部コントロールバーの論理高さ（px）。
 pub const CONTROL_BAR_HEIGHT_LOGICAL: f64 = 64.0;
+/// VOD ホバー時刻ピル表示時に下部バー描画クアッド上端へ付与する透明ヘッドルーム（論理 px）。
+pub const SEEK_PILL_HEADROOM_LOGICAL: f64 = 16.0;
+/// 静的状態バッジの論理幅（px）。
+pub const STATUS_BADGE_WIDTH_LOGICAL: f64 = 86.0;
+/// 静的状態バッジの論理高さ（px）。
+pub const STATUS_BADGE_HEIGHT_LOGICAL: f64 = 20.0;
 /// 下部コントロールバーの上余白（px）。
 pub const CONTROL_BAR_TOP_PADDING_LOGICAL: f64 = 6.0;
 /// 下部コントロールバーの上段シーク行の論理高さ（px）。
@@ -956,6 +962,81 @@ pub fn title_bar_height_px(scale_factor: f64, surface_height: u32) -> u32 {
 /// 論理高さ `64 px` に対する下部コントロールバー物理ピクセル高さを算出する（サーフェス高さ上限へクランプ）。
 pub fn control_bar_height_px(scale_factor: f64, surface_height: u32) -> u32 {
     scaled_bar_height_px(CONTROL_BAR_HEIGHT_LOGICAL, scale_factor, surface_height)
+}
+
+/// ホバー時刻ピル表示時に下部バー描画クアッド上端へ付与する透明ヘッドルーム（物理 px）を算出する。
+pub fn control_bar_headroom_px(scale_factor: f64, surface_height: u32, bar_height_px: u32) -> u32 {
+    if surface_height == 0 || bar_height_px == 0 {
+        return 0;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let raw = (SEEK_PILL_HEADROOM_LOGICAL * scale).round().max(1.0) as u32;
+    raw.min(surface_height.saturating_sub(bar_height_px))
+}
+
+/// 静的状態バッジの配置矩形と、`row2`（静的ベース層）に収まるかどうかを返す。
+/// - 戻り値 `Some((rect, true))`: 下段左右グループ間の空き領域へ非重複で配置できる（静的層へ描画）。
+/// - 戻り値 `Some((rect, false))`: 狭幅のため上段中央へ配置する（動的層の後で重ね描画）。
+pub fn compute_status_badge_placement(layout: &ControlBarLayout) -> Option<(LogicalRect, bool)> {
+    let bar = layout.bar_rect;
+    let inner_left = CONTROL_BAR_PADDING_X_LOGICAL;
+    let inner_right = (bar.width - CONTROL_BAR_PADDING_X_LOGICAL).max(inner_left);
+    let inner_width = (inner_right - inner_left).max(0.0);
+    if inner_width < 24.0 {
+        return None;
+    }
+
+    let row1_y = bar.y + CONTROL_BAR_TOP_PADDING_LOGICAL;
+    let row2_y = row1_y + CONTROL_BAR_SEEK_ROW_HEIGHT_LOGICAL + CONTROL_BAR_ROW_GAP_LOGICAL;
+    let row2_h = CONTROL_BAR_BUTTON_ROW_HEIGHT_LOGICAL;
+
+    let mut left_end = inner_left;
+    let mut right_start = inner_right;
+    for item in &layout.widgets {
+        if item.rect.y < row2_y - 0.5 {
+            continue;
+        }
+        match item.widget {
+            ControlWidget::SpeedButton
+            | ControlWidget::SubtitleButton
+            | ControlWidget::Fullscreen => {
+                right_start = right_start.min(item.rect.x);
+            }
+            _ => {
+                left_end = left_end.max(item.rect.right());
+            }
+        }
+    }
+    if let Some(vol_rect) = layout.volume_label_rect {
+        if vol_rect.y >= row2_y - 0.5 {
+            left_end = left_end.max(vol_rect.right());
+        }
+    }
+
+    let gap = right_start - left_end;
+    let badge_h = STATUS_BADGE_HEIGHT_LOGICAL.min(row2_h);
+    if gap >= STATUS_BADGE_WIDTH_LOGICAL + 8.0 {
+        let rect = LogicalRect {
+            x: left_end + (gap - STATUS_BADGE_WIDTH_LOGICAL) * 0.5,
+            y: row2_y + (row2_h - badge_h) * 0.5,
+            width: STATUS_BADGE_WIDTH_LOGICAL,
+            height: badge_h,
+        };
+        return Some((rect, true));
+    }
+
+    let badge_w = STATUS_BADGE_WIDTH_LOGICAL.min(inner_width);
+    let rect = LogicalRect {
+        x: inner_left + (inner_width - badge_w) * 0.5,
+        y: row1_y + (CONTROL_BAR_SEEK_ROW_HEIGHT_LOGICAL - badge_h) * 0.5,
+        width: badge_w,
+        height: badge_h,
+    };
+    Some((rect, false))
 }
 
 fn scaled_bar_height_px(logical_height: f64, scale_factor: f64, surface_height: u32) -> u32 {

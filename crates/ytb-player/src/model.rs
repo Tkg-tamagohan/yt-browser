@@ -204,6 +204,42 @@ pub struct StreamFailure {
     pub message: String,
 }
 
+/// 再生窓下部コントロールバーへ表示する静的状態バッジ（アニメーションなし）。
+/// 表示優先度は `Error > Reconnecting > Buffering > None`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaybackStatusBadge {
+    #[default]
+    None,
+    Buffering,
+    Reconnecting,
+    Error,
+}
+
+impl PlaybackStatusBadge {
+    /// 再生状態フラグから優先度順（`Error > Reconnecting > Buffering > None`）にバッジを決定する。
+    pub fn resolve(has_error: bool, reconnecting: bool, buffering: bool) -> Self {
+        if has_error {
+            Self::Error
+        } else if reconnecting {
+            Self::Reconnecting
+        } else if buffering {
+            Self::Buffering
+        } else {
+            Self::None
+        }
+    }
+
+    /// 静的バッジに表示する短い日本語ラベルを返す。
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Buffering => Some("バッファ中"),
+            Self::Reconnecting => Some("再接続中"),
+            Self::Error => Some("再生エラー"),
+        }
+    }
+}
+
 /// PCM キューへの追加がキャンセルまたは形式不正で中断されたことを示す。
 pub type StreamingPcmPushError = crate::ringbuf::SpscPcmWriteError;
 

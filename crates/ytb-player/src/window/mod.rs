@@ -9,7 +9,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use crate::error::YtbError;
-use crate::model::{due_frame_tolerance, SidSelection, TimedYuv420Frame};
+use crate::model::{due_frame_tolerance, PlaybackStatusBadge, SidSelection, TimedYuv420Frame};
 use crate::overlay::{
     build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
     compute_popover_layout, control_bar_height_px, effective_overlay_scale,
@@ -119,6 +119,7 @@ pub(super) struct OverlayKeyInputsStamp {
     pressed_popover_item: Option<PopoverItemId>,
     popover_scroll_offset: usize,
     seeking: bool,
+    status_badge: PlaybackStatusBadge,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -183,6 +184,9 @@ struct PlayerWindowApp {
     popover_cache: PopoverOverlayCache,
     overlay_visible: bool,
     overlay_hide_deadline: Option<Instant>,
+    cursor_visible: bool,
+    window_focused: bool,
+    last_status_badge: PlaybackStatusBadge,
     open_popover: Option<PopoverKind>,
     hovered_popover_item: Option<PopoverItemId>,
     pressed_popover_item: Option<PopoverItemId>,
@@ -277,6 +281,9 @@ impl PlayerWindowApp {
             popover_cache: PopoverOverlayCache::new(),
             overlay_visible: false,
             overlay_hide_deadline: None,
+            cursor_visible: true,
+            window_focused: true,
+            last_status_badge: PlaybackStatusBadge::None,
             open_popover: None,
             hovered_popover_item: None,
             pressed_popover_item: None,
@@ -584,6 +591,7 @@ impl PlayerWindowApp {
         self.overlay_hide_deadline = if !want_visible
             || has_active_interaction
             || hit.is_some_and(|h| h.suppresses_auto_hide())
+            || self.active_status_badge() != PlaybackStatusBadge::None
         {
             None
         } else {
@@ -680,7 +688,11 @@ impl PlayerWindowApp {
     }
 
     fn ensure_overlay_visual_keys(&mut self, surface_width: u32, surface_height: u32) {
-        if !self.overlay_visible || surface_width == 0 || surface_height == 0 {
+        let status_badge = self.active_status_badge();
+        if (!self.overlay_visible && status_badge == PlaybackStatusBadge::None)
+            || surface_width == 0
+            || surface_height == 0
+        {
             self.clear_cached_overlay_keys();
             return;
         }
@@ -736,7 +748,7 @@ impl PlayerWindowApp {
             Some(ActiveControlDrag::Seek { .. })
         );
         let stamp = OverlayKeyInputsStamp {
-            overlay_visible: true,
+            overlay_visible: self.overlay_visible,
             surface_width,
             surface_height,
             scale_milli,
@@ -756,6 +768,7 @@ impl PlayerWindowApp {
             pressed_popover_item: self.pressed_popover_item,
             popover_scroll_offset: self.popover_scroll_offset,
             seeking,
+            status_badge,
         };
         if snap_consistent && self.cached_overlay_keys_stamp == Some(stamp) {
             return;
@@ -769,6 +782,7 @@ impl PlayerWindowApp {
             flags,
             &snap,
             position,
+            status_badge,
         );
         #[cfg(test)]
         {
@@ -794,7 +808,11 @@ impl PlayerWindowApp {
         surface_width: u32,
         surface_height: u32,
     ) -> OverlayFrameVisualKeys {
-        if !self.overlay_visible || surface_width == 0 || surface_height == 0 {
+        let status_badge = self.active_status_badge();
+        if (!self.overlay_visible && status_badge == PlaybackStatusBadge::None)
+            || surface_width == 0
+            || surface_height == 0
+        {
             return OverlayFrameVisualKeys::default();
         }
         let (scale_milli, scale) = self.resolve_overlay_scale_and_milli();
@@ -809,6 +827,7 @@ impl PlayerWindowApp {
             flags,
             &snap,
             position,
+            status_badge,
         )
     }
 
@@ -822,9 +841,10 @@ impl PlayerWindowApp {
         flags: WindowControlFlags,
         snap: &WindowOverlaySnapshot,
         position: f64,
+        status_badge: PlaybackStatusBadge,
     ) -> OverlayFrameVisualKeys {
         let top_height_px = title_bar_height_px(scale, surface_height);
-        let title_bar = if top_height_px > 0 {
+        let title_bar = if self.overlay_visible && top_height_px > 0 {
             Some(TitleBarVisualKey {
                 surface_width,
                 bar_height_px: top_height_px,
@@ -846,7 +866,10 @@ impl PlayerWindowApp {
         let bottom_height_px = control_bar_height_px(scale, surface_height);
         let control_layout =
             compute_control_bar_layout((logical_w, logical_h), snap.is_live, has_hour);
-        let control_bar = if bottom_height_px > 0 && control_layout.is_some() {
+        let control_bar = if (self.overlay_visible || status_badge != PlaybackStatusBadge::None)
+            && bottom_height_px > 0
+            && control_layout.is_some()
+        {
             let track_width_px = control_layout
                 .as_ref()
                 .and_then(|l| l.seek_track_rect)
@@ -888,33 +911,38 @@ impl PlayerWindowApp {
                     self.active_control_drag,
                     Some(ActiveControlDrag::Seek { .. })
                 ),
+                status_badge,
             })
         } else {
             None
         };
 
-        let popover = self.open_popover.and_then(|kind| {
-            let ctrl = control_layout.as_ref()?;
-            let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
-            let layout = compute_popover_layout(
-                kind,
-                (logical_w, logical_h),
-                ctrl,
-                &item_ids,
-                self.popover_scroll_offset,
-            )?;
-            build_popover_visual_key(
-                &layout,
-                surface_width,
-                surface_height,
-                scale,
-                quantize_speed_centi(snap.speed),
-                snap.sid,
-                &snap.sub_tracks,
-                self.hovered_popover_item,
-                self.pressed_popover_item,
-            )
-        });
+        let popover = if self.overlay_visible {
+            self.open_popover.and_then(|kind| {
+                let ctrl = control_layout.as_ref()?;
+                let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
+                let layout = compute_popover_layout(
+                    kind,
+                    (logical_w, logical_h),
+                    ctrl,
+                    &item_ids,
+                    self.popover_scroll_offset,
+                )?;
+                build_popover_visual_key(
+                    &layout,
+                    surface_width,
+                    surface_height,
+                    scale,
+                    quantize_speed_centi(snap.speed),
+                    snap.sid,
+                    &snap.sub_tracks,
+                    self.hovered_popover_item,
+                    self.pressed_popover_item,
+                )
+            })
+        } else {
+            None
+        };
 
         OverlayFrameVisualKeys {
             title_bar,
@@ -923,7 +951,90 @@ impl PlayerWindowApp {
         }
     }
 
-    /// 最小化・非表示・フォーカス喪失時にオーバーレイ状態をクリアする（再描画要求は発行しない）。
+    /// OS カーソルの可視状態をキャッシュ付きで切り替える（変化時のみ winit へ伝播）。
+    pub(super) fn set_os_cursor_visible(&mut self, visible: bool) {
+        if self.cursor_visible == visible {
+            return;
+        }
+        self.cursor_visible = visible;
+        if let Some(window) = self.window.as_ref() {
+            window.set_cursor_visible(visible);
+        }
+    }
+
+    pub(super) fn has_active_overlay_interaction(&self) -> bool {
+        self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+            || self.pressed_popover_item.is_some()
+            || self.active_control_drag.is_some()
+            || self.open_popover.is_some()
+    }
+
+    /// 現在の再生状態・リンク信号から静的状態バッジ（優先度 `Error > Reconnecting > Buffering > None`）を算出する。
+    pub(super) fn active_status_badge(&self) -> PlaybackStatusBadge {
+        let (video, audio, _generation) = self.link.playback();
+        let has_error = self.link.session_playback_error()
+            || self.link.has_render_failure()
+            || video.as_ref().is_some_and(|v| v.has_failure())
+            || audio.as_ref().is_some_and(|a| a.stream_failure().is_some());
+        PlaybackStatusBadge::resolve(
+            has_error,
+            self.link.session_reconnecting(),
+            self.link.session_paused_for_cache(),
+        )
+    }
+
+    /// 自動非表示期限満了時の専用処理。
+    /// `clear_overlay_state_without_repaint()` 自体はカーソルを非表示へ倒さず、ここでのみ判定して隠す。
+    fn hide_overlay_on_deadline_expired(&mut self, hidden: bool) {
+        let can_hide_cursor = should_hide_os_cursor(
+            self.window_focused,
+            hidden,
+            false,
+            self.last_cursor_logical.is_some(),
+            self.is_dragging(),
+            self.has_active_overlay_interaction(),
+            self.active_status_badge() != PlaybackStatusBadge::None,
+        );
+        self.clear_overlay_state_without_repaint();
+        if can_hide_cursor {
+            self.set_os_cursor_visible(false);
+        }
+        self.request_overlay_repaint_if_changed();
+    }
+
+    fn handle_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+        self.set_os_cursor_visible(true);
+        if !focused {
+            self.end_active_drag(false);
+            self.release_button_capture();
+            self.right_click_tracker.cancel();
+            self.clear_overlay_state_without_repaint();
+            self.request_overlay_repaint_if_changed();
+        }
+    }
+
+    fn handle_window_hidden_if_needed(&mut self, hidden: bool) {
+        if hidden
+            && (self.overlay_visible
+                || self.overlay_hide_deadline.is_some()
+                || !self.cursor_visible)
+        {
+            // 非表示（最小化・幅高 0）時は再描画要求を発行せずオーバーレイ状態だけ破棄し、カーソルは必ず復帰する。
+            self.set_os_cursor_visible(true);
+            self.release_button_capture();
+            self.clear_overlay_state_without_repaint();
+        }
+    }
+
+    fn restore_cursor_and_release_interaction(&mut self) {
+        self.set_os_cursor_visible(true);
+        self.end_active_drag(false);
+        self.release_button_capture();
+    }
+
+    /// 最小化・非表示・フォーカス喪失時にオーバーレイ状態をクリアする（再描画要求やカーソル非表示は発行しない）。
     fn clear_overlay_state_without_repaint(&mut self) {
         self.overlay_visible = false;
         self.overlay_hide_deadline = None;
@@ -943,7 +1054,10 @@ impl PlayerWindowApp {
     fn request_overlay_repaint_if_changed(&mut self) {
         let dims = self.surface_dimensions();
         self.ensure_overlay_visual_keys_for_dims(dims);
-        let changed = self.overlay_visible != self.last_drawn_overlay_visible
+        let want_any_overlay = self.cached_overlay_keys.title_bar.is_some()
+            || self.cached_overlay_keys.control_bar.is_some()
+            || self.cached_overlay_keys.popover.is_some();
+        let changed = want_any_overlay != self.last_drawn_overlay_visible
             || self.last_drawn_overlay_keys_gen != Some(self.cached_overlay_keys_gen);
         if !changed {
             return;
@@ -974,6 +1088,25 @@ pub(super) fn should_keep_display_awake(
     eof_reached: bool,
 ) -> bool {
     has_media && !paused && !paused_for_cache && !eof_reached
+}
+
+/// オーバーレイ自動非表示期限満了時に OS カーソルも非表示化してよいか判定する純粋関数。
+pub(super) fn should_hide_os_cursor(
+    window_focused: bool,
+    hidden: bool,
+    overlay_visible: bool,
+    cursor_in_window: bool,
+    is_dragging: bool,
+    has_active_interaction: bool,
+    has_status_badge: bool,
+) -> bool {
+    window_focused
+        && !hidden
+        && !overlay_visible
+        && cursor_in_window
+        && !is_dragging
+        && !has_active_interaction
+        && !has_status_badge
 }
 
 fn window_wake_schedule(
@@ -1061,23 +1194,17 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             WindowEvent::CloseRequested => {
                 #[cfg(windows)]
                 self.shutdown_smtc();
-                self.end_active_drag(false);
-                self.release_button_capture();
+                self.restore_cursor_and_release_interaction();
                 self.link.request_shutdown();
                 event_loop.exit();
             }
             WindowEvent::Destroyed => {
                 #[cfg(windows)]
                 self.shutdown_smtc();
-                self.end_active_drag(false);
-                self.release_button_capture();
+                self.restore_cursor_and_release_interaction();
             }
-            WindowEvent::Focused(false) => {
-                self.end_active_drag(false);
-                self.release_button_capture();
-                self.right_click_tracker.cancel();
-                self.clear_overlay_state_without_repaint();
-                self.request_overlay_repaint_if_changed();
+            WindowEvent::Focused(focused) => {
+                self.handle_window_focused(focused);
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.handle_scale_factor_changed(scale_factor);
@@ -1142,10 +1269,28 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .map(|playback| playback.pacing_position_seconds())
             .unwrap_or_else(|| self.link.fallback_seconds());
         let hidden = self.is_window_hidden();
-        if hidden && (self.overlay_visible || self.overlay_hide_deadline.is_some()) {
-            // 非表示（最小化・幅高 0）時は再描画要求を発行せずオーバーレイ状態だけ破棄する。
-            self.release_button_capture();
-            self.clear_overlay_state_without_repaint();
+        self.handle_window_hidden_if_needed(hidden);
+        let status_badge = self.active_status_badge();
+        if status_badge != PlaybackStatusBadge::None {
+            self.overlay_hide_deadline = None;
+            self.set_os_cursor_visible(true);
+        }
+        if !hidden {
+            let badge_changed = status_badge != self.last_status_badge;
+            self.last_status_badge = status_badge;
+            if badge_changed {
+                if status_badge == PlaybackStatusBadge::None && self.overlay_visible {
+                    if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
+                        let (_, scale) = self.resolve_overlay_scale_and_milli();
+                        self.refresh_hover_and_hide_deadline(
+                            (f64::from(w) / scale, f64::from(h) / scale),
+                            scale,
+                            w,
+                        );
+                    }
+                }
+                self.request_overlay_repaint_if_changed();
+            }
         }
         if let Some((_, emitted_rev)) = self.pending_seek_preview {
             if self.link.seek_revision() != emitted_rev {
@@ -1251,8 +1396,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         );
         self.overlay_hide_deadline = hide_merge.remaining_deadline;
         if hide_merge.expired {
-            self.clear_overlay_state_without_repaint();
-            self.request_overlay_repaint_if_changed();
+            self.hide_overlay_on_deadline_expired(hidden);
         }
         let final_schedule = hide_merge.schedule;
         match (frame_or_resize_schedule, final_schedule) {
@@ -1281,8 +1425,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 let now = Instant::now();
                 if hide_at <= now {
                     self.overlay_hide_deadline = None;
-                    self.clear_overlay_state_without_repaint();
-                    self.request_overlay_repaint_if_changed();
+                    self.hide_overlay_on_deadline_expired(hidden);
                     event_loop.set_control_flow(ControlFlow::Wait);
                 } else {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(hide_at));
@@ -1297,8 +1440,7 @@ impl Drop for PlayerWindowApp {
         #[cfg(windows)]
         self.shutdown_smtc();
         self.execution_state.set_active(false);
-        self.end_active_drag(false);
-        self.release_button_capture();
+        self.restore_cursor_and_release_interaction();
     }
 }
 

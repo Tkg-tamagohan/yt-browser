@@ -137,6 +137,7 @@ fn sample_control_bar_key(
         hovered_widget: Some(ControlWidget::SeekTrack),
         pressed_widget: None,
         seeking: false,
+        status_badge: ytb_player::model::PlaybackStatusBadge::None,
     }
 }
 
