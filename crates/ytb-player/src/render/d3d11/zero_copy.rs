@@ -23,6 +23,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use crate::error::YtbError;
 use crate::model::GpuVideoFrameHandle;
 
+/// B-1 自動退避リングのスロット数（`K = 5`）。
+/// 単一 `ID3D11Device`・単一即時コンテキスト上で `device_lock` による直列化・SRV 即時解除・
+/// `device_generation` 検証が成り立つ限り、`ID3D11Query`/Fence による遅延解放キューなしで
+/// GPU 実行順序が保証される。複数デバイスや Deferred Context・クロス API 共有（#598 等）を
+/// 導入する場合は、遅延解放キューの要否を再評価すること。
 pub(crate) const ZERO_COPY_RING_SLOTS: usize = 5;
 
 /// `Texture2DArray` 直接 SRV 経路（B-2）で共有する `(Y SRV, UV SRV)` ペア。
@@ -263,7 +268,7 @@ unsafe impl Send for RingPoolInner {}
 // 保持する COM ビュー自体は共有読み取りのみのため Sync は安全。
 unsafe impl Sync for RingPoolInner {}
 
-/// B-1 自動退避用: 同一 `ID3D11Device` 上の独立 `NV12` / `P010` テクスチャリング（`K = 4`）。
+/// B-1 自動退避用: 同一 `ID3D11Device` 上の独立 `NV12` / `P010` テクスチャリング（`K = 5`）。
 /// 共有ハンドルやクロス API フェンスを使わず、同一デバイス内の `CopySubresourceRegion` で完結する。
 pub struct D3d11ZeroCopyRing {
     shared: D3d11SharedDeviceContext,
@@ -377,6 +382,12 @@ pub(super) struct D3d11RingSlotLease {
 
 impl Drop for D3d11RingSlotLease {
     fn drop(&mut self) {
+        // 不変条件: 本経路は単一 ID3D11Device・単一即時コンテキストのみを使用し、
+        // CopySubresourceRegion / 描画 / ピーク計測のすべてが device_lock で直列化されるうえ、
+        // 描画・計測後に SRV バインドが即解除され device_generation 検証も通る。
+        // この単一即時コンテキスト前提では GPU コマンドは発行順実行されるため、
+        // ID3D11Query/Fence 遅延解放なしで即時返却しても次フレーム上書きレースや UAF は起きない。
+        // （複数デバイス / Deferred Context / クロス API 共有導入時は本不変条件を再検討すること。）
         let mut free = crate::sync::lock_or_recover(&self.pool.free_indices);
         free.push(self.slot_index);
         self.pool.slot_available.notify_one();
@@ -391,7 +402,7 @@ pub(super) enum D3d11ZeroCopyInner {
         srvs: Arc<DirectArraySrvs>,
         _owner: Arc<dyn Any + Send + Sync>,
     },
-    /// B-1 自動退避経路: 同一デバイス内 `K = 4` 独立リングスロットをサンプルする。
+    /// B-1 自動退避経路: 同一デバイス内 `K = 5` 独立リングスロットをサンプルする。
     RingSlot { lease: Arc<D3d11RingSlotLease> },
 }
 

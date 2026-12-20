@@ -1047,6 +1047,134 @@ fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn i600_b1_ring_render_offscreen_drop_and_overwrite_with_distinct_color() {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_WRITE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+    use ytb_player::render::D3d11ZeroCopyRing;
+
+    let renderer = crate::shared_headless_renderer().unwrap();
+    let shared_ctx = renderer.shared_device_context();
+    if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
+        return;
+    }
+
+    let (w, h) = (16_u32, 16_u32);
+    let default_desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        ..default_desc
+    };
+    let mut src_tex = None;
+    let mut staging_tex = None;
+    // SAFETY: `shared_ctx.device()` は有効な `ID3D11Device` であり、両記述子は整合した NV12 寸法を持つ。
+    unsafe {
+        shared_ctx
+            .device()
+            .CreateTexture2D(&default_desc, None, Some(&mut src_tex))
+            .unwrap();
+        shared_ctx
+            .device()
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+            .unwrap();
+    }
+    let src_tex = src_tex.unwrap();
+    let staging_tex = staging_tex.unwrap();
+
+    let mut ring = D3d11ZeroCopyRing::new(shared_ctx.clone());
+    let cancel = AtomicBool::new(false);
+    let opts = RenderColorOptions {
+        metadata: VideoColorMetadata {
+            color_space: YuvColorSpace::Bt709,
+            range: VideoColorRange::Limited,
+            transfer: HdrTransfer::Sdr,
+            ..VideoColorMetadata::default()
+        },
+        ..RenderColorOptions::default()
+    };
+
+    // K=5 を 2 周以上（12 回）回し、描画直後に drop したスロットを別色で即時上書きしても色が混ざらないこと。
+    for i in 0..12_u32 {
+        let is_red = i.is_multiple_of(2);
+        let (y_val, u_val, v_val) = if is_red {
+            (63_u8, 102_u8, 240_u8)
+        } else {
+            (32_u8, 240_u8, 118_u8)
+        };
+        // SAFETY: `device_lock` 獲得下で `staging_tex` を `Map(WRITE)` し、Y/UV 境界内へ書き込んでコピーする。
+        unsafe {
+            let _lock = shared_ctx.device_lock().lock();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            shared_ctx
+                .context()
+                .Map(&staging_tex, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                .unwrap();
+            let pitch = mapped.RowPitch as usize;
+            let base = mapped.pData as *mut u8;
+            for row in 0..h as usize {
+                std::slice::from_raw_parts_mut(base.add(row * pitch), w as usize).fill(y_val);
+            }
+            let uv_base = base.add(h as usize * pitch);
+            for cy in 0..(h as usize / 2) {
+                let row = std::slice::from_raw_parts_mut(uv_base.add(cy * pitch), w as usize);
+                for pair in row.as_chunks_mut::<2>().0 {
+                    pair[0] = u_val;
+                    pair[1] = v_val;
+                }
+            }
+            shared_ctx.context().Unmap(&staging_tex, 0);
+            shared_ctx
+                .context()
+                .CopySubresourceRegion(&src_tex, 0, 0, 0, 0, &staging_tex, 0, None);
+        }
+
+        let gpu = ring
+            .copy_from_array_slice(&src_tex, 0, w, h, false, &cancel)
+            .unwrap()
+            .expect("B-1 リングスロットを取得できること");
+        let frame = Yuv420Frame::new_gpu(w, h, 8, 1, 1, false, gpu);
+        let rgba = renderer
+            .render_offscreen_with_options(&frame, &opts)
+            .unwrap();
+        drop(frame);
+
+        let center = (((h / 2) * w) + (w / 2)) as usize * 4;
+        let px = &rgba.pixels[center..center + 4];
+        if is_red {
+            assert!(
+                px[0] > 180 && px[1] < 60 && px[2] < 60,
+                "iter={i} で赤を保持すること: {px:?}"
+            );
+        } else {
+            assert!(
+                px[2] > 180 && px[0] < 60 && px[1] < 60,
+                "iter={i} で青を保持すること: {px:?}"
+            );
+        }
+    }
+}
+
 fn mean_rgb_diff(a: &[u8], b: &[u8]) -> f64 {
     assert_eq!(a.len(), b.len());
     let mut sum = 0.0_f64;
