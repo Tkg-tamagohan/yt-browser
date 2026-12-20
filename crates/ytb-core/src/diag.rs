@@ -353,9 +353,9 @@ impl Masker {
         self.mask(&String::from_utf8_lossy(bytes))
     }
 
-    /// マスク規則をテキストへ適用する。
-    pub fn mask(&self, text: &str) -> String {
-        let mut out: Cow<'_, str> = Cow::Borrowed(text);
+    /// 既知ディレクトリ（`<LOG_DIR>` 等）を優先して置換する。
+    fn mask_known_paths<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Cow<'a, str> = Cow::Borrowed(text);
         // 1. 既知ディレクトリ（先に潰すと汎用ユーザーディレクトリ規則より優先される）
         for (matcher, to) in &self.known_paths {
             match matcher {
@@ -371,6 +371,12 @@ impl Masker {
                 }
             }
         }
+        out
+    }
+
+    /// URL クエリ・JSON・認証/Cookie/API キーヘッダ・単独 Bearer/API キーを伏せ字化する。
+    fn mask_secrets<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Cow<'a, str> = Cow::Borrowed(text);
         let re = mask_regexes();
         // 2. URL クエリの秘匿名
         if let Cow::Owned(next) = re.re_query.replace_all(&out, "${1}***") {
@@ -400,6 +406,13 @@ impl Masker {
         if let Cow::Owned(next) = re.re_api_key.replace_all(&out, "***") {
             out = Cow::Owned(next);
         }
+        out
+    }
+
+    /// 汎用ユーザーディレクトリ（Windows / Linux / macOS）を伏せ字化する。
+    fn mask_home_dirs<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Cow<'a, str> = Cow::Borrowed(text);
+        let re = mask_regexes();
         // 6. 汎用ユーザーディレクトリ
         if let Cow::Owned(next) = re.re_home_win.replace_all(&out, "${1}***") {
             out = Cow::Owned(next);
@@ -410,7 +423,15 @@ impl Masker {
         if let Cow::Owned(next) = re.re_home_mac.replace_all(&out, "${1}***") {
             out = Cow::Owned(next);
         }
-        out.into_owned()
+        out
+    }
+
+    /// マスク規則をテキストへ適用する。
+    pub fn mask(&self, text: &str) -> String {
+        let step1 = self.mask_known_paths(text);
+        let step2 = self.mask_secrets(&step1);
+        let step3 = self.mask_home_dirs(&step2);
+        step3.into_owned()
     }
 }
 
@@ -420,15 +441,19 @@ fn is_secret_setting(key: &str) -> bool {
     SECRET_SETTING_FRAGMENTS.iter().any(|f| k.contains(f))
 }
 
-/// `mpv.extra_args` 設定値を、`split_extra_args` と同一の引用規則で
-/// 各引数トークン範囲ごとに `masker.mask` へ通す（元の引用符と空白区切り構造を保持）。
+/// `mpv.extra_args` 設定値に対し、まず文字列全体へ既知パス置換・秘匿情報マスクを適用し
+/// （引用符なし `Authorization: Bearer <token>` や `Cookie:` 等の空白跨ぎ秘匿値を確実に伏せ字化）、
+/// 続いて `split_extra_args` と同一の引用規則で各引数トークン範囲ごとに汎用ユーザーディレクトリ
+/// マスクのみを適用する（元の引用符と空白区切り構造を保持）。
 fn mask_extra_args_setting(value: &str, masker: &Masker) -> String {
-    let mut out = String::with_capacity(value.len());
+    let step1 = masker.mask_known_paths(value);
+    let masked = masker.mask_secrets(&step1);
+    let mut out = String::with_capacity(masked.len());
     let mut token_start: Option<usize> = None;
     let mut quote: Option<char> = None;
     let mut prev_unquoted_eq = false;
 
-    for (idx, ch) in value.char_indices() {
+    for (idx, ch) in masked.char_indices() {
         match quote {
             Some(q) => {
                 if ch == q {
@@ -445,7 +470,7 @@ fn mask_extra_args_setting(value: &str, masker: &Masker) -> String {
                     prev_unquoted_eq = false;
                 } else if ch.is_whitespace() {
                     if let Some(start) = token_start.take() {
-                        out.push_str(&masker.mask(&value[start..idx]));
+                        out.push_str(&masker.mask_home_dirs(&masked[start..idx]));
                     }
                     out.push(ch);
                     prev_unquoted_eq = false;
@@ -459,7 +484,7 @@ fn mask_extra_args_setting(value: &str, masker: &Masker) -> String {
         }
     }
     if let Some(start) = token_start {
-        out.push_str(&masker.mask(&value[start..]));
+        out.push_str(&masker.mask_home_dirs(&masked[start..]));
     }
     out
 }
@@ -1157,18 +1182,25 @@ mod tests {
         assert_eq!(unix_diff_case, "cfg=/home/***/.config/ytb");
     }
 
-    /// `mpv.extra_args` の診断マスクで、`split_extra_args` 準拠の引数境界・引用符・空白区切りを
-    /// 保持しつつ、後続オプションを残し空白を含む引用済みパスを伏せ字化することを検証する。
+    /// `mpv.extra_args` の診断マスクで、まず全体へ秘匿情報マスク（空白跨ぎの未引用
+    /// `Authorization: Bearer` 等を含む）を適用したうえで、`split_extra_args` 準拠の
+    /// 引数境界・引用符・空白区切りを保持して後続オプションを残し、空白を含む引用済みパスを
+    /// 伏せ字化することを検証する。
     #[test]
     fn settings_json_masks_mpv_extra_args_per_token() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::connect(&dir.path().join("diag_extra_args.db")).unwrap();
-        let raw_extra_args = concat!(
-            r"--screenshot-directory=C:\Users\Public  --volume=60 ",
-            r#"--icc-profile="C:\Users\Jane Doe\foo.icc" "#,
+        let auth_hdr = format!("{}{}", "Author", "ization");
+        let bearer_word = format!("{}{}", "Bea", "rer");
+        let fake_token = format!("{}_{}", "extra_tok", "0123456789abcdef");
+        let raw_extra_args = format!(
+            "{} {} {} {}",
+            format_args!("--http-header-fields={auth_hdr}: {bearer_word} {fake_token}"),
+            r"--screenshot-directory=C:\Users\Public  --volume=60",
+            r#"--icc-profile="C:\Users\Jane Doe\foo.icc""#,
             r"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe",
         );
-        db.setting_set("mpv.extra_args", raw_extra_args).unwrap();
+        db.setting_set("mpv.extra_args", &raw_extra_args).unwrap();
 
         let resolver = YtDlpResolver::new(None);
         let ctx = DiagContext {
@@ -1184,11 +1216,15 @@ mod tests {
         let m = Masker::from_context(&ctx);
         let json = settings_json(&ctx, &m).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let expected = concat!(
-            r"--screenshot-directory=C:\Users\***  --volume=60 ",
-            r#"--icc-profile="C:\Users\***\foo.icc" "#,
+        let actual = v["mpv.extra_args"].as_str().unwrap();
+        assert!(!actual.contains(&fake_token), "token leaked: {actual}");
+        let expected = format!(
+            "{} {} {} {}",
+            format_args!("--http-header-fields={auth_hdr}: {bearer_word} ***"),
+            r"--screenshot-directory=C:\Users\***  --volume=60",
+            r#"--icc-profile="C:\Users\***\foo.icc""#,
             r"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe",
         );
-        assert_eq!(v["mpv.extra_args"], expected);
+        assert_eq!(actual, expected);
     }
 }

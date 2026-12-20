@@ -222,15 +222,17 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
 }
 
 /// `--script-opts=` の値をカンマ区切りエントリ列へ分割する。
-/// `ytb-core` の `split_extra_args` と同一規則（エントリ先頭または未引用の最初の `=` 直後の
-/// `"`/`'` のみ引用開始、未引用値途中の `'` はリテラル保持、バックスラッシュはエスケープしない）で解釈する。
+/// 引用開始はエントリ先頭または未引用の最初の `=` 直後の `"`/`'` のみとし、
+/// 未引用値途中の `'` はリテラル保持する。引用符外の `\,` / `\\` は
+/// `split_mpv_list` と同様にエスケープ文字としてリテラル採用し、その他の `\` はそのまま保持する。
 fn split_script_opts(input: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
     let mut seen_eq = false;
     let mut after_first_eq = false;
-    for ch in input.chars() {
+    let mut characters = input.chars().peekable();
+    while let Some(ch) = characters.next() {
         if let Some(active) = quote {
             if ch == active {
                 quote = None;
@@ -245,7 +247,13 @@ fn split_script_opts(input: &str) -> Vec<String> {
             quote = Some(ch);
             continue;
         }
-        if ch == ',' {
+        if ch == '\\' {
+            if let Some(escaped) = characters.next_if(|c| matches!(c, ',' | '\\')) {
+                current.push(escaped);
+            } else {
+                current.push(ch);
+            }
+        } else if ch == ',' {
             items.push(std::mem::take(&mut current));
             seen_eq = false;
         } else {
@@ -665,6 +673,16 @@ mod tests {
                 r#"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe,wheel-volume_delta=9"#,
                 r"C:\O'Brien\yt-dlp.exe",
                 9.0,
+            ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path="C:\a,b\O'Brien\yt-dlp.exe",wheel-volume_delta=12"#,
+                r"C:\a,b\O'Brien\yt-dlp.exe",
+                12.0,
+            ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path=C:\tools\a\,b\yt-dlp.exe,wheel-volume_delta=13"#,
+                r"C:\tools\a,b\yt-dlp.exe",
+                13.0,
             ),
             (
                 r#"--script-opts=ytdl_hook-ytdl_path=C:\tools\a='b',wheel-volume_delta=11"#,
