@@ -6053,6 +6053,8 @@ fn pr03_pr16_eof_unload_does_not_stop_after_forward_frame_step_cache_hit() {
     session.stop_current_playback(true);
 }
 
+/// ライブ配信でも表示キューの次フレームを前進表示しつつ `frame_cache_enabled == false` を維持し、
+/// キュー空時はライブシーク禁止（no-op）のまま `seek_seq`・`eof_reached` 整合を保つことを検証する。
 #[test]
 fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifies_eof_false() {
     let make_frame = |pts: f64| {
@@ -6092,6 +6094,11 @@ fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifie
     let target1 = 1.0 + interval;
     video_shared.push_test_frame_for_pacing(make_frame(target1));
     session.window_link().set_session_eof_reached(true);
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "ライブ配信の初期状態で frame_cache_enabled が false であること"
+    );
+    assert!(video_shared.presented_pts_seconds().is_none());
 
     let obs = session.handle_command(
         1,
@@ -6106,7 +6113,8 @@ fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifie
     );
     assert_eq!(obs.response.error, "success");
 
-    // 1. ライブ配信中は前進キャッシュ命中分岐へ入らず、キュー・seek_seq・eof_reached を維持する
+    // 1. ライブ配信中でも表示キューの次フレームを実際に前進表示し、
+    //    frame_cache_enabled == false を維持したまま seek_seq 加算・eof_reached=false 通知を行う
     let live_res = session.handle_command(
         1,
         CommandRequest {
@@ -6115,22 +6123,62 @@ fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifie
         },
     );
     assert_eq!(live_res.response.error, "success");
-    assert_eq!(video_shared.queue_len(), 1);
+    assert_eq!(video_shared.queue_len(), 0);
+    assert!(video_shared.has_step_frame());
+    let live_presented = video_shared
+        .presented_pts_seconds()
+        .expect("ライブ前進コマ送りで次フレームが提示されること");
+    assert!(
+        (live_presented - target1).abs() < 1e-6,
+        "ライブ前進コマ送り後の提示 PTS が次フレームに一致すること: {live_presented} vs {target1}"
+    );
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "ライブ前進コマ送りでも frame_cache_enabled が false のまま維持されること"
+    );
     {
         let core = session.core.lock().expect("session core poisoned");
-        assert_eq!(core.seek_seq, initial_seek_seq);
-        assert!(core.eof_reached);
+        assert_eq!(core.seek_seq, initial_seek_seq.wrapping_add(1));
+        assert!(!core.eof_reached);
     }
+    assert!(!session.window_link().session_eof_reached());
     assert!(
-        !live_res.events.iter().any(|event| matches!(
+        live_res.events.iter().any(|event| matches!(
             event,
             SessionEvent::Targeted { client_id: 1, value }
                 if value.get("name").and_then(Value::as_str) == Some("eof-reached")
+                    && value.get("data") == Some(&Value::Bool(false))
         )),
-        "ライブ配信中は eof-reached イベントを送出しないこと"
+        "ライブ配信でも eof_reached=true からの前進コマ送り命中で eof-reached=false を通知すること"
+    );
+
+    // 1b. ライブ配信中で表示キューが空の場合はシーク禁止経路（no-op success）へ進み、
+    //     frame_cache_enabled == false・seek_seq・提示 PTS を維持する
+    let live_empty_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-step")],
+            request_id: Some(3),
+        },
+    );
+    assert_eq!(live_empty_res.response.error, "success");
+    assert!(!video_shared.is_frame_cache_enabled());
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").seek_seq,
+        initial_seek_seq.wrapping_add(1)
+    );
+    assert!(
+        (video_shared
+            .presented_pts_seconds()
+            .expect("提示 PTS が維持されること")
+            - target1)
+            .abs()
+            < 1e-6
     );
 
     // 2. VOD かつ eof_reached=false では seek_seq を進めつつ eof-reached 通知を出さない
+    let target2 = target1 + interval;
+    video_shared.push_test_frame_for_pacing(make_frame(target2));
     {
         let mut core = session.core.lock().expect("session core poisoned");
         core.is_live = false;
@@ -6141,14 +6189,22 @@ fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifie
         1,
         CommandRequest {
             command: vec![Value::from("frame-step")],
-            request_id: Some(3),
+            request_id: Some(4),
         },
     );
     assert_eq!(vod_res_no_eof.response.error, "success");
     assert_eq!(video_shared.queue_len(), 0);
+    assert!(
+        (video_shared
+            .presented_pts_seconds()
+            .expect("VOD 次フレームが提示されること")
+            - target2)
+            .abs()
+            < 1e-6
+    );
     assert_eq!(
         session.core.lock().expect("session core poisoned").seek_seq,
-        initial_seek_seq.wrapping_add(1)
+        initial_seek_seq.wrapping_add(2)
     );
     assert!(
         !vod_res_no_eof.events.iter().any(|event| matches!(
@@ -6160,8 +6216,8 @@ fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifie
     );
 
     // 3. VOD かつ eof_reached=true では seek_seq を進め eof_reached=false へ戻し通知する
-    let next_target = target1 + interval;
-    video_shared.push_test_frame_for_pacing(make_frame(next_target));
+    let target3 = target2 + interval;
+    video_shared.push_test_frame_for_pacing(make_frame(target3));
     {
         let mut core = session.core.lock().expect("session core poisoned");
         core.eof_reached = true;
@@ -6171,14 +6227,22 @@ fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifie
         1,
         CommandRequest {
             command: vec![Value::from("frame-step")],
-            request_id: Some(4),
+            request_id: Some(5),
         },
     );
     assert_eq!(vod_res_eof.response.error, "success");
     assert_eq!(video_shared.queue_len(), 0);
+    assert!(
+        (video_shared
+            .presented_pts_seconds()
+            .expect("VOD 次フレームが提示されること")
+            - target3)
+            .abs()
+            < 1e-6
+    );
     {
         let core = session.core.lock().expect("session core poisoned");
-        assert_eq!(core.seek_seq, initial_seek_seq.wrapping_add(2));
+        assert_eq!(core.seek_seq, initial_seek_seq.wrapping_add(3));
         assert!(!core.eof_reached);
     }
     assert!(!session.window_link().session_eof_reached());

@@ -848,7 +848,9 @@ impl PlayerSession {
             .shared()
             .cache_lookup(target, tolerance)
             .filter(|frame| (frame.pts_seconds - target).abs() <= tolerance);
-        if direction > 0 && !is_live {
+        // ライブ配信でも表示キューにデコード済みの次フレームがあれば前進表示を許可する。
+        // この経路は frame_cache_enabled を変更しないためゼロコピー契約を維持する。
+        if direction > 0 {
             if let Some(frame) = video.shared().take_forward_step_frame(target) {
                 let frame_position = frame.pts_seconds;
                 if let Some(playback) = &playback {
