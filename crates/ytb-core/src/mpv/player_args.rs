@@ -121,7 +121,11 @@ pub(super) fn mpv_args(
     let mut script_opts = Vec::new();
     if let Some(path) = &opts.ytdlp_path {
         // 同梱 / システム混在環境でどちらを使うか確定させる（設計書 §4.1）
-        script_opts.push(format!("ytdl_hook-ytdl_path={path}"));
+        if let Some(entry) = format_ytdl_path_script_opt(path) {
+            script_opts.push(entry);
+        } else {
+            tracing::warn!("不正な yt-dlp パスを --script-opts から除外しました");
+        }
     }
     if let Some(delta) = &opts.wheel_volume_delta {
         script_opts.push(format!("wheel-volume_delta={delta}"));
@@ -185,6 +189,23 @@ pub(super) fn mpv_args(
 
 /// `--ytdl-raw-options` の値（カンマ区切りの key=value リスト）を組み立てる。
 /// PO Token と deno のいずれも無ければ None（引数を付けない）。
+/// `ytdl_hook-ytdl_path` 用の `--script-opts` エントリを整形する。
+/// 空文字列・制御文字・二重引用符（`"`）を含むパスは拒否し、
+/// カンマ・連続バックスラッシュ（UNC 等）・単一引用符・末尾バックスラッシュを含む場合のみ
+/// 二重引用符で囲む（通常パスは無クォート維持）。
+pub(super) fn format_ytdl_path_script_opt(path: &str) -> Option<String> {
+    if path.is_empty() || path.chars().any(|c| c.is_control() || c == '"') {
+        return None;
+    }
+    let needs_quote =
+        path.contains(',') || path.contains(r"\\") || path.contains('\'') || path.ends_with('\\');
+    if needs_quote {
+        Some(format!("ytdl_hook-ytdl_path=\"{path}\""))
+    } else {
+        Some(format!("ytdl_hook-ytdl_path={path}"))
+    }
+}
+
 fn ytdl_raw_options_value(opts: &SpawnOptions) -> Option<String> {
     combine_ytdl_raw_options(opts.po_token.as_deref(), opts.js_runtime_deno.as_deref())
 }
@@ -794,5 +815,102 @@ mod tests {
                 "外部 mpv へ --smtc を渡さないこと: {mpv:?}"
             );
         }
+    }
+
+    /// CR-05: `format_ytdl_path_script_opt` が通常パスを無クォートのまま保ち、
+    /// カンマ・連続バックスラッシュ（UNC 等）・単一引用符・末尾バックスラッシュを
+    /// 二重引用符で囲み、空・制御文字・`"` を拒否することを検証する。
+    #[test]
+    fn cr05_script_opts_quotes_comma_and_unc_and_rejects_dquote() {
+        use super::{format_ytdl_path_script_opt, mpv_args};
+        use crate::mpv::player::SpawnOptions;
+        use crate::mpv::PlayerBackend;
+        use std::path::Path;
+
+        assert_eq!(
+            format_ytdl_path_script_opt("yt-dlp").as_deref(),
+            Some("ytdl_hook-ytdl_path=yt-dlp")
+        );
+        assert_eq!(
+            format_ytdl_path_script_opt(r"C:\tools\yt-dlp.exe").as_deref(),
+            Some(r"ytdl_hook-ytdl_path=C:\tools\yt-dlp.exe")
+        );
+        assert_eq!(
+            format_ytdl_path_script_opt(r"C:\a,b\yt-dlp.exe").as_deref(),
+            Some(r#"ytdl_hook-ytdl_path="C:\a,b\yt-dlp.exe""#)
+        );
+        assert_eq!(
+            format_ytdl_path_script_opt(r"\\server\share\yt-dlp.exe").as_deref(),
+            Some(r#"ytdl_hook-ytdl_path="\\server\share\yt-dlp.exe""#)
+        );
+        assert_eq!(
+            format_ytdl_path_script_opt(r"C:\O'Brien\yt-dlp.exe").as_deref(),
+            Some(r#"ytdl_hook-ytdl_path="C:\O'Brien\yt-dlp.exe""#)
+        );
+        assert_eq!(
+            format_ytdl_path_script_opt(r"C:\tools\").as_deref(),
+            Some(r#"ytdl_hook-ytdl_path="C:\tools\""#)
+        );
+
+        for invalid in [
+            "",
+            "C:\\bad\nytdlp.exe",
+            "C:\\bad\0ytdlp.exe",
+            r#"C:\a"b\yt.exe"#,
+        ] {
+            assert_eq!(
+                format_ytdl_path_script_opt(invalid),
+                None,
+                "{invalid:?} は拒否されること"
+            );
+        }
+
+        let make_opts = |ytdlp_path: &str| SpawnOptions {
+            backend: PlayerBackend::YtbPlayer,
+            worker_program: "ytb-player".into(),
+            video_id: "dQw4w9WgXcQ".into(),
+            start_sec: 0.0,
+            ytdl_format: "best".into(),
+            ytdlp_path: Some(ytdlp_path.to_string()),
+            po_token: None,
+            js_runtime_deno: None,
+            wheel_script: None,
+            wheel_volume_delta: Some("5".into()),
+            window_geometry: "640x360+0+0".into(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 0,
+            hwdec: "auto-safe".into(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+            smtc_enabled: true,
+        };
+
+        let comma_args = mpv_args(&make_opts(r"C:\a,b\yt-dlp.exe"), Path::new("/tmp/s"), None);
+        assert!(comma_args.iter().any(|a| a
+            == r#"--script-opts=ytdl_hook-ytdl_path="C:\a,b\yt-dlp.exe",wheel-volume_delta=5"#));
+
+        let unc_args = mpv_args(
+            &make_opts(r"\\server\share\yt-dlp.exe"),
+            Path::new("/tmp/s"),
+            None,
+        );
+        assert!(unc_args
+            .iter()
+            .any(|a| a == r#"--script-opts=ytdl_hook-ytdl_path="\\server\share\yt-dlp.exe",wheel-volume_delta=5"#));
+
+        let bad_args = mpv_args(
+            &make_opts(r#"C:\a"b\yt-dlp.exe"#),
+            Path::new("/tmp/s"),
+            None,
+        );
+        assert!(bad_args
+            .iter()
+            .any(|a| a == "--script-opts=wheel-volume_delta=5"));
     }
 }
