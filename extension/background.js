@@ -28,6 +28,7 @@ import {
   isTrustedExtensionSender,
   runWithTimeout,
   schemePrefix,
+  shouldApplyActionState,
 } from "./shared.js";
 
 const HOST_NAME = "io.github.tkg_tamagohan.yt_browser";
@@ -98,6 +99,32 @@ let indicatorChain = Promise.resolve();
 // タブ単位およびタブ非特定の直近エラー（成功・タブ閉鎖でクリア）
 const failureReasonsByTab = new Map();
 let globalFailureReason = null;
+// タブ単位の閉鎖世代（処理中のみ保持し、閉鎖後の再登録を抑止する）
+const tabLifecycle = new Map();
+
+function beginTabLifecycleOp(tabId) {
+  let entry = tabLifecycle.get(tabId);
+  if (!entry) {
+    entry = { gen: 0, pending: 0 };
+    tabLifecycle.set(tabId, entry);
+  }
+  entry.pending += 1;
+  return entry.gen;
+}
+
+function endTabLifecycleOp(tabId) {
+  const entry = tabLifecycle.get(tabId);
+  if (!entry) return;
+  entry.pending -= 1;
+  if (entry.pending <= 0) {
+    tabLifecycle.delete(tabId);
+  }
+}
+
+function isTabLifecycleCurrent(tabId, startGen) {
+  const entry = tabLifecycle.get(tabId);
+  return Boolean(entry) && entry.gen === startGen;
+}
 
 // reason が null なら失敗表示を消し、文字列なら失敗表示にする
 function setIndicator(reason, tabId) {
@@ -109,13 +136,23 @@ function setIndicator(reason, tabId) {
 
 async function showFailure(reason, tabId) {
   if (typeof tabId === "number") {
-    failureReasonsByTab.set(tabId, reason);
-    await chrome.action.setBadgeText({ text: "!", tabId });
-    await chrome.action.setBadgeBackgroundColor({ color: "#d93025", tabId });
-    await chrome.action.setTitle({
-      title: `${DEFAULT_TITLE}\n前回の失敗: ${reason}`,
-      tabId,
-    });
+    const startGen = beginTabLifecycleOp(tabId);
+    try {
+      await chrome.action.setBadgeText({ text: "!", tabId });
+      await chrome.action.setBadgeBackgroundColor({ color: "#d93025", tabId });
+      await chrome.action.setTitle({
+        title: `${DEFAULT_TITLE}\n前回の失敗: ${reason}`,
+        tabId,
+      });
+      if (isTabLifecycleCurrent(tabId, startGen)) {
+        failureReasonsByTab.set(tabId, reason);
+      }
+    } catch (err) {
+      failureReasonsByTab.delete(tabId);
+      throw err;
+    } finally {
+      endTabLifecycleOp(tabId);
+    }
   } else {
     globalFailureReason = reason;
     await chrome.action.setBadgeText({ text: "!" });
@@ -147,7 +184,15 @@ async function clearFailure(tabId) {
 
 // --- アクション（対象ページでのみ有効。本体の起動はポップアップが担う） ---
 
-async function updateActionState(tabId, url) {
+// 非同期 tabs.query / tabs.get の古い応答が新しい更新を上書きしないための世代管理
+let actionStateSeq = 0;
+const lastActionSeqByTab = new Map();
+
+async function updateActionState(tabId, url, seq = ++actionStateSeq) {
+  if (!shouldApplyActionState(lastActionSeqByTab.get(tabId), seq)) {
+    return;
+  }
+  lastActionSeqByTab.set(tabId, seq);
   const ok = typeof url === "string" && classify(url);
   try {
     if (ok) {
@@ -156,6 +201,9 @@ async function updateActionState(tabId, url) {
       await chrome.action.disable(tabId);
     }
   } catch {
+    if (lastActionSeqByTab.get(tabId) === seq) {
+      lastActionSeqByTab.delete(tabId);
+    }
     // 判定中にタブが閉じられた場合は無視する
   }
 }
@@ -163,12 +211,13 @@ async function updateActionState(tabId, url) {
 // 全タブ既定のアクションを無効化した上で、既存タブの有効状態を同期する
 async function syncActionStates() {
   try {
+    const snapshotSeq = ++actionStateSeq;
     await chrome.action.disable();
     const tabs = await chrome.tabs.query({});
     await Promise.all(
       tabs
         .filter((tab) => tab.id !== undefined)
-        .map((tab) => updateActionState(tab.id, tab.url)),
+        .map((tab) => updateActionState(tab.id, tab.url, snapshotSeq)),
     );
   } catch {
     // 起動直後等でタブ取得できない場合は無視する
@@ -178,17 +227,24 @@ async function syncActionStates() {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // タイトルやアイコン等の無関係な更新ではアクション状態を書き直さない
   if (changeInfo.url === undefined && changeInfo.status !== "complete") return;
-  void updateActionState(tabId, changeInfo.url ?? tab.url);
+  const seq = ++actionStateSeq;
+  void updateActionState(tabId, changeInfo.url ?? tab.url, seq);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const entry = tabLifecycle.get(tabId);
+  if (entry) {
+    entry.gen += 1;
+  }
   failureReasonsByTab.delete(tabId);
+  lastActionSeqByTab.delete(tabId);
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  const seq = ++actionStateSeq;
   try {
     const tab = await chrome.tabs.get(tabId);
-    await updateActionState(tabId, tab.url);
+    await updateActionState(tabId, tab.url, seq);
   } catch {
     // タブがすでに閉じられている場合は無視する
   }

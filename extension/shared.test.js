@@ -5,6 +5,8 @@
 // CB-04: manifest.json・popup.html/js・shared.js 間の構文・DOM ID・export 整合
 // CB-05: formatPositionPreview — 再生位置プレビュー文字列（M:SS / H:MM:SS / 無効値）
 // CB-06: runWithTimeout / formatNativeErrorReason — タイムアウト識別とエラー文言分岐
+// CB-07: shouldApplyActionState — アクション状態同期の世代ガードと競合回帰
+// CB-08: resolveTimedOpenUrl — クリック時再取得のタブ ID/URL 一致確認とフォールバック
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -19,8 +21,10 @@ import {
   formatPositionPreview,
   hasUsablePosition,
   isTrustedExtensionSender,
+  resolveTimedOpenUrl,
   runWithTimeout,
   schemePrefix,
+  shouldApplyActionState,
   withTimeParam,
 } from "./shared.js";
 
@@ -357,6 +361,307 @@ describe("CB-06 runWithTimeout / formatNativeErrorReason", () => {
       assert.equal(
         formatNativeErrorReason(null, emptyRes),
         "アプリが失敗を返しました（unknown）",
+      );
+    }
+  });
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks(rounds = 24) {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+let backgroundImportCounter = 0;
+
+async function loadBackgroundWithStub(overrides = {}) {
+  const listeners = {
+    onUpdated: null,
+    onRemoved: null,
+    onActivated: null,
+    onMessage: null,
+  };
+  const actionCalls = [];
+  const runtimeId = "test-extension-id";
+
+  const chromeStub = {
+    runtime: {
+      id: runtimeId,
+      lastError: null,
+      onMessage: {
+        addListener(fn) {
+          listeners.onMessage = fn;
+        },
+      },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+      sendNativeMessage(_host, _msg, cb) {
+        if (overrides.sendNativeMessage) {
+          overrides.sendNativeMessage(cb);
+          return;
+        }
+        cb({ ok: false, error: "host_failed" });
+      },
+    },
+    action: {
+      disable: overrides.disable ?? (async (tabId) => {
+        actionCalls.push({ method: "disable", tabId });
+      }),
+      enable: overrides.enable ?? (async (tabId) => {
+        actionCalls.push({ method: "enable", tabId });
+      }),
+      setBadgeText: overrides.setBadgeText ?? (async () => {}),
+      setBadgeBackgroundColor:
+        overrides.setBadgeBackgroundColor ?? (async () => {}),
+      setTitle: overrides.setTitle ?? (async () => {}),
+    },
+    tabs: {
+      query: overrides.query ?? (async () => []),
+      get: overrides.get ?? (async (tabId) => ({ id: tabId, url: "https://example.com/" })),
+      create: overrides.create ?? ((_opts, cb) => cb?.(undefined)),
+      remove: overrides.remove ?? ((_tabId, cb) => cb?.()),
+      onUpdated: {
+        addListener(fn) {
+          listeners.onUpdated = fn;
+        },
+      },
+      onRemoved: {
+        addListener(fn) {
+          listeners.onRemoved = fn;
+        },
+      },
+      onActivated: {
+        addListener(fn) {
+          listeners.onActivated = fn;
+        },
+      },
+    },
+    contextMenus: {
+      removeAll(cb) {
+        cb?.();
+      },
+      create() {},
+      onClicked: { addListener() {} },
+    },
+  };
+
+  const prevChrome = globalThis.chrome;
+  globalThis.chrome = chromeStub;
+  backgroundImportCounter += 1;
+  await import(`./background.js?case=${backgroundImportCounter}`);
+  await flushMicrotasks();
+
+  const sendTrustedMessage = (msg) =>
+    new Promise((resolve) => {
+      listeners.onMessage(msg, { id: runtimeId }, resolve);
+    });
+
+  const restore = () => {
+    if (prevChrome === undefined) {
+      delete globalThis.chrome;
+    } else {
+      globalThis.chrome = prevChrome;
+    }
+  };
+
+  return { listeners, actionCalls, sendTrustedMessage, restore };
+}
+
+describe("EI-03 showFailure 失敗・閉鎖競合ガード", () => {
+  test("setTitle 失敗時は failureReasonsByTab に失敗理由を残さない", async () => {
+    const prevWarn = console.warn;
+    console.warn = () => {};
+    let harness;
+    try {
+      harness = await loadBackgroundWithStub({
+        setTitle: async () => {
+          throw new Error("tab vanished");
+        },
+      });
+      await harness.sendTrustedMessage({
+        type: "invoke",
+        action: "open",
+        url: WATCH,
+        tabId: 42,
+      });
+      await flushMicrotasks();
+      const status = await harness.sendTrustedMessage({
+        type: "get_status",
+        tabId: 42,
+      });
+      assert.equal(status.lastError, null);
+    } finally {
+      harness?.restore();
+      console.warn = prevWarn;
+    }
+  });
+
+  test("showFailure の await 中にタブが閉じられた場合は終了後に再登録しない", async () => {
+    const titleDeferred = createDeferred();
+    let harness;
+    try {
+      harness = await loadBackgroundWithStub({
+        setTitle: () => titleDeferred.promise,
+      });
+      await harness.sendTrustedMessage({
+        type: "invoke",
+        action: "open",
+        url: WATCH,
+        tabId: 7,
+      });
+      await flushMicrotasks();
+      // setTitle 完了前にタブ閉鎖イベントが届く競合を再現する
+      harness.listeners.onRemoved(7);
+      titleDeferred.resolve();
+      await flushMicrotasks();
+      const status = await harness.sendTrustedMessage({
+        type: "get_status",
+        tabId: 7,
+      });
+      assert.equal(status.lastError, null);
+    } finally {
+      harness?.restore();
+    }
+  });
+
+  test("全 await 成功かつ閉鎖未発生時は失敗理由を記録する", async () => {
+    let harness;
+    try {
+      harness = await loadBackgroundWithStub();
+      await harness.sendTrustedMessage({
+        type: "invoke",
+        action: "open",
+        url: WATCH,
+        tabId: 9,
+      });
+      await flushMicrotasks();
+      const status = await harness.sendTrustedMessage({
+        type: "get_status",
+        tabId: 9,
+      });
+      assert.equal(status.lastError, "アプリが失敗を返しました（host_failed）");
+    } finally {
+      harness?.restore();
+    }
+  });
+});
+
+describe("CB-07 shouldApplyActionState / syncActionStates 競合ガード", () => {
+  test("未適用・新しい seq のみ受理し、古い seq や不正値を拒否する", () => {
+    assert.equal(shouldApplyActionState(undefined, 1), true);
+    assert.equal(shouldApplyActionState(null, 1), true);
+    assert.equal(shouldApplyActionState(Number.NaN, 1), true);
+    assert.equal(shouldApplyActionState(2, 3), true);
+    assert.equal(shouldApplyActionState(2, 2), false);
+    assert.equal(shouldApplyActionState(2, 1), false);
+    assert.equal(shouldApplyActionState(1, Number.NaN), false);
+    assert.equal(shouldApplyActionState(1, Number.POSITIVE_INFINITY), false);
+    assert.equal(shouldApplyActionState(1, "2"), false);
+  });
+
+  test("tabs.query 完了前の onUpdated / onActivated を古いスナップショットが上書きしない", async () => {
+    const queryDeferred = createDeferred();
+    let harness;
+    try {
+      harness = await loadBackgroundWithStub({
+        query: () => queryDeferred.promise,
+        get: async (tabId) => ({
+          id: tabId,
+          url: tabId === 11 ? "https://example.com/" : WATCH,
+        }),
+      });
+      // syncActionStates が tabs.query 待ちの間に新イベントが適用される
+      harness.listeners.onUpdated(
+        10,
+        { url: "https://example.com/" },
+        { id: 10, url: "https://example.com/" },
+      );
+      await harness.listeners.onActivated({ tabId: 11 });
+      await flushMicrotasks();
+
+      queryDeferred.resolve([
+        { id: 10, url: WATCH },
+        { id: 11, url: WATCH },
+        { id: 20, url: WATCH },
+      ]);
+      await flushMicrotasks();
+
+      const tab10Calls = harness.actionCalls.filter((c) => c.tabId === 10);
+      const tab11Calls = harness.actionCalls.filter((c) => c.tabId === 11);
+      const tab20Calls = harness.actionCalls.filter((c) => c.tabId === 20);
+      assert.deepEqual(tab10Calls, [{ method: "disable", tabId: 10 }]);
+      assert.deepEqual(tab11Calls, [{ method: "disable", tabId: 11 }]);
+      assert.deepEqual(tab20Calls, [{ method: "enable", tabId: 20 }]);
+    } finally {
+      harness?.restore();
+    }
+  });
+});
+
+describe("CB-08 resolveTimedOpenUrl", () => {
+  const FALLBACK = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30";
+
+  test("タブ ID・URL 一致かつ有効な再生位置なら最新秒の URL を返す", () => {
+    assert.equal(
+      resolveTimedOpenUrl({
+        activeTabId: 5,
+        activeUrl: WATCH,
+        fallbackUrl: FALLBACK,
+        latestTab: { id: 5, url: WATCH },
+        positionResponse: { position: 95.8 },
+        hasError: false,
+      }),
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=95",
+    );
+  });
+
+  test("タブ切替・URL 遷移・取得エラー・無効位置では fallbackUrl へ戻る", () => {
+    const cases = [
+      { latestTab: { id: 6, url: WATCH }, positionResponse: { position: 95 } },
+      {
+        latestTab: { id: 5, url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ" },
+        positionResponse: { position: 95 },
+      },
+      { latestTab: undefined, positionResponse: { position: 95 } },
+      { latestTab: { id: 5, url: null }, positionResponse: { position: 95 } },
+      {
+        latestTab: { id: 5, url: WATCH },
+        positionResponse: { position: 95 },
+        hasError: true,
+      },
+      { latestTab: { id: 5, url: WATCH }, positionResponse: null },
+      { latestTab: { id: 5, url: WATCH }, positionResponse: { position: 0.4 } },
+      {
+        activeTabId: undefined,
+        latestTab: { id: undefined, url: WATCH },
+        positionResponse: { position: 95 },
+      },
+      {
+        activeUrl: null,
+        latestTab: { id: 5, url: null },
+        positionResponse: { position: 95 },
+      },
+    ];
+    for (const override of cases) {
+      assert.equal(
+        resolveTimedOpenUrl({
+          activeTabId: 5,
+          activeUrl: WATCH,
+          fallbackUrl: FALLBACK,
+          ...override,
+        }),
+        FALLBACK,
+        JSON.stringify(override),
       );
     }
   });
