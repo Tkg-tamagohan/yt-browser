@@ -202,20 +202,22 @@ impl PlayerManager {
         #[cfg(not(test))]
         let worker_program = resolve_worker_program(backend)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let ytdlp_path = self.ytdlp_resolver.resolve(&self.db).await;
-        // 設定 deno.path または管理ディレクトリの deno を ytdl_hook / ytb-player 経由の yt-dlp へ伝える（Issue #513）
-        let js_runtime_deno = self.ytdlp_resolver.js_runtime_deno(&self.db).await;
-        // wheel.lua の書き出しと --script 付与は mpv 時のみ行い、ytb-player 時は省略する
-        let wheel_script = match backend {
-            PlayerBackend::Mpv => match self.wheel_lua_path.clone() {
-                Some(path) => tokio::task::spawn_blocking(move || sync_wheel_lua(&path))
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            },
+        let db_owned = self.db.clone();
+        let resolver = self.ytdlp_resolver.clone();
+        let wheel_lua_path = match backend {
+            PlayerBackend::Mpv => self.wheel_lua_path.clone(),
             PlayerBackend::YtbPlayer => None,
         };
+        let (ytdlp_path, js_runtime_deno, wheel_script) = tokio::task::spawn_blocking(move || {
+            let ytdlp_path = resolver.resolve_sync(&db_owned);
+            // 設定 deno.path または管理ディレクトリの deno を ytdl_hook / ytb-player 経由の yt-dlp へ伝える（Issue #513）
+            let js_runtime_deno = resolver.js_runtime_deno_sync(&db_owned);
+            // wheel.lua の書き出しと --script 付与は mpv 時のみ行い、ytb-player 時は省略する
+            let wheel_script = wheel_lua_path.and_then(|path| sync_wheel_lua(&path));
+            (ytdlp_path, js_runtime_deno, wheel_script)
+        })
+        .await
+        .unwrap_or((None, None, None));
         // 音量変化量は数値として解釈できる値だけを script-opts に渡す
         // （ytb-player も --script-opts=wheel-volume_delta=<値> をネイティブ解釈するため両バックエンド共通）
         let wheel_volume_delta = self

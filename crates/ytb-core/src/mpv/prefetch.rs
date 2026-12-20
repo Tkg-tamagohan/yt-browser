@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Deserializer};
-use serde_json::{json, Value};
+use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -1095,38 +1097,80 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
     })
 }
 
-/// `load-manifest` コマンド配列を組み立て、IPC 1 行長が `MAX_IPC_LINE_BYTES`（256 KiB）未満に
-/// 収まることを保証する。超過時は字幕を 64 件 → 0 件へ段階縮小し、なお超過する場合は `None` を返す。
+/// `IpcManifestPayload` を複製せず直接 JSON 直列化するための借用ビュー。
+#[derive(Serialize)]
+struct BorrowedManifestPayload<'a> {
+    video: &'a IpcManifestStreamSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio: Option<&'a IpcManifestStreamSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_live: Option<bool>,
+    subtitles: &'a [IpcManifestSubtitleSource],
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_url: Option<&'a str>,
+}
+
+/// `load-manifest` コマンド配列を借用ビューから直接 JSON 配列文字列へ直列化し、
+/// IPC 1 行長が `MAX_IPC_LINE_BYTES`（256 KiB）未満に収まることを保証する。
+/// 超過時は字幕を 64 件 → 0 件へ段階縮小し、なお超過する場合は `None` を返す。
+pub(crate) fn build_load_manifest_command_raw(
+    manifest: &IpcManifestPayload,
+    start_sec: f64,
+    source_url: Option<&str>,
+) -> Option<String> {
+    let resolved_source_url = manifest.source_url.as_deref().or(source_url);
+    let start_opt = if start_sec.is_finite() && start_sec > 0.0 {
+        Some(format!("{start_sec}"))
+    } else {
+        None
+    };
+
+    let mut bytes = Vec::with_capacity(4096);
+    let mut prev_sub_len = None;
+    for cap in [MAX_IPC_MANIFEST_SUBTITLE_TRACKS, 64, 0] {
+        let sub_len = manifest.subtitles.len().min(cap);
+        if prev_sub_len == Some(sub_len) {
+            continue;
+        }
+        prev_sub_len = Some(sub_len);
+        let payload = BorrowedManifestPayload {
+            video: &manifest.video,
+            audio: manifest.audio.as_ref(),
+            duration_seconds: manifest.duration_seconds,
+            is_live: manifest.is_live,
+            subtitles: &manifest.subtitles[..sub_len],
+            title: manifest.title.as_str(),
+            source_url: resolved_source_url,
+        };
+        bytes.clear();
+        bytes.extend_from_slice(br#"["load-manifest","#);
+        serde_json::to_writer(&mut bytes, &payload).ok()?;
+        bytes.extend_from_slice(br#","replace""#);
+        if let Some(start_str) = start_opt.as_deref() {
+            bytes.extend_from_slice(br#",{"start":"#);
+            serde_json::to_writer(&mut bytes, start_str).ok()?;
+            bytes.push(b'}');
+        }
+        bytes.push(b']');
+        if bytes.len() + IPC_ENVELOPE_OVERHEAD_BYTES < MAX_IPC_LINE_BYTES {
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
+/// 既存単体テスト互換用の `Value` 配列ラッパー。本番経路は `build_load_manifest_command_raw` を使う。
+#[cfg(test)]
 pub(crate) fn build_load_manifest_command(
     manifest: &IpcManifestPayload,
     start_sec: f64,
     source_url: Option<&str>,
 ) -> Option<Vec<Value>> {
-    let start_opt = if start_sec.is_finite() && start_sec > 0.0 {
-        Some(json!({ "start": format!("{start_sec}") }))
-    } else {
-        None
-    };
-
-    let mut candidate = manifest.clone();
-    if candidate.source_url.is_none() {
-        candidate.source_url = source_url.map(str::to_string);
-    }
-    for cap in [MAX_IPC_MANIFEST_SUBTITLE_TRACKS, 64, 0] {
-        if candidate.subtitles.len() > cap {
-            candidate.subtitles.truncate(cap);
-        }
-        let manifest_val = serde_json::to_value(&candidate).ok()?;
-        let mut cmd = vec![json!("load-manifest"), manifest_val, json!("replace")];
-        if let Some(opt) = &start_opt {
-            cmd.push(opt.clone());
-        }
-        let line_len = serde_json::to_string(&cmd).ok()?.len() + IPC_ENVELOPE_OVERHEAD_BYTES;
-        if line_len < MAX_IPC_LINE_BYTES {
-            return Some(cmd);
-        }
-    }
-    None
+    let raw = build_load_manifest_command_raw(manifest, start_sec, source_url)?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// `yt-dlp` 起動引数を組み立てる。`network_timeout_ms > 0` の場合は `--socket-timeout` を反映する。
@@ -1172,10 +1216,10 @@ fn extract_host_from_https_url(url: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-/// 解決済みマニフェストの CDN ホスト（最大 2 件）に対して OS DNS キャッシュを 1 回だけ事前ウォームする。
-/// ソケット接続やアドレス保持は一切行わない。
-pub(crate) async fn prewarm_manifest_dns(manifest: &IpcManifestPayload) {
-    let mut hosts = Vec::with_capacity(2);
+/// 解決済みマニフェストの CDN ホスト（最大 2 件）を重複除外で抽出する。
+fn collect_manifest_dns_hosts(manifest: &IpcManifestPayload) -> [Option<String>; 2] {
+    let mut hosts: [Option<String>; 2] = [None, None];
+    let mut len = 0;
     for url in [
         Some(manifest.video.url.as_str()),
         manifest.audio.as_ref().map(|a| a.url.as_str()),
@@ -1184,18 +1228,43 @@ pub(crate) async fn prewarm_manifest_dns(manifest: &IpcManifestPayload) {
     .flatten()
     {
         if let Some(host) = extract_host_from_https_url(url) {
-            if !hosts.contains(&host) {
-                hosts.push(host);
+            let duplicate = hosts[..len]
+                .iter()
+                .any(|existing| existing.as_deref() == Some(host.as_str()));
+            if !duplicate && len < hosts.len() {
+                hosts[len] = Some(host);
+                len += 1;
             }
         }
     }
-    for host in hosts {
-        let _ = tokio::time::timeout(
-            DNS_PREWARM_TIMEOUT,
-            tokio::net::lookup_host((host.as_str(), 443)),
-        )
-        .await;
-    }
+    hosts
+}
+
+async fn prewarm_hosts_with<F, Fut>(hosts: [Option<String>; 2], lookup: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let [first, second] = hosts;
+    let resolve_one = |host: Option<String>| {
+        let lookup = &lookup;
+        async move {
+            if let Some(host) = host {
+                let _ = tokio::time::timeout(DNS_PREWARM_TIMEOUT, lookup(host)).await;
+            }
+        }
+    };
+    tokio::join!(resolve_one(first), resolve_one(second));
+}
+
+/// 解決済みマニフェストの CDN ホスト（最大 2 件）に対して OS DNS キャッシュを 1 回だけ並列事前ウォームする。
+/// ソケット接続やアドレス保持は一切行わない。
+pub(crate) async fn prewarm_manifest_dns(manifest: &IpcManifestPayload) {
+    let hosts = collect_manifest_dns_hosts(manifest);
+    prewarm_hosts_with(hosts, |host| async move {
+        let _ = tokio::net::lookup_host((host.as_str(), 443)).await;
+    })
+    .await;
 }
 
 /// 本番用の先読み `yt-dlp` 実行とマニフェスト解決＋DNS 事前ウォーム。
@@ -2403,5 +2472,139 @@ mod tests {
         key_missing.js_runtime_deno = Some(dir.path().join("other_deno.exe"));
         assert!(ctrl.get_cached_manifest(&key_a).is_some());
         assert!(ctrl.get_cached_manifest(&key_missing).is_none());
+    }
+
+    #[test]
+    fn build_load_manifest_command_raw_matches_legacy_json() {
+        let mut headers = BTreeMap::new();
+        headers.insert("User-Agent".to_string(), "Mozilla/5.0".to_string());
+        let manifest = IpcManifestPayload {
+            video: IpcManifestStreamSource {
+                url: "https://rr1---sn-a.googlevideo.com/v".to_string(),
+                headers: headers.clone(),
+                ext: "mp4".to_string(),
+                protocol: "https".to_string(),
+                codec: "av01".to_string(),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(60.0),
+            },
+            audio: Some(IpcManifestStreamSource {
+                url: "https://rr2---sn-b.googlevideo.com/a".to_string(),
+                headers,
+                ext: "webm".to_string(),
+                protocol: "https".to_string(),
+                codec: "opus".to_string(),
+                width: None,
+                height: None,
+                fps: None,
+            }),
+            duration_seconds: Some(123.5),
+            is_live: Some(false),
+            subtitles: vec![IpcManifestSubtitleSource {
+                url: "https://example.com/sub.vtt".to_string(),
+                language: "ja".to_string(),
+                extension: "vtt".to_string(),
+                automatic: false,
+                headers: BTreeMap::new(),
+            }],
+            title: "タイトル\"改行\nテスト".to_string(),
+            source_url: None,
+        };
+        let fallback_url = "https://www.youtube.com/watch?v=rawtest";
+        let raw = build_load_manifest_command_raw(&manifest, 15.5, Some(fallback_url)).unwrap();
+        let mut expected_payload = manifest.clone();
+        expected_payload.source_url = Some(fallback_url.to_string());
+        let expected_value = Value::Array(vec![
+            json!("load-manifest"),
+            serde_json::to_value(&expected_payload).unwrap(),
+            json!("replace"),
+            json!({ "start": "15.5" }),
+        ]);
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), expected_value);
+        // serde_json::to_value 経由の BTreeMap キー整列を挟まない点を含め、直接直列化と完全一致すること
+        let expected_direct = format!(
+            r#"["load-manifest",{},"replace",{{"start":"15.5"}}]"#,
+            serde_json::to_string(&expected_payload).unwrap()
+        );
+        assert_eq!(raw, expected_direct);
+    }
+
+    #[tokio::test]
+    async fn prewarm_manifest_dns_resolves_two_hosts_concurrently() {
+        let make_manifest = |video_url: &str, audio_url: &str| IpcManifestPayload {
+            video: IpcManifestStreamSource {
+                url: video_url.to_string(),
+                headers: BTreeMap::new(),
+                ext: String::new(),
+                protocol: String::new(),
+                codec: String::new(),
+                width: None,
+                height: None,
+                fps: None,
+            },
+            audio: Some(IpcManifestStreamSource {
+                url: audio_url.to_string(),
+                headers: BTreeMap::new(),
+                ext: String::new(),
+                protocol: String::new(),
+                codec: String::new(),
+                width: None,
+                height: None,
+                fps: None,
+            }),
+            duration_seconds: Some(60.0),
+            is_live: Some(false),
+            subtitles: Vec::new(),
+            title: "DNS Parallel".to_string(),
+            source_url: None,
+        };
+
+        let same_host = make_manifest(
+            "https://rr1---sn-a.googlevideo.com/v",
+            "https://RR1---SN-A.GOOGLEVIDEO.COM/a",
+        );
+        assert_eq!(
+            collect_manifest_dns_hosts(&same_host),
+            [Some("rr1---sn-a.googlevideo.com".to_string()), None]
+        );
+
+        let two_hosts = make_manifest(
+            "https://rr1---sn-a.googlevideo.com/v",
+            "https://rr2---sn-b.googlevideo.com/a",
+        );
+        let hosts = collect_manifest_dns_hosts(&two_hosts);
+        assert_eq!(
+            hosts,
+            [
+                Some("rr1---sn-a.googlevideo.com".to_string()),
+                Some("rr2---sn-b.googlevideo.com".to_string()),
+            ]
+        );
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let arrived = tokio::time::timeout(
+            Duration::from_secs(1),
+            prewarm_hosts_with(hosts, |host| {
+                let barrier = Arc::clone(&barrier);
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(host);
+                    barrier.wait().await;
+                }
+            }),
+        )
+        .await;
+        assert!(arrived.is_ok(), "2 ホストの DNS 解決が並列実行されること");
+        let mut resolved = seen.lock().unwrap().clone();
+        resolved.sort();
+        assert_eq!(
+            resolved,
+            vec![
+                "rr1---sn-a.googlevideo.com".to_string(),
+                "rr2---sn-b.googlevideo.com".to_string(),
+            ]
+        );
     }
 }
