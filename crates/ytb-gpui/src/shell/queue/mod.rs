@@ -7,7 +7,7 @@ mod render;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use gpui::{px, Context, Focusable, Window};
+use gpui::{Context, Focusable, UniformListScrollHandle, Window};
 use tokio::sync::oneshot;
 use ytb_core::workflow;
 
@@ -283,8 +283,7 @@ impl ShellView {
     }
 
     fn select_queue_panel_tab(&mut self, target_key: QueueKey, cx: &mut Context<Self>) {
-        self.queue_items_scroll_handle
-            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.queue_items_scroll_handle = UniformListScrollHandle::new();
         self.cancel_autoscroll(cx);
         self.queue_store.set_selected_panel(target_key);
         self.queue_store.panel_side_tab = None;
@@ -313,8 +312,7 @@ impl ShellView {
     ) {
         apply_invalidated_add_targets(&fx, &mut self.queue_add_pending, &mut self.queue_clear_gens);
         if fx.selected_queue_invalidated {
-            self.queue_items_scroll_handle
-                .set_offset(gpui::point(px(0.0), px(0.0)));
+            self.queue_items_scroll_handle = UniformListScrollHandle::new();
             self.cancel_autoscroll(cx);
         }
         if self.save_playlist.should_close_after_effects(
@@ -340,32 +338,23 @@ impl ShellView {
         instance_id: u32,
         cx: &mut Context<Self>,
     ) {
-        let (video_id, media_title, channel_title) = {
-            let Some(entry) = self.cards.get(&instance_id) else {
-                return;
-            };
-            (
-                entry.state.video_id.clone(),
-                entry.state.media_title.clone(),
-                entry.channel.as_ref().and_then(|c| c.title.clone()),
-            )
+        let Some(entry) = self.cards.get(&instance_id) else {
+            return;
         };
-        let meta = self.queue_store.meta_of(&video_id);
+        let video_id = entry.state.video_id.as_str();
+        let media_title = entry.state.media_title.as_str();
+        let channel_title = entry.channel.as_ref().and_then(|c| c.title.as_deref());
+        let meta = self.queue_store.meta_ref(video_id);
         let title = if !media_title.trim().is_empty() {
-            Some(media_title.as_str())
-        } else if !meta.title.trim().is_empty() && !is_fallback_title(&meta.title, &video_id) {
-            Some(meta.title.as_str())
+            Some(media_title)
         } else {
-            None
+            meta.filter(|m| !m.title.trim().is_empty() && !is_fallback_title(&m.title, video_id))
+                .map(|m| m.title.as_str())
         };
-        let artist = channel_title
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                meta.channel_title
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let artist = channel_title.filter(|s| !s.trim().is_empty()).or_else(|| {
+            meta.and_then(|m| m.channel_title.as_deref())
+                .filter(|s| !s.trim().is_empty())
+        });
         let (can_next, can_previous) = self.queue_store.smtc_nav_availability(instance_id);
         let snapshot = SmtcMetaSnapshot::normalized(title, artist, can_next, can_previous);
         let Some(update) = self.smtc_sync.prepare_update(instance_id, snapshot) else {

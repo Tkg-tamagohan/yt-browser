@@ -10,10 +10,16 @@ use ytb_core::model::{
     WatchLaterEntry,
 };
 
+use crate::components::related_panel::{
+    RELATED_PREFETCH_BUCKET_SIZE, RELATED_THUMB_PREFETCH_WINDOW,
+};
 use crate::components::text_input::TextInput;
 use crate::components::video_row::{resolve_thumbnail_pair, ThumbResolve, ThumbnailTracker};
 use crate::image_cache::ThumbFetchError;
-use crate::logic::feed::{FeedDisplayRow, DEFAULT_PREFETCH_VISIBLE_COUNT};
+use crate::logic::feed::{
+    ordered_prefetch_indices, prefetch_window_for_visible, FeedDisplayRow,
+    DEFAULT_PREFETCH_VISIBLE_COUNT,
+};
 use crate::logic::library::{
     normalize_library_search_query, video_ref_from_favorite, video_ref_from_history,
     video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
@@ -693,8 +699,17 @@ impl ShellView {
                             row_idx,
                         } => {
                             if let Some(entry) = self.cards.get(&instance_id) {
-                                entry.related.scroll_handle.scroll_to_item(row_idx);
+                                entry
+                                    .related
+                                    .scroll_handle
+                                    .scroll_to_item(row_idx, ScrollStrategy::Center);
                             }
+                            self.ensure_related_thumbnails_around(
+                                instance_id,
+                                row_idx,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                         }
                         ShortcutScrollTarget::Feed { display_idx } => {
                             self.feed
@@ -804,20 +819,73 @@ impl ShellView {
 
     // ---- サムネイル非同期取得（ImageCache + mqdefault.jpg フォールバック） ----
 
+    /// 指定インスタンスの関連動画パネルについて、実可視範囲 `[anchor, anchor + visible_count)` を
+    /// 最優先に先読み窓内のサムネイル取得をイベント駆動で起動する。
+    pub(in crate::shell) fn ensure_related_thumbnails_around(
+        &mut self,
+        instance_id: u32,
+        anchor: usize,
+        visible_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab != NavTab::Play {
+            return;
+        }
+        let Some(entry) = self.cards.get(&instance_id) else {
+            return;
+        };
+        if !entry.related.open || entry.related.loading || entry.related.items.is_empty() {
+            return;
+        }
+        let total = entry.related.items.len();
+        let vis_count = visible_count.max(1);
+        let anchor = anchor.min(total - 1);
+        let visible_range = anchor..anchor.saturating_add(vis_count).min(total);
+        let covered =
+            prefetch_window_for_visible(total, anchor, vis_count, RELATED_THUMB_PREFETCH_WINDOW);
+        let indices =
+            ordered_prefetch_indices(total, anchor, vis_count, RELATED_THUMB_PREFETCH_WINDOW);
+        let pending: Vec<(String, Option<String>)> = indices
+            .into_iter()
+            .filter_map(|idx| {
+                entry
+                    .related
+                    .items
+                    .get(idx)
+                    .map(|it| (it.video_id.clone(), it.thumbnail_url.clone()))
+            })
+            .collect();
+        if let Some(entry_mut) = self.cards.get_mut(&instance_id) {
+            entry_mut.related.prefetch_guard.record(
+                visible_range,
+                RELATED_PREFETCH_BUCKET_SIZE,
+                covered,
+            );
+        }
+        for (video_id, thumb_url) in pending {
+            self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
+        }
+    }
+
     pub(super) fn ensure_visible_related_thumbnails(&mut self, cx: &mut Context<Self>) {
         if self.active_tab != NavTab::Play {
             return;
         }
-        let mut pending: Vec<(String, Option<String>)> = Vec::new();
-        for entry in self.cards.values() {
-            if entry.related.open && !entry.related.loading {
-                for item in &entry.related.items {
-                    pending.push((item.video_id.clone(), item.thumbnail_url.clone()));
-                }
-            }
-        }
-        for (video_id, thumb_url) in pending {
-            self.ensure_thumbnail_fetch(&video_id, thumb_url.as_deref(), cx);
+        let open_ids: Vec<u32> = self
+            .cards
+            .iter()
+            .filter_map(|(&instance_id, entry)| {
+                (entry.related.open && !entry.related.loading && !entry.related.items.is_empty())
+                    .then_some(instance_id)
+            })
+            .collect();
+        for instance_id in open_ids {
+            self.ensure_related_thumbnails_around(
+                instance_id,
+                0,
+                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                cx,
+            );
         }
     }
 

@@ -320,12 +320,18 @@ impl ShellView {
         // フォールバック表示のキュー項目を、再生で届いた実タイトルで補完する（仕様決定 BD）
         let queue_surface = self.queue_panel_surface();
         let mut queue_title_changed = false;
-        if let Some(entry) = self.cards.get(&instance_id) {
-            let vid = entry.state.video_id.clone();
-            let title = entry.state.media_title.clone();
-            let (q_fx, queue_panel_title_updated) =
-                apply_player_media_title_to_queue(&mut self.queue_store, &vid, &title);
+        let q_fx = if let Some(entry) = self.cards.get(&instance_id) {
+            let (q_fx, queue_panel_title_updated) = apply_player_media_title_to_queue(
+                &mut self.queue_store,
+                &entry.state.video_id,
+                &entry.state.media_title,
+            );
             queue_title_changed = queue_panel_title_updated;
+            Some(q_fx)
+        } else {
+            None
+        };
+        if let Some(q_fx) = q_fx {
             self.apply_queue_effects(q_fx, cx);
         }
         self.sync_smtc_meta_for_instance(instance_id, cx);

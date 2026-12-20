@@ -968,6 +968,18 @@ impl QueueStore {
         )
     }
 
+    /// キュー項目の表示メタへの参照を引く（未登録時は `None`、ゼロクローン）。
+    pub fn meta_ref(&self, video_id: &str) -> Option<&QueueItemMeta> {
+        self.meta.get(video_id)
+    }
+
+    /// キュー項目の表示タイトルへの参照を引く（未登録時は `video_id` を返す、ゼロクローン）。
+    pub fn title_of<'a>(&'a self, video_id: &'a str) -> &'a str {
+        self.meta
+            .get(video_id)
+            .map_or(video_id, |m| m.title.as_str())
+    }
+
     /// キュー項目の表示メタを引く。未登録は `video_id` をタイトル代わりにする。
     pub fn meta_of(&self, video_id: &str) -> QueueItemMeta {
         self.meta
@@ -1039,23 +1051,35 @@ impl QueueStore {
 
     /// `player://state` で届いた `media_title` により、フォールバック項目を実タイトルで補完する。
     pub fn on_player_media_title(&mut self, video_id: &str, media_title: &str) -> QueueEffects {
+        self.on_player_media_title_checked(video_id, media_title).0
+    }
+
+    /// `player://state` で届いた `media_title` により、フォールバック項目を実タイトルで補完し、
+    /// 表示タイトルが実際に変化したかも返す（ゼロクローン判定）。
+    pub fn on_player_media_title_checked(
+        &mut self,
+        video_id: &str,
+        media_title: &str,
+    ) -> (QueueEffects, bool) {
         let title = sanitize_media_title_inner(media_title);
         if title.is_empty() {
-            return QueueEffects::default();
+            return (QueueEffects::default(), false);
         }
         let Some(cur) = self.meta.get(video_id) else {
-            return QueueEffects::default();
+            return (QueueEffects::default(), false);
         };
         if !is_fallback_title(&cur.title, video_id) {
-            return QueueEffects::default();
+            return (QueueEffects::default(), false);
         }
-        self.remember_meta(&VideoRef {
+        let title_changed = cur.title != title;
+        let fx = self.remember_meta(&VideoRef {
             video_id: video_id.to_string(),
             title: title.to_string(),
             channel_id: None,
             channel_title: None,
             thumbnail_url: None,
-        })
+        });
+        (fx, title_changed)
     }
 
     fn prune_meta(&mut self) {
@@ -1258,7 +1282,7 @@ impl QueueStore {
         let mut fallback_ids = Vec::new();
         for e in &self.temp_queue().items {
             if seen.insert(e.video_id.clone())
-                && is_fallback_title(&self.meta_of(&e.video_id).title, &e.video_id)
+                && is_fallback_title(self.title_of(&e.video_id), &e.video_id)
             {
                 fallback_ids.push(e.video_id.clone());
             }
@@ -1817,12 +1841,8 @@ pub fn apply_player_media_title_to_queue(
     media_title: &str,
 ) -> (QueueEffects, bool) {
     let queue_list_visible = queue_store.panel_open && queue_store.panel_side_tab.is_none();
-    let prev_title = queue_list_visible.then(|| queue_store.meta_of(video_id).title);
-    let fx = queue_store.on_player_media_title(video_id, media_title);
-    let title_updated = prev_title
-        .as_deref()
-        .is_some_and(|prev| queue_store.meta_of(video_id).title != prev);
-    (fx, title_updated)
+    let (fx, title_updated) = queue_store.on_player_media_title_checked(video_id, media_title);
+    (fx, queue_list_visible && title_updated)
 }
 
 #[cfg(test)]
@@ -2749,5 +2769,80 @@ mod tests {
             smtc_step_target_index(2, 1, LoopMode::None, false, MediaTransportAction::Next),
             Some(1)
         );
+    }
+
+    /// Q-TITLE-01: `meta_ref` と `title_of` がゼロクローン参照を返し、未登録時は `None` / `video_id` を返す。
+    #[test]
+    fn q_title_01_meta_ref_and_title_of_zero_clone_fallback() {
+        let mut store = QueueStore::new();
+        // 未登録 ID
+        assert!(store.meta_ref("unknownVid1").is_none());
+        let missing_id = "unknownVid1";
+        let fallback_title = store.title_of(missing_id);
+        assert_eq!(fallback_title, missing_id);
+        assert_eq!(fallback_title.as_ptr(), missing_id.as_ptr());
+
+        // 登録済み ID は内部 HashMap の値への直接参照を返す
+        let _ = store.remember_meta(&VideoRef {
+            video_id: "dQw4w9WgXcQ".to_string(),
+            title: "Never Gonna Give You Up".to_string(),
+            channel_id: Some("UC1".to_string()),
+            channel_title: Some("Rick".to_string()),
+            thumbnail_url: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg".to_string()),
+        });
+        let meta_ptr = store.meta.get("dQw4w9WgXcQ").unwrap() as *const QueueItemMeta;
+        let ref_meta = store.meta_ref("dQw4w9WgXcQ").expect("registered meta");
+        assert_eq!(ref_meta as *const QueueItemMeta, meta_ptr);
+        assert_eq!(
+            store.title_of("dQw4w9WgXcQ").as_ptr(),
+            ref_meta.title.as_ptr()
+        );
+        assert_eq!(ref_meta.channel_title.as_deref(), Some("Rick"));
+    }
+
+    /// Q-TITLE-02: `on_player_media_title_checked` が無効タイトル・未登録・フォールバック補完・
+    /// 同一タイトル・既補完済みで正しい `(QueueEffects, changed)` を返す。
+    #[test]
+    fn q_title_02_on_player_media_title_checked_transitions() {
+        let mut store = QueueStore::new();
+        // 未登録 ID は副作用・変化なし
+        let (fx_missing, changed_missing) =
+            store.on_player_media_title_checked("missingVid1", "Some Title");
+        assert!(fx_missing.persist_jobs.is_empty());
+        assert!(!changed_missing);
+
+        // 一時キューにフォールバック項目を投入
+        let vid = "vidCheck001";
+        let _ = store.queue_add(&VideoRef {
+            video_id: vid.to_string(),
+            title: vid.to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        });
+
+        // URL や空白のみの media_title は無視される
+        let (fx_url, changed_url) =
+            store.on_player_media_title_checked(vid, "https://example.com/watch?v=1");
+        assert!(fx_url.persist_jobs.is_empty());
+        assert!(!changed_url);
+        assert_eq!(store.title_of(vid), vid);
+
+        // サニタイズ後タイトルが現行フォールバック値（video_id）と同一なら変化なし（false）
+        let (_fx_same_fb, changed_same_fb) = store.on_player_media_title_checked(vid, vid);
+        assert!(!changed_same_fb);
+        assert_eq!(store.title_of(vid), vid);
+
+        // フォールバックから実タイトルへの初回更新のみ changed == true かつ永続化ジョブ発行
+        let (fx_real, changed_real) = store.on_player_media_title_checked(vid, "Resolved Title");
+        assert!(!fx_real.persist_jobs.is_empty());
+        assert!(changed_real);
+        assert_eq!(store.title_of(vid), "Resolved Title");
+
+        // 既に実タイトルが確定しているため 2 回目は上書きも通知もしない
+        let (fx_second, changed_second) = store.on_player_media_title_checked(vid, "Another Title");
+        assert!(fx_second.persist_jobs.is_empty());
+        assert!(!changed_second);
+        assert_eq!(store.title_of(vid), "Resolved Title");
     }
 }

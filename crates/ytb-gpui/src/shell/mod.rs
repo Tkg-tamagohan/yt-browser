@@ -31,7 +31,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, AnyWindowHandle, Context, Entity, FocusHandle, Focusable, IntoElement,
-    MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, Window, WindowHandle,
+    MouseButton, Render, ScrollHandle, SharedString, Subscription, Task, UniformListScrollHandle,
+    Window, WindowHandle,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{broadcast, oneshot};
@@ -448,7 +449,7 @@ pub struct ShellView {
     main_scroll_handle: ScrollHandle,
     main_scrollbar: Entity<VerticalScrollbarView>,
     main_pane: Entity<ScrollablePane>,
-    queue_items_scroll_handle: ScrollHandle,
+    queue_items_scroll_handle: UniformListScrollHandle,
     queue_items_scrollbar: Entity<VerticalScrollbarView>,
     queue_items_pane: Entity<ScrollablePane>,
     queue_waits_scroll_handle: ScrollHandle,
@@ -950,6 +951,7 @@ impl Drop for ShellView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::related_panel::RELATED_THUMB_PREFETCH_WINDOW;
     use crate::image_cache::{ImageCacheConfig, THUMB_TARGET_HEIGHT, THUMB_TARGET_WIDTH};
     use crate::pages::feed::FEED_THUMB_PREFETCH_WINDOW;
     use crate::pages::library::LIBRARY_THUMB_PREFETCH_WINDOW;
@@ -983,6 +985,12 @@ mod tests {
             "max_items ({}) must be >= 2 * LIBRARY_THUMB_PREFETCH_WINDOW ({})",
             cfg.max_items,
             2 * LIBRARY_THUMB_PREFETCH_WINDOW
+        );
+        assert!(
+            cfg.max_items >= 2 * RELATED_THUMB_PREFETCH_WINDOW,
+            "max_items ({}) must be >= 2 * RELATED_THUMB_PREFETCH_WINDOW ({})",
+            cfg.max_items,
+            2 * RELATED_THUMB_PREFETCH_WINDOW
         );
     }
 

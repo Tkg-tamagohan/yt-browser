@@ -5,12 +5,36 @@ use gpui::{div, prelude::*, px, Context, IntoElement, SharedString};
 use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{wrap_scroll_flex1, ScrollTargetKey, ScrollbarSource};
 use crate::components::tooltip::text_tooltip;
+use crate::components::virtual_list::virtual_list;
 use crate::i18n::t;
 use crate::logic::bookmark::{bookmark_title, fmt_bookmark_sec_i64};
 use crate::logic::livewait::wait_start_display;
-use crate::logic::queue::{next_rand_unit, QueueKey, QueuePanelSideTab};
+use crate::logic::queue::{next_rand_unit, QueueKey, QueuePanelSideTab, QueueStore};
 
 use super::super::ShellView;
+
+/// 統合 `QueuePanel` キュー項目 1 行の固定高さ（`uniform_list` 用、px）。
+/// カード内パディング（6×2）・上下罫線（1×2）・タイトル行（16）・行間（2）・
+/// チャンネル行（16）・行間下余白（4）をクリップせず収める。
+pub(in crate::shell) const QUEUE_PANEL_ROW_HEIGHT_PX: f32 = 52.0;
+
+/// 描画範囲をキュー総件数へ安全にクランプする。
+fn clamp_queue_render_range(range: std::ops::Range<usize>, total: usize) -> std::ops::Range<usize> {
+    let start = range.start.min(total);
+    let end = range.end.min(total).max(start);
+    start..end
+}
+
+/// `QueueStore::meta_ref` でゼロクローン参照から表示用 `(title, channel_title)` を取り出す。
+fn resolve_queue_row_labels<'a>(
+    store: &'a QueueStore,
+    video_id: &'a str,
+) -> (&'a str, Option<&'a str>) {
+    match store.meta_ref(video_id) {
+        Some(meta) => (meta.title.as_str(), meta.channel_title.as_deref()),
+        None => (video_id, None),
+    }
+}
 
 impl ShellView {
     // =========================================================================
@@ -347,148 +371,194 @@ impl ShellView {
         }
 
         if let Some(q) = sel.filter(|q| !q.items.is_empty()) {
-            let mut list = div()
-                .id("qp-items-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.queue_items_scroll_handle)
-                // 右端スクロールバーの 10px ヒット帯と操作ボタンの物理干渉を避ける
-                .pr(px(10.0))
-                .flex()
-                .flex_col()
-                .gap_1();
             let total = q.items.len();
-            for (i, item) in q.items.iter().enumerate() {
-                let meta = self.queue_store.meta_of(&item.video_id);
-                let is_playing = q.instance_id.is_some() && q.playing_current && i == q.index;
-                let row = div()
-                    .id(("qp-item", item.uid as usize))
-                    .p_1p5()
-                    .rounded_sm()
-                    .bg(if is_playing {
-                        theme.bg_selected
-                    } else {
-                        theme.bg
-                    })
-                    .border_1()
-                    .border_color(if is_playing {
-                        theme.accent
-                    } else {
-                        theme.border
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
+            let scroll_handle = self.queue_items_scroll_handle.clone();
+            let vlist = virtual_list(
+                "qp-items-virtual-list",
+                total,
+                QUEUE_PANEL_ROW_HEIGHT_PX,
+                &scroll_handle,
+                cx,
+                move |this, range, _window, cx| {
+                    let Some(q) = this.queue_store.queue_at(sel_key) else {
+                        return Vec::new();
+                    };
+                    let total = q.items.len();
+                    let clamped = clamp_queue_render_range(range, total);
+                    let theme = this.theme;
+                    let lang = this.lang;
+                    let mut out = Vec::with_capacity(clamped.len());
+                    for i in clamped {
+                        let Some(item) = q.items.get(i) else {
+                            continue;
+                        };
+                        let (title_ref, channel_ref) =
+                            resolve_queue_row_labels(&this.queue_store, &item.video_id);
+                        let title = SharedString::from(title_ref.to_string());
+                        let channel_title = channel_ref.map(|s| SharedString::from(s.to_string()));
+                        let is_playing =
+                            q.instance_id.is_some() && q.playing_current && i == q.index;
+                        let uid = item.uid as usize;
+                        let row_card = div()
+                            .id(("qp-item", uid))
+                            .w_full()
+                            .h_full()
+                            .overflow_hidden()
+                            .p_1p5()
+                            .rounded_sm()
+                            .bg(if is_playing {
+                                theme.bg_selected
+                            } else {
+                                theme.bg
+                            })
+                            .border_1()
+                            .border_color(if is_playing {
+                                theme.accent
+                            } else {
+                                theme.border
+                            })
                             .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .line_height(px(16.0))
+                                                    .text_color(theme.fg_muted)
+                                                    .child(format!("{}.", i + 1)),
+                                            )
+                                            .when(is_playing, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_1()
+                                                        .rounded_sm()
+                                                        .bg(theme.accent)
+                                                        .text_xs()
+                                                        .line_height(px(14.0))
+                                                        .text_color(theme.on_accent)
+                                                        .child(
+                                                            t(lang, "queue.playingBadge")
+                                                                .to_string(),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .line_height(px(16.0))
+                                                    .text_color(theme.fg)
+                                                    .child(title),
+                                            ),
+                                    )
+                                    .when_some(channel_title, |el, ch| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .line_height(px(16.0))
+                                                .text_color(theme.fg_muted)
+                                                .child(ch),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_0p5()
+                                    .flex_shrink_0()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.fg_muted)
-                                            .child(format!("{}.", i + 1)),
-                                    )
-                                    .when(is_playing, |el| {
-                                        el.child(
-                                            div()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(theme.accent)
-                                                .text_xs()
-                                                .text_color(theme.on_accent)
-                                                .child(t(lang, "queue.playingBadge").to_string()),
+                                        button(
+                                            ("qp-up", uid),
+                                            "↑",
+                                            ButtonVariant::Ghost,
+                                            i == 0,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if i > 0 {
+                                                    let fx = this.queue_store.queue_move(
+                                                        sel_key,
+                                                        i,
+                                                        i - 1,
+                                                    );
+                                                    this.apply_queue_effects(fx, cx);
+                                                    cx.notify();
+                                                }
+                                            }),
                                         )
-                                    })
+                                        .tooltip(
+                                            text_tooltip(t(lang, "queue.moveUp.tooltip"), theme),
+                                        ),
+                                    )
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme.fg)
-                                            .child(meta.title),
+                                        button(
+                                            ("qp-down", uid),
+                                            "↓",
+                                            ButtonVariant::Ghost,
+                                            i + 1 >= total,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let fx =
+                                                    this.queue_store.queue_move(sel_key, i, i + 1);
+                                                this.apply_queue_effects(fx, cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .tooltip(
+                                            text_tooltip(t(lang, "queue.moveDown.tooltip"), theme),
+                                        ),
+                                    )
+                                    .child(
+                                        button(
+                                            ("qp-rm", uid),
+                                            "×",
+                                            ButtonVariant::Danger,
+                                            false,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let fx =
+                                                    this.queue_store.queue_remove_at(sel_key, i);
+                                                this.apply_queue_effects(fx, cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .tooltip(text_tooltip(t(lang, "queue.remove"), theme)),
                                     ),
-                            )
-                            .when_some(meta.channel_title, |el, ch| {
-                                el.child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme.fg_muted)
-                                        .child(ch),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .flex_shrink_0()
-                            .child(
-                                button(
-                                    SharedString::from(format!("qp-up-{}", item.uid)),
-                                    "↑",
-                                    ButtonVariant::Ghost,
-                                    i == 0,
-                                    theme,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if i > 0 {
-                                            let fx = this.queue_store.queue_move(sel_key, i, i - 1);
-                                            this.apply_queue_effects(fx, cx);
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .tooltip(text_tooltip(t(lang, "queue.moveUp.tooltip"), theme)),
-                            )
-                            .child(
-                                button(
-                                    SharedString::from(format!("qp-down-{}", item.uid)),
-                                    "↓",
-                                    ButtonVariant::Ghost,
-                                    i + 1 >= total,
-                                    theme,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let fx = this.queue_store.queue_move(sel_key, i, i + 1);
-                                        this.apply_queue_effects(fx, cx);
-                                        cx.notify();
-                                    }),
-                                )
-                                .tooltip(text_tooltip(t(lang, "queue.moveDown.tooltip"), theme)),
-                            )
-                            .child(
-                                button(
-                                    SharedString::from(format!("qp-rm-{}", item.uid)),
-                                    "×",
-                                    ButtonVariant::Danger,
-                                    false,
-                                    theme,
-                                    cx.listener(move |this, _, _, cx| {
-                                        let fx = this.queue_store.queue_remove_at(sel_key, i);
-                                        this.apply_queue_effects(fx, cx);
-                                        cx.notify();
-                                    }),
-                                )
-                                .tooltip(text_tooltip(t(lang, "queue.remove"), theme)),
-                            ),
-                    );
-                list = list.child(row);
-            }
-            let items_source = ScrollbarSource::Scroll(self.queue_items_scroll_handle.clone());
+                            );
+                        out.push(
+                            div()
+                                .w_full()
+                                .h(px(QUEUE_PANEL_ROW_HEIGHT_PX))
+                                .pb(px(4.0))
+                                // 右端スクロールバーの 10px ヒット帯と操作ボタンの物理干渉を避ける
+                                .pr(px(10.0))
+                                .child(row_card),
+                        );
+                    }
+                    out
+                },
+            )
+            .size_full();
+            let items_source = ScrollbarSource::Uniform(scroll_handle);
             container = container.child(wrap_scroll_flex1(
-                list,
+                vlist,
                 "qp-items-scroll-scrollbar",
                 items_source,
                 self.queue_items_scrollbar.clone(),
@@ -756,5 +826,88 @@ impl ShellView {
             cx,
         ));
         container
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::virtual_list::{visible_range_with_overscan, DEFAULT_OVERSCAN_ROWS};
+    use crate::logic::queue::MAX_QUEUE_ITEMS;
+    use ytb_core::model::VideoRef;
+
+    /// QP-VL-01: 上限 1,000 件キューで固定行高 `QUEUE_PANEL_ROW_HEIGHT_PX`（52px）による
+    /// 可視範囲描画が定数件数に収まり、先頭・中間・末尾でクランプされる。
+    #[test]
+    fn qp_vl_01_row_height_and_visible_range_for_max_queue() {
+        assert_eq!(QUEUE_PANEL_ROW_HEIGHT_PX, 52.0);
+        // パディング(6*2) + 上下罫線(1*2) + タイトル(16) + 間隔(2) + チャンネル(16) + 行間下余白(4)
+        let required_h = 12.0 + 2.0 + 16.0 + 2.0 + 16.0 + 4.0;
+        assert!(QUEUE_PANEL_ROW_HEIGHT_PX >= required_h);
+        // 右側ボタン(py_1p5=12 + border=2 + line_height=18 = 32)も内側高(48)に収まる
+        const {
+            assert!(QUEUE_PANEL_ROW_HEIGHT_PX - 4.0 >= 32.0);
+        }
+
+        let top = visible_range_with_overscan(
+            MAX_QUEUE_ITEMS,
+            QUEUE_PANEL_ROW_HEIGHT_PX,
+            0.0,
+            600.0,
+            DEFAULT_OVERSCAN_ROWS,
+        );
+        assert_eq!(top.start, 0);
+        assert!(top.len() < 30);
+
+        let mid = visible_range_with_overscan(
+            MAX_QUEUE_ITEMS,
+            QUEUE_PANEL_ROW_HEIGHT_PX,
+            500.0 * QUEUE_PANEL_ROW_HEIGHT_PX,
+            600.0,
+            DEFAULT_OVERSCAN_ROWS,
+        );
+        assert_eq!(mid.start, 496);
+        assert!(mid.end <= MAX_QUEUE_ITEMS);
+        assert!(mid.len() < 30);
+
+        let tail = visible_range_with_overscan(
+            MAX_QUEUE_ITEMS,
+            QUEUE_PANEL_ROW_HEIGHT_PX,
+            (MAX_QUEUE_ITEMS as f32) * QUEUE_PANEL_ROW_HEIGHT_PX,
+            600.0,
+            DEFAULT_OVERSCAN_ROWS,
+        );
+        assert_eq!(tail.end, MAX_QUEUE_ITEMS);
+    }
+
+    /// QP-VL-02: `clamp_queue_render_range` と `resolve_queue_row_labels` が
+    /// 境界外レンジをクランプし、`meta_ref` 経由でゼロクローン参照（未登録時は `video_id` フォールバック）を返す。
+    #[test]
+    fn qp_vl_02_clamp_range_and_meta_ref_resolution() {
+        assert_eq!(clamp_queue_render_range(0..10, 0), 0..0);
+        assert_eq!(clamp_queue_render_range(5..10, 3), 3..3);
+        assert_eq!(clamp_queue_render_range(2..10, 5), 2..5);
+        assert_eq!(clamp_queue_render_range(2..4, 10), 2..4);
+
+        let mut store = QueueStore::new();
+        let vid = "dQw4w9WgXcQ";
+        assert_eq!(resolve_queue_row_labels(&store, vid), (vid, None));
+
+        let _ = store.remember_meta(&VideoRef {
+            video_id: vid.to_string(),
+            title: "Resolved Title".to_string(),
+            channel_id: Some("UC1".to_string()),
+            channel_title: Some("Channel A".to_string()),
+            thumbnail_url: None,
+        });
+        let (title, channel) = resolve_queue_row_labels(&store, vid);
+        assert_eq!(title, "Resolved Title");
+        assert_eq!(channel, Some("Channel A"));
+        let meta = store.meta_ref(vid).unwrap();
+        assert_eq!(title.as_ptr(), meta.title.as_ptr());
+        assert_eq!(
+            channel.unwrap().as_ptr(),
+            meta.channel_title.as_deref().unwrap().as_ptr()
+        );
     }
 }

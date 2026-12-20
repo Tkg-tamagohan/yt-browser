@@ -2,20 +2,25 @@
 
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, Context, IntoElement, SharedString, StyleRefinement};
+use gpui::{div, prelude::*, px, AnyElement, Context, IntoElement, SharedString, StyleRefinement};
 use ytb_core::model::{PlayStatus, PlayerAction};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::dropdown::dropdown_trigger_button;
-use crate::components::related_panel::{render_related_panel, RelatedPanelCallbacks};
-use crate::components::scrollbar::ScrollTargetKey;
+use crate::components::related_panel::{
+    related_panel_list_height, related_panel_row_height, render_related_panel, render_related_row,
+    RelatedPanelCallbacks, RELATED_PREFETCH_BUCKET_SIZE, RELATED_THUMB_PREFETCH_WINDOW,
+};
+use crate::components::scrollbar::{wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource};
 use crate::components::seek_bar::SEEK_BAR_TOTAL_HEIGHT_PX;
 use crate::components::select::{select_group, SelectOption};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::components::video_context_menu::{ContextMenuSource, ContextMenuTrigger};
+use crate::components::virtual_list::virtual_list;
 use crate::i18n::t;
 use crate::logic::ab::AbState;
+use crate::logic::feed::prefetch_window_for_visible;
 use crate::logic::format::{
     link_copy_text, quality_label, sanitize_media_title, selected_audio_device_label,
     selected_speed_preset, selected_sub_label, SPEED_PRESETS,
@@ -706,11 +711,6 @@ impl ShellView {
         }
 
         if entry.related.open {
-            let active_trigger = match self.context_menu.target().map(|t| &t.trigger) {
-                Some(ContextMenuTrigger::ActionButton(k)) => Some(k.as_str()),
-                _ => None,
-            };
-            let selected_row = self.selected_related_row_for_instance(instance_id);
             let source = ContextMenuSource::RelatedPanel { instance_id };
 
             let e_play = cx.entity().clone();
@@ -728,69 +728,188 @@ impl ShellView {
             } else {
                 crate::components::video_row::ActionsPlacement::Below
             };
+            let callbacks = RelatedPanelCallbacks {
+                on_play: Rc::new(move |vid, _, cx| {
+                    e_play.update(cx, |this, cx| this.play_related_video(vid, cx));
+                }),
+                on_block: Rc::new(move |ch_id, ch_title, _, cx| {
+                    e_block.update(cx, |this, cx| {
+                        this.block_related_channel(instance_id, ch_id, ch_title, cx);
+                    });
+                }),
+                on_toggle_fav: Rc::new(move |video, faved, _, cx| {
+                    e_fav.update(cx, |this, cx| {
+                        this.toggle_favorite_for_source(source, video, faved, cx);
+                    });
+                }),
+                on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, win, cx| {
+                    e_pl_menu.update(cx, |this, cx| {
+                        this.toggle_video_context_menu_from_button(
+                            trigger_key,
+                            video,
+                            (x, y),
+                            source,
+                            win,
+                            cx,
+                        );
+                    });
+                }),
+                on_open_context_menu: Rc::new(move |video, x, y, win, cx| {
+                    e_ctx.update(cx, |this, cx| {
+                        this.open_video_context_menu(video, x, y, source, win, cx);
+                    });
+                }),
+                on_toggle_watch_later: Rc::new(move |video, wl, _, cx| {
+                    e_wl.update(cx, |this, cx| {
+                        this.toggle_watch_later_for_source(source, video, wl, cx);
+                    });
+                }),
+                on_queue_add: Rc::new(move |video, _, cx| {
+                    e_qadd.update(cx, |this, cx| this.queue_add_video_ref(video, cx));
+                }),
+                on_queue_play_next: Rc::new(move |video, _, cx| {
+                    e_qnext.update(cx, |this, cx| this.queue_play_next_video_ref(video, cx));
+                }),
+                on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
+                    e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
+                }),
+            };
+
+            let list_el = if !entry.related.loading && !entry.related.items.is_empty() {
+                let item_count = entry.related.items.len();
+                let scroll_handle = entry.related.scroll_handle.clone();
+                let row_height = related_panel_row_height(related_actions_placement, self.density);
+                let list_height = related_panel_list_height(item_count, row_height);
+                let vlist = virtual_list(
+                    ("ytb-related-virtual-list", instance_id as usize),
+                    item_count,
+                    row_height,
+                    &scroll_handle,
+                    cx,
+                    move |this, range, window, cx| {
+                        let (total, visible_end, should_fetch) = {
+                            let Some(entry) = this.cards.get(&instance_id) else {
+                                return Vec::new();
+                            };
+                            let total = entry.related.items.len();
+                            let visible_end = range.end.min(total);
+                            let should_fetch = if range.start < visible_end {
+                                entry.related.prefetch_guard.should_prefetch(
+                                    range.start..visible_end,
+                                    RELATED_PREFETCH_BUCKET_SIZE,
+                                )
+                            } else {
+                                false
+                            };
+                            (total, visible_end, should_fetch)
+                        };
+                        if range.start < visible_end && should_fetch {
+                            let visible_range = range.start..visible_end;
+                            let covered = prefetch_window_for_visible(
+                                total,
+                                visible_range.start,
+                                visible_range.len(),
+                                RELATED_THUMB_PREFETCH_WINDOW,
+                            );
+                            if let Some(entry_mut) = this.cards.get_mut(&instance_id) {
+                                entry_mut.related.prefetch_guard.record(
+                                    visible_range.clone(),
+                                    RELATED_PREFETCH_BUCKET_SIZE,
+                                    covered,
+                                );
+                            }
+                            let anchor = visible_range.start;
+                            let visible_count = visible_range.len();
+                            let entity = cx.entity().clone();
+                            window.defer(cx, move |_, cx| {
+                                entity.update(cx, |view, cx| {
+                                    view.ensure_related_thumbnails_around(
+                                        instance_id,
+                                        anchor,
+                                        visible_count,
+                                        cx,
+                                    );
+                                });
+                            });
+                        }
+
+                        let Some(entry) = this.cards.get(&instance_id) else {
+                            return Vec::new();
+                        };
+                        let active_trigger = match this.context_menu.target().map(|t| &t.trigger) {
+                            Some(ContextMenuTrigger::ActionButton(k)) => Some(k.as_str()),
+                            _ => None,
+                        };
+                        let selected_row = this.selected_related_row_for_instance(instance_id);
+                        let cur_metrics = this.density.metrics();
+                        let cur_theme = this.theme;
+                        let cur_lang = this.lang;
+                        let mut out = Vec::with_capacity(visible_end.saturating_sub(range.start));
+                        for idx in range.start..visible_end {
+                            if let Some(item) = entry.related.items.get(idx) {
+                                out.push(render_related_row(
+                                    instance_id,
+                                    idx,
+                                    item,
+                                    &entry.related,
+                                    &this.image_cache,
+                                    &this.thumbs,
+                                    &this.live_wait_ids,
+                                    active_trigger,
+                                    selected_row == Some(idx),
+                                    related_actions_placement,
+                                    row_height,
+                                    cur_metrics,
+                                    cur_theme,
+                                    cur_lang,
+                                    &callbacks,
+                                ));
+                            }
+                        }
+                        out
+                    },
+                )
+                .size_full();
+
+                let content_el: AnyElement = if let (Some(sb), Some(pane)) =
+                    (entry.related.scrollbar.clone(), entry.related.pane.clone())
+                {
+                    let source = ScrollbarSource::Uniform(scroll_handle);
+                    wrap_scroll_size_full(
+                        vlist,
+                        ("ytb-related-list-scrollbar", instance_id as usize),
+                        source,
+                        sb,
+                        pane,
+                        theme,
+                        Some(self.autoscroll_bind(
+                            ScrollTargetKey::RelatedPanel(u64::from(instance_id)),
+                            cx,
+                        )),
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    vlist.into_any_element()
+                };
+
+                Some(
+                    div()
+                        .w_full()
+                        .h(px(list_height))
+                        .child(content_el)
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
             card = card.child(render_related_panel(
                 instance_id,
                 &entry.related,
-                &self.image_cache,
-                &self.thumbs,
-                &self.live_wait_ids,
-                active_trigger,
-                selected_row,
-                related_actions_placement,
-                metrics,
+                list_el,
                 theme,
                 lang,
-                RelatedPanelCallbacks {
-                    on_play: Rc::new(move |vid, _, cx| {
-                        e_play.update(cx, |this, cx| this.play_related_video(vid, cx));
-                    }),
-                    on_block: Rc::new(move |ch_id, ch_title, _, cx| {
-                        e_block.update(cx, |this, cx| {
-                            this.block_related_channel(instance_id, ch_id, ch_title, cx);
-                        });
-                    }),
-                    on_toggle_fav: Rc::new(move |video, faved, _, cx| {
-                        e_fav.update(cx, |this, cx| {
-                            this.toggle_favorite_for_source(source, video, faved, cx);
-                        });
-                    }),
-                    on_toggle_playlist_menu: Rc::new(move |trigger_key, video, x, y, win, cx| {
-                        e_pl_menu.update(cx, |this, cx| {
-                            this.toggle_video_context_menu_from_button(
-                                trigger_key,
-                                video,
-                                (x, y),
-                                source,
-                                win,
-                                cx,
-                            );
-                        });
-                    }),
-                    on_open_context_menu: Rc::new(move |video, x, y, win, cx| {
-                        e_ctx.update(cx, |this, cx| {
-                            this.open_video_context_menu(video, x, y, source, win, cx);
-                        });
-                    }),
-                    on_toggle_watch_later: Rc::new(move |video, wl, _, cx| {
-                        e_wl.update(cx, |this, cx| {
-                            this.toggle_watch_later_for_source(source, video, wl, cx);
-                        });
-                    }),
-                    on_queue_add: Rc::new(move |video, _, cx| {
-                        e_qadd.update(cx, |this, cx| this.queue_add_video_ref(video, cx));
-                    }),
-                    on_queue_play_next: Rc::new(move |video, _, cx| {
-                        e_qnext.update(cx, |this, cx| this.queue_play_next_video_ref(video, cx));
-                    }),
-                    on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
-                        e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
-                    }),
-                    autoscroll: Some(self.autoscroll_bind(
-                        ScrollTargetKey::RelatedPanel(u64::from(instance_id)),
-                        cx,
-                    )),
-                },
-                cx,
             ));
         }
 
