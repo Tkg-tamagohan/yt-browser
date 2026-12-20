@@ -9,6 +9,7 @@ use crate::components::modal::{
 use crate::components::toggle::toggle;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::settings::{SettingsChangeItem, SettingsSectionId};
+use crate::logic::settings_mgmt::can_start_settings_ops;
 use crate::pages::settings_mgmt::{
     render_blocked_section, render_filters_section, render_ngusers_section, render_notices_section,
     render_ops_section,
@@ -66,10 +67,16 @@ pub(super) fn push_management_sections(
         mgmt_cb,
         ..
     } = *ctx;
+    let mgmt_busy = !can_start_settings_ops(
+        state.mgmt.ops_busy.is_active(),
+        state.mgmt.ops_dialog_open,
+        state.saving,
+    );
     // ---- 14. blocked（ブロック中チャンネル） ----
     if visible.contains(&SettingsSectionId::Blocked) {
         cards.push(render_blocked_section(
             &state.mgmt,
+            mgmt_busy,
             theme,
             pad,
             lang,
@@ -81,6 +88,7 @@ pub(super) fn push_management_sections(
     if visible.contains(&SettingsSectionId::Filters) {
         cards.push(render_filters_section(
             &state.mgmt,
+            mgmt_busy,
             theme,
             pad,
             lang,
@@ -95,6 +103,7 @@ pub(super) fn push_management_sections(
     if visible.contains(&SettingsSectionId::NgUsers) {
         cards.push(render_ngusers_section(
             &state.mgmt,
+            mgmt_busy,
             theme,
             pad,
             lang,
