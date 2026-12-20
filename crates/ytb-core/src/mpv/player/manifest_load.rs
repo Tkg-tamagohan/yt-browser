@@ -400,6 +400,7 @@ impl MpvPlayer {
                 self.clear_load_requested_at();
                 self.prefetch.evict_cached_video(video_id);
                 self.prefetch.cancel_all();
+                return Ok(());
             } else {
                 self.clear_load_requested_at();
                 self.terminal.cancel_prepared_replace(armed_replace);
@@ -408,7 +409,11 @@ impl MpvPlayer {
             }
         }
         if let Some(Err(e)) = results.get(batch.pause_idx) {
-            return Err(MpvError::Ipc(clone_ipc_error(e)));
+            tracing::warn!(
+                instance_id = self.instance_id,
+                error = %e,
+                "動画切替後の pause 解除に失敗"
+            );
         }
         if let Some(idx) = batch.fs_idx {
             if let Some(Err(e)) = results.get(idx) {
@@ -419,9 +424,14 @@ impl MpvPlayer {
                 );
             }
         }
-        for idx in [batch.ab_a_idx, batch.ab_b_idx] {
+        for (prop, idx) in [("ab-loop-a", batch.ab_a_idx), ("ab-loop-b", batch.ab_b_idx)] {
             if let Some(Err(e)) = results.get(idx) {
-                return Err(MpvError::Ipc(clone_ipc_error(e)));
+                tracing::warn!(
+                    instance_id = self.instance_id,
+                    property = prop,
+                    error = %e,
+                    "動画切替後の A-B リピート解除に失敗"
+                );
             }
         }
         Ok(())
@@ -457,9 +467,12 @@ impl MpvPlayer {
         // loadfile だけでは次項目が一時停止のまま黒画面で止まる（実機検証で確認）。
         // 読み替えのたびに pause 解除・必要時フルスクリーン再保証・A-B リピート/字幕解除を
         // 1 回の command_batch でまとめて送信する（FR-37、Issue #428）。
+        let mut post_props = Vec::with_capacity(if reassert_fs { 5 } else { 4 });
         let mut post_cmds = Vec::with_capacity(if reassert_fs { 5 } else { 4 });
+        post_props.push("pause");
         post_cmds.push(vec![json!("set_property"), json!("pause"), json!(false)]);
         let fs_idx = if reassert_fs {
+            post_props.push("fullscreen");
             post_cmds.push(vec![
                 json!("set_property"),
                 json!("fullscreen"),
@@ -470,20 +483,37 @@ impl MpvPlayer {
             None
         };
         for prop in ["ab-loop-a", "ab-loop-b", "sid"] {
+            post_props.push(prop);
             post_cmds.push(vec![json!("set_property"), json!(prop), json!("no")]);
         }
-        let results = self.ipc.read().await.command_batch(post_cmds).await?;
+        let results = match self.ipc.read().await.command_batch(post_cmds).await {
+            Ok(results) => results,
+            Err(e) => {
+                tracing::warn!(
+                    instance_id = self.instance_id,
+                    error = %e,
+                    "動画切替後の後処理コマンド送信に失敗"
+                );
+                return Ok(());
+            }
+        };
         for (idx, res) in results.into_iter().enumerate() {
-            if Some(idx) == fs_idx {
-                if let Err(e) = res {
+            if let Err(e) = res {
+                if Some(idx) == fs_idx {
                     tracing::warn!(
                         instance_id = self.instance_id,
                         error = %e,
                         "動画切替後のフルスクリーン再保証に失敗"
                     );
+                } else {
+                    let prop = post_props.get(idx).copied().unwrap_or("unknown");
+                    tracing::warn!(
+                        instance_id = self.instance_id,
+                        property = prop,
+                        error = %e,
+                        "動画切替後の後処理プロパティ設定に失敗"
+                    );
                 }
-            } else {
-                res?;
             }
         }
         Ok(())

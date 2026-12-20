@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{NoExpand, Regex, RegexBuilder};
 use thiserror::Error;
 
 use crate::db::Db;
@@ -244,8 +244,8 @@ fn mask_regexes() -> &'static MaskRegexes {
                 .expect("re_bearer"),
             // Google API キー形式（AIza + 35 文字）
             re_api_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("re_api_key"),
-            // Windows ユーザーディレクトリのユーザー名
-            re_home_win: Regex::new(r#"(?i)([a-z]:[\\/]users[\\/])[^\\/:*?"<>|\s]+"#)
+            // Windows ユーザーディレクトリのユーザー名（空白含有を許可し改行や不正文字で区切る）
+            re_home_win: Regex::new(r#"(?i)([a-z]:[\\/]users[\\/])[^\\/:*?"<>|\r\n]+"#)
                 .expect("re_home_win"),
             // Linux の /home/<user>
             re_home_unix: Regex::new(r#"(/home/)[^/\s"':]+"#).expect("re_home_unix"),
@@ -255,22 +255,56 @@ fn mask_regexes() -> &'static MaskRegexes {
     })
 }
 
+enum KnownPathMatcher {
+    /// Windows 絶対パス（大文字小文字非区別で事前コンパイル）。
+    CaseInsensitive(Regex),
+    /// Unix 等のパス（大文字小文字を区別して単純置換）。
+    Exact(String),
+}
+
+fn is_windows_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    is_drive || path.starts_with(r"\\")
+}
+
+fn compile_known_path_matcher(pattern: &str, is_windows: bool) -> KnownPathMatcher {
+    if is_windows {
+        if let Ok(re) = RegexBuilder::new(&regex::escape(pattern))
+            .case_insensitive(true)
+            .build()
+        {
+            return KnownPathMatcher::CaseInsensitive(re);
+        }
+    }
+    KnownPathMatcher::Exact(pattern.to_string())
+}
+
 pub struct Masker {
-    /// (検索文字列, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
-    known_paths: Vec<(String, String)>,
+    /// (マッチャ, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
+    known_paths: Vec<(KnownPathMatcher, String)>,
 }
 
 impl Masker {
     /// `known` は `(ディレクトリ, プレースホルダ)` の並び。
     /// パスの区切りは `\` `/` 双方の表記を登録する（ログ内の表記ゆれに備える）。
+    /// Windows 絶対パスは大文字小文字を区別せず、Unix パスは大文字小文字を区別して置換する。
     pub fn new(known: &[(PathBuf, &str)]) -> Self {
-        let mut known_paths: Vec<(String, String)> = Vec::new();
+        let mut entries: Vec<(usize, KnownPathMatcher, String)> = Vec::new();
         for (dir, placeholder) in known {
             let disp = dir.display().to_string();
             if disp.is_empty() {
                 continue;
             }
-            known_paths.push((disp.clone(), (*placeholder).to_string()));
+            let is_win = is_windows_absolute_path(&disp);
+            entries.push((
+                disp.len(),
+                compile_known_path_matcher(&disp, is_win),
+                (*placeholder).to_string(),
+            ));
             // ログや設定値では区切りが正反対に書かれうるため両方登録する
             let swapped: String = disp
                 .chars()
@@ -281,10 +315,18 @@ impl Masker {
                 })
                 .collect();
             if swapped != disp {
-                known_paths.push((swapped, (*placeholder).to_string()));
+                entries.push((
+                    swapped.len(),
+                    compile_known_path_matcher(&swapped, is_win),
+                    (*placeholder).to_string(),
+                ));
             }
         }
-        known_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let known_paths = entries
+            .into_iter()
+            .map(|(_, matcher, placeholder)| (matcher, placeholder))
+            .collect();
         Self { known_paths }
     }
 
@@ -315,9 +357,18 @@ impl Masker {
     pub fn mask(&self, text: &str) -> String {
         let mut out: Cow<'_, str> = Cow::Borrowed(text);
         // 1. 既知ディレクトリ（先に潰すと汎用ユーザーディレクトリ規則より優先される）
-        for (from, to) in &self.known_paths {
-            if out.contains(from.as_str()) {
-                out = Cow::Owned(out.replace(from.as_str(), to));
+        for (matcher, to) in &self.known_paths {
+            match matcher {
+                KnownPathMatcher::CaseInsensitive(re) => {
+                    if let Cow::Owned(next) = re.replace_all(&out, NoExpand(to.as_str())) {
+                        out = Cow::Owned(next);
+                    }
+                }
+                KnownPathMatcher::Exact(from) => {
+                    if out.contains(from.as_str()) {
+                        out = Cow::Owned(out.replace(from.as_str(), to));
+                    }
+                }
             }
         }
         let re = mask_regexes();
@@ -1031,5 +1082,31 @@ mod tests {
         assert!(masked.contains("<DATA_DIR>/db"), "{masked}");
         assert!(!masked.contains(&fake_key), "{masked}");
         assert!(!masked.contains("abc123"), "{masked}");
+    }
+
+    /// CR-07: 空白を含む Windows ユーザー名を丸ごとマスクし、Windows 絶対パスの
+    /// `known_paths` のみ大文字小文字を区別せず置換する（Unix パスは区別を維持）。
+    #[test]
+    fn cr07_mask_windows_username_with_spaces_and_case_insensitive_known_paths() {
+        let m = masker_with(&[
+            (r"C:\Users\Alice Smith\AppData\Local\ytb", "<DATA_DIR>"),
+            ("/home/Alice", "<HOME>"),
+        ]);
+
+        let win_known = m.mask("db=c:/users/alice smith/appdata/local/ytb/data.db");
+        assert_eq!(win_known, "db=<DATA_DIR>/data.db");
+
+        let win_space = m.mask(r"p=D:\Users\Bob Jones\Downloads\video.mp4");
+        assert_eq!(win_space, r"p=D:\Users\***\Downloads\video.mp4");
+
+        let win_crlf = m.mask("p=C:\\Users\\Carol White\r\nnext line");
+        assert_eq!(win_crlf, "p=C:\\Users\\***\r\nnext line");
+
+        let unix_exact = m.mask("cfg=/home/Alice/.config/ytb");
+        assert_eq!(unix_exact, "cfg=<HOME>/.config/ytb");
+
+        let unix_diff_case = m.mask("cfg=/home/alice/.config/ytb");
+        assert!(!unix_diff_case.contains("<HOME>"), "{unix_diff_case}");
+        assert_eq!(unix_diff_case, "cfg=/home/***/.config/ytb");
     }
 }

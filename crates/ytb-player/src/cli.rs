@@ -122,7 +122,8 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         } else if let Some(value) = arg.strip_prefix("--ytdl-format=") {
             ytdl_format = value.to_string();
         } else if let Some(value) = arg.strip_prefix("--script-opts=") {
-            for entry in split_mpv_csv(value) {
+            // `split_mpv_list` が引用符を除去済みのエントリを返すため二重剥離しない
+            for entry in crate::ytdl::split_mpv_list(value) {
                 if let Some(path) = entry.strip_prefix("ytdl_hook-ytdl_path=") {
                     if !path.is_empty() {
                         ytdl_path = path.to_string();
@@ -588,6 +589,50 @@ mod tests {
                 .is_err(),
                 "{invalid} はエラーになること"
             );
+        }
+    }
+
+    /// CR-05: 引用符付きカンマ・UNC・単一引用符・末尾バックスラッシュを含む
+    /// `ytdl_hook-ytdl_path` が後続エントリと干渉せず往復復元され、二重剥離しないことを検証する。
+    #[test]
+    fn cr05_script_opts_roundtrips_quoted_comma_and_unc_ytdl_path() {
+        for (raw, expected_path, expected_delta) in [
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path="C:\a,b\yt-dlp.exe",wheel-volume_delta=12"#,
+                r"C:\a,b\yt-dlp.exe",
+                12.0,
+            ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path="\\server\share\yt-dlp.exe",wheel-volume_delta=7"#,
+                r"\\server\share\yt-dlp.exe",
+                7.0,
+            ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path="C:\O'Brien\yt-dlp.exe",wheel-volume_delta=5"#,
+                r"C:\O'Brien\yt-dlp.exe",
+                5.0,
+            ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path="C:\tools\",wheel-volume_delta=6"#,
+                r"C:\tools\",
+                6.0,
+            ),
+            (
+                r#"--script-opts=ytdl_hook-ytdl_path="'quoted'",wheel-volume_delta=8"#,
+                "'quoted'",
+                8.0,
+            ),
+        ] {
+            let CliMode::Player(options) = parse_args(&[
+                "ytb-player".to_string(),
+                "--input-ipc-server=x".to_string(),
+                raw.to_string(),
+            ])
+            .unwrap() else {
+                panic!("player mode になること");
+            };
+            assert_eq!(options.ytdl_options.executable, expected_path, "{raw}");
+            assert_eq!(options.wheel_volume_delta, expected_delta, "{raw}");
         }
     }
 }

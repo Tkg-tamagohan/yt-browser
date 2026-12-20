@@ -758,7 +758,7 @@ pub fn expand_ytdl_raw_options(input: &str) -> Vec<String> {
     args
 }
 
-fn split_mpv_list(input: &str) -> Vec<String> {
+pub(crate) fn split_mpv_list(input: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut quote = None;
