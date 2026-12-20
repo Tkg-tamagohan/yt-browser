@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import re
@@ -118,17 +119,36 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                 make_latest_json.build_manifest("org/repo", "v1.2.3", dist)
 
     def test_sc05_verify_release(self) -> None:
+        repo = "Tkg-tamagohan/yt-browser"
+
+        def _b64(text: str) -> str:
+            return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+        def _sig(
+            *,
+            line0: str = "untrusted comment: signature from minisign secret key",
+            line1: str | None = None,
+            line2: str = "trusted comment: timestamp:1700000000\tfile:yt-browser_1.2.3_x64-setup.exe\tprehashed",
+            line3: str | None = None,
+            sep: str = "\n",
+            trailing: str = "\n",
+        ) -> str:
+            body_sig = base64.b64encode(b"sig-body").decode("ascii") if line1 is None else line1
+            global_sig = base64.b64encode(b"global-sig").decode("ascii") if line3 is None else line3
+            return _b64(sep.join((line0, body_sig, line2, global_sig)) + trailing)
+
         with tempfile.TemporaryDirectory() as td:
             dist = Path(td)
             _create_valid_dist(dist)
-            verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
+            verify_release.verify_dist(repo, "v1.2.3", dist)
+            valid_manifest = json.loads((dist / "latest.json").read_text(encoding="utf-8"))
 
             # .sig / .msi / 廃止済み Linux 形式 (.AppImage/.deb/.rpm) の残存で失敗
             for bad_name in ("foo.sig", "app.msi", "yt-browser.AppImage", "yt-browser.deb", "yt-browser.rpm"):
                 bad_file = dist / bad_name
                 bad_file.write_bytes(b"forbidden")
                 with self.assertRaises(SystemExit, msg=f"{bad_name} が拒否されなかった"):
-                    verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist)
+                    verify_release.verify_dist(repo, "v1.2.3", dist)
                 bad_file.unlink()
 
             # 拡張 zip へのテスト混入で失敗
@@ -137,11 +157,92 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                 extra_ext_files={"shared.test.js": "test('x', () => {});\n"},
             )
             with self.assertRaises(SystemExit):
-                verify_release.verify_dist("owner/yt-browser", "v1.2.3", dist / "bad_zip")
+                verify_release.verify_dist(repo, "v1.2.3", dist / "bad_zip")
+
+            # repo 大小文字不一致・別 repo で失敗
+            for bad_repo in ("tkg-tamagohan/yt-browser", "owner/yt-browser", f"{repo} "):
+                with self.assertRaises(SystemExit, msg=f"bad_repo={bad_repo!r} が拒否されなかった"):
+                    verify_release.verify_dist(bad_repo, "v1.2.3", dist)
+
+            # 厳格 SemVer 違反（vv・先頭 v 欠落・大文字 V・先頭ゼロ・末尾空白/改行）で失敗
+            for bad_tag in ("vv1.2.3", "1.2.3", "V1.2.3", "v01.2.3", "v1.2.3 ", "v1.2.3\n", "v1.2"):
+                with self.assertRaises(SystemExit, msg=f"bad_tag={bad_tag!r} が拒否されなかった"):
+                    verify_release.verify_dist(repo, bad_tag, dist)
 
             # latest.json の version とタグの不一致で失敗
             with self.assertRaises(SystemExit):
-                verify_release.verify_dist("owner/yt-browser", "v9.9.9", dist)
+                verify_release.verify_dist(repo, "v9.9.9", dist)
+
+            # latest.json のルートが JSON オブジェクト以外で失敗（AttributeError ではなく SystemExit）
+            for bad_root in ([], "str", 123, None):
+                bad_dist = dist / "bad_root"
+                _create_valid_dist(bad_dist)
+                _write_text(bad_dist / "latest.json", json.dumps(bad_root))
+                with self.assertRaises(SystemExit, msg=f"bad_root={bad_root!r} が拒否されなかった"):
+                    verify_release.verify_dist(repo, "v1.2.3", bad_dist)
+
+            # URL 完全一致違反（別ファイル名・クエリ・フラグメント・明示ポート・%エンコード・userinfo）
+            bad_urls = [
+                f"https://github.com/{repo}/releases/download/v1.2.3/other.exe",
+                f"https://github.com/{repo}/releases/download/v1.2.3/yt-browser_1.2.3_x64-setup.exe?x=1",
+                f"https://github.com/{repo}/releases/download/v1.2.3/yt-browser_1.2.3_x64-setup.exe#frag",
+                f"https://github.com:443/{repo}/releases/download/v1.2.3/yt-browser_1.2.3_x64-setup.exe",
+                f"https://user@github.com/{repo}/releases/download/v1.2.3/yt-browser_1.2.3_x64-setup.exe",
+                f"https://github.com/{repo}/releases/download/v1.2.3/yt-browser%5f1.2.3_x64-setup.exe",
+                f"https://github.com/tkg-tamagohan/yt-browser/releases/download/v1.2.3/yt-browser_1.2.3_x64-setup.exe",
+            ]
+            for bad_url in bad_urls:
+                mut = json.loads(json.dumps(valid_manifest))
+                mut["platforms"]["windows-x86_64"]["url"] = bad_url
+                _write_text(dist / "latest.json", json.dumps(mut))
+                with self.assertRaises(SystemExit, msg=f"bad_url={bad_url!r} が拒否されなかった"):
+                    verify_release.verify_dist(repo, "v1.2.3", dist)
+
+            # 署名異常（非正規 Base64 / 余りビット非ゼロ / 行数不足・過剰 / CR / file トークン欠落・重複・不一致）
+            bad_sigs = [
+                "",
+                "   ",
+                "AB==",  # 非ゼロ余りビット
+                "AA==\n",  # 末尾改行付き
+                "AA===",  # 不正パディング
+                _b64("only\ntwo"),  # 2 行
+                _sig(trailing="\n\n"),  # 5 行相当
+                _sig(sep="\r\n", trailing="\r\n"),  # CR 混入
+                _sig(line0="bad header"),
+                _sig(line1="AB=="),  # 署名本体行の余りビット非ゼロ
+                _sig(line3="AB=="),  # global sig 行の余りビット非ゼロ
+                _sig(line2="trusted comment: timestamp:1700000000\tprehashed"),  # file トークンなし
+                _sig(
+                    line2="trusted comment: timestamp:1700000000\tfile:\tprehashed"
+                ),  # 空 file トークン
+                _sig(
+                    line2=(
+                        "trusted comment: timestamp:1700000000"
+                        "\tfile:yt-browser_1.2.3_x64-setup.exe"
+                        "\tfile:yt-browser_1.2.3_x64-setup.exe\tprehashed"
+                    )
+                ),  # file トークン重複
+                _sig(
+                    line2="trusted comment: timestamp:1700000000\tfile:yt-browser_9.9.9_x64-setup.exe\tprehashed"
+                ),  # ファイル名不一致
+            ]
+            for bad_sig in bad_sigs:
+                mut = json.loads(json.dumps(valid_manifest))
+                mut["platforms"]["windows-x86_64"]["signature"] = bad_sig
+                _write_text(dist / "latest.json", json.dumps(mut))
+                with self.assertRaises(SystemExit, msg=f"bad_sig={bad_sig!r} が拒否されなかった"):
+                    verify_release.verify_dist(repo, "v1.2.3", dist)
+
+            # 末尾改行なし 4 行 minisign 署名は許容、元フィクスチャ復元で通過確認
+            mut = json.loads(json.dumps(valid_manifest))
+            mut["platforms"]["windows-x86_64"]["signature"] = _sig(trailing="")
+            _write_text(dist / "latest.json", json.dumps(mut))
+            verify_release.verify_dist(repo, "v1.2.3", dist)
+
+            # 成果物ファイルが dist から消えた場合も拒否
+            (dist / "yt-browser_1.2.3_x64-setup.exe").unlink()
+            with self.assertRaises(SystemExit):
+                verify_release.verify_dist(repo, "v1.2.3", dist)
 
 
 class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
