@@ -4,33 +4,126 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
-TAG = "autobuild-2026-12-02-15-56"
-BASE = f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/{TAG}"
+TAG = "autobuild-2026-11-30-12-45"
+DEFAULT_BASE_ROOT = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download"
+BASE = f"{DEFAULT_BASE_ROOT}/{TAG}"
+AUTOBUILD_TAG_RE = re.compile(r"^autobuild-(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})$")
 ASSETS = {
     "windows": {
         "name": "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip",
-        "sha256": "22d3dc1b72e6c9c4f84034450dd98fb9c138583739d4dc5dd4c8aff19054bd52",
+        "sha256": "6a8af335105d39a89a4314b03d913e5e2d37a54301ba3c88e9d4a02b04fdced7",
     },
     "linux": {
         "name": "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-shared-9.1.tar.xz",
-        "sha256": "73aedeaaa68e6e745ce9e1b1425166a7f4c8c8a9be48c5fb81a23e2306340c3a",
+        "sha256": "aa4a7da5ba80ffa819dd4eed785a40a5b3e28b513d72e48670208ec8f2afbbfc",
     },
 }
+
+
+def validate_release_tag_retention(tag: str) -> None:
+    """FFmpeg-Builds の 2 年保持ポリシー（月末最終ビルドのみ）に適合するタグか検証する。"""
+    if tag == "latest":
+        raise ValueError(
+            "floating FFmpeg release tag 'latest' is not allowed; "
+            "pin a month-end autobuild-YYYY-MM-DD-HH-MM tag (2-year retention)"
+        )
+    match = AUTOBUILD_TAG_RE.fullmatch(tag)
+    if match is None:
+        raise ValueError(
+            f"FFmpeg release tag must match month-end autobuild-YYYY-MM-DD-HH-MM format: {tag!r}"
+        )
+    year, month, day, hour, minute = (int(group) for group in match.groups())
+    if not 1 <= month <= 12:
+        raise ValueError(f"invalid month in FFmpeg release tag: {tag!r}")
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"invalid time in FFmpeg release tag: {tag!r}")
+    last_day = calendar.monthrange(year, month)[1]
+    if not 1 <= day <= last_day:
+        raise ValueError(f"invalid day in FFmpeg release tag: {tag!r}")
+    if day != last_day:
+        raise ValueError(
+            f"non-month-end FFmpeg autobuild tag is rejected (deleted after 14 days); "
+            f"expected day {last_day:02d}, got {day:02d}: {tag!r}"
+        )
+
+
+def resolve_base_url(tag: str | None = None) -> str:
+    """既定のリリース URL または YTB_FFMPEG_BASE_URL（https:// のみ）を正規化して返す。"""
+    raw = os.environ.get("YTB_FFMPEG_BASE_URL", "").strip()
+    if not raw:
+        resolved_tag = TAG if tag is None else tag
+        return f"{DEFAULT_BASE_ROOT}/{resolved_tag}"
+    normalized = raw.rstrip("/")
+    parsed = urllib.parse.urlparse(normalized)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"YTB_FFMPEG_BASE_URL must be an https:// URL without query/fragment: {raw!r}"
+        )
+    return normalized
+
+
+def find_common_worktree_cache(
+    repo_root: Path,
+    key: str,
+    expected_sha256: str,
+) -> Path | None:
+    """同一 git リポジトリの親 worktree にある SHA-256 一致キャッシュディレクトリを返す。"""
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    raw_common_dir = result.stdout.strip()
+    if not raw_common_dir:
+        return None
+    common_root = Path(raw_common_dir).parent
+    try:
+        if common_root.resolve() == repo_root.resolve():
+            return None
+    except OSError:
+        return None
+    candidate = common_root / ".ffmpeg-cache" / key / "ffmpeg"
+    marker = candidate / ".ytb-ffmpeg-sha256"
+    try:
+        if marker.is_file() and marker.read_text(encoding="utf-8").strip() == expected_sha256:
+            return candidate
+    except OSError:
+        return None
+    return None
 
 
 def host_key() -> str:
@@ -44,6 +137,7 @@ def host_key() -> str:
 
 def cache_key(key: str | None = None) -> str:
     """CI キャッシュ用の決定論的キー（OS + リリース識別子 + SHA-256）を返す。"""
+    validate_release_tag_retention(TAG)
     resolved = key or host_key()
     if resolved not in ASSETS:
         raise ValueError(f"unsupported host key: {resolved}")
@@ -59,8 +153,24 @@ def sha256_file(path: Path) -> str:
 
 
 def download(url: str, target: Path) -> None:
-    with urllib.request.urlopen(url, timeout=120) as response, target.open("wb") as file:
-        shutil.copyfileobj(response, file)
+    try:
+        with urllib.request.urlopen(url, timeout=120) as response, target.open("wb") as file:
+            shutil.copyfileobj(response, file)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        exc.close()
+        raise RuntimeError(
+            f"FFmpeg download failed (HTTP {status}): {url}. "
+            "The pinned release asset may have expired or been removed. "
+            "Verify the month-end retention tag, set https:// YTB_FFMPEG_BASE_URL for a mirror, "
+            "or set FFMPEG_DIR to an existing LGPL shared FFmpeg directory for local verification."
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"FFmpeg download failed ({exc.reason}): {url}. "
+            "Check network connectivity, set https:// YTB_FFMPEG_BASE_URL for a mirror, "
+            "or set FFMPEG_DIR to an existing LGPL shared FFmpeg directory for local verification."
+        ) from exc
 
 
 def extract_archive(archive: Path, destination: Path) -> None:
@@ -142,38 +252,73 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="--print-cache-key 時の対象ホスト明示指定",
     )
+    parser.add_argument(
+        "--reuse-env-ffmpeg-dir",
+        action="store_true",
+        help="ローカル限定で既存 FFMPEG_DIR を LGPL 検査のみ実施して再利用する（GITHUB_ACTIONS=true では無効）",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    validate_release_tag_retention(TAG)
     if args.print_cache_key:
         print(cache_key(args.host))
         return 0
 
     key = host_key()
     asset = ASSETS[key]
-    url = f"{BASE}/{asset['name']}"
+    url = f"{resolve_base_url()}/{asset['name']}"
     target = ROOT / ".ffmpeg-cache" / key / "ffmpeg"
     marker = target / ".ytb-ffmpeg-sha256"
-    if marker.exists() and marker.read_text(encoding="utf-8").strip() == asset["sha256"]:
+    env_ffmpeg_dir = os.environ.get("FFMPEG_DIR", "").strip()
+    allow_env_reuse = (
+        args.reuse_env_ffmpeg_dir
+        and os.environ.get("GITHUB_ACTIONS") != "true"
+        and bool(env_ffmpeg_dir)
+        and Path(env_ffmpeg_dir).is_dir()
+    )
+    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == asset["sha256"]:
         inspection = inspect_ffmpeg(target)
+    elif allow_env_reuse:
+        env_root = Path(env_ffmpeg_dir)
+        inspection = inspect_ffmpeg(env_root)
+        print(
+            f"[OK] FFmpeg {inspection['lgpl_version']} shared verified from FFMPEG_DIR "
+            f"(manifest skipped): {env_root}"
+        )
+        return 0
     else:
-        with tempfile.TemporaryDirectory(prefix="ytb-ffmpeg-") as temp:
-            temp_dir = Path(temp)
-            archive = temp_dir / asset["name"]
-            print(f"[INFO] downloading {url}")
-            download(url, archive)
-            actual = sha256_file(archive)
-            if actual != asset["sha256"]:
-                raise RuntimeError(f"SHA-256 mismatch: expected {asset['sha256']}, got {actual}")
-            extract_dir = temp_dir / "extract"
-            extract_dir.mkdir()
-            extract_archive(archive, extract_dir)
-            install_root = find_install_root(extract_dir)
-            inspection = inspect_ffmpeg(install_root)
+        shared_cache = find_common_worktree_cache(ROOT, key, asset["sha256"])
+        if shared_cache is not None and shared_cache.resolve() != target.resolve():
+            print(f"[INFO] reusing SHA-256 matched worktree cache: {shared_cache}")
             if target.exists():
                 shutil.rmtree(target)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(install_root), target)
+            shutil.copytree(shared_cache, target, symlinks=True)
+            try:
+                inspection = inspect_ffmpeg(target)
+            except Exception:
+                shutil.rmtree(target, ignore_errors=True)
+                raise
             marker.write_text(asset["sha256"] + "\n", encoding="utf-8")
+        else:
+            with tempfile.TemporaryDirectory(prefix="ytb-ffmpeg-") as temp:
+                temp_dir = Path(temp)
+                archive = temp_dir / asset["name"]
+                print(f"[INFO] downloading {url}")
+                download(url, archive)
+                actual = sha256_file(archive)
+                if actual != asset["sha256"]:
+                    raise RuntimeError(f"SHA-256 mismatch: expected {asset['sha256']}, got {actual}")
+                extract_dir = temp_dir / "extract"
+                extract_dir.mkdir()
+                extract_archive(archive, extract_dir)
+                install_root = find_install_root(extract_dir)
+                inspection = inspect_ffmpeg(install_root)
+                if target.exists():
+                    shutil.rmtree(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(install_root), target)
+                marker.write_text(asset["sha256"] + "\n", encoding="utf-8")
     manifest = {
         "ffmpeg_series": "9.1",
         "release_tag": TAG,

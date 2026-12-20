@@ -758,12 +758,12 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
                 (ffmpeg / "bin" / dll).write_bytes(b"MZstub")
             manifest = {
                 "ffmpeg_series": "9.1",
-                "release_tag": "autobuild-2026-12-02-15-56",
+                "release_tag": "autobuild-2026-11-30-12-45",
                 "asset_url": "https://example.invalid/ffmpeg.zip",
                 "sha256": "a" * 64,
                 "lgpl_version": "LGPLv3",
                 "configuration": "--enable-shared --enable-version3 --disable-static",
-                "version_line": "ffmpeg version n9.1-7-gb19b76de55-20261202",
+                "version_line": "ffmpeg version n9.1-7-gb19b76de55-20261130",
             }
             _write_text(ffmpeg / "ytb-ffmpeg-manifest.json", json.dumps(manifest))
             meta = {
@@ -894,7 +894,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
                 apache_stub,
             )
             notice = (out_dir / "FFMPEG-NOTICE.txt").read_text(encoding="utf-8")
-            self.assertIn("autobuild-2026-12-02-15-56", notice)
+            self.assertIn("autobuild-2026-11-30-12-45", notice)
             self.assertIn("avcodec-63.dll", notice)
             self.assertIn("GPL-3.0.txt", notice)
             tp = (out_dir / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
@@ -1012,6 +1012,271 @@ class TestDownloadFfmpeg(unittest.TestCase):
                     ):
                         with self.assertRaises(RuntimeError):
                             download_ffmpeg.inspect_ffmpeg(root)
+
+    def test_sc13_validate_release_tag_retention(self) -> None:
+        from unittest import mock
+
+        for valid_tag in (
+            "autobuild-2026-11-30-12-45",
+            "autobuild-2024-02-29-12-00",
+            "autobuild-2026-02-28-23-59",
+            "autobuild-2026-12-31-00-00",
+        ):
+            with self.subTest(valid_tag=valid_tag):
+                download_ffmpeg.validate_release_tag_retention(valid_tag)
+
+        for bad_tag in (
+            "autobuild-2026-12-02-15-56",
+            "latest",
+            "autobuild-2026-02-29-12-00",
+            "autobuild-2026-11-31-12-00",
+            "autobuild-2026-13-01-12-00",
+            "autobuild-2026-11-30-25-00",
+            "v9.1",
+            "",
+        ):
+            with self.subTest(bad_tag=bad_tag):
+                with self.assertRaises(ValueError):
+                    download_ffmpeg.validate_release_tag_retention(bad_tag)
+
+        for rejected_tag in ("autobuild-2026-12-02-15-56", "latest"):
+            with self.subTest(entry_guard=rejected_tag):
+                with mock.patch.object(download_ffmpeg, "TAG", rejected_tag):
+                    with self.assertRaises(ValueError):
+                        download_ffmpeg.cache_key("windows")
+                    with self.assertRaises(ValueError):
+                        download_ffmpeg.main(["--print-cache-key"])
+
+    def test_sc13_download_error_diagnostics_and_base_url(self) -> None:
+        import os
+        import urllib.error
+        from email.message import Message
+        from unittest import mock
+
+        url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/test.zip"
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "test.zip"
+            http_err = urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
+            with mock.patch.object(download_ffmpeg.urllib.request, "urlopen", side_effect=http_err):
+                with self.assertRaises(RuntimeError) as ctx:
+                    download_ffmpeg.download(url, dest)
+            msg = str(ctx.exception)
+            self.assertIn("404", msg)
+            self.assertIn(url, msg)
+            self.assertIn("YTB_FFMPEG_BASE_URL", msg)
+            self.assertIn("FFMPEG_DIR", msg)
+
+            url_err = urllib.error.URLError("connection reset")
+            with mock.patch.object(download_ffmpeg.urllib.request, "urlopen", side_effect=url_err):
+                with self.assertRaises(RuntimeError) as ctx:
+                    download_ffmpeg.download(url, dest)
+            url_msg = str(ctx.exception)
+            self.assertIn(url, url_msg)
+            self.assertIn("YTB_FFMPEG_BASE_URL", url_msg)
+            self.assertIn("FFMPEG_DIR", url_msg)
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                download_ffmpeg.resolve_base_url(),
+                f"{download_ffmpeg.DEFAULT_BASE_ROOT}/{download_ffmpeg.TAG}",
+            )
+        with mock.patch.dict(
+            os.environ,
+            {"YTB_FFMPEG_BASE_URL": "https://mirror.example.com/ffmpeg///"},
+            clear=True,
+        ):
+            self.assertEqual(
+                download_ffmpeg.resolve_base_url(),
+                "https://mirror.example.com/ffmpeg",
+            )
+        for bad_url in (
+            "http://mirror.example.com/ffmpeg",
+            "file:///tmp/ffmpeg",
+            "ftp://mirror.example.com/ffmpeg",
+            "https://",
+            "https://mirror.example.com/ffmpeg?token=1",
+            "https://mirror.example.com/ffmpeg#frag",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with mock.patch.dict(os.environ, {"YTB_FFMPEG_BASE_URL": bad_url}, clear=True):
+                    with self.assertRaises(ValueError):
+                        download_ffmpeg.resolve_base_url()
+
+        # ミラー利用時も固定 SHA-256 との照合を常に強制する
+        key = download_ffmpeg.host_key()
+        with tempfile.TemporaryDirectory() as td:
+            wt_root = Path(td) / "wt"
+            wt_root.mkdir()
+            def _fake_download(dl_url: str, target: Path) -> None:
+                self.assertTrue(dl_url.startswith("https://mirror.example.com/ffmpeg/"))
+                target.write_bytes(b"tampered-payload")
+
+            with mock.patch.object(download_ffmpeg, "ROOT", wt_root), mock.patch.dict(
+                os.environ,
+                {"YTB_FFMPEG_BASE_URL": "https://mirror.example.com/ffmpeg/"},
+                clear=True,
+            ), mock.patch.object(
+                download_ffmpeg, "find_common_worktree_cache", return_value=None
+            ), mock.patch.object(
+                download_ffmpeg, "download", side_effect=_fake_download
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    download_ffmpeg.main([])
+            self.assertIn("SHA-256 mismatch", str(ctx.exception))
+            self.assertIn(download_ffmpeg.ASSETS[key]["sha256"], str(ctx.exception))
+
+    def test_sc13_reuse_parent_worktree_cache(self) -> None:
+        import os
+        from unittest import mock
+
+        key = download_ffmpeg.host_key()
+        expected_sha = download_ffmpeg.ASSETS[key]["sha256"]
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            parent_root = base / "main-repo"
+            wt_root = base / "wt-repo"
+            wt_root.mkdir()
+            parent_ffmpeg = parent_root / ".ffmpeg-cache" / key / "ffmpeg"
+            (parent_ffmpeg / "bin").mkdir(parents=True)
+            (parent_ffmpeg / "lib").mkdir(parents=True)
+            if key == "windows":
+                (parent_ffmpeg / "bin" / "avcodec-63.dll").write_bytes(b"dll")
+            else:
+                (parent_ffmpeg / "lib" / "libavcodec.so.63").write_bytes(b"so")
+            (parent_ffmpeg / ".ytb-ffmpeg-sha256").write_text(expected_sha + "\n", encoding="utf-8")
+
+            def _mock_subprocess_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                if "rev-parse" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=f"{parent_root / '.git'}\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="ffmpeg version n9.1\nconfiguration: --enable-version3 --enable-shared\n",
+                    stderr="",
+                )
+
+            with mock.patch.object(download_ffmpeg, "ROOT", wt_root), mock.patch.dict(
+                os.environ, {}, clear=True
+            ), mock.patch.object(
+                download_ffmpeg.subprocess, "run", side_effect=_mock_subprocess_run
+            ), mock.patch.object(download_ffmpeg, "download") as mock_download:
+                rc = download_ffmpeg.main([])
+
+            self.assertEqual(rc, 0)
+            mock_download.assert_not_called()
+            target = wt_root / ".ffmpeg-cache" / key / "ffmpeg"
+            self.assertEqual((target / ".ytb-ffmpeg-sha256").read_text(encoding="utf-8").strip(), expected_sha)
+            manifest = json.loads((target / "ytb-ffmpeg-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["release_tag"], download_ffmpeg.TAG)
+            self.assertEqual(manifest["sha256"], expected_sha)
+            self.assertEqual(manifest["lgpl_version"], "LGPLv3")
+
+            # SHA-256 不一致の親キャッシュは再利用せずダウンロード経路へ進む
+            (parent_ffmpeg / ".ytb-ffmpeg-sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+            wt_root_mismatch = base / "wt-mismatch"
+            wt_root_mismatch.mkdir()
+            with mock.patch.object(download_ffmpeg, "ROOT", wt_root_mismatch), mock.patch.dict(
+                os.environ, {}, clear=True
+            ), mock.patch.object(
+                download_ffmpeg.subprocess, "run", side_effect=_mock_subprocess_run
+            ), mock.patch.object(
+                download_ffmpeg, "download", side_effect=RuntimeError("download-invoked")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "download-invoked"):
+                    download_ffmpeg.main([])
+
+    def test_sc13_reuse_env_ffmpeg_dir(self) -> None:
+        import os
+        from unittest import mock
+
+        key = download_ffmpeg.host_key()
+        expected_sha = download_ffmpeg.ASSETS[key]["sha256"]
+
+        def _make_ffmpeg_dir(path: Path) -> None:
+            (path / "bin").mkdir(parents=True, exist_ok=True)
+            (path / "lib").mkdir(parents=True, exist_ok=True)
+            if key == "windows":
+                (path / "bin" / "avcodec-63.dll").write_bytes(b"dll")
+            else:
+                (path / "lib" / "libavcodec.so.63").write_bytes(b"so")
+
+        def _mock_version(cfg: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                ["ffmpeg"],
+                0,
+                stdout=f"ffmpeg version n9.1\nconfiguration: {cfg}\n",
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            wt_root = base / "wt"
+            wt_root.mkdir()
+            env_ffmpeg = base / "env-ffmpeg"
+            _make_ffmpeg_dir(env_ffmpeg)
+
+            # ローカル限定: LGPL 検査通過かつ ytb-ffmpeg-manifest.json を書き出さない
+            with mock.patch.object(download_ffmpeg, "ROOT", wt_root), mock.patch.dict(
+                os.environ, {"FFMPEG_DIR": str(env_ffmpeg)}, clear=True
+            ), mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-version3 --enable-shared"),
+            ), mock.patch.object(download_ffmpeg, "download") as mock_download:
+                rc = download_ffmpeg.main(["--reuse-env-ffmpeg-dir"])
+            self.assertEqual(rc, 0)
+            mock_download.assert_not_called()
+            target = wt_root / ".ffmpeg-cache" / key / "ffmpeg"
+            self.assertFalse((target / "ytb-ffmpeg-manifest.json").exists())
+            self.assertFalse((env_ffmpeg / "ytb-ffmpeg-manifest.json").exists())
+
+            # GPL ビルドはフェイルクローズ拒否しダウンロードへフォールバックしない
+            with mock.patch.object(download_ffmpeg, "ROOT", wt_root), mock.patch.dict(
+                os.environ, {"FFMPEG_DIR": str(env_ffmpeg)}, clear=True
+            ), mock.patch.object(
+                download_ffmpeg.subprocess,
+                "run",
+                return_value=_mock_version("--enable-gpl --enable-shared"),
+            ), mock.patch.object(download_ffmpeg, "download") as mock_download:
+                with self.assertRaisesRegex(RuntimeError, "GPL-enabled"):
+                    download_ffmpeg.main(["--reuse-env-ffmpeg-dir"])
+            mock_download.assert_not_called()
+
+            # GITHUB_ACTIONS=true では --reuse-env-ffmpeg-dir を無効化して取得経路へ進む
+            with mock.patch.object(download_ffmpeg, "ROOT", wt_root), mock.patch.dict(
+                os.environ,
+                {"FFMPEG_DIR": str(env_ffmpeg), "GITHUB_ACTIONS": "true"},
+                clear=True,
+            ), mock.patch.object(
+                download_ffmpeg, "find_common_worktree_cache", return_value=None
+            ), mock.patch.object(
+                download_ffmpeg, "download", side_effect=RuntimeError("ci-download-invoked")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "ci-download-invoked"):
+                    download_ffmpeg.main(["--reuse-env-ffmpeg-dir"])
+
+            # target に SHA-256 一致マーカーがある場合は FFMPEG_DIR より target を優先し manifest を出力する
+            _make_ffmpeg_dir(target)
+            (target / ".ytb-ffmpeg-sha256").write_text(expected_sha + "\n", encoding="utf-8")
+            with mock.patch.object(download_ffmpeg, "ROOT", wt_root), mock.patch.dict(
+                os.environ, {"FFMPEG_DIR": str(env_ffmpeg)}, clear=True
+            ), mock.patch.object(
+                download_ffmpeg,
+                "inspect_ffmpeg",
+                return_value={
+                    "lgpl_version": "LGPLv3",
+                    "configuration": "--enable-version3 --enable-shared",
+                    "version_line": "ffmpeg version n9.1",
+                },
+            ) as mock_inspect, mock.patch.object(download_ffmpeg, "download") as mock_download:
+                rc = download_ffmpeg.main(["--reuse-env-ffmpeg-dir"])
+            self.assertEqual(rc, 0)
+            mock_download.assert_not_called()
+            mock_inspect.assert_called_once_with(target)
+            self.assertTrue((target / "ytb-ffmpeg-manifest.json").is_file())
 
 if __name__ == "__main__":
     unittest.main()

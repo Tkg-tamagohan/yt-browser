@@ -580,6 +580,92 @@ class TestCiChanges(unittest.TestCase):
             self.assertEqual(rc_linux, 0)
             self.assertIn("SKIP (non-Windows)", buf_linux.getvalue())
 
+    def test_sc02_player_ffmpeg_env_respects_local_ffmpeg_dir(self) -> None:
+        """ローカル実行時は実在する FFMPEG_DIR を尊重し、--reuse-env-ffmpeg-dir を付与する。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            local_ffmpeg = Path(td) / "local-ffmpeg"
+            repo.mkdir()
+            local_ffmpeg.mkdir()
+            expected_root = str(local_ffmpeg.resolve())
+            expected_bin = str((local_ffmpeg / "bin").resolve())
+            expected_lib = str((local_ffmpeg / "lib").resolve())
+
+            win_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "win32",
+                base_env={"FFMPEG_DIR": str(local_ffmpeg), "PATH": r"C:\Windows\System32"},
+            )
+            self.assertEqual(win_env["FFMPEG_DIR"], expected_root)
+            self.assertEqual(win_env["PATH"], f"{expected_bin};C:\\Windows\\System32")
+
+            lin_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "linux",
+                base_env={
+                    "FFMPEG_DIR": str(local_ffmpeg),
+                    "PATH": "/usr/bin",
+                    "LD_LIBRARY_PATH": "/usr/lib",
+                },
+            )
+            self.assertEqual(lin_env["FFMPEG_DIR"], expected_root)
+            self.assertEqual(lin_env["PATH"], f"{expected_bin}:/usr/bin")
+            self.assertEqual(lin_env["LD_LIBRARY_PATH"], f"{expected_lib}:/usr/lib")
+
+            # 非実在の FFMPEG_DIR は .ffmpeg-cache へフォールバックする
+            missing_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "win32",
+                base_env={"FFMPEG_DIR": str(Path(td) / "missing"), "PATH": r"C:\Windows\System32"},
+            )
+            self.assertEqual(
+                missing_env["FFMPEG_DIR"],
+                str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg").resolve()),
+            )
+
+            plan = ci_changes.build_local_verification_plan(
+                ci_changes.all_true_flags(), platform="win32", repo_root=repo
+            )
+            dl_step = next(s for s in plan if s.name == "player:download-ffmpeg")
+            self.assertIn("--reuse-env-ffmpeg-dir", dl_step.argv)
+            self.assertIn("--reuse-env-ffmpeg-dir", dl_step.display_command)
+
+    def test_sc02_player_ffmpeg_env_forces_cache_in_github_actions(self) -> None:
+        """GITHUB_ACTIONS=true では FFMPEG_DIR が実在しても .ffmpeg-cache を強制する。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            local_ffmpeg = Path(td) / "local-ffmpeg"
+            repo.mkdir()
+            local_ffmpeg.mkdir()
+
+            win_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "win32",
+                base_env={
+                    "GITHUB_ACTIONS": "true",
+                    "FFMPEG_DIR": str(local_ffmpeg),
+                    "PATH": r"C:\Windows\System32",
+                },
+            )
+            self.assertEqual(
+                win_env["FFMPEG_DIR"],
+                str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg").resolve()),
+            )
+
+            lin_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "linux",
+                base_env={
+                    "GITHUB_ACTIONS": "true",
+                    "FFMPEG_DIR": str(local_ffmpeg),
+                    "PATH": "/usr/bin",
+                    "LD_LIBRARY_PATH": "/usr/lib",
+                },
+            )
+            expected_lin_root = (repo / ".ffmpeg-cache" / "linux" / "ffmpeg").resolve()
+            self.assertEqual(lin_env["FFMPEG_DIR"], str(expected_lin_root))
+            self.assertEqual(lin_env["LD_LIBRARY_PATH"], f"{expected_lin_root / 'lib'}:/usr/lib")
+
     def test_sc02_local_run_mode_and_win32_tool_resolution(self) -> None:
         """SC-02: --run の正常・途中失敗・OSError 捕捉および Windows シム優先解決。"""
         from contextlib import redirect_stderr

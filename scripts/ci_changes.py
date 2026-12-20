@@ -517,9 +517,17 @@ def _build_player_ffmpeg_env(
     is_win = platform == "win32"
     host = "windows" if is_win else "linux"
     sep = ";" if is_win else ":"
-    ffmpeg_root = (repo_root / ".ffmpeg-cache" / host / "ffmpeg").resolve()
-    ffmpeg_bin = ffmpeg_root / "bin"
     current = os.environ if base_env is None else base_env
+    env_ffmpeg_dir = current.get("FFMPEG_DIR", "").strip()
+    if (
+        current.get("GITHUB_ACTIONS") != "true"
+        and env_ffmpeg_dir
+        and Path(env_ffmpeg_dir).is_dir()
+    ):
+        ffmpeg_root = Path(env_ffmpeg_dir).resolve()
+    else:
+        ffmpeg_root = (repo_root / ".ffmpeg-cache" / host / "ffmpeg").resolve()
+    ffmpeg_bin = ffmpeg_root / "bin"
     existing_path = current.get("PATH", "")
     overrides: dict[str, str] = {
         "FFMPEG_DIR": str(ffmpeg_root),
@@ -713,8 +721,8 @@ def build_local_verification_plan(
             [
                 VerificationStep(
                     name="player:download-ffmpeg",
-                    display_command="python scripts/download_ffmpeg.py",
-                    argv=(python_exe, "scripts/download_ffmpeg.py"),
+                    display_command="python scripts/download_ffmpeg.py --reuse-env-ffmpeg-dir",
+                    argv=(python_exe, "scripts/download_ffmpeg.py", "--reuse-env-ffmpeg-dir"),
                     env_overrides=py_env,
                 ),
                 VerificationStep(
