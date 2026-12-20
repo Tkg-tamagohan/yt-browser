@@ -2,7 +2,7 @@
 """check_consistency（C-07: rust-cycles 以外）の単体テスト。
 
 テスト ID:
-  SC-06: check_consistency のパーサ・新規静的検査（C-01〜C-06, C-08）
+  SC-06: check_consistency のパーサ・新規静的検査（C-01〜C-06, C-08, C-09）
 """
 
 from __future__ import annotations
@@ -2127,6 +2127,7 @@ fn db_bad_01_without_attr() {}
             ("check_text_and_syntax", "C-06 (text-and-syntax): テキスト健全性と構文"),
             ("check_rust_module_cycles", "C-07 (rust-cycles): Rust モジュール循環依存・層方向"),
             ("check_dev_assets_and_invariants", "C-08 (dev-assets): 開発資産・不変条件整合"),
+            ("check_protected_settings_docs", "C-09 (protected-settings-docs): 保護・暗号化設定キー整合"),
         ]
         # 正常系: 各 check_* の固有出力・1 回呼び出し・順序を検証する
         with contextlib.ExitStack() as stack:
@@ -2171,7 +2172,7 @@ fn db_bad_01_without_attr() {}
                 rc_warn = cdc.main()
         self.assertEqual(rc_warn, 0)
         self.assertIn(
-            "[WARN] C-08 (dev-assets): 開発資産・不変条件整合\n    WARN: advisory warning\n",
+            "[WARN] C-09 (protected-settings-docs): 保護・暗号化設定キー整合\n    WARN: advisory warning\n",
             buf_warn.getvalue(),
         )
 
@@ -2195,9 +2196,288 @@ fn db_bad_01_without_attr() {}
                 rc_err = cdc.main()
         self.assertEqual(rc_err, 1)
         self.assertIn(
-            "[ERROR] C-08 (dev-assets): 開発資産・不変条件整合\n    ERROR: boom\n",
+            "[ERROR] C-09 (protected-settings-docs): 保護・暗号化設定キー整合\n    ERROR: boom\n",
             buf_err.getvalue(),
         )
+
+    def test_sc06_protected_settings_docs_real_repo_and_valid_fixture(self) -> None:
+        # 現行リポジトリで C-09 (protected-settings-docs) が OK であること
+        real = cdc.check_protected_settings_docs()
+        self.assertEqual(real.worst(), cdc.OK, real.items)
+
+        # コメント内ダミー配列およびバッククォートなしの注記括弧では誤検知しないこと
+        with tempfile.TemporaryDirectory() as td:
+            export_rs = Path(td) / "export.rs"
+            features_md = Path(td) / "features.md"
+            _write_text(
+                export_rs,
+                """
+// pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &["fake.key"];
+/* pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["fake.secret"]; */
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &[
+    "alpha.key",
+    "beta.key",
+    "gamma.key",
+];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &[
+    "alpha.key",
+];
+""",
+            )
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー（`alpha.key`、`beta.key`、`gamma.key`）を除外する。
+ローカル保護 3 キーのうち `ENCRYPTED_LOCAL_SETTINGS` 1 キー（`alpha.key`）を暗号化する。
+補足: `ENCRYPTED_LOCAL_SETTINGS` 1 キー（Windows DPAPI 暗号化保管）として扱う。
+""",
+            )
+            res = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res.worst(), cdc.OK, res.items)
+
+    def test_sc06_protected_settings_docs_non_strict_subset_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            export_rs = Path(td) / "export.rs"
+            features_md = Path(td) / "features.md"
+            _write_text(
+                features_md,
+                """
+ローカル保護 2 キー（`alpha.key`、`beta.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 2 キー（`alpha.key`、`beta.key`）を暗号化する。
+""",
+            )
+            # 同集合（真部分集合違反）
+            _write_text(
+                export_rs,
+                """
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &["alpha.key", "beta.key"];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key", "beta.key"];
+""",
+            )
+            res_eq = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_eq.worst(), cdc.ERROR)
+            self.assertIn("真部分集合", "\n".join(m for _, m in res_eq.items))
+
+            # 保護集合外のキーを含む場合
+            _write_text(
+                export_rs,
+                """
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &["alpha.key", "beta.key"];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key", "outside.secret"];
+""",
+            )
+            res_out = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_out.worst(), cdc.ERROR)
+            self.assertIn("outside.secret", "\n".join(m for _, m in res_out.items))
+
+    def test_sc06_protected_settings_docs_count_mismatch_and_duplicates_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            export_rs = Path(td) / "export.rs"
+            features_md = Path(td) / "features.md"
+            _write_text(
+                export_rs,
+                """
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &[
+    "alpha.key",
+    "beta.key",
+    "alpha.key",
+];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
+""",
+            )
+            _write_text(
+                features_md,
+                """
+ローカル保護 2 キー（`alpha.key`、`beta.key`）を除外する。
+ローカル保護 9 キーのうち `ENCRYPTED_LOCAL_SETTINGS` 4 キー（`alpha.key`）を暗号化する。
+""",
+            )
+            res = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res.worst(), cdc.ERROR)
+            joined = "\n".join(m for _, m in res.items)
+            self.assertIn("重複キー", joined)
+            self.assertIn("ローカル保護 2 キー", joined)
+            self.assertIn("ローカル保護 9 キー", joined)
+            self.assertIn("`ENCRYPTED_LOCAL_SETTINGS` 4 キー", joined)
+
+    def test_sc06_protected_settings_docs_key_set_mismatch_and_missing_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            export_rs = Path(td) / "export.rs"
+            features_md = Path(td) / "features.md"
+            _write_text(
+                export_rs,
+                """
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &["alpha.key", "beta.key", "gamma.key"];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
+""",
+            )
+            # キー過不足と一覧重複
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー（`alpha.key`、`alpha.key`、`extra.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー（`beta.key`）を暗号化する。
+""",
+            )
+            res_mismatch = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_mismatch.worst(), cdc.ERROR)
+            joined = "\n".join(m for _, m in res_mismatch.items)
+            self.assertIn("重複キー", joined)
+            self.assertIn("beta.key", joined)
+            self.assertIn("gamma.key", joined)
+            self.assertIn("extra.key", joined)
+            self.assertIn("ENCRYPTED_LOCAL_SETTINGS", joined)
+
+            # キー一覧表記の欠落
+            _write_text(features_md, "ローカル保護 3 キー、`ENCRYPTED_LOCAL_SETTINGS` 1 キー。\n")
+            res_missing_list = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_missing_list.worst(), cdc.ERROR)
+            missing_joined = "\n".join(m for _, m in res_missing_list.items)
+            self.assertIn("キー一覧表記が見つからない", missing_joined)
+
+            # 定数定義に文字列リテラル以外が混入している場合
+            _write_text(
+                export_rs,
+                """
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &["alpha.key", OTHER_KEY];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
+""",
+            )
+            res_bad_rs = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_bad_rs.worst(), cdc.ERROR)
+            self.assertIn("文字列リテラル以外", "\n".join(m for _, m in res_bad_rs.items))
+
+            # export.rs ファイル欠落
+            res_no_file = cdc.check_protected_settings_docs(
+                export_rs=Path(td) / "missing.rs", features_md=features_md
+            )
+            self.assertEqual(res_no_file.worst(), cdc.ERROR)
+            self.assertIn("見つからない", "\n".join(m for _, m in res_no_file.items))
+
+    def test_sc06_protected_settings_docs_whitespace_and_newline_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            export_rs = Path(td) / "export.rs"
+            features_md = Path(td) / "features.md"
+            _write_text(
+                export_rs,
+                """
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &["alpha.key", "beta.key", "gamma.key"];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
+""",
+            )
+            # 同一段落内の空白・単一改行で折り返された正しい一覧は OK となり、
+            # 空行を挟んだ別段落のバッククォート付き括弧は誤検知しないこと
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー
+  （`alpha.key`、`beta.key`、`gamma.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー （`alpha.key`）を暗号化する。
+参照のみの言及: ローカル保護 3 キー
+
+（`unrelated.note`）は別段落の補足。
+""",
+            )
+            res_ok = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_ok.worst(), cdc.OK, res_ok.items)
+
+            # 別箇所に正しい一覧が併記されていても、空白・改行を挟んだ誤記一覧を検出すること
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー（`alpha.key`、`beta.key`、`gamma.key`）を除外する。
+再掲: ローカル保護 3 キー （`alpha.key`、`beta.key`、`typo.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー（`alpha.key`）を暗号化する。
+再掲: `ENCRYPTED_LOCAL_SETTINGS` 1 キー
+  （`beta.key`）を暗号化する。
+""",
+            )
+            res_bad = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_bad.worst(), cdc.ERROR)
+            joined = "\n".join(m for _, m in res_bad.items)
+            self.assertIn("typo.key", joined)
+            self.assertIn("gamma.key", joined)
+            self.assertIn("ENCRYPTED_LOCAL_SETTINGS", joined)
+            self.assertIn("beta.key", joined)
+
+            # 空行を挟んだ別段落の括弧しか無い場合は一覧欠落エラーとなること
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー
+
+（`alpha.key`、`beta.key`、`gamma.key`）
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー
+
+（`alpha.key`）
+""",
+            )
+            res_blank = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_blank.worst(), cdc.ERROR)
+            blank_joined = "\n".join(m for _, m in res_blank.items)
+            self.assertIn("LOCAL_PROTECTED_SETTINGS のキー一覧表記が見つからない", blank_joined)
+            self.assertIn("ENCRYPTED_LOCAL_SETTINGS のキー一覧表記が見つからない", blank_joined)
+
+            # 見出し直後（空行なし）の括弧付き注記や次箇条書きは別ブロックとして誤検知せず、
+            # 正しい一覧・同一段落内 1 行折り返し（箇条書き継続行含む）は引き続き検査されること
+            _write_text(
+                features_md,
+                """
+### ローカル保護 3 キー
+（`environment.json` を参照）
+### `ENCRYPTED_LOCAL_SETTINGS` 1 キー
+（`environment.json` を参照）
+- ローカル保護 3 キー
+- （`other.note` を参照）
+- ローカル保護 3 キー
+  （`alpha.key`、`beta.key`、`gamma.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー
+（`alpha.key`）を暗号化する。
+""",
+            )
+            res_heading_ok = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_heading_ok.worst(), cdc.OK, res_heading_ok.items)
+
+            # 見出し直後に別ブロック注記を置いた状態でも、誤記された折り返し一覧は見逃さないこと
+            _write_text(
+                features_md,
+                """
+### ローカル保護 3 キー
+（`environment.json` を参照）
+ローカル保護 3 キー
+（`alpha.key`、`beta.key`、`typo.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー（`alpha.key`）を暗号化する。
+""",
+            )
+            res_heading_bad = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_heading_bad.worst(), cdc.ERROR)
+            heading_bad_joined = "\n".join(m for _, m in res_heading_bad.items)
+            self.assertNotIn("environment.json", heading_bad_joined)
+            self.assertIn("typo.key", heading_bad_joined)
 
     def test_sc06_consistency_package_unified_reexports(self) -> None:
         import rust_cycle_check

@@ -21,6 +21,7 @@ consistency ジョブ）の双方から実行できる。
     C-06 (text-and-syntax): テキスト健全性（U+FFFD・競合マーカー）と JSON/XML 構文
     C-07 (rust-cycles): Rust モジュールの循環依存と下位共有層からの逆参照（rust_cycle_check.py へ分離）
     C-08 (dev-assets): 開発資産および不変条件の整合（.devin/skills・scripts/README.md・.agents/invariants.json・AGENTS.md・.gitignore）
+    C-09 (protected-settings-docs): LOCAL_PROTECTED_SETTINGS / ENCRYPTED_LOCAL_SETTINGS の真部分集合性と docs/features.md の件数・キー集合一致
 
 見出しへの anchor は節番号ではなく見出し語で行い、節の採番が変わっても
 追従できるようにする。
@@ -53,9 +54,12 @@ from _consistency.dev_assets import (  # noqa: E402, F401
 from _consistency.docs_and_syntax import (  # noqa: E402, F401
     CONFLICT_MARKER_RE,
     DOC_LINK_RE,
+    EXPORT_RS,
+    FEATURES_MD,
     SKIP_DIR_NAMES,
     TEXT_CHECK_SUFFIXES,
     check_doc_links,
+    check_protected_settings_docs,
     check_text_and_syntax,
     iter_repo_text_files,
 )
@@ -147,6 +151,7 @@ def main() -> int:
         ("C-06 (text-and-syntax): テキスト健全性と構文", check_text_and_syntax()),
         ("C-07 (rust-cycles): Rust モジュール循環依存・層方向", check_rust_module_cycles()),
         ("C-08 (dev-assets): 開発資産・不変条件整合", check_dev_assets_and_invariants()),
+        ("C-09 (protected-settings-docs): 保護・暗号化設定キー整合", check_protected_settings_docs()),
     ]
 
     has_error = False

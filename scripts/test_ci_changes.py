@@ -923,16 +923,15 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
         )
         self.assertGreaterEqual(len(pkg_names), 1, "scripts/_* 内部パッケージが見つからない")
 
-        ci_py_compile_lines = [
+        action_path = REPO_ROOT / ".github" / "actions" / "run-script-checks" / "action.yml"
+        self.assertTrue(action_path.is_file(), f"{action_path} が見つからない")
+        action_py_compile_lines = [
             line
-            for line in (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8").splitlines()
+            for line in action_path.read_text(encoding="utf-8").splitlines()
             if "py_compile" in line
         ]
-        release_py_compile_lines = [
-            line
-            for line in (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8").splitlines()
-            if "py_compile" in line
-        ]
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        release_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         skill_py_compile_lines = [
             line
             for line in (
@@ -943,20 +942,25 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
         plan = ci_changes.build_local_verification_plan(ci_changes.all_false_flags())
         py_compile_step = next(s for s in plan if s.name == "consistency:py_compile")
 
-        self.assertGreaterEqual(len(ci_py_compile_lines), 1)
-        self.assertGreaterEqual(len(release_py_compile_lines), 1)
+        self.assertGreaterEqual(len(action_py_compile_lines), 1)
         self.assertGreaterEqual(len(skill_py_compile_lines), 1)
+        self.assertNotIn("py_compile", ci_text)
+        self.assertNotIn("py_compile", release_text)
+        self.assertRegex(
+            ci_text,
+            r"(?m)^\s*-\s*uses:\s*\./\.github/actions/run-script-checks\r?\n\s*with:\r?\n\s*bump_check_mode:\s*always$",
+        )
+        self.assertRegex(
+            release_text,
+            r"(?m)^\s*-\s*uses:\s*\./\.github/actions/run-script-checks\r?\n\s*with:\r?\n\s*bump_check_mode:\s*skip$",
+        )
 
         for pkg in pkg_names:
             glob_token = f"scripts/{pkg}/*.py"
             with self.subTest(package=pkg):
                 self.assertTrue(
-                    any(glob_token in line for line in ci_py_compile_lines),
-                    f".github/workflows/ci.yml の py_compile に `{glob_token}` が無い",
-                )
-                self.assertTrue(
-                    any(glob_token in line for line in release_py_compile_lines),
-                    f".github/workflows/release.yml の py_compile に `{glob_token}` が無い",
+                    any(glob_token in line for line in action_py_compile_lines),
+                    f".github/actions/run-script-checks/action.yml の py_compile に `{glob_token}` が無い",
                 )
                 self.assertTrue(
                     any(glob_token in line for line in skill_py_compile_lines),

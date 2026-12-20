@@ -52,20 +52,9 @@ jobs:
             echo "::error::本番署名鍵の使用は tags: [\"v*\"] の push 専用です（workflow_dispatch は dry_run=true のみ許可）"
             exit 1
           fi
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/run-script-checks
         with:
-          node-version: "24"
-      - run: python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py
-      - run: python3 -W error -m unittest discover -s scripts -p "test_*.py" -v
-      - run: python3 scripts/check_consistency.py
-      - name: Chrome 拡張 JS の構文・単体テスト
-        run: |
-          node --check extension/background.js
-          node --check extension/content.js
-          node --check extension/popup.js
-          node --check extension/shared.js
-          node --check extension/shared.test.js
-          node --test extension/shared.test.js
+          bump_check_mode: skip
       - name: バージョン整合を検証（dry-run）
         if: steps.source.outputs.dry_run == 'true'
         run: python3 scripts/bump_version.py --check
