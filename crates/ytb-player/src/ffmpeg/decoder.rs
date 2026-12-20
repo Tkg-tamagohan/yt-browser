@@ -1077,10 +1077,22 @@ pub(super) struct HwFrameShape {
     pub(super) sw_format: i32,
 }
 
+/// 再利用 HW 転送診断ログの重複抑制キー（初回および形式・寸法・ストライド変化時のみ出力する）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HwTransferLogKey {
+    src_format: i32,
+    sw_format: Option<i32>,
+    dst_format: i32,
+    width: i32,
+    height: i32,
+    dst_linesize: [i32; 3],
+}
+
 /// 再利用する HW 転送先 `Video` バッファと、その確保に用いた `AVHWFramesContext` 形状を束ねる。
 pub(super) struct HwTransferScratch {
     frame: Video,
     allocated_hw_shape: Option<HwFrameShape>,
+    last_logged_key: Option<HwTransferLogKey>,
 }
 
 impl HwTransferScratch {
@@ -1088,12 +1100,14 @@ impl HwTransferScratch {
         Self {
             frame: Video::empty(),
             allocated_hw_shape: None,
+            last_logged_key: None,
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.frame = Video::empty();
         self.allocated_hw_shape = None;
+        self.last_logged_key = None;
     }
 
     pub(super) fn frame(&self) -> &Video {
@@ -1138,10 +1152,39 @@ unsafe fn source_hw_frame_shape(src_ptr: *const ffmpeg::ffi::AVFrame) -> Option<
     }
 }
 
+/// `av_hwframe_transfer_get_formats(..., FROM)` の先頭候補フォーマットを取得する（診断ログ専用）。
+///
+/// # Safety
+///
+/// `src_ptr` は有効かつ読み取り可能な `AVFrame*` であること。
+unsafe fn first_hw_transfer_from_format(src_ptr: *const ffmpeg::ffi::AVFrame) -> Option<i32> {
+    // SAFETY: 呼び出し側が有効な `src_ptr` を保証する。`hw_frames_ctx` が非 null の場合のみ
+    // `av_hwframe_transfer_get_formats` を呼び出し、確保された配列を必ず `av_free` で解放する。
+    unsafe {
+        let frames_ctx = (*src_ptr).hw_frames_ctx;
+        if frames_ctx.is_null() || (*frames_ctx).data.is_null() {
+            return None;
+        }
+        let mut formats: *mut ffmpeg::ffi::AVPixelFormat = std::ptr::null_mut();
+        let ret = ffmpeg::ffi::av_hwframe_transfer_get_formats(
+            frames_ctx,
+            ffmpeg::ffi::AVHWFrameTransferDirection::AV_HWFRAME_TRANSFER_DIRECTION_FROM,
+            &mut formats,
+            0,
+        );
+        if ret < 0 || formats.is_null() {
+            return None;
+        }
+        let first = *formats;
+        ffmpeg::ffi::av_free(formats.cast());
+        (first != ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE).then_some(first as i32)
+    }
+}
+
 /// 再利用バッファを `av_hwframe_transfer_data` 前に `av_frame_unref` で解放すべきか判定する。
 /// D3D12VA 転送はクロップ後表示寸法ではなく `AVHWFramesContext` の符号化寸法をコピーするため、
 /// 双方の形状が確定して一致する場合のみ再利用し、不明時・不一致時は解放側（fail-closed）に倒す。
-fn should_reset_reused_transfer_buffer(
+pub(super) fn should_reset_reused_transfer_buffer(
     has_buffer: bool,
     display_dimensions_match: bool,
     is_writable: bool,
@@ -1224,6 +1267,32 @@ fn transfer_hardware_frame_reused(
             return Err(ffmpeg::Error::from(result).into());
         }
         dst.allocated_hw_shape = src_hw_shape;
+        let log_key = HwTransferLogKey {
+            src_format: (*src_ptr).format,
+            sw_format: src_hw_shape.map(|shape| shape.sw_format),
+            dst_format: (*dst_ptr).format,
+            width: (*dst_ptr).width,
+            height: (*dst_ptr).height,
+            dst_linesize: [
+                (*dst_ptr).linesize[0],
+                (*dst_ptr).linesize[1],
+                (*dst_ptr).linesize[2],
+            ],
+        };
+        if dst.last_logged_key != Some(log_key) {
+            let first_transfer_fmt = first_hw_transfer_from_format(src_ptr);
+            tracing::info!(
+                src_format = log_key.src_format,
+                sw_format = ?log_key.sw_format,
+                dst_format = log_key.dst_format,
+                width = log_key.width,
+                height = log_key.height,
+                dst_linesize = ?log_key.dst_linesize,
+                first_transfer_fmt = ?first_transfer_fmt,
+                "HW フレーム転送の形式・寸法・ストライドを記録しました"
+            );
+            dst.last_logged_key = Some(log_key);
+        }
         // av_frame_copy_props は既存 side_data を置換せず追記するため、再利用 dst では呼ばない。
         // 変換に必要なスカラー属性のみ転写元からコピーし、付随データの蓄積を防止する。
         copy_reused_transfer_scalar_props(dst_ptr, src_ptr);
