@@ -19,12 +19,14 @@ use gpui::{App, Image, ImageFormat, RenderImage, Window};
 use tokio::sync::{broadcast, Semaphore};
 
 /// `SvgRenderer` を型名露出させずにバックグラウンドデコードを行うためのクロージャ型。
-pub type ImageDecoder = Arc<dyn Fn(&Image) -> Result<Arc<RenderImage>, String> + Send + Sync>;
+pub type ImageDecoder =
+    Arc<dyn Fn(ImageFormat, &[u8]) -> Result<Arc<RenderImage>, String> + Send + Sync>;
 
 /// GPUI の `App` からスレッド安全な画像デコーダを生成する。
 pub fn make_decoder(cx: &App) -> ImageDecoder {
     let svg = cx.svg_renderer();
-    Arc::new(move |img: &Image| {
+    Arc::new(move |format: ImageFormat, bytes: &[u8]| {
+        let img = Image::from_bytes(format, bytes.to_vec());
         img.to_image_data(svg.clone())
             .map_err(|e| format!("image decode failed: {e}"))
     })
@@ -96,9 +98,9 @@ pub fn swap_rgba_to_bgra_in_place(bytes: &mut [u8]) {
     }
 }
 
-/// ラスタ形式のサムネイル画像をデコードし、中央 16:9 クロップ・必要時縮小・BGRA 変換を行う。
-pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
-    let fmt = match img.format() {
+/// ラスタ形式のサムネイル画像バイト列をデコードし、中央 16:9 クロップ・必要時縮小・BGRA 変換を行う。
+fn decode_thumbnail_bytes(format: ImageFormat, bytes: &[u8]) -> Result<Arc<RenderImage>, String> {
+    let fmt = match format {
         ImageFormat::Png => image::ImageFormat::Png,
         ImageFormat::Jpeg => image::ImageFormat::Jpeg,
         ImageFormat::Webp => image::ImageFormat::WebP,
@@ -110,7 +112,7 @@ pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
     limits.max_image_width = Some(MAX_THUMB_SOURCE_DIM);
     limits.max_image_height = Some(MAX_THUMB_SOURCE_DIM);
     limits.max_alloc = Some(MAX_THUMB_DECODE_ALLOC_BYTES);
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(img.bytes()), fmt);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), fmt);
     reader.limits(limits);
     let decoded = reader
         .decode()
@@ -135,19 +137,24 @@ pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
+/// ラスタ形式のサムネイル画像をデコードし、中央 16:9 クロップ・必要時縮小・BGRA 変換を行う。
+pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
+    decode_thumbnail_bytes(img.format(), img.bytes())
+}
+
 /// サムネイル用のスレッド安全な画像デコーダを生成する。
 ///
 /// ラスタ形式（PNG/JPEG/WebP/GIF/BMP）は 16:9 中央クロップ付きでデコードし、
 /// SVG 等の非ラスタ形式は汎用デコーダ（`make_decoder`）へフォールバックする。
 pub fn make_thumbnail_decoder(cx: &App) -> ImageDecoder {
     let fallback = make_decoder(cx);
-    Arc::new(move |img: &Image| match img.format() {
+    Arc::new(move |format: ImageFormat, bytes: &[u8]| match format {
         ImageFormat::Png
         | ImageFormat::Jpeg
         | ImageFormat::Webp
         | ImageFormat::Gif
-        | ImageFormat::Bmp => decode_thumbnail_image(img),
-        _ => fallback(img),
+        | ImageFormat::Bmp => decode_thumbnail_bytes(format, bytes),
+        _ => fallback(format, bytes),
     })
 }
 
@@ -713,6 +720,10 @@ struct DiskThumbCache {
     tmp_seq: AtomicU64,
     pruning: Arc<AtomicBool>,
     clear_epoch: AtomicU64,
+    /// `self.dir` の作成済み確認キャッシュ（`NotFound` 発生時と `clear_all_with` 実行時に `false` へ戻す）。
+    dir_ensured: AtomicBool,
+    #[cfg(test)]
+    create_dir_calls: AtomicU64,
     /// `write_entry` の最終 `epoch` 検査〜`rename`（read）と `clear_all` の世代更新〜削除完了（write）を排他する。
     dir_lock: RwLock<()>,
 }
@@ -731,12 +742,43 @@ impl DiskThumbCache {
             tmp_seq: AtomicU64::new(0),
             pruning: Arc::new(AtomicBool::new(false)),
             clear_epoch: AtomicU64::new(0),
+            dir_ensured: AtomicBool::new(false),
+            #[cfg(test)]
+            create_dir_calls: AtomicU64::new(0),
             dir_lock: RwLock::new(()),
         }
     }
 
     fn current_epoch(&self) -> u64 {
         self.clear_epoch.load(Ordering::Acquire)
+    }
+
+    /// キャッシュディレクトリが実ディレクトリとして存在することを保証する。
+    ///
+    /// 作成済み確認後は `create_dir_all` を省略しつつ `symlink_metadata` で
+    /// 実ディレクトリ検査を維持し、`NotFound` 時は `dir_ensured` を `false` へ戻して再作成する。
+    fn ensure_real_dir(&self) -> bool {
+        if self.dir_ensured.load(Ordering::Acquire) {
+            match std::fs::symlink_metadata(&self.dir) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => return true,
+                Ok(_) => return false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.dir_ensured.store(false, Ordering::Release);
+                }
+                Err(_) => return false,
+            }
+        }
+        #[cfg(test)]
+        self.create_dir_calls.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = std::fs::create_dir_all(&self.dir) {
+            tracing::debug!(error = %e, "サムネイル L2 キャッシュディレクトリ作成に失敗");
+            return false;
+        }
+        if !is_real_dir(&self.dir) {
+            return false;
+        }
+        self.dir_ensured.store(true, Ordering::Release);
+        true
     }
 
     fn entry_path(&self, url: &str) -> PathBuf {
@@ -749,8 +791,13 @@ impl DiskThumbCache {
     /// 再解析ポイント非追跡で開いた同一ハンドルから種別・サイズを検査し、
     /// `take(max_len + 1)` で読込量を物理制限する。破損・超過ファイルは自動削除して `None` を返す。
     fn read_entry(&self, url: &str) -> Option<(Vec<u8>, Option<SystemTime>)> {
-        if !is_real_dir(&self.dir) {
-            return None;
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.dir_ensured.store(false, Ordering::Release);
+                return None;
+            }
+            _ => return None,
         }
         let path = self.entry_path(url);
         let mut opts = std::fs::OpenOptions::new();
@@ -816,11 +863,7 @@ impl DiskThumbCache {
         if self.current_epoch() != expected_epoch {
             return false;
         }
-        if let Err(e) = std::fs::create_dir_all(&self.dir) {
-            tracing::debug!(error = %e, "サムネイル L2 キャッシュディレクトリ作成に失敗");
-            return false;
-        }
-        if !is_real_dir(&self.dir) {
+        if !self.ensure_real_dir() {
             return false;
         }
         let target = self.entry_path(url);
@@ -838,6 +881,9 @@ impl DiskThumbCache {
         {
             Ok(f) => f,
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.dir_ensured.store(false, Ordering::Release);
+                }
                 tracing::debug!(error = %e, "サムネイル一時ファイル作成に失敗");
                 return false;
             }
@@ -853,6 +899,12 @@ impl DiskThumbCache {
         // 最終 epoch 検査と rename を dir_lock 読取側で保護し、clear_all との交錯復活を防ぐ
         let _dir_guard = self.dir_lock.read().unwrap_or_else(|e| e.into_inner());
         if self.current_epoch() != expected_epoch || !is_real_dir(&self.dir) {
+            if matches!(
+                std::fs::symlink_metadata(&self.dir),
+                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                self.dir_ensured.store(false, Ordering::Release);
+            }
             let _ = std::fs::remove_file(&tmp_path);
             return false;
         }
@@ -867,6 +919,9 @@ impl DiskThumbCache {
                 count == 1 || count.is_multiple_of(self.prune_every_writes.max(1))
             }
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.dir_ensured.store(false, Ordering::Release);
+                }
                 let _ = std::fs::remove_file(&tmp_path);
                 if e.kind() != std::io::ErrorKind::AlreadyExists
                     && std::fs::symlink_metadata(&target).is_err()
@@ -1066,6 +1121,7 @@ impl DiskThumbCache {
         // 削除中タスクの L2 書戻しを防ぐ。
         if !not_real_dir {
             on_cleared_before_epoch();
+            self.dir_ensured.store(false, Ordering::Release);
             self.clear_epoch.fetch_add(1, Ordering::AcqRel);
             self.write_count.store(0, Ordering::Relaxed);
         }
@@ -1161,7 +1217,7 @@ impl ImageCache {
         decoder: &ImageDecoder,
     ) -> Result<Arc<RenderImage>, String> {
         let key = key.into();
-        let (render_img, decoded_bytes) = decode_to_render_image(bytes, decoder)?;
+        let (render_img, decoded_bytes) = decode_to_render_image(&bytes, decoder)?;
         self.store_decoded(key, render_img.clone(), decoded_bytes);
         Ok(render_img)
     }
@@ -1257,46 +1313,40 @@ impl ImageCache {
         let l1_epoch = self.l1_epoch.load(Ordering::Acquire);
         let write_epoch = self.disk.as_ref().map(|d| d.current_epoch());
         if let Some(disk) = self.disk.clone() {
-            let read_url = url.to_string();
-            let read_disk = Arc::clone(&disk);
-            let disk_entry = tokio::task::spawn_blocking(move || read_disk.read_entry(&read_url))
+            let _decode_permit = self
+                .decode_semaphore
+                .clone()
+                .acquire_owned()
                 .await
-                .ok()
-                .flatten();
-            if let Some((disk_bytes, modified)) = disk_entry {
-                let _decode_permit = self
-                    .decode_semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| ThumbFetchError::Cancelled)?;
-                let dec = Arc::clone(&decoder);
-                let hit_url = url.to_string();
-                let hit_disk = Arc::clone(&disk);
-                let decoded = tokio::task::spawn_blocking(move || {
-                    match decode_to_render_image(disk_bytes, &dec) {
-                        Ok(res) => {
-                            hit_disk.touch_if_stale(&hit_url, modified);
-                            Ok(res)
-                        }
-                        Err(_) => {
-                            hit_disk.remove_entry(&hit_url);
-                            Err(())
-                        }
+                .map_err(|_| ThumbFetchError::Cancelled)?;
+            let dec = Arc::clone(&decoder);
+            let hit_url = url.to_string();
+            let hit_disk = Arc::clone(&disk);
+            let decoded = tokio::task::spawn_blocking(move || {
+                let (disk_bytes, modified) = hit_disk.read_entry(&hit_url)?;
+                match decode_to_render_image(&disk_bytes, &dec) {
+                    Ok(res) => {
+                        hit_disk.touch_if_stale(&hit_url, modified);
+                        Some(res)
                     }
-                })
-                .await;
-                if let Ok(Ok((render_img, decoded_bytes))) = decoded {
-                    if !self.store_decoded_if_epoch(
-                        url.to_string(),
-                        render_img.clone(),
-                        decoded_bytes,
-                        l1_epoch,
-                    ) {
-                        return Err(ThumbFetchError::Cancelled);
+                    Err(_) => {
+                        hit_disk.remove_entry(&hit_url);
+                        None
                     }
-                    return Ok(render_img);
                 }
+            })
+            .await;
+            drop(_decode_permit);
+            if let Ok(Some((render_img, decoded_bytes))) = decoded {
+                if !self.store_decoded_if_epoch(
+                    url.to_string(),
+                    render_img.clone(),
+                    decoded_bytes,
+                    l1_epoch,
+                ) {
+                    return Err(ThumbFetchError::Cancelled);
+                }
+                return Ok(render_img);
             }
         }
 
@@ -1366,14 +1416,11 @@ impl ImageCache {
             .map_err(|_| ThumbFetchError::Cancelled)?;
 
         let disk_for_write = self.disk.clone();
-        let encoded_for_disk = disk_for_write.is_some().then(|| bytes.clone());
         let write_url = url.to_string();
         let (render_img, decoded_bytes, should_prune) = tokio::task::spawn_blocking(move || {
-            let (render_img, decoded_bytes) = decode_to_render_image(bytes, &decoder)?;
-            let should_prune = match (disk_for_write, encoded_for_disk, write_epoch) {
-                (Some(disk), Some(encoded), Some(epoch)) => {
-                    disk.write_entry(&write_url, &encoded, epoch)
-                }
+            let (render_img, decoded_bytes) = decode_to_render_image(&bytes, &decoder)?;
+            let should_prune = match (disk_for_write, write_epoch) {
+                (Some(disk), Some(epoch)) => disk.write_entry(&write_url, &bytes, epoch),
                 _ => false,
             };
             Ok::<(Arc<RenderImage>, usize, bool), String>((render_img, decoded_bytes, should_prune))
@@ -1558,14 +1605,13 @@ impl ImageCache {
 }
 
 fn decode_to_render_image(
-    bytes: Vec<u8>,
+    bytes: &[u8],
     decoder: &ImageDecoder,
 ) -> Result<(Arc<RenderImage>, usize), String> {
-    let format = detect_image_format(&bytes)
+    let format = detect_image_format(bytes)
         .ok_or_else(|| "unsupported or unrecognized image format".to_string())?;
     let encoded_len = bytes.len();
-    let img = Image::from_bytes(format, bytes);
-    let render_img = decoder(&img)?;
+    let render_img = decoder(format, bytes)?;
     // RenderImage の先頭フレーム実寸法からデコード済みバイト数（BGRA8 = 4B/px）を見積もる
     let size = render_img.size(0);
     let pixel_bytes = (size.width.0.max(0) as usize)
@@ -1719,7 +1765,7 @@ mod tests {
             },
         );
         let url = format!("http://{addr}/thumb.bmp");
-        let decoder: ImageDecoder = Arc::new(|_| Err("unused".to_string()));
+        let decoder: ImageDecoder = Arc::new(|_, _| Err("unused".to_string()));
 
         // Leader 起動
         let leader_cache = cache.clone();
@@ -1952,7 +1998,7 @@ mod tests {
                 ..ImageCacheConfig::default()
             },
         );
-        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
         let bmp = generate_solid_bmp(16, 9, 10, 20, 30);
 
         cache
@@ -1990,7 +2036,7 @@ mod tests {
         let http = ytb_core::util::http::HttpClients::new()
             .unwrap()
             .no_redirect;
-        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
         let bmp = generate_solid_bmp(16, 9, 40, 80, 120);
 
         // 1. 枚数上限超過: 全件保護状態でも tail フォールバックで max_items を厳守し evicted_gpu へ回収される
@@ -2119,7 +2165,7 @@ mod tests {
                 ..ImageCacheConfig::default()
             },
         );
-        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
         let bmp = generate_solid_bmp(16, 9, 10, 20, 30);
 
         // 空キュー時は解放 0 件かつ次フレーム予約なし
@@ -2165,7 +2211,7 @@ mod tests {
                 ..ImageCacheConfig::default()
             },
         );
-        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
         let bmp = generate_solid_bmp(16, 9, 50, 60, 70);
 
         // 71 件挿入 -> max_items=1 のため 70 件が evicted_gpu へ蓄積される
@@ -2318,9 +2364,9 @@ mod tests {
         let url = format!("http://{addr}/thumb.bmp");
         let decode_calls = Arc::new(AtomicUsize::new(0));
         let dc = Arc::clone(&decode_calls);
-        let decoder: ImageDecoder = Arc::new(move |img| {
+        let decoder: ImageDecoder = Arc::new(move |format, bytes| {
             dc.fetch_add(1, Ordering::SeqCst);
-            decode_thumbnail_image(img)
+            decode_thumbnail_bytes(format, bytes)
         });
 
         let http = ytb_core::util::http::HttpClients::new()
@@ -2415,7 +2461,7 @@ mod tests {
                 ..ImageCacheConfig::default()
             },
         );
-        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
         let _img = cache
             .fetch_or_get_validated(url.clone(), decoder, |_| true)
             .await
@@ -2568,8 +2614,8 @@ mod tests {
 
         // l1_epoch が進んだ後の旧世代 store_decoded_if_epoch は false を返し L1 へ再格納されない
         let bmp = generate_solid_bmp(16, 9, 10, 20, 30);
-        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
-        let (render_img, decoded_bytes) = decode_to_render_image(bmp, &decoder).unwrap();
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
+        let (render_img, decoded_bytes) = decode_to_render_image(&bmp, &decoder).unwrap();
         let stale_epoch = cache.l1_epoch.load(Ordering::Acquire);
         cache.clear();
         assert!(!cache.store_decoded_if_epoch(
@@ -2679,7 +2725,7 @@ mod tests {
             },
         );
         let url = format!("http://{addr}/race.bmp");
-        let decoder: ImageDecoder = Arc::new(decode_thumbnail_image);
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
 
         let old_cache = cache.clone();
         let old_url = url.clone();
@@ -2712,5 +2758,208 @@ mod tests {
         assert!(Arc::ptr_eq(&cached, &new_img));
 
         server.await.unwrap();
+    }
+
+    /// IC-L2-01: L2 ヒットが `_decode_permit` 保護下の単一 `spawn_blocking` で完結し、
+    /// L2 ミス時（未登録・破損）は HTTP 待機前に `_decode_permit` を確実に解放することを検証する。
+    #[tokio::test]
+    async fn ic_l2_01_single_blocking_hit_and_release_decode_permit_before_http() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDirGuard::new("ic-l2-01");
+        let bmp = generate_solid_bmp(16, 9, 40, 120, 200);
+        let bmp_srv = bmp.clone();
+
+        let (miss_accepted_tx, miss_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (miss_release_tx, miss_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (corrupt_accepted_tx, corrupt_accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (corrupt_release_tx, corrupt_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_srv = Arc::clone(&http_hits);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            // 1 件目: L2 ミス
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            hits_for_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock1.read(&mut buf).await;
+            let _ = miss_accepted_tx.send(());
+            let _ = miss_release_rx.await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bmp_srv.len()
+            );
+            let _ = sock1.write_all(header.as_bytes()).await;
+            let _ = sock1.write_all(&bmp_srv).await;
+            drop(sock1);
+
+            // 2 件目: L2 破損エントリからの HTTP フォールバック
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            hits_for_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock2.read(&mut buf).await;
+            let _ = corrupt_accepted_tx.send(());
+            let _ = corrupt_release_rx.await;
+            let _ = sock2.write_all(header.as_bytes()).await;
+            let _ = sock2.write_all(&bmp_srv).await;
+        });
+
+        let cache = ImageCache::new(
+            ytb_core::util::http::HttpClients::new()
+                .unwrap()
+                .no_redirect,
+            ImageCacheConfig {
+                disk_cache_dir: Some(dir.path().to_path_buf()),
+                max_concurrent_fetches: 1,
+                fetch_timeout: Duration::from_secs(5),
+                ..ImageCacheConfig::default()
+            },
+        );
+        let decode_calls = Arc::new(AtomicUsize::new(0));
+        let dc = Arc::clone(&decode_calls);
+        let decoder: ImageDecoder = Arc::new(move |format, bytes| {
+            dc.fetch_add(1, Ordering::SeqCst);
+            decode_thumbnail_bytes(format, bytes)
+        });
+
+        // 事前配置した L2 ヒットは _decode_permit 保持中には開始されず、解放後に HTTP 0 回で完了する
+        let disk = cache.disk.as_ref().unwrap();
+        let hit_url = format!("http://{addr}/hit.bmp");
+        assert!(disk.write_entry(&hit_url, &bmp, disk.current_epoch()));
+        let held_permit = cache
+            .decode_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let hit_cache = cache.clone();
+        let hit_url_task = hit_url.clone();
+        let hit_dec = Arc::clone(&decoder);
+        let mut hit_task = tokio::spawn(async move {
+            hit_cache
+                .fetch_or_get_validated(hit_url_task, hit_dec, |_| true)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut hit_task)
+                .await
+                .is_err()
+        );
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 0);
+        drop(held_permit);
+        hit_task.await.unwrap().unwrap();
+        assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(http_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.decode_semaphore.available_permits(), 1);
+
+        // L2 ミス時、HTTP 応答待機中に decode_semaphore が解放済みであること
+        let miss_url = format!("http://{addr}/miss.bmp");
+        let miss_cache = cache.clone();
+        let miss_url_task = miss_url.clone();
+        let miss_dec = Arc::clone(&decoder);
+        let miss_task = tokio::spawn(async move {
+            miss_cache
+                .fetch_or_get_validated(miss_url_task, miss_dec, |_| true)
+                .await
+        });
+        miss_accepted_rx.await.unwrap();
+        let permit_during_miss_http = cache.decode_semaphore.clone().try_acquire_owned();
+        assert!(
+            permit_during_miss_http.is_ok(),
+            "decode permit must be dropped before HTTP wait on L2 miss"
+        );
+        drop(permit_during_miss_http);
+        let _ = miss_release_tx.send(());
+        miss_task.await.unwrap().unwrap();
+        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(disk.entry_path(&miss_url)).unwrap(), bmp);
+
+        // L2 破損エントリ削除後の HTTP 応答待機中にも decode_semaphore が解放済みであること
+        let corrupt_url = format!("http://{addr}/corrupt.bmp");
+        std::fs::write(disk.entry_path(&corrupt_url), b"corrupt-bytes").unwrap();
+        let corrupt_cache = cache.clone();
+        let corrupt_url_task = corrupt_url.clone();
+        let corrupt_dec = Arc::clone(&decoder);
+        let corrupt_task = tokio::spawn(async move {
+            corrupt_cache
+                .fetch_or_get_validated(corrupt_url_task, corrupt_dec, |_| true)
+                .await
+        });
+        corrupt_accepted_rx.await.unwrap();
+        let permit_during_corrupt_http = cache.decode_semaphore.clone().try_acquire_owned();
+        assert!(
+            permit_during_corrupt_http.is_ok(),
+            "decode permit must be dropped before HTTP wait on corrupt L2 fallback"
+        );
+        drop(permit_during_corrupt_http);
+        let _ = corrupt_release_tx.send(());
+        corrupt_task.await.unwrap().unwrap();
+        assert_eq!(http_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(disk.entry_path(&corrupt_url)).unwrap(), bmp);
+
+        server.await.unwrap();
+    }
+
+    /// IC-L2-02: `dir_ensured` で `create_dir_all` を 1 回化し、`NotFound` と `clear_all` で
+    /// `false` へ復帰することと、`decode_to_render_image(&[u8], ...)` の動作を検証する。
+    #[test]
+    fn ic_l2_02_dir_ensured_recreates_on_not_found_and_clear_all_and_decodes_slice() {
+        let dir = TempDirGuard::new("ic-l2-02");
+        let cache_dir = dir.path().join("nested-thumb-cache");
+        let disk = DiskThumbCache::new(cache_dir.clone(), 1024 * 1024, 100, 1024 * 1024);
+        let url1 = "https://i.ytimg.com/vi/11111111111/hqdefault.jpg";
+        let url2 = "https://i.ytimg.com/vi/22222222222/hqdefault.jpg";
+        let url3 = "https://i.ytimg.com/vi/33333333333/hqdefault.jpg";
+        let url4 = "https://i.ytimg.com/vi/44444444444/hqdefault.jpg";
+        let epoch0 = disk.current_epoch();
+
+        assert!(!disk.dir_ensured.load(Ordering::Acquire));
+        assert_eq!(disk.create_dir_calls.load(Ordering::Relaxed), 0);
+
+        // 初回書込のみ create_dir_all を呼び、2 回目は省略する
+        assert!(disk.write_entry(url1, b"first", epoch0));
+        assert!(disk.dir_ensured.load(Ordering::Acquire));
+        assert_eq!(disk.create_dir_calls.load(Ordering::Relaxed), 1);
+        disk.write_entry(url2, b"second", epoch0);
+        assert_eq!(disk.create_dir_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(disk.entry_path(url2)).unwrap(), b"second");
+
+        // 外部削除（NotFound）後の read_entry でフラグを false へ戻し、次の write_entry で再作成する
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+        assert!(disk.read_entry(url1).is_none());
+        assert!(!disk.dir_ensured.load(Ordering::Acquire));
+        disk.write_entry(url3, b"third", epoch0);
+        assert!(disk.dir_ensured.load(Ordering::Acquire));
+        assert_eq!(disk.create_dir_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read(disk.entry_path(url3)).unwrap(), b"third");
+
+        // dir_ensured が true のままディレクトリが消えた場合の write_entry でも NotFound 検知して再作成する
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+        disk.write_entry(url4, b"fourth", epoch0);
+        assert!(disk.dir_ensured.load(Ordering::Acquire));
+        assert_eq!(disk.create_dir_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(std::fs::read(disk.entry_path(url4)).unwrap(), b"fourth");
+
+        // clear_all は dir_ensured を false へ戻し、次回書込で create_dir_all が再び呼ばれる
+        assert!(disk.clear_all().is_ok());
+        assert!(!disk.dir_ensured.load(Ordering::Acquire));
+        let epoch1 = disk.current_epoch();
+        disk.write_entry(url1, b"after-clear", epoch1);
+        assert!(disk.dir_ensured.load(Ordering::Acquire));
+        assert_eq!(disk.create_dir_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            std::fs::read(disk.entry_path(url1)).unwrap(),
+            b"after-clear"
+        );
+
+        // decode_to_render_image がスライス参照 (&[u8]) のままデコードし、サイズ見積りを返す
+        let bmp = generate_solid_bmp(16, 9, 10, 200, 30);
+        let decoder: ImageDecoder = Arc::new(decode_thumbnail_bytes);
+        let (render_img, estimated_bytes) = decode_to_render_image(&bmp, &decoder).unwrap();
+        assert_eq!(render_img.size(0).width.0, 16);
+        assert_eq!(render_img.size(0).height.0, 9);
+        assert!(estimated_bytes >= bmp.len());
     }
 }
