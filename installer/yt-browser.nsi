@@ -210,6 +210,7 @@ Var CmdParams
     !insertmacro RestoreOrCleanFile "licenses\FFMPEG-NOTICE.txt"
     !insertmacro RestoreOrCleanFile "licenses\THIRD-PARTY-LICENSES.txt"
     ${If} $WritePhaseStarted == "1"
+      SetOutPath "$INSTDIR"
       RMDir "$INSTDIR\licenses"
     ${EndIf}
     StrCpy $HadBackup "0"
@@ -463,6 +464,7 @@ Section "Uninstall"
   !insertmacro UnDeleteAndVerify "licenses\Apache-2.0.txt"
   !insertmacro UnDeleteAndVerify "licenses\FFMPEG-NOTICE.txt"
   !insertmacro UnDeleteAndVerify "licenses\THIRD-PARTY-LICENSES.txt"
+  SetOutPath "$INSTDIR"
   RMDir "$INSTDIR\licenses"
 
   Delete "$INSTDIR\uninstall.exe"
@@ -471,7 +473,13 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 !endif
+  SetOutPath "$TEMP"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
+  ; アプリが起動時に登録する URL スキームおよび Native Messaging Host キーを削除する（%APPDATA% とログは保持）
+  DeleteRegKey HKCU "Software\Classes\yt-browser"
+  DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\io.github.tkg_tamagohan.yt_browser"
+  DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\io.github.tkg_tamagohan.yt_browser"
+  DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\io.github.tkg_tamagohan.yt_browser"
 SectionEnd
