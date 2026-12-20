@@ -2,13 +2,14 @@
 
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, Context, IntoElement, SharedString};
+use gpui::{div, prelude::*, px, Context, IntoElement, SharedString, StyleRefinement};
 use ytb_core::model::{PlayStatus, PlayerAction};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::dropdown::dropdown_trigger_button;
 use crate::components::related_panel::{render_related_panel, RelatedPanelCallbacks};
 use crate::components::scrollbar::ScrollTargetKey;
+use crate::components::seek_bar::SEEK_BAR_TOTAL_HEIGHT_PX;
 use crate::components::select::{select_group, SelectOption};
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
@@ -20,7 +21,8 @@ use crate::logic::format::{
     selected_speed_preset, selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::player::{
-    player_dropdown_max_widths, player_is_narrow_layout, should_show_jump_to_live_button,
+    player_dropdown_max_widths, player_is_narrow_layout, resolve_bookmark_position_for_card,
+    should_show_jump_to_live_button,
 };
 use crate::logic::queue::LoopMode;
 use crate::platform;
@@ -250,7 +252,6 @@ impl ShellView {
         let vid_for_bm = st.video_id.clone();
         let vid_for_chat = st.video_id.clone();
         let vid_for_popout = st.video_id.clone();
-        let pos_for_bm = st.position;
         let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
         let chat_popup_open = self.has_open_chat_popup(&st.video_id);
 
@@ -305,7 +306,10 @@ impl ShellView {
                 false,
                 theme,
                 cx.listener(move |this, _, _, cx| {
-                    this.add_bookmark(vid_for_bm.clone(), pos_for_bm, cx);
+                    let state = this.cards.get(&instance_id).map(|entry| &entry.state);
+                    if let Some(position) = resolve_bookmark_position_for_card(state, &vid_for_bm) {
+                        this.add_bookmark(vid_for_bm.clone(), position, cx);
+                    }
                 }),
             ))
             .child(
@@ -470,8 +474,15 @@ impl ShellView {
             .gap_2()
             // タイトル + 状態バッジ + チャンネル購読
             .child(card_header)
-            // 自前シークバー
-            .child(entry.seek_bar.clone())
+            // 自前シークバー（固定高境界でキャッシュし、カード再描画時のサブツリー再生成を抑止する）
+            .child(
+                entry.seek_bar.clone().cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(px(SEEK_BAR_TOTAL_HEIGHT_PX))
+                        .flex_shrink_0(),
+                ),
+            )
             // トランスポート・音量・コマ送り
             .child(
                 div()

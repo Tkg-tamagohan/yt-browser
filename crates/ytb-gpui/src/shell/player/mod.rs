@@ -160,8 +160,8 @@ impl ShellView {
     /// - `GPUI-OPT-04 第 1 段`: 非表示タブ（`active_tab != NavTab::Play`）時は内部状態更新・
     ///   `reconcile_chat_panel_on_player_state`・`ab_store.drop_instance`・`SeekBar` 無通知同期を
     ///   維持しつつ `false` を返して `ShellView::cx.notify()` をスキップする。
-    ///   `NavTab::Play` 時もカード表示項目（整数秒・一時停止・タイトル等）が不変なら `false` を返し
-    ///   `SeekBar` 側のみ更新する。毎ティックの `sponsor_segments` クローンも行わない。
+    ///   `NavTab::Play` 時もカード表示項目（動画 ID・一時停止・タイトル等、再生位置は `SeekBar` 側）が
+    ///   不変なら `false` を返し `SeekBar` 側のみ更新する。毎ティックの `sponsor_segments` クローンも行わない。
     pub(super) fn upsert_player_state(
         &mut self,
         state: PlayerState,
