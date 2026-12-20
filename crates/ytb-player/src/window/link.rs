@@ -728,13 +728,17 @@ impl WindowPlaybackLink {
             let mut coalesced = false;
             match event {
                 WindowInputEvent::AdjustVolumeTicks(ticks) => {
-                    if let Some(WindowInputEvent::AdjustVolumeTicks(pending)) = events
-                        .iter_mut()
-                        .rev()
-                        .find(|queued| matches!(queued, WindowInputEvent::AdjustVolumeTicks(_)))
-                    {
-                        *pending += ticks;
-                        coalesced = true;
+                    for queued in events.iter_mut().rev() {
+                        match queued {
+                            WindowInputEvent::AdjustVolumeTicks(pending) => {
+                                *pending += ticks;
+                                coalesced = true;
+                                break;
+                            }
+                            // 途中に絶対音量設定がある場合は因果順序を壊さないよう合算を打ち切る。
+                            WindowInputEvent::SetVolume(_) => break,
+                            _ => {}
+                        }
                     }
                 }
                 WindowInputEvent::JumpToLive => {
@@ -995,28 +999,42 @@ impl WindowPlaybackLink {
         crate::sync::lock_or_recover(&self.window_control).clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn is_window_control_unlocked_for_test(&self) -> bool {
+        self.window_control.try_lock().is_ok()
+    }
+
     pub fn set_fullscreen(&self, fullscreen: bool) {
-        let mut control = crate::sync::lock_or_recover(&self.window_control);
-        control.fullscreen = fullscreen;
-        self.store_window_control_flags(&control);
-        self.bump_window_control_revision();
-        self.remove_pending_window_notification_locked("fullscreen", &mut control);
+        {
+            let mut control = crate::sync::lock_or_recover(&self.window_control);
+            control.fullscreen = fullscreen;
+            self.store_window_control_flags(&control);
+            self.remove_pending_window_notification_locked("fullscreen", &mut control);
+            self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        self.notify_wake();
     }
 
     pub fn set_maximized(&self, maximized: bool) {
-        let mut control = crate::sync::lock_or_recover(&self.window_control);
-        control.maximized = maximized;
-        self.store_window_control_flags(&control);
-        self.bump_window_control_revision();
-        self.remove_pending_window_notification_locked("window-maximized", &mut control);
+        {
+            let mut control = crate::sync::lock_or_recover(&self.window_control);
+            control.maximized = maximized;
+            self.store_window_control_flags(&control);
+            self.remove_pending_window_notification_locked("window-maximized", &mut control);
+            self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        self.notify_wake();
     }
 
     pub fn set_ontop(&self, ontop: bool) {
-        let mut control = crate::sync::lock_or_recover(&self.window_control);
-        control.ontop = ontop;
-        self.store_window_control_flags(&control);
-        self.bump_window_control_revision();
-        self.remove_pending_window_notification_locked("ontop", &mut control);
+        {
+            let mut control = crate::sync::lock_or_recover(&self.window_control);
+            control.ontop = ontop;
+            self.store_window_control_flags(&control);
+            self.remove_pending_window_notification_locked("ontop", &mut control);
+            self.window_control_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        self.notify_wake();
     }
 
     /// 窓 UI 起点でフルスクリーン状態を切り替え、IPC observer 通知もキューする。
