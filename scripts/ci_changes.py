@@ -32,6 +32,11 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+try:
+    import download_ffmpeg
+except ImportError:
+    from scripts import download_ffmpeg
+
 ROOT = Path(__file__).resolve().parent.parent
 ZERO_SHA = "0" * 40
 
@@ -517,9 +522,15 @@ def _build_player_ffmpeg_env(
     is_win = platform == "win32"
     host = "windows" if is_win else "linux"
     sep = ";" if is_win else ":"
-    ffmpeg_root = (repo_root / ".ffmpeg-cache" / host / "ffmpeg").resolve()
-    ffmpeg_bin = ffmpeg_root / "bin"
     current = os.environ if base_env is None else base_env
+    ffmpeg_root, _ = download_ffmpeg.resolve_player_ffmpeg_dir(
+        repo_root,
+        host,
+        base_env=current,
+        reuse_env_ffmpeg_dir=True,
+    )
+    ffmpeg_root = ffmpeg_root.resolve()
+    ffmpeg_bin = ffmpeg_root / "bin"
     existing_path = current.get("PATH", "")
     overrides: dict[str, str] = {
         "FFMPEG_DIR": str(ffmpeg_root),
@@ -713,8 +724,8 @@ def build_local_verification_plan(
             [
                 VerificationStep(
                     name="player:download-ffmpeg",
-                    display_command="python scripts/download_ffmpeg.py",
-                    argv=(python_exe, "scripts/download_ffmpeg.py"),
+                    display_command="python scripts/download_ffmpeg.py --reuse-env-ffmpeg-dir",
+                    argv=(python_exe, "scripts/download_ffmpeg.py", "--reuse-env-ffmpeg-dir"),
                     env_overrides=py_env,
                 ),
                 VerificationStep(

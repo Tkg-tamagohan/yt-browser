@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -18,12 +19,14 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import ci_changes  # noqa: E402
+import download_ffmpeg  # noqa: E402
 from _test_support import (  # noqa: E402
     REPO_ROOT,
     _git_run,
@@ -579,6 +582,180 @@ class TestCiChanges(unittest.TestCase):
                 )
             self.assertEqual(rc_linux, 0)
             self.assertIn("SKIP (non-Windows)", buf_linux.getvalue())
+
+    def test_sc02_player_ffmpeg_env_respects_local_ffmpeg_dir(self) -> None:
+        """ローカル実行時は実在する FFMPEG_DIR を尊重し、--reuse-env-ffmpeg-dir を付与する。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            local_ffmpeg = Path(td) / "local-ffmpeg"
+            repo.mkdir()
+            local_ffmpeg.mkdir()
+            expected_root = str(local_ffmpeg.resolve())
+            expected_bin = str((local_ffmpeg / "bin").resolve())
+            expected_lib = str((local_ffmpeg / "lib").resolve())
+
+            win_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "win32",
+                base_env={"FFMPEG_DIR": str(local_ffmpeg), "PATH": r"C:\Windows\System32"},
+            )
+            self.assertEqual(win_env["FFMPEG_DIR"], expected_root)
+            self.assertEqual(win_env["PATH"], f"{expected_bin};C:\\Windows\\System32")
+
+            lin_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "linux",
+                base_env={
+                    "FFMPEG_DIR": str(local_ffmpeg),
+                    "PATH": "/usr/bin",
+                    "LD_LIBRARY_PATH": "/usr/lib",
+                },
+            )
+            self.assertEqual(lin_env["FFMPEG_DIR"], expected_root)
+            self.assertEqual(lin_env["PATH"], f"{expected_bin}:/usr/bin")
+            self.assertEqual(lin_env["LD_LIBRARY_PATH"], f"{expected_lib}:/usr/lib")
+
+            # 非実在の FFMPEG_DIR は .ffmpeg-cache へフォールバックする
+            missing_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "win32",
+                base_env={"FFMPEG_DIR": str(Path(td) / "missing"), "PATH": r"C:\Windows\System32"},
+            )
+            self.assertEqual(
+                missing_env["FFMPEG_DIR"],
+                str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg").resolve()),
+            )
+
+            plan = ci_changes.build_local_verification_plan(
+                ci_changes.all_true_flags(), platform="win32", repo_root=repo
+            )
+            dl_step = next(s for s in plan if s.name == "player:download-ffmpeg")
+            self.assertIn("--reuse-env-ffmpeg-dir", dl_step.argv)
+            self.assertIn("--reuse-env-ffmpeg-dir", dl_step.display_command)
+
+    def test_sc02_player_ffmpeg_env_forces_cache_in_github_actions(self) -> None:
+        """GITHUB_ACTIONS=true では FFMPEG_DIR が実在しても .ffmpeg-cache を強制する。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            local_ffmpeg = Path(td) / "local-ffmpeg"
+            repo.mkdir()
+            local_ffmpeg.mkdir()
+
+            win_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "win32",
+                base_env={
+                    "GITHUB_ACTIONS": "true",
+                    "FFMPEG_DIR": str(local_ffmpeg),
+                    "PATH": r"C:\Windows\System32",
+                },
+            )
+            self.assertEqual(
+                win_env["FFMPEG_DIR"],
+                str((repo / ".ffmpeg-cache" / "windows" / "ffmpeg").resolve()),
+            )
+
+            lin_env = ci_changes._build_player_ffmpeg_env(
+                repo,
+                "linux",
+                base_env={
+                    "GITHUB_ACTIONS": "true",
+                    "FFMPEG_DIR": str(local_ffmpeg),
+                    "PATH": "/usr/bin",
+                    "LD_LIBRARY_PATH": "/usr/lib",
+                },
+            )
+            expected_lin_root = (repo / ".ffmpeg-cache" / "linux" / "ffmpeg").resolve()
+            self.assertEqual(lin_env["FFMPEG_DIR"], str(expected_lin_root))
+            self.assertEqual(lin_env["LD_LIBRARY_PATH"], f"{expected_lin_root / 'lib'}:/usr/lib")
+
+    def test_sc02_player_ffmpeg_env_prefers_pinned_cache_over_env(self) -> None:
+        """SHA-256 一致マーカー付き固定キャッシュと FFMPEG_DIR の両方がある場合は固定キャッシュを優先する。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            local_ffmpeg = Path(td) / "local-ffmpeg"
+            repo.mkdir()
+            local_ffmpeg.mkdir()
+            expected_env_root = str(local_ffmpeg.resolve())
+            expected_env_bin = str((local_ffmpeg / "bin").resolve())
+
+            for platform, host, path_val in (
+                ("win32", "windows", r"C:\Windows\System32"),
+                ("linux", "linux", "/usr/bin"),
+            ):
+                with self.subTest(platform=platform):
+                    cache_root = repo / ".ffmpeg-cache" / host / "ffmpeg"
+                    cache_root.mkdir(parents=True, exist_ok=True)
+                    marker = cache_root / ".ytb-ffmpeg-sha256"
+                    expected_cache_root = str(cache_root.resolve())
+                    expected_cache_bin = str((cache_root / "bin").resolve())
+                    env_dict = {"FFMPEG_DIR": str(local_ffmpeg), "PATH": path_val}
+                    if platform != "win32":
+                        env_dict["LD_LIBRARY_PATH"] = "/usr/lib"
+
+                    # マーカー一致時は _build_player_ffmpeg_env と両 Cargo ステップとも固定キャッシュを選択
+                    marker.write_text(
+                        download_ffmpeg.ASSETS[host]["sha256"] + "\n",
+                        encoding="utf-8",
+                    )
+                    pinned_env = ci_changes._build_player_ffmpeg_env(
+                        repo, platform, base_env=env_dict
+                    )
+                    self.assertEqual(pinned_env["FFMPEG_DIR"], expected_cache_root)
+                    self.assertTrue(pinned_env["PATH"].startswith(expected_cache_bin))
+                    if platform != "win32":
+                        self.assertEqual(
+                            pinned_env["LD_LIBRARY_PATH"],
+                            f"{(cache_root / 'lib').resolve()}:/usr/lib",
+                        )
+                    with mock.patch.dict(os.environ, env_dict, clear=True):
+                        pinned_plan = ci_changes.build_local_verification_plan(
+                            ci_changes.all_true_flags(),
+                            platform=platform,
+                            repo_root=repo,
+                        )
+                    pinned_by_name = {s.name: s for s in pinned_plan}
+                    for step_name in ("player:clippy", "player:test"):
+                        step_env = pinned_by_name[step_name].env_overrides
+                        self.assertEqual(step_env.get("FFMPEG_DIR"), expected_cache_root)
+                        self.assertTrue(step_env.get("PATH", "").startswith(expected_cache_bin))
+
+                    # マーカー不一致時は FFMPEG_DIR を選択
+                    marker.write_text("0" * 64 + "\n", encoding="utf-8")
+                    stale_env = ci_changes._build_player_ffmpeg_env(
+                        repo, platform, base_env=env_dict
+                    )
+                    self.assertEqual(stale_env["FFMPEG_DIR"], expected_env_root)
+                    self.assertTrue(stale_env["PATH"].startswith(expected_env_bin))
+                    with mock.patch.dict(os.environ, env_dict, clear=True):
+                        stale_plan = ci_changes.build_local_verification_plan(
+                            ci_changes.all_true_flags(),
+                            platform=platform,
+                            repo_root=repo,
+                        )
+                    stale_by_name = {s.name: s for s in stale_plan}
+                    for step_name in ("player:clippy", "player:test"):
+                        step_env = stale_by_name[step_name].env_overrides
+                        self.assertEqual(step_env.get("FFMPEG_DIR"), expected_env_root)
+                        self.assertTrue(step_env.get("PATH", "").startswith(expected_env_bin))
+
+                    # マーカー未配置時は FFMPEG_DIR を選択
+                    marker.unlink()
+                    missing_env = ci_changes._build_player_ffmpeg_env(
+                        repo, platform, base_env=env_dict
+                    )
+                    self.assertEqual(missing_env["FFMPEG_DIR"], expected_env_root)
+                    with mock.patch.dict(os.environ, env_dict, clear=True):
+                        missing_plan = ci_changes.build_local_verification_plan(
+                            ci_changes.all_true_flags(),
+                            platform=platform,
+                            repo_root=repo,
+                        )
+                    missing_by_name = {s.name: s for s in missing_plan}
+                    for step_name in ("player:clippy", "player:test"):
+                        step_env = missing_by_name[step_name].env_overrides
+                        self.assertEqual(step_env.get("FFMPEG_DIR"), expected_env_root)
+                        self.assertTrue(step_env.get("PATH", "").startswith(expected_env_bin))
 
     def test_sc02_local_run_mode_and_win32_tool_resolution(self) -> None:
         """SC-02: --run の正常・途中失敗・OSError 捕捉および Windows シム優先解決。"""
