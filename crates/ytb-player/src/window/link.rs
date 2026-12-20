@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 #[cfg(all(test, windows))]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,57 @@ struct WindowPlaybackState {
     /// (開始時刻, 基準位置, pause, duration, speed)
     fallback_clock: Option<(Instant, f64, bool, f64, f64)>,
     generation: u64,
+}
+
+const WINDOW_FLAG_FULLSCREEN: u8 = 1 << 0;
+const WINDOW_FLAG_MAXIMIZED: u8 = 1 << 1;
+const WINDOW_FLAG_ONTOP: u8 = 1 << 2;
+const WINDOW_FLAG_BORDER: u8 = 1 << 3;
+
+/// `WindowControlState` の真偽値フィールドをロックレス参照するための軽量スナップショット。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowControlFlags {
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub ontop: bool,
+    pub border: bool,
+}
+
+impl WindowControlFlags {
+    fn from_state(state: &WindowControlState) -> Self {
+        Self {
+            fullscreen: state.fullscreen,
+            maximized: state.maximized,
+            ontop: state.ontop,
+            border: state.border,
+        }
+    }
+
+    fn to_bits(self) -> u8 {
+        let mut bits = 0u8;
+        if self.fullscreen {
+            bits |= WINDOW_FLAG_FULLSCREEN;
+        }
+        if self.maximized {
+            bits |= WINDOW_FLAG_MAXIMIZED;
+        }
+        if self.ontop {
+            bits |= WINDOW_FLAG_ONTOP;
+        }
+        if self.border {
+            bits |= WINDOW_FLAG_BORDER;
+        }
+        bits
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            fullscreen: (bits & WINDOW_FLAG_FULLSCREEN) != 0,
+            maximized: (bits & WINDOW_FLAG_MAXIMIZED) != 0,
+            ontop: (bits & WINDOW_FLAG_ONTOP) != 0,
+            border: (bits & WINDOW_FLAG_BORDER) != 0,
+        }
+    }
 }
 
 /// mpv 互換の窓制御状態。`geometry` は `WxH` または `WxH±x±y`。
@@ -233,6 +284,7 @@ pub enum RendererReadyState {
 pub struct WindowPlaybackLink {
     state: Mutex<WindowPlaybackState>,
     window_control: Mutex<WindowControlState>,
+    window_control_flags: AtomicU8,
     window_control_revision: AtomicU64,
     geometry_revision: AtomicU64,
     media_title: Mutex<Option<String>>,
@@ -276,6 +328,9 @@ impl WindowPlaybackLink {
                 generation: 0,
             }),
             window_control: Mutex::new(WindowControlState::default()),
+            window_control_flags: AtomicU8::new(
+                WindowControlFlags::from_state(&WindowControlState::default()).to_bits(),
+            ),
             window_control_revision: AtomicU64::new(0),
             geometry_revision: AtomicU64::new(0),
             media_title: Mutex::new(None),
@@ -795,8 +850,23 @@ impl WindowPlaybackLink {
         self.notify_wake();
     }
 
+    fn store_window_control_flags(&self, control: &WindowControlState) {
+        self.window_control_flags.store(
+            WindowControlFlags::from_state(control).to_bits(),
+            Ordering::Release,
+        );
+    }
+
+    pub fn window_control_flags(&self) -> WindowControlFlags {
+        WindowControlFlags::from_bits(self.window_control_flags.load(Ordering::Acquire))
+    }
+
     pub fn configure_window_control(&self, state: WindowControlState) {
-        *crate::sync::lock_or_recover(&self.window_control) = state;
+        {
+            let mut control = crate::sync::lock_or_recover(&self.window_control);
+            *control = state;
+            self.store_window_control_flags(&control);
+        }
         self.geometry_revision.fetch_add(1, Ordering::AcqRel);
         self.window_control_revision.fetch_add(1, Ordering::AcqRel);
         self.notify_wake();
@@ -831,6 +901,7 @@ impl WindowPlaybackLink {
     pub fn set_fullscreen(&self, fullscreen: bool) {
         let mut control = crate::sync::lock_or_recover(&self.window_control);
         control.fullscreen = fullscreen;
+        self.store_window_control_flags(&control);
         self.bump_window_control_revision();
         self.remove_pending_window_notification_locked("fullscreen", &mut control);
     }
@@ -838,6 +909,7 @@ impl WindowPlaybackLink {
     pub fn set_maximized(&self, maximized: bool) {
         let mut control = crate::sync::lock_or_recover(&self.window_control);
         control.maximized = maximized;
+        self.store_window_control_flags(&control);
         self.bump_window_control_revision();
         self.remove_pending_window_notification_locked("window-maximized", &mut control);
     }
@@ -845,6 +917,7 @@ impl WindowPlaybackLink {
     pub fn set_ontop(&self, ontop: bool) {
         let mut control = crate::sync::lock_or_recover(&self.window_control);
         control.ontop = ontop;
+        self.store_window_control_flags(&control);
         self.bump_window_control_revision();
         self.remove_pending_window_notification_locked("ontop", &mut control);
     }
@@ -854,6 +927,7 @@ impl WindowPlaybackLink {
         {
             let mut control = crate::sync::lock_or_recover(&self.window_control);
             control.fullscreen = fullscreen;
+            self.store_window_control_flags(&control);
             self.window_control_revision.fetch_add(1, Ordering::AcqRel);
             let mut notifications = crate::sync::lock_or_recover(&self.window_notifications);
             notifications.retain(|(queued, _)| *queued != "fullscreen");
@@ -868,6 +942,7 @@ impl WindowPlaybackLink {
         {
             let mut control = crate::sync::lock_or_recover(&self.window_control);
             control.ontop = ontop;
+            self.store_window_control_flags(&control);
             self.window_control_revision.fetch_add(1, Ordering::AcqRel);
             let mut notifications = crate::sync::lock_or_recover(&self.window_notifications);
             notifications.retain(|(queued, _)| *queued != "ontop");
@@ -1003,7 +1078,11 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_border(&self, border: bool) {
-        crate::sync::lock_or_recover(&self.window_control).border = border;
+        {
+            let mut control = crate::sync::lock_or_recover(&self.window_control);
+            control.border = border;
+            self.store_window_control_flags(&control);
+        }
         self.bump_window_control_revision();
     }
 
@@ -1050,6 +1129,9 @@ impl WindowPlaybackLink {
             }
             changed
         };
+        if changed {
+            self.store_window_control_flags(&control);
+        }
         drop(control);
         if changed {
             self.notify_session();

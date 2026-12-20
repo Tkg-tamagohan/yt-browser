@@ -191,7 +191,7 @@ impl PlayerWindowApp {
         if size.width > 0 && size.height > 0 {
             #[cfg(not(windows))]
             {
-                let state = self.link.window_control_state();
+                let flags = self.link.window_control_flags();
                 let actual_fs_or_max = self
                     .window
                     .as_ref()
@@ -204,7 +204,7 @@ impl PlayerWindowApp {
                 match decide_non_windows_resize_action(
                     self.pending_dar_correction,
                     (size.width, size.height),
-                    state.fullscreen || state.maximized || actual_fs_or_max,
+                    flags.fullscreen || flags.maximized || actual_fs_or_max,
                     mode_change_pending,
                     has_known_video_dar,
                 ) {

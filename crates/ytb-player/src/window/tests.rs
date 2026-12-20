@@ -1987,3 +1987,214 @@ fn smtc_link_updates_revision_and_notifies_state_wake_only_on_change() {
     link.set_media_title(Some("Media A".to_string()));
     assert_eq!(link.media_title_revision(), 1);
 }
+
+#[test]
+fn ovl_key_cache_01_window_control_flags_sync_all_write_paths() {
+    let link = WindowPlaybackLink::new();
+    let assert_matches_state = |ctx: &str| {
+        let state = link.window_control_state();
+        let flags = link.window_control_flags();
+        assert_eq!(flags.fullscreen, state.fullscreen, "{ctx}: fullscreen");
+        assert_eq!(flags.maximized, state.maximized, "{ctx}: maximized");
+        assert_eq!(flags.ontop, state.ontop, "{ctx}: ontop");
+        assert_eq!(flags.border, state.border, "{ctx}: border");
+    };
+
+    assert_matches_state("default");
+    assert!(link.window_control_flags().ontop);
+
+    link.configure_window_control(WindowControlState {
+        fullscreen: true,
+        maximized: false,
+        ontop: false,
+        border: true,
+        geometry: Some("640x360".to_string()),
+    });
+    assert_matches_state("configure_window_control");
+
+    link.set_fullscreen(false);
+    assert_matches_state("set_fullscreen");
+
+    link.set_maximized(true);
+    assert_matches_state("set_maximized");
+
+    link.set_ontop(true);
+    assert_matches_state("set_ontop");
+
+    link.set_fullscreen_from_ui(true);
+    assert_matches_state("set_fullscreen_from_ui");
+
+    link.set_ontop_from_ui(false);
+    assert_matches_state("set_ontop_from_ui");
+
+    link.set_border(false);
+    assert_matches_state("set_border");
+
+    let rev = link.window_control_revision();
+    assert!(!link.sync_window_mode_if_revision(false, false, rev.wrapping_add(1)));
+    assert_matches_state("sync_window_mode_if_revision mismatch");
+    assert!(link.window_control_flags().fullscreen);
+    assert!(link.window_control_flags().maximized);
+
+    assert!(link.sync_window_mode_if_revision(false, false, rev));
+    assert_matches_state("sync_window_mode_if_revision matched");
+}
+
+#[test]
+fn ovl_key_cache_02_steady_frame_hits_stamp_cache_without_rebuild_or_ref_clone() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_media_title(Some("Steady Title".to_string()));
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(3600.0);
+        snap.volume = 80.0;
+        snap.sub_tracks = vec![OverlaySubTrack {
+            id: 1,
+            language: "ja".to_string(),
+            automatic: false,
+        }];
+    });
+    link.set_playback(None, None, 120.0, 3600.0, 1);
+
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "fallback".to_string(), None);
+    app.overlay_visible = true;
+    app.open_popover = Some(PopoverKind::Subtitle);
+
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_eq!(app.overlay_key_build_count, 1);
+    let initial_gen = app.cached_overlay_keys_gen;
+
+    // 同一秒・同一 seek_fill_px・無関係フラグ（maximized / border）変更では再構築しない。
+    link.set_playback(None, None, 120.05, 3600.0, 1);
+    link.set_maximized(true);
+    link.set_border(true);
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_eq!(app.overlay_key_build_count, 1);
+    assert_eq!(app.cached_overlay_keys_gen, initial_gen);
+
+    // 3 種のキャッシュの ensure_rendered_ref がキー参照のまま再利用できること。
+    let title_key = app.cached_overlay_keys.title_bar.as_ref().expect("title");
+    let control_key = app
+        .cached_overlay_keys
+        .control_bar
+        .as_ref()
+        .expect("control");
+    let popover_key = app.cached_overlay_keys.popover.as_ref().expect("popover");
+
+    let rev1_t = app
+        .overlay_cache
+        .ensure_rendered_ref(title_key)
+        .expect("title render")
+        .revision;
+    let rev2_t = app
+        .overlay_cache
+        .ensure_rendered_ref(title_key)
+        .expect("title cached")
+        .revision;
+    assert_eq!(rev1_t, rev2_t);
+    assert_eq!(app.overlay_cache.rasterize_count(), 1);
+
+    let rev1_c = app
+        .control_bar_cache
+        .ensure_rendered_ref(control_key)
+        .expect("control render")
+        .revision;
+    let rev2_c = app
+        .control_bar_cache
+        .ensure_rendered_ref(control_key)
+        .expect("control cached")
+        .revision;
+    assert_eq!(rev1_c, rev2_c);
+    assert_eq!(app.control_bar_cache.rasterize_count(), 1);
+
+    let rev1_p = app
+        .popover_cache
+        .ensure_rendered_ref(popover_key)
+        .expect("popover render")
+        .revision;
+    let rev2_p = app
+        .popover_cache
+        .ensure_rendered_ref(popover_key)
+        .expect("popover cached")
+        .revision;
+    assert_eq!(rev1_p, rev2_p);
+    assert_eq!(app.popover_cache.rasterize_count(), 1);
+}
+
+#[test]
+fn ovl_key_cache_03_invalidation_on_seek_fill_scale_title_snapshot_and_hover() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.set_media_title(Some("Title A".to_string()));
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(10.0);
+        snap.volume = 100.0;
+    });
+    link.set_playback(None, None, 1.0, 10.0, 1);
+
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "fallback".to_string(), None);
+    app.overlay_visible = true;
+    app.ensure_overlay_visual_keys(1280, 720);
+    let mut prev_builds = app.overlay_key_build_count;
+    let mut prev_gen = app.cached_overlay_keys_gen;
+    let assert_rebuilt_and_changed =
+        |app: &mut PlayerWindowApp, prev_builds: &mut u64, prev_gen: &mut u64, label: &str| {
+            assert!(
+                app.overlay_key_build_count > *prev_builds,
+                "{label}: build_count should increase"
+            );
+            assert_ne!(
+                app.cached_overlay_keys_gen, *prev_gen,
+                "{label}: keys_gen should advance"
+            );
+            *prev_builds = app.overlay_key_build_count;
+            *prev_gen = app.cached_overlay_keys_gen;
+        };
+
+    // 同一整数秒内でも seek_fill_px が変化すれば再構築・世代進行する。
+    link.set_playback(None, None, 1.4, 10.0, 1);
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_rebuilt_and_changed(&mut app, &mut prev_builds, &mut prev_gen, "seek_fill_px");
+
+    // scale_milli 変化。
+    app.last_scale_factor = 1.5;
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_rebuilt_and_changed(&mut app, &mut prev_builds, &mut prev_gen, "scale_milli");
+
+    // media_title 変化。
+    link.set_media_title(Some("Title B".to_string()));
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_rebuilt_and_changed(&mut app, &mut prev_builds, &mut prev_gen, "media_title");
+
+    // ontop / fullscreen フラグ変化。
+    link.set_ontop(false);
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_rebuilt_and_changed(&mut app, &mut prev_builds, &mut prev_gen, "ontop");
+
+    link.set_fullscreen(true);
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_rebuilt_and_changed(&mut app, &mut prev_builds, &mut prev_gen, "fullscreen");
+
+    // hover 変化。
+    app.hovered_control = Some(ControlWidget::PlayPause);
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_rebuilt_and_changed(&mut app, &mut prev_builds, &mut prev_gen, "hover");
+
+    // 量子化後に同一となる snapshot 更新では keys_gen を進めない（M5 0.0 Hz 維持）。
+    link.update_overlay_snapshot(|snap| {
+        snap.volume = 100.1;
+    });
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert!(app.overlay_key_build_count > prev_builds);
+    assert_eq!(app.cached_overlay_keys_gen, prev_gen);
+    prev_builds = app.overlay_key_build_count;
+
+    // is_live 切替（量子化後の視覚変化あり）は世代を進める。
+    link.set_is_live(true);
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_rebuilt_and_changed(&mut app, &mut prev_builds, &mut prev_gen, "is_live");
+
+    // 非表示時はデフォルトキーへ戻り世代を進める。
+    app.overlay_visible = false;
+    app.ensure_overlay_visual_keys(1280, 720);
+    assert_ne!(app.cached_overlay_keys_gen, prev_gen);
+    assert_eq!(app.cached_overlay_keys, OverlayFrameVisualKeys::default());
+}

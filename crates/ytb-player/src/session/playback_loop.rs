@@ -435,6 +435,9 @@ impl PlayerSession {
                     }
                 };
                 if let Some(resumed_from_pause) = fallback {
+                    if let Some(video) = &video {
+                        video.shared().disable_and_clear_frame_cache();
+                    }
                     tracing::warn!(
                         %error,
                         "ライブエッジ再接続失敗のため source_url 再解決へフォールバック"
@@ -506,6 +509,9 @@ impl PlayerSession {
             }
             resumed_from_pause
         };
+        if let Some(video) = &video {
+            video.shared().disable_and_clear_frame_cache();
+        }
         self.window_link.set_paused(false);
         self.window_link.set_session_eof_reached(false);
         self.sync_window_overlay_snapshot();
@@ -815,13 +821,26 @@ impl PlayerSession {
                 }
             }
         }
-        if !is_live {
+        // 再生中（!was_paused）の単発逆コマ送りでは常駐キャッシュを有効化せず、
+        // 一時停止中の連続操作からオンデマンドで有効化する。
+        if !is_live && was_paused {
             video.shared().set_frame_cache_enabled(true);
         }
         let seek_outcome = self.seek_to_locked(target, request_id, true);
+        let seek_failed =
+            seek_outcome.response.error != "success" || video.shared().error().is_some();
+        let rollback_frame_cache = {
+            let core = crate::sync::lock_or_recover(&self.core);
+            should_rollback_frame_cache(seek_failed, generation, core.generation, core.pause)
+        };
+        if rollback_frame_cache {
+            video.shared().disable_and_clear_frame_cache();
+        }
         events.extend(seek_outcome.events);
-        if let Some(frame) = cache_hit {
-            video.shared().present_step_frame(frame);
+        if !rollback_frame_cache {
+            if let Some(frame) = cache_hit {
+                video.shared().present_step_frame(frame);
+            }
         }
         self.notify_state_change();
         CommandOutcome {
@@ -1237,6 +1256,16 @@ pub(super) fn compute_frame_step_target(
     } else {
         position + interval
     }
+}
+
+/// 逆コマ送り後のフレームキャッシュ維持可否を判定し、失敗・世代不一致・再生復帰時は即ロールバックする。
+pub(super) fn should_rollback_frame_cache(
+    seek_failed: bool,
+    expected_generation: u64,
+    current_generation: u64,
+    current_pause: bool,
+) -> bool {
+    seek_failed || current_generation != expected_generation || !current_pause
 }
 
 #[cfg(test)]

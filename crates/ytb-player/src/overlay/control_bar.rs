@@ -210,12 +210,27 @@ impl ControlBarOverlayCache {
 
     /// キーが一致すればキャッシュを返し、変化時のみ RGBA8 バッファを再生成して `revision` を進める。
     pub fn ensure_rendered(&mut self, key: ControlBarVisualKey) -> Option<RenderedOverlay<'_>> {
+        self.ensure_rendered_impl(std::borrow::Cow::Owned(key))
+    }
+
+    /// 参照渡し版。キャッシュ命中時はキーを複製せず既存バッファを返す。
+    pub fn ensure_rendered_ref(
+        &mut self,
+        key: &ControlBarVisualKey,
+    ) -> Option<RenderedOverlay<'_>> {
+        self.ensure_rendered_impl(std::borrow::Cow::Borrowed(key))
+    }
+
+    fn ensure_rendered_impl(
+        &mut self,
+        key: std::borrow::Cow<'_, ControlBarVisualKey>,
+    ) -> Option<RenderedOverlay<'_>> {
         if key.surface_width == 0 || key.bar_height_px == 0 {
             return None;
         }
         let font = shared_system_font_for_overlay();
         let font_ready = font.is_some();
-        if self.last_key.as_ref() == Some(&key)
+        if self.last_key.as_ref() == Some(key.as_ref())
             && self.last_font_ready == font_ready
             && !self.rgba.is_empty()
         {
@@ -231,7 +246,7 @@ impl ControlBarOverlayCache {
         let width = key.surface_width;
         let height = key.bar_height_px;
         let byte_len = width as usize * height as usize * 4;
-        let static_key = ControlBarStaticKey::from_visual_key(&key, font_ready);
+        let static_key = ControlBarStaticKey::from_visual_key(key.as_ref(), font_ready);
 
         let static_rebuilt = self.last_static_key.as_ref() != Some(&static_key)
             || self.static_rgba.len() != byte_len
@@ -240,7 +255,7 @@ impl ControlBarOverlayCache {
         if static_rebuilt {
             self.static_rgba.resize(byte_len, 0);
             self.dynamic_bottom_row =
-                rasterize_control_bar_static(&mut self.static_rgba, &key, font.as_deref());
+                rasterize_control_bar_static(&mut self.static_rgba, key.as_ref(), font.as_deref());
             self.rgba.resize(byte_len, 0);
             self.rgba.copy_from_slice(&self.static_rgba);
             self.last_static_key = Some(static_key);
@@ -254,7 +269,7 @@ impl ControlBarOverlayCache {
         }
 
         if !key.is_live {
-            rasterize_control_bar_dynamic(&mut self.rgba, &key, font.as_deref());
+            rasterize_control_bar_dynamic(&mut self.rgba, key.as_ref(), font.as_deref());
         }
 
         crate::model::perf_stages::record_overlay_raster(raster_started);
@@ -263,7 +278,7 @@ impl ControlBarOverlayCache {
         self.revision = self.revision.wrapping_add(1).max(1);
         self.rasterize_count += 1;
         self.last_font_ready = font_ready;
-        self.last_key = Some(key);
+        self.last_key = Some(key.into_owned());
         Some(RenderedOverlay {
             width: self.width,
             height: self.height,

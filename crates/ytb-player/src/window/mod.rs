@@ -39,8 +39,8 @@ pub use geometry::{
 pub use input::RightClickPauseTracker;
 pub use link::{
     parse_geometry, GeometryParseError, GeometrySpec, OverlaySubTrack, RendererReadyState,
-    WindowControlState, WindowInputEvent, WindowOverlaySnapshot, WindowPlaybackLink,
-    WindowPropertyValue, WindowSmtcPatch, WindowSmtcState,
+    WindowControlFlags, WindowControlState, WindowInputEvent, WindowOverlaySnapshot,
+    WindowPlaybackLink, WindowPropertyValue, WindowSmtcPatch, WindowSmtcState,
 };
 
 #[cfg(windows)]
@@ -94,6 +94,44 @@ struct SmtcSyncKey {
     eof_reached: bool,
     media_title_revision: u64,
     smtc_revision: u64,
+}
+
+/// `OverlayFrameVisualKeys` の再構築要否を判定する全 `Copy` フィールドの入力スタンプ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OverlayKeyInputsStamp {
+    overlay_visible: bool,
+    surface_width: u32,
+    surface_height: u32,
+    scale_milli: u32,
+    ontop: bool,
+    fullscreen: bool,
+    media_title_revision: u64,
+    overlay_snapshot_revision: u64,
+    position_sec: u64,
+    seek_fill_px: u32,
+    hover_seek_preview: Option<(u64, u32)>,
+    hovered_button: Option<TitleBarButton>,
+    pressed_button: Option<TitleBarButton>,
+    hovered_control: Option<ControlWidget>,
+    pressed_control: Option<ControlWidget>,
+    open_popover: Option<PopoverKind>,
+    hovered_popover_item: Option<PopoverItemId>,
+    pressed_popover_item: Option<PopoverItemId>,
+    popover_scroll_offset: usize,
+    seeking: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedOverlaySnapMeta {
+    revision: u64,
+    is_live: bool,
+    duration: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedSeekTrackWidth {
+    key: (u32, u32, u32, bool, bool),
+    width_px: f64,
 }
 
 struct PlayerWindowApp {
@@ -160,7 +198,14 @@ struct PlayerWindowApp {
     hover_seek_preview: Option<(u64, u32)>,
     last_cursor_logical: Option<(f64, f64)>,
     last_drawn_overlay_visible: bool,
-    last_drawn_visual_keys: OverlayFrameVisualKeys,
+    cached_overlay_keys: OverlayFrameVisualKeys,
+    cached_overlay_keys_stamp: Option<OverlayKeyInputsStamp>,
+    cached_overlay_keys_gen: u64,
+    last_drawn_overlay_keys_gen: Option<u64>,
+    cached_overlay_snap_meta: Option<CachedOverlaySnapMeta>,
+    cached_seek_track_width: Option<CachedSeekTrackWidth>,
+    #[cfg(test)]
+    overlay_key_build_count: u64,
     last_seen_overlay_snapshot_revision: u64,
     right_click_tracker: RightClickPauseTracker,
     reference_area_px: f64,
@@ -246,7 +291,14 @@ impl PlayerWindowApp {
             hover_seek_preview: None,
             last_cursor_logical: None,
             last_drawn_overlay_visible: false,
-            last_drawn_visual_keys: OverlayFrameVisualKeys::default(),
+            cached_overlay_keys: OverlayFrameVisualKeys::default(),
+            cached_overlay_keys_stamp: None,
+            cached_overlay_keys_gen: 0,
+            last_drawn_overlay_keys_gen: Some(0),
+            cached_overlay_snap_meta: None,
+            cached_seek_track_width: None,
+            #[cfg(test)]
+            overlay_key_build_count: 0,
             last_seen_overlay_snapshot_revision: 0,
             right_click_tracker: RightClickPauseTracker::default(),
             reference_area_px: 480.0 * 270.0,
@@ -466,7 +518,7 @@ impl PlayerWindowApp {
         scale: f64,
         surface_width: u32,
     ) -> Option<HitZone> {
-        let state = self.link.window_control_state();
+        let flags = self.link.window_control_flags();
         let snap = self.link.overlay_snapshot();
         let position_sec = quantize_position_sec(self.current_playback_position_seconds());
         let duration_sec = quantize_duration_sec(snap.duration);
@@ -488,8 +540,8 @@ impl PlayerWindowApp {
                 &HitTestContext {
                     window_size_logical: win_size_logical,
                     overlay_visible: want_visible,
-                    fullscreen: state.fullscreen,
-                    maximized: state.maximized,
+                    fullscreen: flags.fullscreen,
+                    maximized: flags.maximized,
                     is_live: snap.is_live,
                     has_hour,
                     popover: popover_layout.as_ref(),
@@ -567,6 +619,176 @@ impl PlayerWindowApp {
         }
     }
 
+    fn resolve_overlay_scale_and_milli(&self) -> (u32, f64) {
+        let raw_scale = self
+            .window
+            .as_ref()
+            .map(|w| sanitize_scale(w.scale_factor()))
+            .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
+        (
+            quantize_scale_milli(raw_scale),
+            effective_overlay_scale(raw_scale),
+        )
+    }
+
+    fn resolve_seek_track_width_px(
+        &mut self,
+        surface_width: u32,
+        surface_height: u32,
+        scale_milli: u32,
+        scale: f64,
+        is_live: bool,
+        has_hour: bool,
+    ) -> f64 {
+        let key = (
+            surface_width,
+            surface_height,
+            scale_milli,
+            is_live,
+            has_hour,
+        );
+        if let Some(cached) = self.cached_seek_track_width {
+            if cached.key == key {
+                return cached.width_px;
+            }
+        }
+        let logical_w = f64::from(surface_width) / scale;
+        let logical_h = f64::from(surface_height) / scale;
+        let width_px = compute_control_bar_layout((logical_w, logical_h), is_live, has_hour)
+            .and_then(|l| l.seek_track_rect)
+            .map(|r| r.width * scale)
+            .unwrap_or(0.0);
+        self.cached_seek_track_width = Some(CachedSeekTrackWidth { key, width_px });
+        width_px
+    }
+
+    fn clear_cached_overlay_keys(&mut self) {
+        if self.cached_overlay_keys_stamp.is_some()
+            || self.cached_overlay_keys != OverlayFrameVisualKeys::default()
+        {
+            self.cached_overlay_keys = OverlayFrameVisualKeys::default();
+            self.cached_overlay_keys_stamp = None;
+            self.cached_overlay_keys_gen = self.cached_overlay_keys_gen.wrapping_add(1);
+        }
+    }
+
+    fn ensure_overlay_visual_keys_for_dims(&mut self, dims: Option<(u32, u32)>) {
+        match dims {
+            Some((w, h)) => self.ensure_overlay_visual_keys(w, h),
+            None => self.clear_cached_overlay_keys(),
+        }
+    }
+
+    fn ensure_overlay_visual_keys(&mut self, surface_width: u32, surface_height: u32) {
+        if !self.overlay_visible || surface_width == 0 || surface_height == 0 {
+            self.clear_cached_overlay_keys();
+            return;
+        }
+        let (scale_milli, scale) = self.resolve_overlay_scale_and_milli();
+        let flags = self.link.window_control_flags();
+        let media_title_revision = self.link.media_title_revision();
+        let snap_rev = self.link.overlay_snapshot_revision();
+        let mut fresh_snap: Option<WindowOverlaySnapshot> = None;
+        let mut snap_consistent = true;
+        let (is_live, duration) = match self.cached_overlay_snap_meta {
+            Some(meta) if meta.revision == snap_rev => (meta.is_live, meta.duration),
+            _ => {
+                let snap = self.link.overlay_snapshot();
+                let after_rev = self.link.overlay_snapshot_revision();
+                if after_rev == snap_rev {
+                    self.cached_overlay_snap_meta = Some(CachedOverlaySnapMeta {
+                        revision: snap_rev,
+                        is_live: snap.is_live,
+                        duration: snap.duration,
+                    });
+                } else {
+                    snap_consistent = false;
+                }
+                let pair = (snap.is_live, snap.duration);
+                fresh_snap = Some(snap);
+                pair
+            }
+        };
+        let position = self.current_playback_position_seconds();
+        let position_sec = quantize_position_sec(position);
+        let duration_sec = quantize_duration_sec(duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let seek_fill_px = if is_live {
+            0
+        } else {
+            let track_width_px = self.resolve_seek_track_width_px(
+                surface_width,
+                surface_height,
+                scale_milli,
+                scale,
+                is_live,
+                has_hour,
+            );
+            quantize_seek_fill_px(position, duration, track_width_px)
+        };
+        let hover_seek_preview = if is_live {
+            None
+        } else {
+            self.hover_seek_preview
+        };
+        let seeking = matches!(
+            self.active_control_drag,
+            Some(ActiveControlDrag::Seek { .. })
+        );
+        let stamp = OverlayKeyInputsStamp {
+            overlay_visible: true,
+            surface_width,
+            surface_height,
+            scale_milli,
+            ontop: flags.ontop,
+            fullscreen: flags.fullscreen,
+            media_title_revision,
+            overlay_snapshot_revision: snap_rev,
+            position_sec,
+            seek_fill_px,
+            hover_seek_preview,
+            hovered_button: self.hovered_button,
+            pressed_button: self.pressed_button,
+            hovered_control: self.hovered_control,
+            pressed_control: self.pressed_control,
+            open_popover: self.open_popover,
+            hovered_popover_item: self.hovered_popover_item,
+            pressed_popover_item: self.pressed_popover_item,
+            popover_scroll_offset: self.popover_scroll_offset,
+            seeking,
+        };
+        if snap_consistent && self.cached_overlay_keys_stamp == Some(stamp) {
+            return;
+        }
+        let snap = fresh_snap.unwrap_or_else(|| self.link.overlay_snapshot());
+        let new_keys = self.build_overlay_visual_keys_with_inputs(
+            surface_width,
+            surface_height,
+            scale_milli,
+            scale,
+            flags,
+            &snap,
+            position,
+        );
+        #[cfg(test)]
+        {
+            self.overlay_key_build_count += 1;
+        }
+        if new_keys != self.cached_overlay_keys {
+            self.cached_overlay_keys = new_keys;
+            self.cached_overlay_keys_gen = self.cached_overlay_keys_gen.wrapping_add(1);
+        }
+        let title_consistent = self.link.media_title_revision() == media_title_revision;
+        let final_snap_consistent =
+            snap_consistent && self.link.overlay_snapshot_revision() == snap_rev;
+        if title_consistent && final_snap_consistent {
+            self.cached_overlay_keys_stamp = Some(stamp);
+        } else {
+            self.cached_overlay_keys_stamp = None;
+        }
+    }
+
+    #[cfg(test)]
     fn build_overlay_visual_keys(
         &self,
         surface_width: u32,
@@ -575,14 +797,32 @@ impl PlayerWindowApp {
         if !self.overlay_visible || surface_width == 0 || surface_height == 0 {
             return OverlayFrameVisualKeys::default();
         }
-        let raw_scale = self
-            .window
-            .as_ref()
-            .map(|w| sanitize_scale(w.scale_factor()))
-            .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
-        let scale_milli = quantize_scale_milli(raw_scale);
-        let scale = effective_overlay_scale(raw_scale);
-        let state = self.link.window_control_state();
+        let (scale_milli, scale) = self.resolve_overlay_scale_and_milli();
+        let flags = self.link.window_control_flags();
+        let snap = self.link.overlay_snapshot();
+        let position = self.current_playback_position_seconds();
+        self.build_overlay_visual_keys_with_inputs(
+            surface_width,
+            surface_height,
+            scale_milli,
+            scale,
+            flags,
+            &snap,
+            position,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_overlay_visual_keys_with_inputs(
+        &self,
+        surface_width: u32,
+        surface_height: u32,
+        scale_milli: u32,
+        scale: f64,
+        flags: WindowControlFlags,
+        snap: &WindowOverlaySnapshot,
+        position: f64,
+    ) -> OverlayFrameVisualKeys {
         let top_height_px = title_bar_height_px(scale, surface_height);
         let title_bar = if top_height_px > 0 {
             Some(TitleBarVisualKey {
@@ -590,7 +830,7 @@ impl PlayerWindowApp {
                 bar_height_px: top_height_px,
                 scale_milli,
                 title: self.effective_title(),
-                ontop: state.ontop,
+                ontop: flags.ontop,
                 hovered_button: self.hovered_button,
                 pressed_button: self.pressed_button,
             })
@@ -600,8 +840,6 @@ impl PlayerWindowApp {
 
         let logical_w = f64::from(surface_width) / scale;
         let logical_h = f64::from(surface_height) / scale;
-        let snap = self.link.overlay_snapshot();
-        let position = self.current_playback_position_seconds();
         let position_sec = quantize_position_sec(position);
         let duration_sec = quantize_duration_sec(snap.duration);
         let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
@@ -643,7 +881,7 @@ impl PlayerWindowApp {
                 speed_centi: quantize_speed_centi(snap.speed),
                 subtitle_active: snap.sid != SidSelection::No,
                 open_popover: self.open_popover,
-                fullscreen: state.fullscreen,
+                fullscreen: flags.fullscreen,
                 hovered_widget: self.hovered_control,
                 pressed_widget: self.pressed_control,
                 seeking: matches!(
@@ -703,12 +941,10 @@ impl PlayerWindowApp {
     /// `overlay_visible` または `OverlayFrameVisualKeys` が前回描画から実際に変化したときのみ
     /// `!self.is_window_hidden()` ガード付きで `request_redraw()` を発行する。
     fn request_overlay_repaint_if_changed(&mut self) {
-        let desired_keys = self
-            .surface_dimensions()
-            .map(|(w, h)| self.build_overlay_visual_keys(w, h))
-            .unwrap_or_default();
+        let dims = self.surface_dimensions();
+        self.ensure_overlay_visual_keys_for_dims(dims);
         let changed = self.overlay_visible != self.last_drawn_overlay_visible
-            || desired_keys != self.last_drawn_visual_keys;
+            || self.last_drawn_overlay_keys_gen != Some(self.cached_overlay_keys_gen);
         if !changed {
             return;
         }

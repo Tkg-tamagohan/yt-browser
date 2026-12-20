@@ -4957,3 +4957,203 @@ fn smtc_04_media_play_during_eof_keeps_paused_and_notifier_inactive() {
         "EOF 待機中の MediaPlay では pause=false イベントを送出しないこと"
     );
 }
+
+#[test]
+fn fbs_zc_01_playing_single_back_step_keeps_cache_disabled_until_consecutive_paused_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("vod_frame_step.mkv");
+    generate_live_test_av_clip(&clip);
+
+    let session = session();
+    let _anchor = load_live_av_session(&session, &clip);
+    let video_shared = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.is_live = false;
+        core.duration = Some(10.0);
+        core.pause = false;
+        let shared = core.video.as_ref().expect("video").shared();
+        shared.set_frame_cache_enabled(false);
+        shared
+    };
+
+    // 再生中（!was_paused）の初回単発逆コマ送りでは frame_cache_enabled を立てないこと。
+    let first = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-back-step")],
+            request_id: Some(80),
+        },
+    );
+    assert_eq!(first.response.error, "success");
+    assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "再生中の初回単発 frame-back-step では frame_cache_enabled を有効化しないこと"
+    );
+
+    // 一時停止中の連続 2 回目から frame_cache_enabled を有効化すること。
+    let second = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-back-step")],
+            request_id: Some(81),
+        },
+    );
+    assert_eq!(second.response.error, "success");
+    assert!(
+        video_shared.is_frame_cache_enabled(),
+        "一時停止中の連続 2 回目の frame-back-step で frame_cache_enabled が有効化されること"
+    );
+
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn fbs_zc_02_back_step_rolls_back_frame_cache_on_seek_error_generation_or_resume() {
+    assert!(!playback_loop::should_rollback_frame_cache(
+        false, 7, 7, true
+    ));
+    assert!(playback_loop::should_rollback_frame_cache(true, 7, 7, true));
+    assert!(playback_loop::should_rollback_frame_cache(
+        false, 7, 8, true
+    ));
+    assert!(playback_loop::should_rollback_frame_cache(
+        false, 7, 7, false
+    ));
+
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("vod_frame_step_rollback.mkv");
+    generate_live_test_av_clip(&clip);
+
+    let session = session();
+    let _anchor = load_live_av_session(&session, &clip);
+    let (video, video_shared) = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.is_live = false;
+        core.duration = Some(10.0);
+        core.pause = true;
+        let video = core.video.as_ref().expect("video").clone();
+        let shared = video.shared();
+        shared.set_frame_cache_enabled(true);
+        shared.push_test_frame_for_pacing(crate::model::TimedYuv420Frame::new(
+            0.5,
+            crate::model::Yuv420Frame::new_planar(
+                2,
+                2,
+                8,
+                1,
+                1,
+                false,
+                vec![0; 4],
+                vec![128; 1],
+                vec![128; 1],
+            ),
+        ));
+        (video, shared)
+    };
+    assert!(video_shared.cache_lookup(0.5, 0.2).is_some());
+
+    // 停止済みデコーダでエラー状態を残し、frame-back-step 後のロールバックを検証する。
+    video.stop();
+    let _ = video_shared.set_error("injected seek error".to_string());
+    let outcome = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-back-step")],
+            request_id: Some(82),
+        },
+    );
+    assert_eq!(outcome.response.error, "success");
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "seek エラー時は frame_cache_enabled を false へ即ロールバックすること"
+    );
+    assert!(
+        video_shared.cache_lookup(0.5, 0.2).is_none(),
+        "ロールバック時は frame_cache も破棄すること"
+    );
+
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn fbs_zc_03_jump_to_live_and_fallback_reload_disable_and_clear_frame_cache() {
+    let make_frame = |pts: f64| {
+        crate::model::TimedYuv420Frame::new(
+            pts,
+            crate::model::Yuv420Frame::new_planar(
+                2,
+                2,
+                8,
+                1,
+                1,
+                false,
+                vec![0; 4],
+                vec![128; 1],
+                vec![128; 1],
+            ),
+        )
+    };
+
+    // 1) 通常 jump-to-live 経路
+    let temp = tempfile::tempdir().unwrap();
+    let clip = temp.path().join("live_jtl_clear.mkv");
+    generate_live_test_av_clip(&clip);
+    let session_ok = session();
+    let _anchor = load_live_av_session(&session_ok, &clip);
+    let shared_ok = {
+        let core = session_ok.core.lock().expect("session core poisoned");
+        core.video.as_ref().expect("video").shared()
+    };
+    shared_ok.set_frame_cache_enabled(true);
+    shared_ok.push_test_frame_for_pacing(make_frame(1.0));
+    assert!(shared_ok.cache_lookup(1.0, 0.2).is_some());
+    let jump_ok = session_ok.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(83),
+        },
+    );
+    assert_eq!(jump_ok.response.error, "success");
+    assert!(!shared_ok.is_frame_cache_enabled());
+    assert!(shared_ok.cache_lookup(1.0, 0.2).is_none());
+    session_ok.stop_current_playback(true);
+
+    // 2) FallbackReload 経路
+    let server = ToggleableClipHttpServer::start(std::fs::read(&clip).expect("read clip"));
+    let ytdl_options = YtdlOptions {
+        enabled: true,
+        executable: "yt-dlp-nonexistent-for-fbs-zc-03-test".to_string(),
+        ..YtdlOptions::default()
+    };
+    let session_fb = PlayerSession::new_with_ytdl(
+        Arc::new(NullAudioSink::new()),
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+        ytdl_options,
+    );
+    let _anchor_fb = load_live_av_session_from_input(&session_fb, server.media_input());
+    let shared_fb = {
+        let mut core = session_fb.core.lock().expect("session core poisoned");
+        core.source_url = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string());
+        core.video.as_ref().expect("video").shared()
+    };
+    shared_fb.set_frame_cache_enabled(true);
+    shared_fb.push_test_frame_for_pacing(make_frame(1.0));
+    assert!(shared_fb.cache_lookup(1.0, 0.2).is_some());
+    server.start_returning_403();
+    let jump_fb = session_fb.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(84),
+        },
+    );
+    assert_eq!(jump_fb.response.error, "success");
+    assert!(!shared_fb.is_frame_cache_enabled());
+    assert!(shared_fb.cache_lookup(1.0, 0.2).is_none());
+    session_fb.stop_current_playback(true);
+}

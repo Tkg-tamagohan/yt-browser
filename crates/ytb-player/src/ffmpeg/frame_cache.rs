@@ -155,6 +155,12 @@ impl VideoPlaybackShared {
         crate::sync::lock_or_recover(&self.frame_cache).clear();
     }
 
+    /// 逆コマ送り用フレームキャッシュを無効化して破棄し、ゼロコピー経路へ復帰する。
+    pub fn disable_and_clear_frame_cache(&self) {
+        self.set_frame_cache_enabled(false);
+        self.clear_frame_cache();
+    }
+
     /// 未圧縮映像キューの上限枚数を返す。
     pub fn queue_capacity_frames(&self) -> usize {
         self.queue_capacity_frames.load(Ordering::Acquire).max(1)
