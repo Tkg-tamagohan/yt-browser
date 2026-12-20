@@ -95,10 +95,12 @@ impl From<ffmpeg_next::Error> for YtbError {
 }
 
 pub(crate) fn redact_ytdl_sensitive_text(text: &str) -> String {
-    redact_key_values(&redact_bearer_tokens(&redact_url_userinfo(text)))
+    redact_google_api_keys(&redact_key_values(&redact_bearer_tokens(
+        &redact_url_userinfo(text),
+    )))
 }
 
-/// 診断テキストから署名付き URL クエリと機微情報をマスクする。
+/// 診断テキストから署名付き URL クエリと機微情報をマスクし、制御文字を単一行へ正規化する。
 pub(crate) fn redact_manifest_error_text(text: &str) -> String {
     let mut masked_urls = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -114,14 +116,174 @@ pub(crate) fn redact_manifest_error_text(text: &str) -> String {
             .map_or(text.len(), |off| scheme_end + off);
         let rest = &text[scheme_end..url_end];
         if let Some(q) = rest.find('?') {
-            masked_urls.push_str(&rest[..q]);
+            masked_urls.push_str(&redact_url_path(&rest[..q]));
             masked_urls.push_str("?<redacted>");
         } else {
-            masked_urls.push_str(rest);
+            masked_urls.push_str(&redact_url_path(rest));
         }
         cursor = url_end;
     }
-    redact_ytdl_sensitive_text(&masked_urls)
+    // ヘッダ終端判定（\r / \n）を保ったまま機微情報マスクを終えてから単一行化する。
+    normalize_single_line(&redact_ytdl_sensitive_text(&masked_urls))
+}
+
+fn find_path_delim(lower: &str) -> Option<(usize, usize)> {
+    let slash = lower.find('/').map(|idx| (idx, 1));
+    let encoded = lower.find("%2f").map(|idx| (idx, 3));
+    match (slash, encoded) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn redact_url_path(rest: &str) -> String {
+    const SENSITIVE_PATH_KEYS: &[&str] = &[
+        "signature",
+        "sig",
+        "lsig",
+        "pot",
+        "po_token",
+        "token",
+        "auth",
+        "apikey",
+        "api_key",
+        "api-key",
+        "x-goog-api-key",
+        "x-api-key",
+        "passwd",
+        "password",
+        "secret",
+        "hdnts",
+        "hdnea",
+        "session",
+        "cookie",
+    ];
+    let Some(slash_idx) = rest.find('/') else {
+        return rest.to_string();
+    };
+    let authority = &rest[..slash_idx];
+    let path = &rest[slash_idx..];
+    // ASCII 小文字化はバイト長と UTF-8 境界を保持するため添字をそのまま path へ適用できる。
+    let lower = path.to_ascii_lowercase();
+
+    // YouTube HLS/DASH マニフェストは /api/manifest/<種別>/<key>/<val>... に署名を埋め込むため丸ごと伏せる。
+    const MANIFEST_PREFIX: &str = "/api/manifest";
+    let mut manifest_search_from = 0;
+    while let Some(rel) = lower[manifest_search_from..].find(MANIFEST_PREFIX) {
+        let pos = manifest_search_from + rel;
+        let delim_pos = pos + MANIFEST_PREFIX.len();
+        if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
+            let after_kind = delim_pos + sep_len;
+            if let Some((next_off, next_len)) = find_path_delim(&lower[after_kind..]) {
+                let keep_end = after_kind + next_off + next_len;
+                return format!("{authority}{}<redacted>", &path[..keep_end]);
+            }
+            return rest.to_string();
+        }
+        manifest_search_from = delim_pos;
+    }
+
+    // /videoplayback/... のパス埋め込み形式（クエリ無し HLS 等）も全体を伏せる。
+    const PLAYBACK_PREFIX: &str = "/videoplayback";
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(PLAYBACK_PREFIX) {
+        let pos = search_from + rel;
+        let delim_pos = pos + PLAYBACK_PREFIX.len();
+        if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
+            let keep_end = delim_pos + sep_len;
+            return format!("{authority}{}<redacted>", &path[..keep_end]);
+        }
+        search_from = delim_pos;
+    }
+
+    // 汎用 CDN 署名パス（/<key>/<value>）の値を伏せる。
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut output = String::with_capacity(rest.len());
+    output.push_str(authority);
+    let mut index = 0;
+    while index < segments.len() {
+        if index > 0 {
+            output.push('/');
+        }
+        let seg = segments[index];
+        output.push_str(seg);
+        if index + 1 < segments.len()
+            && !segments[index + 1].is_empty()
+            && SENSITIVE_PATH_KEYS.contains(&seg.to_ascii_lowercase().as_str())
+        {
+            output.push('/');
+            output.push_str("<redacted>");
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    output
+}
+
+fn is_api_key_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn redact_google_api_keys(text: &str) -> String {
+    const PREFIX: &[u8] = b"AIza";
+    const TAIL_LEN: usize = 35;
+    const TOTAL_LEN: usize = PREFIX.len() + TAIL_LEN;
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let bounded_before = index == 0 || !is_api_key_char(bytes[index - 1]);
+        if bounded_before
+            && bytes[index..].starts_with(PREFIX)
+            && index + TOTAL_LEN <= bytes.len()
+            && bytes[index + PREFIX.len()..index + TOTAL_LEN]
+                .iter()
+                .copied()
+                .all(is_api_key_char)
+            && bytes
+                .get(index + TOTAL_LEN)
+                .is_none_or(|&byte| !is_api_key_char(byte))
+        {
+            output.push_str("<redacted>");
+            index += TOTAL_LEN;
+            continue;
+        }
+        let Some(character) = text[index..].chars().next() else {
+            break;
+        };
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+fn normalize_single_line(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut prev_was_cr = false;
+    for ch in text.chars() {
+        if ch == '\r' {
+            output.push(' ');
+            prev_was_cr = true;
+            continue;
+        }
+        if ch == '\n' {
+            if !prev_was_cr {
+                output.push(' ');
+            }
+            prev_was_cr = false;
+            continue;
+        }
+        prev_was_cr = false;
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            output.push(' ');
+        } else {
+            output.push(ch);
+        }
+    }
+    output.trim().to_string()
 }
 
 fn redact_url_userinfo(text: &str) -> String {
@@ -227,6 +389,11 @@ fn redact_key_values(text: &str) -> String {
         "api-key",
         "apikey",
         "x-api-key",
+        "x-goog-api-key",
+        "sig",
+        "lsig",
+        "pot",
+        "passwd",
     ];
     const SENSITIVE_HEADER_KEYS: &[&str] = &[
         "cookie",
@@ -234,6 +401,7 @@ fn redact_key_values(text: &str) -> String {
         "authorization",
         "proxy-authorization",
         "x-api-key",
+        "x-goog-api-key",
         "api-key",
     ];
     let bytes = text.as_bytes();
@@ -429,5 +597,79 @@ mod tests {
         assert!(redacted.contains("x-api-key=<redacted>"));
         assert!(redacted.contains("hotkey=Ctrl+K"));
         assert!(redacted.contains("monkey=banana"));
+    }
+
+    #[test]
+    fn i599_redact_manifest_error_text_masks_extended_keys_aiza_and_normalizes_controls() {
+        let fake_aiza = ["AIza", "0123456789abcdefghijABCDEFGHIJ_-123"].concat();
+        let fake_longer = format!("{fake_aiza}Z");
+        let raw = format!(
+            "X-Goog-Api-Key: secret-hdr\r\nx-goog-api-key=secret-eq sig=S1 lsig=S2 pot=P1 passwd=PW1 bare={fake_aiza} long={fake_longer} hotkey=Ctrl+K monkey=banana\x1b[31m\nnext\rline\x00end\r\n"
+        );
+        let redacted = redact_manifest_error_text(&raw);
+        assert!(!redacted.contains("secret-hdr"));
+        assert!(!redacted.contains("secret-eq"));
+        assert!(!redacted.contains("S1"));
+        assert!(!redacted.contains("S2"));
+        assert!(!redacted.contains("P1"));
+        assert!(!redacted.contains("PW1"));
+        assert!(!redacted.contains(&format!("bare={fake_aiza}")));
+        assert!(redacted.contains("X-Goog-Api-Key: <redacted>"));
+        assert!(redacted.contains("x-goog-api-key=<redacted>"));
+        assert!(redacted.contains("sig=<redacted>"));
+        assert!(redacted.contains("lsig=<redacted>"));
+        assert!(redacted.contains("pot=<redacted>"));
+        assert!(redacted.contains("passwd=<redacted>"));
+        assert!(redacted.contains("bare=<redacted>"));
+        assert!(
+            redacted.contains(&fake_longer),
+            "40 文字以上の識別子は単独 AIza キーと誤認しないこと"
+        );
+        assert!(redacted.contains("hotkey=Ctrl+K"));
+        assert!(redacted.contains("monkey=banana"));
+        assert!(!redacted.chars().any(char::is_control));
+        assert!(redacted.ends_with("next line end"));
+    }
+
+    #[test]
+    fn i599_redact_manifest_error_text_masks_hls_signed_paths_and_unicode_separators() {
+        let hls_playlist = "Opening 'https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1700000000/ei/xyz/ip/1.2.3.4/signature/HLS_SIG_SECRET/playlist/index.m3u8' for reading";
+        let hls_variant = "https://manifest.googlevideo.com/api/manifest/hls_variant/signature/VAR_SIG_SECRET/index.m3u8?foo=bar";
+        let hls_encoded = "https://manifest.googlevideo.com/api/manifest/hls_playlist%2Fexpire%2F1%2Fsignature%2FENC_SIG_SECRET";
+        let playback_path = "https://rr1.googlevideo.com/videoplayback/expire/1700/signature/PB_SIG_SECRET/index.m3u8";
+        let cdn_segments = "https://cdn.example.com/hls/signature/CDN_SIG/sig/CDN_S/lsig/CDN_L/pot/CDN_P/token/CDN_T/index.m3u8";
+        let normal = "https://example.com/videos/sample.mp4";
+        let raw = format!(
+            "{hls_playlist}\u{2028}{hls_variant}\u{2029}{hls_encoded} {playback_path} {cdn_segments} {normal}"
+        );
+        let redacted = redact_manifest_error_text(&raw);
+        for secret in [
+            "1700000000",
+            "1.2.3.4",
+            "HLS_SIG_SECRET",
+            "VAR_SIG_SECRET",
+            "ENC_SIG_SECRET",
+            "PB_SIG_SECRET",
+            "CDN_SIG",
+            "CDN_S",
+            "CDN_L",
+            "CDN_P",
+            "CDN_T",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "秘匿値が残存しています ({secret}): {redacted}"
+            );
+        }
+        assert!(redacted
+            .contains("https://manifest.googlevideo.com/api/manifest/hls_playlist/<redacted>"));
+        assert!(redacted.contains(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/<redacted>?<redacted>"
+        ));
+        assert!(redacted.contains("https://rr1.googlevideo.com/videoplayback/<redacted>"));
+        assert!(redacted.contains("https://cdn.example.com/hls/signature/<redacted>/sig/<redacted>/lsig/<redacted>/pot/<redacted>/token/<redacted>/index.m3u8"));
+        assert!(redacted.contains(normal));
+        assert!(!redacted.contains('\u{2028}'));
+        assert!(!redacted.contains('\u{2029}'));
     }
 }

@@ -11,12 +11,14 @@ use crate::error::YtbError;
 use crate::hdr::VideoColorMetadata;
 use crate::model::{MediaInput, VideoParams, Yuv420Frame};
 
+mod av_log;
 mod decoder;
 mod frame_cache;
 mod handle;
 mod hdr;
 mod hwdec;
 
+pub use av_log::{ffmpeg_log_level_from_env, install_av_log_bridge, AvLogGuard, FfmpegLogLevel};
 pub use frame_cache::VideoPlaybackShared;
 pub use handle::VideoPlaybackHandle;
 
