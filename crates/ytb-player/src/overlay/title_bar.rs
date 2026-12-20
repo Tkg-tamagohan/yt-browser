@@ -52,12 +52,24 @@ impl TitleBarOverlayCache {
 
     /// キーが一致すればキャッシュを返し、変化時のみ RGBA8 バッファを再生成して `revision` を進める。
     pub fn ensure_rendered(&mut self, key: TitleBarVisualKey) -> Option<RenderedOverlay<'_>> {
+        self.ensure_rendered_impl(std::borrow::Cow::Owned(key))
+    }
+
+    /// 参照渡し版。キャッシュ命中時は `TitleBarVisualKey` のクローンなしで既存バッファを返す。
+    pub fn ensure_rendered_ref(&mut self, key: &TitleBarVisualKey) -> Option<RenderedOverlay<'_>> {
+        self.ensure_rendered_impl(std::borrow::Cow::Borrowed(key))
+    }
+
+    fn ensure_rendered_impl(
+        &mut self,
+        key: std::borrow::Cow<'_, TitleBarVisualKey>,
+    ) -> Option<RenderedOverlay<'_>> {
         if key.surface_width == 0 || key.bar_height_px == 0 {
             return None;
         }
         let font = shared_system_font_for_overlay();
         let font_ready = font.is_some();
-        if self.last_key.as_ref() == Some(&key)
+        if self.last_key.as_ref() == Some(key.as_ref())
             && self.last_font_ready == font_ready
             && !self.rgba.is_empty()
         {
@@ -72,13 +84,13 @@ impl TitleBarOverlayCache {
         let height = key.bar_height_px;
         let byte_len = width as usize * height as usize * 4;
         self.rgba.resize(byte_len, 0);
-        rasterize_title_bar(&mut self.rgba, &key, font.as_deref());
+        rasterize_title_bar(&mut self.rgba, key.as_ref(), font.as_deref());
         self.width = width;
         self.height = height;
         self.revision = self.revision.wrapping_add(1).max(1);
         self.rasterize_count += 1;
         self.last_font_ready = font_ready;
-        self.last_key = Some(key);
+        self.last_key = Some(key.into_owned());
         Some(RenderedOverlay {
             width: self.width,
             height: self.height,

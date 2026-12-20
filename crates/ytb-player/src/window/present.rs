@@ -493,7 +493,8 @@ impl PlayerWindowApp {
         self.surface_cleared = false;
         self.force_repaint = false;
         self.scheduled_frame_redraw = false;
-        self.last_drawn_visual_keys = crate::overlay::OverlayFrameVisualKeys::default();
+        self.last_drawn_overlay_keys_gen = None;
+        self.cached_overlay_keys_stamp = None;
         if let (Some(video), _, _) = self.link.playback() {
             video.evict_gpu_frames_on_device_lost();
         }
@@ -541,14 +542,13 @@ impl PlayerWindowApp {
 
     pub(super) fn clear_surface_once(&mut self, sync_interval: u32) {
         let dims = self.surface_dimensions();
-        let visual_keys = dims
-            .map(|(w, h)| self.build_overlay_visual_keys(w, h))
-            .unwrap_or_default();
-        let rendered_keys = visual_keys.clone();
+        self.ensure_overlay_visual_keys_for_dims(dims);
         let surface_height = dims.map(|(_, h)| h).unwrap_or(0);
-        let top_overlay = visual_keys
+        let top_overlay = self
+            .cached_overlay_keys
             .title_bar
-            .and_then(|key| self.overlay_cache.ensure_rendered(key))
+            .as_ref()
+            .and_then(|key| self.overlay_cache.ensure_rendered_ref(key))
             .map(|r| OverlayQuad {
                 slot: OverlaySlot::TopBar,
                 x: 0,
@@ -558,9 +558,11 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let bottom_overlay = visual_keys
+        let bottom_overlay = self
+            .cached_overlay_keys
             .control_bar
-            .and_then(|key| self.control_bar_cache.ensure_rendered(key))
+            .as_ref()
+            .and_then(|key| self.control_bar_cache.ensure_rendered_ref(key))
             .map(|r| OverlayQuad {
                 slot: OverlaySlot::BottomBar,
                 x: 0,
@@ -570,11 +572,11 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let popover_overlay = visual_keys.popover.and_then(|key| {
+        let popover_overlay = self.cached_overlay_keys.popover.as_ref().and_then(|key| {
             let x = key.x_px;
             let y = key.y_px;
             self.popover_cache
-                .ensure_rendered(key)
+                .ensure_rendered_ref(key)
                 .map(|r| OverlayQuad {
                     slot: OverlaySlot::Popover,
                     x,
@@ -620,10 +622,10 @@ impl PlayerWindowApp {
             }
         };
         if matches!(result, SurfaceDrawResult::Presented) {
-            self.last_drawn_overlay_visible = rendered_keys.title_bar.is_some()
-                || rendered_keys.control_bar.is_some()
-                || rendered_keys.popover.is_some();
-            self.last_drawn_visual_keys = rendered_keys;
+            self.last_drawn_overlay_visible = self.cached_overlay_keys.title_bar.is_some()
+                || self.cached_overlay_keys.control_bar.is_some()
+                || self.cached_overlay_keys.popover.is_some();
+            self.last_drawn_overlay_keys_gen = Some(self.cached_overlay_keys_gen);
         }
         self.handle_clear_result(result);
     }
@@ -802,14 +804,13 @@ impl PlayerWindowApp {
         sync_interval: u32,
     ) -> SurfaceDrawResult {
         let dims = self.surface_dimensions();
-        let visual_keys = dims
-            .map(|(w, h)| self.build_overlay_visual_keys(w, h))
-            .unwrap_or_default();
-        let rendered_keys = visual_keys.clone();
+        self.ensure_overlay_visual_keys_for_dims(dims);
         let surface_height = dims.map(|(_, h)| h).unwrap_or(0);
-        let top_overlay = visual_keys
+        let top_overlay = self
+            .cached_overlay_keys
             .title_bar
-            .and_then(|key| self.overlay_cache.ensure_rendered(key))
+            .as_ref()
+            .and_then(|key| self.overlay_cache.ensure_rendered_ref(key))
             .map(|r| OverlayQuad {
                 slot: OverlaySlot::TopBar,
                 x: 0,
@@ -819,9 +820,11 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let bottom_overlay = visual_keys
+        let bottom_overlay = self
+            .cached_overlay_keys
             .control_bar
-            .and_then(|key| self.control_bar_cache.ensure_rendered(key))
+            .as_ref()
+            .and_then(|key| self.control_bar_cache.ensure_rendered_ref(key))
             .map(|r| OverlayQuad {
                 slot: OverlaySlot::BottomBar,
                 x: 0,
@@ -831,11 +834,11 @@ impl PlayerWindowApp {
                 rgba: r.rgba,
                 revision: r.revision,
             });
-        let popover_overlay = visual_keys.popover.and_then(|key| {
+        let popover_overlay = self.cached_overlay_keys.popover.as_ref().and_then(|key| {
             let x = key.x_px;
             let y = key.y_px;
             self.popover_cache
-                .ensure_rendered(key)
+                .ensure_rendered_ref(key)
                 .map(|r| OverlayQuad {
                     slot: OverlaySlot::Popover,
                     x,
@@ -886,10 +889,10 @@ impl PlayerWindowApp {
         };
         if matches!(result, SurfaceDrawResult::Presented) {
             crate::model::perf_stages::record_present(present_started);
-            self.last_drawn_overlay_visible = rendered_keys.title_bar.is_some()
-                || rendered_keys.control_bar.is_some()
-                || rendered_keys.popover.is_some();
-            self.last_drawn_visual_keys = rendered_keys;
+            self.last_drawn_overlay_visible = self.cached_overlay_keys.title_bar.is_some()
+                || self.cached_overlay_keys.control_bar.is_some()
+                || self.cached_overlay_keys.popover.is_some();
+            self.last_drawn_overlay_keys_gen = Some(self.cached_overlay_keys_gen);
         }
         result
     }
@@ -959,7 +962,7 @@ impl PlayerWindowApp {
         if self.link.is_shutdown() || !self.is_surface_ready() {
             return;
         }
-        let is_fullscreen = self.link.window_control_state().fullscreen
+        let is_fullscreen = self.link.window_control_flags().fullscreen
             || self
                 .window
                 .as_ref()
@@ -1054,8 +1057,8 @@ impl PlayerWindowApp {
             .is_none_or(|prev| (prev - frame_dar).abs() > 0.005);
         if dar_changed {
             self.last_video_dar = Some(frame_dar);
-            let state = self.link.window_control_state();
-            if !state.fullscreen && !state.maximized && !self.is_dragging() {
+            let flags = self.link.window_control_flags();
+            if !flags.fullscreen && !flags.maximized && !self.is_dragging() {
                 if let Some(window) = self.window.clone() {
                     let inner = window.inner_size();
                     let current_aspect = if inner.height > 0 {

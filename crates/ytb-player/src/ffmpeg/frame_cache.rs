@@ -155,6 +155,12 @@ impl VideoPlaybackShared {
         crate::sync::lock_or_recover(&self.frame_cache).clear();
     }
 
+    /// 逆コマ送り用フレームキャッシュを無効化して破棄し、ゼロコピー経路へ復帰する。
+    pub fn disable_and_clear_frame_cache(&self) {
+        self.set_frame_cache_enabled(false);
+        self.clear_frame_cache();
+    }
+
     /// 未圧縮映像キューの上限枚数を返す。
     pub fn queue_capacity_frames(&self) -> usize {
         self.queue_capacity_frames.load(Ordering::Acquire).max(1)
@@ -755,7 +761,9 @@ impl VideoPlaybackShared {
     /// 表示キューを通さずキャッシュへだけ積む。シーク目標より前の
     /// GOP 先行フレームを逆コマ送り用に保持するために使う。
     pub fn cache_only_frame(&self, frame: TimedYuv420Frame) {
-        crate::sync::lock_or_recover(&self.frame_cache).push(frame);
+        if self.frame_cache_enabled.load(Ordering::Acquire) {
+            crate::sync::lock_or_recover(&self.frame_cache).push(frame);
+        }
     }
 
     /// 表示キューと step フレームだけをクリアし、フレームキャッシュは保持する。
