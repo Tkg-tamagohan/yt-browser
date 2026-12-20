@@ -267,6 +267,7 @@ fn p8_hw_007_av1_decoder_search_finds_hw_configured_implementation() {
     ffmpeg::init().expect("ffmpeg を初期化できること");
     let implementations = [
         HardwareCopyBackend::D3d11va,
+        HardwareCopyBackend::D3d12va,
         HardwareCopyBackend::Nvdec,
         HardwareCopyBackend::Vulkan,
     ]
@@ -280,6 +281,215 @@ fn p8_hw_007_av1_decoder_search_finds_hw_configured_implementation() {
         !implementations.is_empty(),
         "AV1 decoder 列挙から hwaccel 対応実装を見つけられること"
     );
+}
+
+#[test]
+fn d3d12va_03_candidates_and_device_type() {
+    use crate::model::HwDecodeMode;
+
+    ffmpeg::init().expect("ffmpeg を初期化できること");
+    assert_eq!(
+        HardwareCopyBackend::D3d12va.device_type(),
+        ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA
+    );
+    assert_eq!(HardwareCopyBackend::D3d12va.name(), "d3d12va-copy");
+    assert_eq!(
+        hardware_candidates(HwDecodeMode::D3d12va),
+        vec![HardwareCopyBackend::D3d12va]
+    );
+    assert_eq!(
+        hardware_candidates(HwDecodeMode::D3d12vaCopy),
+        vec![HardwareCopyBackend::D3d12va]
+    );
+    for mode in [
+        HwDecodeMode::Auto,
+        HwDecodeMode::AutoCopy,
+        HwDecodeMode::AutoSafe,
+    ] {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            hardware_candidates(mode),
+            vec![
+                HardwareCopyBackend::Vaapi,
+                HardwareCopyBackend::Vulkan,
+                HardwareCopyBackend::Nvdec,
+            ]
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            hardware_candidates(mode),
+            vec![
+                HardwareCopyBackend::D3d11va,
+                HardwareCopyBackend::D3d12va,
+                HardwareCopyBackend::Nvdec,
+                HardwareCopyBackend::Vulkan,
+            ]
+        );
+    }
+    #[cfg(windows)]
+    {
+        let found = find_hardware_decoder(
+            ffmpeg::codec::Id::AV1,
+            HardwareCopyBackend::D3d12va.device_type(),
+        );
+        assert!(
+            found.is_some(),
+            "Windows 同梱 FFmpeg の AV1 decoder が AV_HWDEVICE_TYPE_D3D12VA に対応していること"
+        );
+    }
+}
+
+#[test]
+fn d3d12va_04_is_hardware_video_frame_detects_raw_d3d12_format() {
+    let mut frame = Video::new(Pixel::YUV420P, 4, 2);
+    assert!(!is_hardware_video_frame(&frame));
+    let nv12 = Video::new(Pixel::NV12, 4, 2);
+    assert!(!is_hardware_video_frame(&nv12));
+
+    // SAFETY: テスト専用の `AVFrame` のスカラー `format` フィールドを一時的に差し替えて判定を検証し、
+    // 破棄前に元のフォーマットへ戻す（`buf[]` は変更しない）。
+    unsafe {
+        let ptr = frame.as_mut_ptr();
+        let original = (*ptr).format;
+        for hw_fmt in [
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_CUDA,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VULKAN,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11VA_VLD,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_QSV,
+        ] {
+            (*ptr).format = hw_fmt as i32;
+            assert!(
+                is_hardware_video_frame(&frame),
+                "{hw_fmt:?} は HW フレームとして判定されるべき"
+            );
+        }
+        (*ptr).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
+        assert!(!is_hardware_video_frame(&frame));
+        (*ptr).format = original;
+    }
+}
+
+#[test]
+fn d3d12va_07_reused_transfer_resets_when_hw_frame_shape_changes() {
+    let make_src_with_hw_shape = |display_w: u32,
+                                  display_h: u32,
+                                  coded_w: i32,
+                                  coded_h: i32,
+                                  sw_format: ffmpeg::ffi::AVPixelFormat|
+     -> Video {
+        let mut src = Video::new(Pixel::NV12, display_w, display_h);
+        // SAFETY: `av_buffer_allocz` でゼロ初期化した `AVHWFramesContext` を `src.hw_frames_ctx` へ
+        // 移譲するため、`Video::drop`（`av_frame_free`）で確実に解放される。
+        unsafe {
+            let buf_ref = ffmpeg::ffi::av_buffer_allocz(std::mem::size_of::<
+                ffmpeg::ffi::AVHWFramesContext,
+            >());
+            assert!(!buf_ref.is_null());
+            let frames_ctx = (*buf_ref).data as *mut ffmpeg::ffi::AVHWFramesContext;
+            (*frames_ctx).width = coded_w;
+            (*frames_ctx).height = coded_h;
+            (*frames_ctx).sw_format = sw_format;
+            (*src.as_mut_ptr()).hw_frames_ctx = buf_ref;
+        }
+        src
+    };
+
+    let init_shape = HwFrameShape {
+        width: 1920,
+        height: 1088,
+        sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+    };
+
+    // 1. 表示寸法も AVHWFramesContext 形状も一致する定常フレームではバッファを再利用する。
+    let mut dst = HwTransferScratch::empty();
+    *dst.frame_mut() = Video::new(Pixel::NV12, 16, 16);
+    dst.set_allocated_hw_shape_for_test(Some(init_shape));
+    let same_src = make_src_with_hw_shape(
+        16,
+        16,
+        1920,
+        1088,
+        ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12,
+    );
+    // SAFETY: `dst` と `same_src` は互いに独立した有効な `Video` を保持する。
+    let (had_buf, released, shape) =
+        unsafe { prepare_reused_transfer_buffer(&mut dst, same_src.as_ptr()) };
+    assert!(had_buf);
+    assert!(!released, "形状一致時は既存バッファを再利用すること");
+    assert_eq!(shape, Some(init_shape));
+    assert_eq!(dst.allocated_hw_shape(), Some(init_shape));
+    // SAFETY: `dst.frame().as_ptr()` は有効な `AVFrame*`。
+    assert!(unsafe { !(*dst.frame().as_ptr()).buf[0].is_null() });
+
+    // 2. 表示寸法 16x16 が不変のまま符号化高さ・幅または sw_format が変化したときは事前解放する。
+    for (coded_w, coded_h, sw_fmt, label) in [
+        (
+            1920,
+            1104,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12,
+            "coded_height拡大",
+        ),
+        (
+            1936,
+            1088,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12,
+            "coded_width拡大",
+        ),
+        (
+            1920,
+            1088,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE,
+            "sw_format変化",
+        ),
+    ] {
+        let mut dst = HwTransferScratch::empty();
+        *dst.frame_mut() = Video::new(Pixel::NV12, 16, 16);
+        dst.set_allocated_hw_shape_for_test(Some(init_shape));
+        let changed_src = make_src_with_hw_shape(16, 16, coded_w, coded_h, sw_fmt);
+        // SAFETY: `dst` と `changed_src` は互いに独立した有効な `Video` を保持する。
+        let (had_buf, released, src_shape) =
+            unsafe { prepare_reused_transfer_buffer(&mut dst, changed_src.as_ptr()) };
+        assert!(had_buf, "{label}");
+        assert!(released, "{label}: 事前解放されること");
+        assert_eq!(
+            src_shape,
+            Some(HwFrameShape {
+                width: coded_w,
+                height: coded_h,
+                sw_format: sw_fmt as i32,
+            }),
+            "{label}"
+        );
+        assert_eq!(dst.allocated_hw_shape(), None, "{label}");
+        // SAFETY: `dst.frame().as_ptr()` は有効な `AVFrame*`。
+        let buf_is_null = unsafe { (*dst.frame().as_ptr()).buf[0].is_null() };
+        assert!(buf_is_null, "{label}: av_frame_unref 済みであること");
+    }
+
+    // 3. 転送元または確保時の hw_frames_ctx 形状が不明な場合も fail-closed で事前解放する。
+    let mut dst_unknown_alloc = HwTransferScratch::empty();
+    *dst_unknown_alloc.frame_mut() = Video::new(Pixel::NV12, 16, 16);
+    // SAFETY: `dst_unknown_alloc` と `same_src` は互いに独立した有効な `Video`。
+    let (had_buf, released, _) =
+        unsafe { prepare_reused_transfer_buffer(&mut dst_unknown_alloc, same_src.as_ptr()) };
+    assert!(had_buf);
+    assert!(released, "確保時形状不明時は fail-closed で解放すること");
+    assert_eq!(dst_unknown_alloc.allocated_hw_shape(), None);
+
+    let mut dst_unknown_src = HwTransferScratch::empty();
+    *dst_unknown_src.frame_mut() = Video::new(Pixel::NV12, 16, 16);
+    dst_unknown_src.set_allocated_hw_shape_for_test(Some(init_shape));
+    let no_ctx_src = Video::new(Pixel::NV12, 16, 16);
+    // SAFETY: `dst_unknown_src` と `no_ctx_src` は互いに独立した有効な `Video`。
+    let (had_buf, released, src_shape) =
+        unsafe { prepare_reused_transfer_buffer(&mut dst_unknown_src, no_ctx_src.as_ptr()) };
+    assert!(had_buf);
+    assert!(released, "転送元形状不明時は fail-closed で解放すること");
+    assert_eq!(src_shape, None);
+    assert_eq!(dst_unknown_src.allocated_hw_shape(), None);
 }
 
 #[test]

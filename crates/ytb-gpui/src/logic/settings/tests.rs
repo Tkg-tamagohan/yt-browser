@@ -34,7 +34,7 @@ fn sample_monitors() -> Vec<MonitorInfo> {
 fn st_01_default_form_state_and_constants() {
     assert_eq!(SPONSOR_CATEGORIES.len(), 9);
     assert_eq!(TONE_MAPPINGS.len(), 10);
-    assert_eq!(HWDEC_MODES.len(), 11);
+    assert_eq!(HWDEC_MODES.len(), 13);
     assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
     assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
     assert_eq!(SETTING_KEYS.len(), 39);
@@ -1533,4 +1533,29 @@ fn st_unreadable_03_discard_guard_enforces_key_and_concurrency_rules() {
         &unreadable,
         &discarding
     ));
+}
+
+/// D3D12VA-06: `d3d12va` / `d3d12va-copy` が選択肢・読込・差分で往復できることを検証する。
+#[test]
+fn d3d12va_06_hwdec_modes_roundtrip() {
+    let d3d11_copy_idx = HWDEC_MODES
+        .iter()
+        .position(|&m| m == "d3d11va-copy")
+        .expect("d3d11va-copy が存在すること");
+    assert_eq!(HWDEC_MODES[d3d11_copy_idx + 1], "d3d12va");
+    assert_eq!(HWDEC_MODES[d3d11_copy_idx + 2], "d3d12va-copy");
+
+    let saved = default_settings_form_state();
+    let monitors = sample_monitors();
+    for (raw, expected) in [(" d3d12va ", "d3d12va"), ("d3d12va-copy", "d3d12va-copy")] {
+        let mut vals = HashMap::new();
+        vals.insert("mpv.hwdec".to_string(), Some(raw.to_string()));
+        let parsed = parse_settings_form_state(&vals);
+        assert_eq!(parsed.mpv_hwdec, expected);
+
+        let diff = diff_settings_form_state(&saved, &parsed, Language::Ja, &monitors);
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].id, "mpv.hwdec");
+        assert_eq!(diff[0].after_text, expected);
+    }
 }

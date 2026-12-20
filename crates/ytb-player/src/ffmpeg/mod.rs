@@ -28,7 +28,8 @@ use crate::hdr::{HdrTransfer, VideoColorRange, YuvColorSpace};
 use crate::model::TimedYuv420Frame;
 #[cfg(test)]
 use decoder::{
-    copy_reused_transfer_scalar_props, normalized_pts_seconds, record_skipped_seek_frame,
+    copy_reused_transfer_scalar_props, is_hardware_video_frame, normalized_pts_seconds,
+    prepare_reused_transfer_buffer, record_skipped_seek_frame, HwFrameShape, HwTransferScratch,
     SeekEdgeFrame,
 };
 #[cfg(test)]
@@ -39,8 +40,8 @@ use handle::{join_decode_task_with_timeout, DecodeTask, FinishNotifier};
 use hdr::{color_metadata_from_frame, convert_frame_to_yuv420, copy_plane, frame_hdr_side_data};
 #[cfg(test)]
 use hwdec::{
-    configure_software_decoder_threading, find_hardware_decoder, hardware_get_format,
-    software_decoder_thread_count, HardwareCopyBackend,
+    configure_software_decoder_threading, find_hardware_decoder, hardware_candidates,
+    hardware_get_format, software_decoder_thread_count, HardwareCopyBackend,
 };
 #[cfg(test)]
 use std::collections::VecDeque;

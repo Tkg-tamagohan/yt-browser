@@ -711,7 +711,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.hdr.hwdec", "HW デコード方式"),
     (
         "settings.hdr.hwdec.desc",
-        "no でハードウェアデコードを無効化（CPU 負荷増）",
+        "no でハードウェアデコードを無効化（CPU 負荷増）。AMD 環境の複数窓でちらつく場合は d3d12va-copy または no を選択",
     ),
     (
         "settings.hdr.demuxerMaxBytes",
@@ -1788,7 +1788,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.hdr.hwdec", "HW decode mode"),
     (
         "settings.hdr.hwdec.desc",
-        "Set to no to disable hardware decoding (increases CPU load)",
+        "Set to no to disable hardware decoding (increases CPU load). Try d3d12va-copy or no if multi-window playback flickers on AMD GPUs",
     ),
     (
         "settings.hdr.demuxerMaxBytes",

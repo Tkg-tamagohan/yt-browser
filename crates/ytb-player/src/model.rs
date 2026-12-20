@@ -132,6 +132,8 @@ pub enum HwDecodeMode {
     AutoSafe,
     D3d11va,
     D3d11vaCopy,
+    D3d12va,
+    D3d12vaCopy,
     NvdecCopy,
     VulkanCopy,
     VaapiCopy,
@@ -147,6 +149,8 @@ impl HwDecodeMode {
             "auto-safe" => Some(Self::AutoSafe),
             "d3d11va" => Some(Self::D3d11va),
             "d3d11va-copy" | "dxva2-copy" => Some(Self::D3d11vaCopy),
+            "d3d12va" => Some(Self::D3d12va),
+            "d3d12va-copy" => Some(Self::D3d12vaCopy),
             "nvdec-copy" | "cuda-copy" => Some(Self::NvdecCopy),
             "vulkan-copy" => Some(Self::VulkanCopy),
             "vaapi-copy" => Some(Self::VaapiCopy),
@@ -166,6 +170,8 @@ impl HwDecodeMode {
             Self::AutoSafe => "auto-safe",
             Self::D3d11va => "d3d11va",
             Self::D3d11vaCopy => "d3d11va-copy",
+            Self::D3d12va => "d3d12va",
+            Self::D3d12vaCopy => "d3d12va-copy",
             Self::NvdecCopy => "nvdec-copy",
             Self::VulkanCopy => "vulkan-copy",
             Self::VaapiCopy => "vaapi-copy",
@@ -1839,6 +1845,21 @@ mod tests {
             Some(HwDecodeMode::VaapiCopy)
         );
         assert_eq!(HwDecodeMode::VaapiCopy.as_mpv_name(), "vaapi-copy");
+    }
+
+    #[test]
+    fn d3d12va_01_hwdec_names_round_trip_and_skip_d3d11_zero_copy() {
+        assert_eq!(HwDecodeMode::parse("d3d12va"), Some(HwDecodeMode::D3d12va));
+        assert_eq!(
+            HwDecodeMode::parse("d3d12va-copy"),
+            Some(HwDecodeMode::D3d12vaCopy)
+        );
+        assert_eq!(HwDecodeMode::D3d12va.as_mpv_name(), "d3d12va");
+        assert_eq!(HwDecodeMode::D3d12vaCopy.as_mpv_name(), "d3d12va-copy");
+        assert!(!HwDecodeMode::D3d12va.prefers_d3d11_zero_copy());
+        assert!(!HwDecodeMode::D3d12vaCopy.prefers_d3d11_zero_copy());
+        assert!(HwDecodeMode::AutoSafe.prefers_d3d11_zero_copy());
+        assert!(HwDecodeMode::D3d11va.prefers_d3d11_zero_copy());
     }
 
     #[test]
