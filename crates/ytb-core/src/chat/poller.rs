@@ -435,6 +435,7 @@ impl ChatPoller {
                 .unwrap_or(0);
             // 先読みの追記前に後方シークを判定してカーソルを戻し、
             // シーク先〜旧送出位置の間の遅着チャットが誤って破棄されないようにする。
+            let pre_rewind_emit_idx = emit_idx;
             let rewound = last_pos.is_some_and(|lp| pos < lp - REPLAY_SEEK_BACK_MS);
             if rewound {
                 emit_idx = replay_partition_point(&items, pos);
@@ -442,8 +443,17 @@ impl ChatPoller {
             // 位置 + LOOKAHEAD までバッファが無ければ継続を先読みする
             while cont.is_some() {
                 // 未送出の先読みが上限なら、送出が進むまで追加取得を休む。
-                // 高頻度チャットの LOOKAHEAD 窓でも items が肥大しないようにする
-                if items.len() - emit_idx >= REPLAY_BUF_MAX {
+                // 高頻度チャットの LOOKAHEAD 窓でも items が肥大しないようにする。
+                // 巻き戻し周回は再表示待ちに戻った既送出分を上限に数えず、
+                // 巻き戻し前の未送出残量と絶対上限（2 倍）で取得可否を判定する。
+                let cap_idx = if rewound {
+                    pre_rewind_emit_idx
+                } else {
+                    emit_idx
+                };
+                if items.len().saturating_sub(cap_idx) >= REPLAY_BUF_MAX
+                    || items.len() >= REPLAY_BUF_MAX.saturating_mul(2)
+                {
                     break;
                 }
                 let tail = items.back().map(|(o, _)| *o).unwrap_or(i64::MIN);
@@ -1629,5 +1639,103 @@ mod tests {
 
         handle.abort();
         players.remove_test_player(30);
+    }
+
+    /// RPLRWD-02: 巻き戻し前の未送出が `REPLAY_BUF_MAX - 1` 件、巻き戻し後の再表示待ち込みで
+    /// ちょうど `REPLAY_BUF_MAX` 件になる状態から巻き戻しても継続ページが取得され、
+    /// シーク先〜旧送出位置の間の遅着発言が破棄されず再生順に送出されることを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_rewind_fetches_continuation_when_reemit_hits_buf_max() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let player =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(31, "vid_rewind_02", 100.0, true)
+                .await;
+        players.insert_test_player(player.clone());
+
+        let fetch_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fetch_calls_task = Arc::clone(&fetch_calls);
+        let poller_task = Arc::clone(&poller);
+        let handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_rewind_02",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    Some(31),
+                    move |tok| {
+                        let calls = Arc::clone(&fetch_calls_task);
+                        async move {
+                            super::lock(&calls).push(tok.clone());
+                            if tok == "c0" {
+                                // 100.0s で m99_95 のみ送出（emit_idx=1）され、
+                                // 未送出は REPLAY_BUF_MAX - 1 = 1999 件、
+                                // 90.0s への巻き戻し後の再表示待ちはちょうど 2000 件になる。
+                                let mut msgs: Vec<(String, i64)> =
+                                    Vec::with_capacity(super::REPLAY_BUF_MAX);
+                                msgs.push(("m99_95".to_string(), 99_950));
+                                msgs.push(("m100_05".to_string(), 100_050));
+                                for i in 0..(super::REPLAY_BUF_MAX - 2) {
+                                    msgs.push((format!("f{i}"), 101_000 + i as i64));
+                                }
+                                let refs: Vec<(&str, i64)> =
+                                    msgs.iter().map(|(id, off)| (id.as_str(), *off)).collect();
+                                Ok(replay_response_json_with_cont(&refs, Some("c1")))
+                            } else {
+                                // 巻き戻し先 (90s) 〜 旧後続発言 (100.05s) の間に遅着する発言
+                                Ok(replay_response_json_with_cont(
+                                    &[("late99_98", 99_980), ("after220", 220_000)],
+                                    None,
+                                ))
+                            }
+                        }
+                    },
+                    None,
+                )
+                .await;
+        });
+
+        settle_tasks().await;
+        assert_eq!(*super::lock(&fetch_calls), vec!["c0".to_string()]);
+        assert_eq!(capture.ids(), vec!["m99_95".to_string()]);
+        assert_eq!(capture.reset_count(), 0);
+
+        // 90.0s へ巻き戻す周回で c1 が先読みされること（再表示待ち 2000 件でも停止しない）
+        player.set_test_playback_state("vid_rewind_02", 90.0, true);
+        tokio::time::advance(Duration::from_millis(super::REPLAY_TICK_MS)).await;
+        settle_tasks().await;
+        assert_eq!(
+            *super::lock(&fetch_calls),
+            vec!["c0".to_string(), "c1".to_string()]
+        );
+        assert_eq!(capture.reset_count(), 1);
+        assert!(
+            !capture
+                .warn_messages()
+                .iter()
+                .any(|m| m.contains("巻き戻し可能な範囲")),
+            "unexpected rewind-limit warn: {:?}",
+            capture.warn_messages()
+        );
+        assert_eq!(capture.ids(), vec!["m99_95".to_string()]);
+
+        // 100.15s までまとめて進んでも、先読み済みの late99_98 が破棄されず順序通り送出される
+        player.set_test_playback_state("vid_rewind_02", 100.15, true);
+        settle_tasks().await;
+        assert_eq!(
+            capture.ids(),
+            vec![
+                "m99_95".to_string(),
+                "m99_95#g1".to_string(),
+                "late99_98#g1".to_string(),
+                "m100_05#g1".to_string()
+            ]
+        );
+        assert_eq!(capture.reset_count(), 1);
+
+        handle.abort();
+        players.remove_test_player(31);
     }
 }
