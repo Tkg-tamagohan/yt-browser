@@ -6,6 +6,7 @@
 //! 対象 4 テーブルをダンプ内容で置き換える（暫定解釈）。
 //! 置き換えは 1 トランザクションで行い、途中失敗では何も変えない。
 
+use super::library::MAX_PLAYLIST_ITEM_POSITION;
 use super::*;
 use crate::model::{
     is_channel_id, is_playlist_source_id, is_video_id, Category, ExportChannel, ExportDump,
@@ -493,10 +494,9 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
                     p.id, it.video_id
                 )));
             }
-            let max_pos = i64::from(u32::MAX);
-            if !(0..=max_pos).contains(&it.position) {
+            if !(0..=MAX_PLAYLIST_ITEM_POSITION).contains(&it.position) {
                 return Err(import_error(format!(
-                    "プレイリスト {} の項目 position が許容範囲外です（0..={max_pos}）",
+                    "プレイリスト {} の項目 position が許容範囲外です（0..={MAX_PLAYLIST_ITEM_POSITION}）",
                     p.id
                 )));
             }

@@ -6,6 +6,9 @@ use crate::model::{
     FavoriteEntry, LibrarySearchItem, LibrarySource, Playlist, PlaylistEntry, WatchLaterEntry,
 };
 
+/// プレイリスト項目 `position` の許容上限（エクスポート検証・採番で共有）。
+pub(crate) const MAX_PLAYLIST_ITEM_POSITION: i64 = u32::MAX as i64;
+
 /// `playlist_add_many_with_published` の 1 項目（FR-99）。
 #[derive(Debug, Clone)]
 pub struct PlaylistImportItem {
@@ -570,25 +573,64 @@ impl Db {
     }
 
     /// プレイリスト末尾の次の `position` を算出する。
-    /// SQL 側の `MAX(position) + 1` によるラップアラウンドを防ぎ、上限超過時は `DbError::Io(InvalidData)` を返す。
+    /// 許容範囲外（`< 0` または `> MAX_PLAYLIST_ITEM_POSITION`）の既存行は
+    /// `DbError::Io(InvalidData)` で拒否し、正当上限 `MAX_PLAYLIST_ITEM_POSITION`
+    /// 到達時は同一トランザクション内で `ORDER BY position ASC, rowid ASC` 順に
+    /// `0, 1, ...` へ連番再採番して次の位置（再採番後件数）を返す。
     fn next_playlist_position(tx: &Connection, playlist_id: i64) -> Result<i64, DbError> {
-        let max_pos: Option<i64> = tx.query_row(
-            "SELECT MAX(position) FROM playlist_items WHERE playlist_id = ?1",
+        let (min_pos, max_pos): (Option<i64>, Option<i64>) = tx.query_row(
+            "SELECT MIN(position), MAX(position) FROM playlist_items WHERE playlist_id = ?1",
             [playlist_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        match max_pos {
-            Some(pos) => pos
-                .checked_add(1)
-                .ok_or_else(Self::playlist_position_overflow_err),
-            None => Ok(0),
+        match (min_pos, max_pos) {
+            (Some(min), _) if min < 0 => Err(Self::playlist_position_overflow_err()),
+            (_, Some(pos)) if pos > MAX_PLAYLIST_ITEM_POSITION => {
+                Err(Self::playlist_position_overflow_err())
+            }
+            (_, Some(pos)) if pos == MAX_PLAYLIST_ITEM_POSITION => {
+                Self::compact_playlist_positions(tx, playlist_id)
+            }
+            (_, Some(pos)) => Ok(pos + 1),
+            (_, None) => Ok(0),
         }
+    }
+
+    /// プレイリスト項目の `position` を表示順（`position ASC, rowid ASC`）に
+    /// `0, 1, ...` へ連番で振り直し、再採番後の件数（次の末尾 `position`）を返す。
+    fn compact_playlist_positions(tx: &Connection, playlist_id: i64) -> Result<i64, DbError> {
+        let video_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT video_id FROM playlist_items
+                 WHERE playlist_id = ?1
+                 ORDER BY position ASC, rowid ASC",
+            )?;
+            let mut rows = stmt.query([playlist_id])?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                ids.push(row.get(0)?);
+            }
+            ids
+        };
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE playlist_items SET position = ?3
+                 WHERE playlist_id = ?1 AND video_id = ?2",
+            )?;
+            for (idx, vid) in video_ids.iter().enumerate() {
+                stmt.execute(rusqlite::params![playlist_id, vid, idx as i64])?;
+            }
+        }
+        i64::try_from(video_ids.len())
+            .ok()
+            .filter(|&n| n <= MAX_PLAYLIST_ITEM_POSITION)
+            .ok_or_else(Self::playlist_position_overflow_err)
     }
 
     fn playlist_position_overflow_err() -> DbError {
         DbError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "プレイリスト位置が i64 の上限を超過しました",
+            format!("プレイリスト位置が許容範囲外です（0..={MAX_PLAYLIST_ITEM_POSITION}）"),
         ))
     }
 
@@ -703,12 +745,12 @@ impl Db {
                         if already_exists {
                             continue;
                         }
-                        return Err(Self::playlist_position_overflow_err());
+                        Self::next_playlist_position(tx, playlist_id)?
                     }
                 };
                 let inserted = stmt.execute(rusqlite::params![playlist_id, v.video_id, pos])?;
                 if inserted > 0 {
-                    next_pos = pos.checked_add(1);
+                    next_pos = (pos < MAX_PLAYLIST_ITEM_POSITION).then_some(pos + 1);
                     added_count += 1;
                 }
             }
@@ -859,6 +901,9 @@ impl Db {
         )?;
         if !exists {
             return Err(DbError::NotFound);
+        }
+        if !(0..=MAX_PLAYLIST_ITEM_POSITION).contains(&position) {
+            return Err(Self::playlist_position_overflow_err());
         }
         Self::video_upsert(&tx, v)?;
         let occupied: bool = tx.query_row(

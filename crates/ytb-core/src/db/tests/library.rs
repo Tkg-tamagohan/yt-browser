@@ -1012,25 +1012,67 @@ fn cd03_playlist_add_and_restore_reject_i64_max_position_overflow() {
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].position, i64::MAX);
 
-    // ループ境界: `i64::MAX - 1` からは新規 2 件追加が失敗してロールバックされ、
-    // 新規 1 件＋既存重複であれば `i64::MAX` への追記が成功する
+    // ループ境界: `MAX_PLAYLIST_ITEM_POSITION` を超える既存値（`i64::MAX - 1` 等）や
+    // 負値は引き続き `InvalidData` で拒否される
+    for bad_pos in [
+        -1,
+        crate::db::library::MAX_PLAYLIST_ITEM_POSITION + 1,
+        i64::MAX - 1,
+    ] {
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+                rusqlite::params![pl.id, v0.video_id, bad_pos],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            db.playlist_add_many(pl.id, &[v1.clone(), v2.clone()]),
+            Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            db.playlist_item_restore(pl.id, &v1, bad_pos),
+            Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(db.playlist_items(pl.id).unwrap().len(), 1);
+    }
+
+    // 正当上限境界: `MAX - 1` からの「新規 1 件＋既存重複」は再採番せず `MAX` まで追記でき、
+    // 「新規 2 件」では 2 件目挿入時に `0, 1` へ連番再採番して `2` に追記される
+    let max_pos = crate::db::library::MAX_PLAYLIST_ITEM_POSITION;
     {
         let conn = db.lock().unwrap();
         conn.execute(
             "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
-            rusqlite::params![pl.id, v0.video_id, i64::MAX - 1],
+            rusqlite::params![pl.id, v0.video_id, max_pos - 1],
         )
         .unwrap();
     }
-    assert!(matches!(
-        db.playlist_add_many(pl.id, &[v1.clone(), v2]),
-        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
-    ));
-    assert_eq!(db.playlist_items(pl.id).unwrap().len(), 1);
-
-    db.playlist_add_many(pl.id, &[v1, v0]).unwrap();
+    db.playlist_add_many(pl.id, &[v1.clone(), v0.clone()])
+        .unwrap();
     let stored = db.playlist_items(pl.id).unwrap();
     assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0].position, i64::MAX - 1);
-    assert_eq!(stored[1].position, i64::MAX);
+    assert_eq!(stored[0].video_id, v0.video_id);
+    assert_eq!(stored[0].position, max_pos - 1);
+    assert_eq!(stored[1].video_id, v1.video_id);
+    assert_eq!(stored[1].position, max_pos);
+
+    let v3 = vref("cd03vid0004", "追加3");
+    db.playlist_remove(pl.id, &v1.video_id).unwrap();
+    db.playlist_add_many(pl.id, &[v1.clone(), v2.clone(), v3.clone()])
+        .unwrap();
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (v0.video_id.as_str(), 0),
+            (v1.video_id.as_str(), 1),
+            (v2.video_id.as_str(), 2),
+            (v3.video_id.as_str(), 3),
+        ]
+    );
 }
