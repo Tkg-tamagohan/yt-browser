@@ -7,15 +7,14 @@ release.yml の Windows GPUI ビルド・Authenticode 署名・NSIS パッケー
 環境変数 CODE_SIGN_PFX_BASE64 / CODE_SIGN_PFX_PASSWORD / TAURI_SIGNING_PRIVATE_KEY を受け取り、
 PFX の証明書数と秘密鍵有無をメモリ上（EphemeralKeySet）で事前検証してから Cert:\CurrentUser\My へ
 非エクスポートでインポートする。ビルド開始前に PFX ファイルと PFX Secrets 環境変数を破棄し、
-1) cargo build --release --locked -p ytb-gpui --bin yt-browser
-2) cargo build --release --locked -p ytb-player --bin ytb-player
-3) prepare_windows_licenses.py による $INSTDIR\licenses\ 同梱文書群生成と FFmpeg 共有 DLL 非署名確認
-4) yt-browser.exe の Authenticode 署名（app キャプチャ）
-5) ytb-player.exe の Authenticode 署名（player キャプチャ）
-6) makensis による NSIS インストーラ生成（!uninstfinalize によるアンインストーラ署名・uninstaller キャプチャ）
-7) *-setup.exe の Authenticode 署名（setup 記録）
-8) verify_windows_signature.ps1 による 4 点（app / player / uninstaller / *-setup.exe）一括検証
-9) sign_minisign.ps1 による既存 TAURI_SIGNING_PRIVATE_KEY 互換の *-setup.exe.sig 生成
+1) cargo build --release --locked -p ytb-gpui --bin yt-browser -p ytb-player --bin ytb-player
+2) prepare_windows_licenses.py による $INSTDIR\licenses\ 同梱文書群生成と FFmpeg 共有 DLL 非署名確認
+3) yt-browser.exe の Authenticode 署名（app キャプチャ）
+4) ytb-player.exe の Authenticode 署名（player キャプチャ）
+5) makensis による NSIS インストーラ生成（!uninstfinalize によるアンインストーラ署名・uninstaller キャプチャ）
+6) *-setup.exe の Authenticode 署名（setup 記録）
+7) verify_windows_signature.ps1 による 4 点（app / player / uninstaller / *-setup.exe）一括検証
+8) sign_minisign.ps1 による既存 TAURI_SIGNING_PRIVATE_KEY 互換の *-setup.exe.sig 生成
 を実行し、finally で証明書ストア・秘密環境変数・一時領域を確実に掃討する。
 #>
 param(
@@ -424,19 +423,15 @@ try {
 
     Write-Host "GPUI Windows ビルドと 4 点 Authenticode 署名を開始します (Version=$appVersion, Thumbprint=$thumbprint)"
     if (-not $SkipCargoBuild) {
-        & cargo build --release --locked -p ytb-gpui --bin yt-browser
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --locked -p ytb-gpui --bin yt-browser が終了コード $LASTEXITCODE で失敗しました。"
-        }
-
         $prevFfmpegDirEnv = $env:FFMPEG_DIR
         $prevPathEnv = $env:PATH
         try {
             $env:FFMPEG_DIR = $resolvedFfmpegDir
             $env:PATH = "$ffmpegBinDir;$prevPathEnv"
-            & cargo build --release --locked -p ytb-player --bin ytb-player
+            # ytb-gpui の build.rs は FFMPEG_DIR を参照しないため 1 回の cargo build へ統合する
+            & cargo build --release --locked -p ytb-gpui --bin yt-browser -p ytb-player --bin ytb-player
             if ($LASTEXITCODE -ne 0) {
-                throw "cargo build --release --locked -p ytb-player --bin ytb-player が終了コード $LASTEXITCODE で失敗しました。"
+                throw "cargo build --release --locked -p ytb-gpui --bin yt-browser -p ytb-player --bin ytb-player が終了コード $LASTEXITCODE で失敗しました。"
             }
         } finally {
             if ($null -eq $prevFfmpegDirEnv) {

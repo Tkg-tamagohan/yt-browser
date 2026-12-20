@@ -1,0 +1,46 @@
+name: Run script checks
+description: Python スクリプト検査・整合性チェック・バージョン整合検査・Chrome 拡張 JS 検査を共通実行する
+
+inputs:
+  bump_check_mode:
+    description: "bump_version.py --check の実行モード（always / skip）"
+    required: false
+    default: "always"
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        BUMP_CHECK_MODE: ${{ inputs.bump_check_mode }}
+      run: |
+        if [ "$BUMP_CHECK_MODE" != "always" ] && [ "$BUMP_CHECK_MODE" != "skip" ]; then
+          echo "::error::不正な bump_check_mode です: $BUMP_CHECK_MODE（always または skip を指定してください）"
+          exit 1
+        fi
+    - uses: actions/setup-node@v7
+      with:
+        node-version: "24"
+    - name: Compile-check Python scripts
+      shell: bash
+      run: python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py
+    - name: Run Python script unit tests
+      shell: bash
+      run: python3 -W error -m unittest discover -s scripts -p "test_*.py" -v
+    - name: Check repository consistency
+      shell: bash
+      run: python3 scripts/check_consistency.py
+    - name: Check version consistency
+      if: inputs.bump_check_mode == 'always'
+      shell: bash
+      run: python3 scripts/bump_version.py --check
+    - name: Check Chrome extension JS syntax and unit tests
+      shell: bash
+      run: |
+        node --check extension/background.js
+        node --check extension/content.js
+        node --check extension/popup.js
+        node --check extension/shared.js
+        node --check extension/shared.test.js
+        node --test extension/shared.test.js

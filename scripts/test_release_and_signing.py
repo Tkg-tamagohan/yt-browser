@@ -328,13 +328,29 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "-AuditDir",
             "[switch]$DryRun",
             "New-DryRunSigningMaterial",
-            "cargo build --release --locked -p ytb-gpui --bin yt-browser",
-            "cargo build --release --locked -p ytb-player --bin ytb-player",
+            "cargo build --release --locked -p ytb-gpui --bin yt-browser -p ytb-player --bin ytb-player",
             "/DPLAYER_EXE=",
             "/DFFMPEG_BIN_DIR=",
             "/DLICENSES_DIR=",
         ):
             self.assertIn(token, build_ps1, f"build_and_sign_windows.ps1 に {token} がありません")
+        cargo_build_calls = re.findall(r"(?m)^\s*&\s*cargo\s+build\b[^\r\n]*", build_ps1)
+        self.assertEqual(len(cargo_build_calls), 1, f"cargo build 呼び出しが 1 回に統合されていません: {cargo_build_calls}")
+        self.assertIn(
+            "-p ytb-gpui --bin yt-browser -p ytb-player --bin ytb-player",
+            cargo_build_calls[0],
+        )
+        ffmpeg_try_match = re.search(
+            r"\$env:FFMPEG_DIR\s*=\s*\$resolvedFfmpegDir(?P<body>.*?)\}\s*finally\s*\{",
+            build_ps1,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(ffmpeg_try_match, "FFMPEG_DIR 設定区間が見つかりません")
+        assert ffmpeg_try_match is not None
+        self.assertIn(
+            "cargo build --release --locked -p ytb-gpui --bin yt-browser -p ytb-player --bin ytb-player",
+            ffmpeg_try_match.group("body"),
+        )
 
         minisign_ps1 = ps_texts["sign_minisign.ps1"]
         for token in (
@@ -563,7 +579,11 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         )
 
         for token in (
-            "node --test extension/shared.test.js",
+            "./.github/actions/run-script-checks",
+            "bump_check_mode: skip",
+            "steps.source.outputs.dry_run == 'true'",
+            "python3 scripts/bump_version.py --check",
+            'python3 scripts/bump_version.py --check --expect-tag "$TAG_NAME"',
             "choco install nsis",
             "scripts/download_ffmpeg.py",
             "LIBCLANG_PATH",
@@ -574,6 +594,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             'endswith(".rpm")',
         ):
             self.assertIn(token, release_yml, f"release.yml に {token} がありません")
+        self.assertNotIn("node --test extension/shared.test.js", release_yml)
+        self.assertNotIn("actions/setup-node@v7", release_yml)
         self.assertNotIn("msvc-dev-cmd", release_yml)
         verify_dry_run_sec = release_yml.split("verify-dry-run:", 1)[1]
         self.assertNotIn("gh release", verify_dry_run_sec)
@@ -655,6 +677,54 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertNotIn("msvc-dev-cmd", release_yml.lower())
         self.assertIn("./.github/actions/setup-msvc", release_yml)
+
+    def test_sc10_run_script_checks_composite_action(self) -> None:
+        """SC-10: ローカル composite action run-script-checks が Node 24 と共通検査・bump_check_mode 契約を満たすこと。"""
+        action_path = REPO_ROOT / ".github" / "actions" / "run-script-checks" / "action.yml"
+        self.assertTrue(action_path.is_file(), f"{action_path} が存在しません")
+        action_yml = action_path.read_text(encoding="utf-8")
+
+        for token in (
+            "using: composite",
+            "bump_check_mode:",
+            'default: "always"',
+            'if [ "$BUMP_CHECK_MODE" != "always" ] && [ "$BUMP_CHECK_MODE" != "skip" ]; then',
+            "uses: actions/setup-node@v7",
+            'node-version: "24"',
+            "python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py",
+            'python3 -W error -m unittest discover -s scripts -p "test_*.py" -v',
+            "python3 scripts/check_consistency.py",
+            "if: inputs.bump_check_mode == 'always'",
+            "python3 scripts/bump_version.py --check",
+            "node --check extension/background.js",
+            "node --check extension/content.js",
+            "node --check extension/popup.js",
+            "node --check extension/shared.js",
+            "node --check extension/shared.test.js",
+            "node --test extension/shared.test.js",
+        ):
+            self.assertIn(token, action_yml, f"run-script-checks/action.yml に {token} がありません")
+
+        self.assertNotRegex(action_yml, r"(?i)using:\s*node\d*")
+        self.assertNotIn("node20", action_yml.lower())
+
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("actions/setup-node@v7", ci_yml)
+        self.assertNotIn("node --test extension/shared.test.js", ci_yml)
+        self.assertNotIn("python3 scripts/bump_version.py --check", ci_yml)
+        self.assertRegex(
+            ci_yml,
+            r"(?m)^\s*-\s*uses:\s*\./\.github/actions/run-script-checks\r?\n\s*with:\r?\n\s*bump_check_mode:\s*always$",
+        )
+
+        release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("actions/setup-node@v7", release_yml)
+        self.assertNotIn("node --test extension/shared.test.js", release_yml)
+        self.assertRegex(
+            release_yml,
+            r"(?m)^\s*-\s*uses:\s*\./\.github/actions/run-script-checks\r?\n\s*with:\r?\n\s*bump_check_mode:\s*skip$",
+        )
+        self.assertIn('python3 scripts/bump_version.py --check --expect-tag "$TAG_NAME"', release_yml)
 
     def test_sc10_prepare_windows_licenses_bundle(self) -> None:
         """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Apache-2.0/Notice/Third-Party の 7 ファイル一式を生成し異常入力を拒否すること。"""
