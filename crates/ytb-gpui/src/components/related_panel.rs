@@ -14,9 +14,10 @@ use gpui::{
 };
 use ytb_core::model::{SearchResult, VideoRef};
 
-use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{ScrollablePane, VerticalScrollbarView};
-use crate::components::video_actions::{video_actions, VideoActionsCallbacks, VideoActionsProps};
+use crate::components::video_actions::{
+    compact_action_chip, video_actions, VideoActionsCallbacks, VideoActionsProps,
+};
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbSize, ThumbnailTracker, VideoRowProps, VideoRowSlots,
 };
@@ -36,17 +37,19 @@ pub const RELATED_THUMB_PREFETCH_WINDOW: usize = 24;
 pub const RELATED_PREFETCH_BUCKET_SIZE: usize = 8;
 
 /// 関連動画パネル仮想リスト 1 行の固定高さ（`uniform_list` 用、px）。
-/// `ThumbSize::Md`・`dense: true`・最大 2 行タイトル・1 行補足行・折り返しアクション群（最大 2 段）を
-/// クリップせず収める高さを返す。
+///
+/// `ThumbSize::Md`・`dense: true`・最大 2 行タイトル（32px）・1 行補足行（22px）・
+/// 行下余白（2px）に加え、最小幅 600px かつ `QueuePanel`（340px）展開時でも
+/// `compact_action_chip` 統一の操作列（再生＋ブロック 1 段 + `video_actions` 折り返し最大 2 段 = 計 3 段 74px）が
+/// 切れない高さを確保する。
 pub const fn related_panel_row_height(
     actions_placement: ActionsPlacement,
     density: Density,
 ) -> f32 {
     match (actions_placement, density) {
-        (ActionsPlacement::Below, Density::Comfortable) => 128.0,
-        (ActionsPlacement::Below, Density::Compact) => 126.0,
-        (ActionsPlacement::FullWidthBelow, Density::Comfortable) => 148.0,
-        (ActionsPlacement::FullWidthBelow, Density::Compact) => 136.0,
+        (ActionsPlacement::Below, Density::Comfortable | Density::Compact) => 148.0,
+        (ActionsPlacement::FullWidthBelow, Density::Comfortable) => 164.0,
+        (ActionsPlacement::FullWidthBelow, Density::Compact) => 150.0,
         (ActionsPlacement::Side, _) => 84.0,
     }
 }
@@ -229,14 +232,17 @@ pub fn render_related_row(
     let vref_lw = vref;
 
     let mut actions_el = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_1p5()
-        .child(button(
+        .gap_1()
+        .child(compact_action_chip(
             SharedString::from(format!("rel-{instance_id}-{idx}-play")),
             SharedString::new_static(t(lang, "search.play")),
-            ButtonVariant::Default,
+            false,
+            false,
             false,
             theme,
             move |_, win, cx| on_play_btn(vid_btn.clone(), win, cx),
@@ -245,10 +251,11 @@ pub fn render_related_row(
     if let Some(ch_id) = item.channel_id.clone() {
         let ch_title = item.channel_title.clone().unwrap_or_else(|| ch_id.clone());
         let on_block = Rc::clone(&callbacks.on_block);
-        actions_el = actions_el.child(button(
+        actions_el = actions_el.child(compact_action_chip(
             SharedString::from(format!("rel-{instance_id}-{idx}-block")),
             SharedString::new_static(t(lang, "search.block")),
-            ButtonVariant::Danger,
+            false,
+            true,
             false,
             theme,
             move |_, win, cx| on_block(ch_id.clone(), ch_title.clone(), win, cx),
@@ -459,10 +466,83 @@ mod tests {
         assert_eq!(remaining, vec!["vid00000002", "vid00000004"]);
     }
 
-    /// RP-VL-01: 関連動画パネルの固定行高・最大高さクランプ・可視範囲計算が
-    /// 配置×密度ごとにクリップせず定数件数に収まる。
+    /// 保守的なチップ幅見積もり（`px_1p5`×2 + `border_1`×2 = 14px、非 ASCII 13px/文字、ASCII 8.5px/文字）。
+    fn estimate_chip_width_px(label: &str) -> f32 {
+        let text_w: f32 = label
+            .chars()
+            .map(|c| if c.is_ascii() { 8.5 } else { 13.0 })
+            .sum();
+        14.0 + text_w
+    }
+
+    fn count_wrapped_rows(widths: &[f32], max_width: f32, gap: f32) -> usize {
+        let mut rows = 1usize;
+        let mut line_w = 0.0_f32;
+        for &w in widths {
+            if line_w == 0.0 {
+                line_w = w;
+            } else if line_w + gap + w <= max_width {
+                line_w += gap + w;
+            } else {
+                rows += 1;
+                line_w = w;
+            }
+        }
+        rows
+    }
+
+    /// 再生・ブロックのチップ群と、子フレックス要素 `video_actions` の折り返し総段数を計算する。
+    fn related_action_total_rows(
+        available_width: f32,
+        has_channel: bool,
+        waiting: bool,
+        lang: Language,
+    ) -> usize {
+        const GAP: f32 = 4.0;
+        let mut lead_widths = vec![estimate_chip_width_px(t(lang, "search.play"))];
+        if has_channel {
+            lead_widths.push(estimate_chip_width_px(t(lang, "search.block")));
+        }
+        let chip_labels = [
+            "★",
+            "+",
+            t(lang, "videoActions.watchLater.short"),
+            "Q+",
+            "Q▶",
+            if waiting {
+                t(lang, "livewait.waiting")
+            } else {
+                t(lang, "videoActions.liveWait.short")
+            },
+        ];
+        let chip_widths: Vec<f32> = chip_labels
+            .iter()
+            .map(|s| estimate_chip_width_px(s))
+            .collect();
+        let chips_single_w: f32 =
+            chip_widths.iter().sum::<f32>() + GAP * (chip_widths.len().saturating_sub(1) as f32);
+        let lead_rows = count_wrapped_rows(&lead_widths, available_width, GAP);
+        let last_lead_w = if lead_rows == 1 {
+            lead_widths.iter().sum::<f32>() + GAP * (lead_widths.len().saturating_sub(1) as f32)
+        } else {
+            lead_widths.last().copied().unwrap_or(0.0)
+        };
+        let chip_rows = count_wrapped_rows(&chip_widths, available_width, GAP);
+        if last_lead_w + GAP + chips_single_w <= available_width {
+            lead_rows
+        } else {
+            lead_rows + chip_rows
+        }
+    }
+
+    /// RP-VL-01: 最小幅 600px・キュー展開時（340px）を含む各配置×密度×言語×待機状態で
+    /// 操作チップ全体が固定行高内に収まり、最大高さクランプ・可視範囲計算も定数件数に収まる。
     #[test]
     fn rp_vl_01_row_height_list_height_and_visible_range() {
+        use crate::logic::player::{
+            PLAYER_NARROW_CONTROLS_BREAKPOINT_PX, PLAYER_QUEUE_PANEL_WIDTH_PX,
+        };
+
         let below_comf = related_panel_row_height(ActionsPlacement::Below, Density::Comfortable);
         let below_comp = related_panel_row_height(ActionsPlacement::Below, Density::Compact);
         let full_comf =
@@ -470,21 +550,82 @@ mod tests {
         let full_comp =
             related_panel_row_height(ActionsPlacement::FullWidthBelow, Density::Compact);
 
-        // pad_y(6*2) + title(16*2) + sub(2+16+4) + 2段actions(32+6+22) + row_gap(2) = 128
-        assert!(below_comf >= 128.0);
-        assert!(below_comp >= 126.0);
-        // FullWidthBelow: pad_y(12) + max(thumb_h, 54) + gap(4) + actions(60) + row_gap(2)
-        assert!(full_comf >= 12.0 + 68.0 + 4.0 + 60.0 + 2.0);
-        assert!(full_comp >= 12.0 + 54.0 + 4.0 + 60.0 + 2.0);
+        // 最小ウィンドウ幅 600px + キュー展開時（FullWidthBelow）および Below 最狭幅（420px）を全組み合わせ検証
+        let cases = [
+            (
+                ActionsPlacement::FullWidthBelow,
+                600.0 - PLAYER_QUEUE_PANEL_WIDTH_PX,
+            ),
+            (
+                ActionsPlacement::Below,
+                PLAYER_NARROW_CONTROLS_BREAKPOINT_PX,
+            ),
+        ];
+        for (placement, eff_w) in cases {
+            for density in [Density::Comfortable, Density::Compact] {
+                let m = density.metrics();
+                // main(2*(row_pad_y+4)) + card(2*(row_pad_y+4)+2) + panel(24+2) + slot(pr=10) + row(px=12)
+                let chrome_w = 2.0 * (m.row_pad_y + 4.0)
+                    + (2.0 * (m.row_pad_y + 4.0) + 2.0)
+                    + 26.0
+                    + 10.0
+                    + 12.0;
+                let thumb_w = ThumbSize::Md.width_px(m);
+                let thumb_h = ThumbSize::Md.height_px(m);
+                let actions_w = match placement {
+                    ActionsPlacement::FullWidthBelow => eff_w - chrome_w,
+                    ActionsPlacement::Below => eff_w - chrome_w - thumb_w - 10.0,
+                    ActionsPlacement::Side => unreachable!(),
+                };
+                let row_h = related_panel_row_height(placement, density);
+
+                for lang in [Language::Ja, Language::En] {
+                    for has_channel in [false, true] {
+                        for waiting in [false, true] {
+                            let action_rows =
+                                related_action_total_rows(actions_w, has_channel, waiting, lang);
+                            assert!(
+                                action_rows <= 3,
+                                "placement={placement:?} density={density:?} lang={lang:?} has_channel={has_channel} waiting={waiting} actions_w={actions_w} rows={action_rows}"
+                            );
+                            let actions_h = action_rows as f32 * 22.0
+                                + (action_rows.saturating_sub(1)) as f32 * 4.0;
+                            let required_h = match placement {
+                                ActionsPlacement::Below => {
+                                    let meta_h = 32.0 + 22.0 + actions_h;
+                                    12.0 + thumb_h.max(meta_h) + 2.0
+                                }
+                                ActionsPlacement::FullWidthBelow => {
+                                    let top_h = thumb_h.max(32.0 + 22.0);
+                                    12.0 + top_h + 4.0 + actions_h + 2.0
+                                }
+                                ActionsPlacement::Side => unreachable!(),
+                            };
+                            assert!(
+                                row_h >= required_h,
+                                "placement={placement:?} density={density:?} lang={lang:?} has_channel={has_channel} waiting={waiting}: row_h={row_h} < required_h={required_h} (actions_w={actions_w}, action_rows={action_rows})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // 0 件・非有限値は 0.0、少数件は実高、多数件は RELATED_PANEL_MAX_HEIGHT_PX で頭打ち
         assert_eq!(related_panel_list_height(0, below_comf), 0.0);
         assert_eq!(related_panel_list_height(10, f32::NAN), 0.0);
-        assert_eq!(related_panel_list_height(2, below_comf), 256.0);
+        assert_eq!(related_panel_list_height(1, below_comf), below_comf);
+        assert_eq!(related_panel_list_height(2, below_comf), 2.0 * below_comf);
         assert_eq!(
             related_panel_list_height(100, below_comf),
             RELATED_PANEL_MAX_HEIGHT_PX
         );
+        assert_eq!(
+            related_panel_list_height(2, full_comf),
+            RELATED_PANEL_MAX_HEIGHT_PX
+        );
+        assert_eq!(related_panel_list_height(2, full_comp), 2.0 * full_comp);
+        assert_eq!(below_comf, below_comp);
 
         let vis = crate::components::virtual_list::visible_range_with_overscan(
             100,
