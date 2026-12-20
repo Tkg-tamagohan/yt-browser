@@ -15,9 +15,9 @@ use crate::i18n::{t, t_fmt};
 use crate::logic::async_guard::InFlightPermit;
 use crate::logic::settings_mgmt::{
     apply_blocked_list_excluding_unblocking, apply_filter_list_excluding_removing,
-    can_cancel_settings_ops_confirm, can_start_settings_ops, diag_file_name, fmt_bytes,
-    move_category_adjacent, now_epoch_ms, should_continue_settings_save, upsert_filter_sorted,
-    CategoryReorderNext, OpsConfirmAction, DEFAULT_BACKUP_FILE_NAME,
+    can_cancel_settings_ops_confirm, can_start_settings_ops, diag_file_name, filter_add_ui_actions,
+    fmt_bytes, move_category_adjacent, now_epoch_ms, upsert_filter_sorted, CategoryReorderNext,
+    OpsConfirmAction, DEFAULT_BACKUP_FILE_NAME,
 };
 use crate::pages::settings_mgmt::{render_ops_confirm_modal, SettingsMgmtCallbacks};
 use crate::platform;
@@ -327,55 +327,63 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 permit.release();
-                if !should_continue_settings_save(
+                let actions = filter_add_ui_actions(
+                    matches!(&res, Ok(Ok(_))),
                     captured_import_gen,
                     view.settings.mgmt.import_gen,
-                ) {
-                    cx.notify();
-                    return;
-                }
+                );
                 match res {
                     Ok(Ok(added)) => {
-                        view.settings.mgmt.filter_pattern.clear();
-                        view.settings
-                            .mgmt
-                            .filter_pattern_input
-                            .update(cx, |i, cx| i.set_text("", cx));
-                        upsert_filter_sorted(
-                            &mut view.settings.mgmt.filters,
-                            added,
-                            &view.settings.mgmt.filter_removing_ids,
-                        );
-                        view.settings_load_filters(cx);
-                        view.push_toast(
-                            t(view.lang, "settings.filters.added").to_string(),
-                            ToastKind::Info,
-                            cx,
-                        );
+                        if actions.clear_input {
+                            view.settings.mgmt.filter_pattern.clear();
+                            view.settings
+                                .mgmt
+                                .filter_pattern_input
+                                .update(cx, |i, cx| i.set_text("", cx));
+                        }
+                        if actions.upsert_and_reload {
+                            upsert_filter_sorted(
+                                &mut view.settings.mgmt.filters,
+                                added,
+                                &view.settings.mgmt.filter_removing_ids,
+                            );
+                            view.settings_load_filters(cx);
+                        }
+                        if actions.show_toast {
+                            view.push_toast(
+                                t(view.lang, "settings.filters.added").to_string(),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
                     }
                     Ok(Err(e)) => {
-                        let msg = e.to_string();
-                        view.push_toast(
-                            t_fmt(
-                                view.lang,
-                                "settings.filters.addFailed",
-                                &[("message", &msg)],
-                            ),
-                            ToastKind::Danger,
-                            cx,
-                        );
+                        if actions.show_toast {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.filters.addFailed",
+                                    &[("message", &msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
                     }
                     Err(join_err) => {
-                        let msg = join_err.to_string();
-                        view.push_toast(
-                            t_fmt(
-                                view.lang,
-                                "settings.filters.addFailed",
-                                &[("message", &msg)],
-                            ),
-                            ToastKind::Danger,
-                            cx,
-                        );
+                        if actions.show_toast {
+                            let msg = join_err.to_string();
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.filters.addFailed",
+                                    &[("message", &msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
                     }
                 }
                 cx.notify();
