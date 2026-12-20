@@ -238,6 +238,16 @@ impl PlaybackStatusBadge {
             Self::Error => Some("再生エラー"),
         }
     }
+
+    /// 日本語グリフ非収録フォント（DejaVu Sans 等）で用いる短い英語ラベルを返す。
+    pub fn fallback_label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Buffering => Some("Buffering"),
+            Self::Reconnecting => Some("Reconnect"),
+            Self::Error => Some("Error"),
+        }
+    }
 }
 
 /// PCM キューへの追加がキャンセルまたは形式不正で中断されたことを示す。

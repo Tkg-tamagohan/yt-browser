@@ -2432,14 +2432,17 @@ fn status_badge_02_link_bridge_flags_and_single_static_raster() {
         assert_eq!(cache.static_rasterize_count(), idx as u64 + 2);
     }
 
-    // 狭幅（row1 フォールバック）かつ live 時もパニックせず描画完了すること。
+    // 狭幅（AboveBar ヘッドルーム配置）かつ live 時もパニックせず、ベースバー上に重ならず描画完了すること。
     let mut narrow_live_key = base_key;
     narrow_live_key.surface_width = 360;
     narrow_live_key.is_live = true;
     narrow_live_key.status_badge = PlaybackStatusBadge::Reconnecting;
     let rendered = cache.ensure_rendered(narrow_live_key).expect("narrow live");
     assert_eq!(rendered.width, 360);
-    assert_eq!(rendered.height, 64);
+    assert_eq!(
+        rendered.height,
+        64 + crate::overlay::control_bar_badge_headroom_px(1.0, 360, 64)
+    );
 }
 
 #[test]
@@ -2486,4 +2489,64 @@ fn status_badge_03_suppresses_auto_hide_and_keeps_wait_zero_hz() {
     app.last_cursor_logical = Some((320.0, 180.0));
     app.refresh_hover_and_hide_deadline(size, 1.0, 640);
     assert!(app.overlay_hide_deadline.is_some());
+}
+
+#[test]
+fn cur_hide_04_rearms_cursor_hide_after_buffering_clears_without_showing_overlay() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "cursor-rebuffer".to_string(), None);
+    let size = (640.0, 360.0);
+
+    // 1) 映像中央上で期限満了し、通常操作バー・OS カーソルとも非表示になる。
+    app.window_focused = true;
+    app.overlay_visible = true;
+    app.last_cursor_logical = Some((320.0, 180.0));
+    app.hide_overlay_on_deadline_expired(false);
+    assert!(!app.overlay_visible);
+    assert!(!app.cursor_visible);
+
+    // 2) バッファ待ち発生でバッジ表示・カーソル再表示（通常操作バーは非表示のまま）。
+    link.set_session_paused_for_cache(true);
+    app.overlay_hide_deadline = None;
+    app.set_os_cursor_visible(true);
+    assert!(!app.overlay_visible);
+    assert!(app.cursor_visible);
+
+    // 3) バッファ解除時に通常操作バーを再表示せずカーソル自動非表示期限だけ再開する。
+    link.set_session_paused_for_cache(false);
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert!(!app.overlay_visible);
+    assert!(app.cursor_visible);
+    let deadline = app
+        .overlay_hide_deadline
+        .expect("操作バー非表示中でもカーソル再非表示期限が再設定されること");
+
+    // 4) 再開後の期限満了で再びカーソルが非表示となり Wait (0.0 Hz) へ収束する。
+    let merged = merge_overlay_hide_schedule(
+        deadline,
+        false,
+        WindowWakeSchedule::Wait,
+        app.overlay_hide_deadline,
+    );
+    assert!(merged.expired);
+    assert_eq!(merged.schedule, WindowWakeSchedule::Wait);
+    app.overlay_hide_deadline = merged.remaining_deadline;
+    app.hide_overlay_on_deadline_expired(false);
+    assert!(!app.overlay_visible);
+    assert!(!app.cursor_visible);
+
+    // 5) 非フォーカス中・リサイズ帯上・窓離脱時は期限を再設定しない。
+    app.set_os_cursor_visible(true);
+    app.window_focused = false;
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert_eq!(app.overlay_hide_deadline, None);
+
+    app.window_focused = true;
+    app.last_cursor_logical = Some((2.0, 180.0)); // 左端リサイズ帯
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert_eq!(app.overlay_hide_deadline, None);
+
+    app.last_cursor_logical = None; // 窓外
+    app.handle_status_badge_cleared(size, 1.0, 640);
+    assert_eq!(app.overlay_hide_deadline, None);
 }

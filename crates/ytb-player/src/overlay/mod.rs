@@ -20,11 +20,12 @@ pub use control_bar::{
 };
 pub use layout::{
     compute_control_bar_layout, compute_popover_layout, compute_status_badge_placement,
-    compute_title_bar_layout, control_bar_headroom_px, control_bar_height_px,
-    effective_overlay_scale, hit_test_window, hit_test_window_with_context, is_pos_in_window,
-    quantize_scale_milli, seek_ratio_at_x, title_bar_height_px, volume_percent_at_x, ButtonLayout,
-    ControlBarLayout, ControlWidget, ControlWidgetLayout, HitTestContext, HitZone, LogicalRect,
-    PopoverItemId, PopoverItemLayout, PopoverKind, PopoverLayout, ResizeEdge, TitleBarButton,
+    compute_title_bar_layout, control_bar_badge_headroom_px, control_bar_headroom_px,
+    control_bar_height_px, effective_overlay_scale, hit_test_window, hit_test_window_with_context,
+    is_pos_in_window, quantize_scale_milli, seek_ratio_at_x, title_bar_height_px,
+    volume_percent_at_x, ButtonLayout, ControlBarLayout, ControlWidget, ControlWidgetLayout,
+    HitTestContext, HitZone, LogicalRect, PopoverItemId, PopoverItemLayout, PopoverKind,
+    PopoverLayout, ResizeEdge, StatusBadgePlacement, StatusBadgeSlot, TitleBarButton,
     TitleBarLayout, ALL_BUTTONS_MIN_WINDOW_WIDTH_LOGICAL, BUTTON_GAP_LOGICAL,
     BUTTON_HEIGHT_LOGICAL, BUTTON_RIGHT_MARGIN_LOGICAL, BUTTON_TOP_MARGIN_LOGICAL,
     BUTTON_WIDTH_LOGICAL, CONTROL_BAR_BOTTOM_MARGIN_LOGICAL, CONTROL_BAR_BUTTON_ROW_HEIGHT_LOGICAL,
@@ -41,10 +42,10 @@ pub use layout::{
     POPOVER_SPEED_WIDTH_LOGICAL, POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL, RESIZE_CORNER_LOGICAL,
     RESIZE_SIDE_BOTTOM_LOGICAL, RESIZE_TOP_LOGICAL, RIGHT_CLICK_SLOP_LOGICAL,
     SEEK_PILL_HEADROOM_LOGICAL, SEEK_SKIP_SECONDS, SKIP_BUTTON_WIDTH_LOGICAL,
-    SPEED_BUTTON_WIDTH_LOGICAL, STATUS_BADGE_HEIGHT_LOGICAL, STATUS_BADGE_WIDTH_LOGICAL,
-    SUBTITLE_BUTTON_WIDTH_LOGICAL, TITLE_BAR_HEIGHT_LOGICAL, TITLE_BUTTON_GAP_LOGICAL,
-    TITLE_LEFT_MARGIN_LOGICAL, TITLE_MIN_WINDOW_WIDTH_LOGICAL, VOLUME_LABEL_WIDTH_LOGICAL,
-    VOLUME_TRACK_WIDTH_LOGICAL,
+    SPEED_BUTTON_WIDTH_LOGICAL, STATUS_BADGE_HEADROOM_LOGICAL, STATUS_BADGE_HEIGHT_LOGICAL,
+    STATUS_BADGE_WIDTH_LOGICAL, SUBTITLE_BUTTON_WIDTH_LOGICAL, TITLE_BAR_HEIGHT_LOGICAL,
+    TITLE_BUTTON_GAP_LOGICAL, TITLE_LEFT_MARGIN_LOGICAL, TITLE_MIN_WINDOW_WIDTH_LOGICAL,
+    VOLUME_LABEL_WIDTH_LOGICAL, VOLUME_TRACK_WIDTH_LOGICAL,
 };
 pub use popover::{
     build_popover_item_ids, build_popover_visual_key, format_subtitle_track_label,
@@ -1929,5 +1930,182 @@ mod tests {
             "Error ratio={err_ratio:.2}"
         );
         assert!(buf_ratio >= 4.5, "Buffering ratio={buf_ratio:.2}");
+    }
+
+    #[test]
+    fn status_badge_font_fallback_selects_english_when_cjk_missing() {
+        use super::control_bar::{resolve_status_badge_label, resolve_status_badge_label_with};
+        use crate::model::PlaybackStatusBadge;
+
+        // 決定論的テスト: 全文字あり → 日本語、ASCII のみ → 英語、欠落 → None
+        for badge in [
+            PlaybackStatusBadge::Buffering,
+            PlaybackStatusBadge::Reconnecting,
+            PlaybackStatusBadge::Error,
+        ] {
+            assert_eq!(
+                resolve_status_badge_label_with(badge, |_| true),
+                badge.label()
+            );
+            assert_eq!(
+                resolve_status_badge_label_with(badge, |ch| ch.is_ascii()),
+                badge.fallback_label()
+            );
+            assert_eq!(resolve_status_badge_label_with(badge, |_| false), None);
+        }
+        assert_eq!(
+            resolve_status_badge_label_with(PlaybackStatusBadge::None, |_| true),
+            None
+        );
+
+        // 実機フォント検証（Linux DejaVu Sans / Windows Arial が存在する場合にフォールバックと幅を確認）
+        let mut candidate_fonts: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            candidate_fonts.push(
+                std::path::PathBuf::from(windir)
+                    .join("Fonts")
+                    .join("arial.ttf"),
+            );
+        }
+        candidate_fonts.push(std::path::PathBuf::from(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ));
+        candidate_fonts.push(std::path::PathBuf::from(
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ));
+        for path in candidate_fonts {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+                .expect("latin font parse");
+            for badge in [
+                PlaybackStatusBadge::Buffering,
+                PlaybackStatusBadge::Reconnecting,
+                PlaybackStatusBadge::Error,
+            ] {
+                let resolved = resolve_status_badge_label(badge, &font);
+                assert_eq!(
+                    resolved,
+                    badge.fallback_label(),
+                    "日本語非収録フォント ({}) では英語ラベルへフォールバックすること",
+                    path.display()
+                );
+                let text = resolved.expect("fallback text");
+                let text_w = measure_text_width(&font, text, 10.5);
+                assert!(
+                    text_w <= STATUS_BADGE_WIDTH_LOGICAL as f32 - 20.0,
+                    "英語フォールバック文字列がバッジ幅内に収まること ({text}: {text_w:.1}px)"
+                );
+            }
+            break;
+        }
+    }
+
+    #[test]
+    fn status_badge_narrow_live_170px_avoids_jump_to_live_overlap() {
+        use crate::model::PlaybackStatusBadge;
+
+        let layout =
+            compute_control_bar_layout((170.0, 300.0), true, false).expect("170px live layout");
+        let jump_rect = layout
+            .widget_rect(ControlWidget::JumpToLive)
+            .expect("JumpToLive rect");
+        let placement = compute_status_badge_placement(&layout).expect("badge placement");
+        assert_eq!(placement.slot, StatusBadgeSlot::AboveBar);
+        assert!(
+            placement.rect.bottom() <= layout.bar_rect.y,
+            "170px ライブ窓ではバッジを操作バー上端の外側に配置すること"
+        );
+        let overlaps_jump = placement.rect.x < jump_rect.right()
+            && placement.rect.right() > jump_rect.x
+            && placement.rect.y < jump_rect.bottom()
+            && placement.rect.bottom() > jump_rect.y;
+        assert!(
+            !overlaps_jump,
+            "バッジ ({:?}) が JumpToLive ({:?}) と重なってはならない",
+            placement.rect, jump_rect
+        );
+
+        // 実ラスタライズでも「ライブ先頭へ」領域（ベースバー内）はバッジなし時と完全一致する。
+        let mut base_key = ControlBarVisualKey {
+            surface_width: 170,
+            surface_height: 300,
+            bar_height_px: 64,
+            scale_milli: 1000,
+            paused: false,
+            is_live: true,
+            position_sec: 0,
+            duration_sec: None,
+            seek_fill_px: 0,
+            hover_preview_sec: None,
+            hover_x_px: None,
+            volume_percent: 100,
+            muted: false,
+            speed_centi: 100,
+            subtitle_active: false,
+            open_popover: None,
+            fullscreen: false,
+            hovered_widget: None,
+            pressed_widget: None,
+            seeking: false,
+            status_badge: PlaybackStatusBadge::None,
+        };
+        let mut cache = ControlBarOverlayCache::new();
+        let plain = cache.ensure_rendered(base_key.clone()).expect("plain");
+        assert_eq!(plain.height, 64);
+        let plain_rgba = plain.rgba.to_vec();
+
+        base_key.status_badge = PlaybackStatusBadge::Buffering;
+        let with_badge = cache.ensure_rendered(base_key.clone()).expect("badge");
+        let expected_headroom = control_bar_badge_headroom_px(1.0, 300, 64);
+        assert_eq!(with_badge.height, 64 + expected_headroom);
+        let headroom_bytes = 170 * expected_headroom as usize * 4;
+        assert_eq!(
+            &with_badge.rgba[headroom_bytes..],
+            plain_rgba.as_slice(),
+            "上端外配置のため JumpToLive を含むベースバー画素が 1 バイトも覆われないこと"
+        );
+        // ヘッドルーム左端（バッジ外）は完全透明であること。
+        for y in 0..expected_headroom as usize {
+            assert_eq!(with_badge.rgba[y * 170 * 4 + 3], 0);
+        }
+
+        // バッジ解除後は元の高さ・画素へ完全復帰すること。
+        base_key.status_badge = PlaybackStatusBadge::None;
+        let cleared = cache.ensure_rendered(base_key).expect("cleared");
+        assert_eq!(cleared.height, 64);
+        assert_eq!(cleared.rgba, plain_rgba.as_slice());
+
+        // 狭幅 VOD でホバー時刻ピルと状態バッジが同時表示されても縦に重ならないこと。
+        let vod_key = ControlBarVisualKey {
+            surface_width: 360,
+            surface_height: 360,
+            bar_height_px: 64,
+            scale_milli: 1000,
+            paused: false,
+            is_live: false,
+            position_sec: 30,
+            duration_sec: Some(120),
+            seek_fill_px: 60,
+            hover_preview_sec: Some(60),
+            hover_x_px: Some(180),
+            volume_percent: 100,
+            muted: false,
+            speed_centi: 100,
+            subtitle_active: false,
+            open_popover: None,
+            fullscreen: false,
+            hovered_widget: Some(ControlWidget::SeekTrack),
+            pressed_widget: None,
+            seeking: false,
+            status_badge: PlaybackStatusBadge::Reconnecting,
+        };
+        let both = cache.ensure_rendered(vod_key).expect("vod badge+hover");
+        assert_eq!(
+            both.height,
+            64 + control_bar_badge_headroom_px(1.0, 360, 64)
+                + control_bar_headroom_px(1.0, 360, 64)
+        );
     }
 }

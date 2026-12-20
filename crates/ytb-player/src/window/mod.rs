@@ -1034,6 +1034,48 @@ impl PlayerWindowApp {
         self.release_button_capture();
     }
 
+    fn handle_status_badge_cleared(
+        &mut self,
+        win_size_logical: (f64, f64),
+        scale: f64,
+        surface_width: u32,
+    ) {
+        if self.overlay_visible {
+            self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
+            return;
+        }
+        if !self.window_focused
+            || !self.cursor_visible
+            || self.is_dragging()
+            || self.has_active_overlay_interaction()
+        {
+            return;
+        }
+        let Some(pos) = self
+            .last_cursor_logical
+            .filter(|&pos| is_pos_in_window(pos, win_size_logical))
+        else {
+            return;
+        };
+        let flags = self.link.window_control_flags();
+        let hit = hit_test_window_with_context(
+            pos,
+            &HitTestContext {
+                window_size_logical: win_size_logical,
+                overlay_visible: false,
+                fullscreen: flags.fullscreen,
+                maximized: flags.maximized,
+                is_live: false,
+                has_hour: false,
+                popover: None,
+            },
+        );
+        if hit == HitZone::VideoCanvas {
+            // 通常の操作バーは再表示せず、カーソル自動非表示の待機期限だけを再開する。
+            self.overlay_hide_deadline = Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY);
+        }
+    }
+
     /// 最小化・非表示・フォーカス喪失時にオーバーレイ状態をクリアする（再描画要求やカーソル非表示は発行しない）。
     fn clear_overlay_state_without_repaint(&mut self) {
         self.overlay_visible = false;
@@ -1279,10 +1321,10 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             let badge_changed = status_badge != self.last_status_badge;
             self.last_status_badge = status_badge;
             if badge_changed {
-                if status_badge == PlaybackStatusBadge::None && self.overlay_visible {
+                if status_badge == PlaybackStatusBadge::None {
                     if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
                         let (_, scale) = self.resolve_overlay_scale_and_milli();
-                        self.refresh_hover_and_hide_deadline(
+                        self.handle_status_badge_cleared(
                             (f64::from(w) / scale, f64::from(h) / scale),
                             scale,
                             w,

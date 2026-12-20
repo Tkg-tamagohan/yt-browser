@@ -30,6 +30,24 @@ pub const SEEK_PILL_HEADROOM_LOGICAL: f64 = 16.0;
 pub const STATUS_BADGE_WIDTH_LOGICAL: f64 = 86.0;
 /// 静的状態バッジの論理高さ（px）。
 pub const STATUS_BADGE_HEIGHT_LOGICAL: f64 = 20.0;
+/// 狭幅時に静的状態バッジをコントロールバー上端の外側へ配置する透明ヘッドルーム（論理 px）。
+pub const STATUS_BADGE_HEADROOM_LOGICAL: f64 = 26.0;
+
+/// 静的状態バッジの描画レイヤ位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBadgeSlot {
+    /// 下段左右ボタン群の空き領域（静的ベース層内）。
+    StaticRow2,
+    /// 狭幅時に操作ボタン・シークバーとの重なりを避けるコントロールバー上端外の透明帯。
+    AboveBar,
+}
+
+/// 静的状態バッジの配置矩形と配置スロット。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusBadgePlacement {
+    pub rect: LogicalRect,
+    pub slot: StatusBadgeSlot,
+}
 /// 下部コントロールバーの上余白（px）。
 pub const CONTROL_BAR_TOP_PADDING_LOGICAL: f64 = 6.0;
 /// 下部コントロールバーの上段シーク行の論理高さ（px）。
@@ -966,6 +984,34 @@ pub fn control_bar_height_px(scale_factor: f64, surface_height: u32) -> u32 {
 
 /// ホバー時刻ピル表示時に下部バー描画クアッド上端へ付与する透明ヘッドルーム（物理 px）を算出する。
 pub fn control_bar_headroom_px(scale_factor: f64, surface_height: u32, bar_height_px: u32) -> u32 {
+    scaled_headroom_px(
+        SEEK_PILL_HEADROOM_LOGICAL,
+        scale_factor,
+        surface_height,
+        bar_height_px,
+    )
+}
+
+/// 狭幅時の静的状態バッジ用に下部バー描画クアッド上端へ付与する透明ヘッドルーム（物理 px）を算出する。
+pub fn control_bar_badge_headroom_px(
+    scale_factor: f64,
+    surface_height: u32,
+    bar_height_px: u32,
+) -> u32 {
+    scaled_headroom_px(
+        STATUS_BADGE_HEADROOM_LOGICAL,
+        scale_factor,
+        surface_height,
+        bar_height_px,
+    )
+}
+
+fn scaled_headroom_px(
+    logical_height: f64,
+    scale_factor: f64,
+    surface_height: u32,
+    bar_height_px: u32,
+) -> u32 {
     if surface_height == 0 || bar_height_px == 0 {
         return 0;
     }
@@ -974,14 +1020,15 @@ pub fn control_bar_headroom_px(scale_factor: f64, surface_height: u32, bar_heigh
     } else {
         1.0
     };
-    let raw = (SEEK_PILL_HEADROOM_LOGICAL * scale).round().max(1.0) as u32;
+    let raw = (logical_height * scale).round().max(1.0) as u32;
     raw.min(surface_height.saturating_sub(bar_height_px))
 }
 
-/// 静的状態バッジの配置矩形と、`row2`（静的ベース層）に収まるかどうかを返す。
-/// - 戻り値 `Some((rect, true))`: 下段左右グループ間の空き領域へ非重複で配置できる（静的層へ描画）。
-/// - 戻り値 `Some((rect, false))`: 狭幅のため上段中央へ配置する（動的層の後で重ね描画）。
-pub fn compute_status_badge_placement(layout: &ControlBarLayout) -> Option<(LogicalRect, bool)> {
+/// 静的状態バッジの配置矩形と配置スロットを返す。
+/// - `StatusBadgeSlot::StaticRow2`: 下段左右グループ間の空き領域へ非重複で配置できる（静的層内）。
+/// - `StatusBadgeSlot::AboveBar`: 狭幅のため操作行の外側（バー上端の透明ヘッドルーム）へ配置し、
+///   「ライブ先頭へ」ボタンやシークバーとの重なりをゼロにする。
+pub fn compute_status_badge_placement(layout: &ControlBarLayout) -> Option<StatusBadgePlacement> {
     let bar = layout.bar_rect;
     let inner_left = CONTROL_BAR_PADDING_X_LOGICAL;
     let inner_right = (bar.width - CONTROL_BAR_PADDING_X_LOGICAL).max(inner_left);
@@ -1026,17 +1073,25 @@ pub fn compute_status_badge_placement(layout: &ControlBarLayout) -> Option<(Logi
             width: STATUS_BADGE_WIDTH_LOGICAL,
             height: badge_h,
         };
-        return Some((rect, true));
+        return Some(StatusBadgePlacement {
+            rect,
+            slot: StatusBadgeSlot::StaticRow2,
+        });
     }
 
     let badge_w = STATUS_BADGE_WIDTH_LOGICAL.min(inner_width);
+    let badge_y =
+        bar.y - STATUS_BADGE_HEADROOM_LOGICAL + (STATUS_BADGE_HEADROOM_LOGICAL - badge_h) * 0.5;
     let rect = LogicalRect {
         x: inner_left + (inner_width - badge_w) * 0.5,
-        y: row1_y + (CONTROL_BAR_SEEK_ROW_HEIGHT_LOGICAL - badge_h) * 0.5,
+        y: badge_y,
         width: badge_w,
         height: badge_h,
     };
-    Some((rect, false))
+    Some(StatusBadgePlacement {
+        rect,
+        slot: StatusBadgeSlot::AboveBar,
+    })
 }
 
 fn scaled_bar_height_px(logical_height: f64, scale_factor: f64, surface_height: u32) -> u32 {

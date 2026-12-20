@@ -6,8 +6,9 @@ use crate::model::PlaybackStatusBadge;
 use crate::subtitle::shared_system_font_for_overlay;
 
 use super::layout::{
-    compute_control_bar_layout, compute_status_badge_placement, control_bar_headroom_px,
-    ControlBarLayout, ControlWidget, PopoverKind, MAX_VOLUME_PERCENT,
+    compute_control_bar_layout, compute_status_badge_placement, control_bar_badge_headroom_px,
+    control_bar_headroom_px, ControlBarLayout, ControlWidget, PopoverKind, StatusBadgeSlot,
+    MAX_VOLUME_PERCENT,
 };
 use super::raster::{
     draw_circle_sdf, draw_fullscreen_icon, draw_pause_icon, draw_play_icon, draw_rounded_rect_sdf,
@@ -78,13 +79,58 @@ pub fn compute_seek_hover_pill_geometry(
     }
 }
 
-fn effective_control_bar_headroom_px(key: &ControlBarVisualKey) -> u32 {
-    if !key.is_live && key.hover_preview_sec.is_some() && key.hover_x_px.is_some() {
-        let scale = (f64::from(key.scale_milli) / 1000.0).max(0.25);
-        control_bar_headroom_px(scale, key.surface_height, key.bar_height_px)
+fn effective_control_bar_headroom_breakdown(key: &ControlBarVisualKey) -> (u32, u32) {
+    let scale = (f64::from(key.scale_milli) / 1000.0).max(0.25);
+    let avail = key.surface_height.saturating_sub(key.bar_height_px);
+    let want_badge = if key.status_badge != PlaybackStatusBadge::None {
+        let logical_w = f64::from(key.surface_width) / scale;
+        let logical_h = f64::from(key.surface_height) / scale;
+        let has_hour = key.position_sec >= 3600 || key.duration_sec.unwrap_or(0) >= 3600;
+        compute_control_bar_layout((logical_w, logical_h), key.is_live, has_hour)
+            .and_then(|layout| compute_status_badge_placement(&layout))
+            .is_some_and(|placement| placement.slot == StatusBadgeSlot::AboveBar)
+    } else {
+        false
+    };
+    let badge_headroom = if want_badge {
+        control_bar_badge_headroom_px(scale, key.surface_height, key.bar_height_px).min(avail)
     } else {
         0
+    };
+    let seek_headroom =
+        if !key.is_live && key.hover_preview_sec.is_some() && key.hover_x_px.is_some() {
+            control_bar_headroom_px(scale, key.surface_height, key.bar_height_px)
+                .min(avail.saturating_sub(badge_headroom))
+        } else {
+            0
+        };
+    (badge_headroom, seek_headroom)
+}
+
+/// フォントの全グリフ収録有無を判定し、日本語ラベル欠落時は収録確認済みの英語ラベルへ切り替える。
+pub(super) fn resolve_status_badge_label_with(
+    badge: PlaybackStatusBadge,
+    mut has_glyph: impl FnMut(char) -> bool,
+) -> Option<&'static str> {
+    let primary = badge.label()?;
+    if primary
+        .chars()
+        .all(|ch| ch.is_whitespace() || has_glyph(ch))
+    {
+        return Some(primary);
     }
+    let fallback = badge.fallback_label()?;
+    fallback
+        .chars()
+        .all(|ch| ch.is_whitespace() || has_glyph(ch))
+        .then_some(fallback)
+}
+
+pub(super) fn resolve_status_badge_label(
+    badge: PlaybackStatusBadge,
+    font: &Font,
+) -> Option<&'static str> {
+    resolve_status_badge_label_with(badge, |ch| font.lookup_glyph_index(ch) != 0)
 }
 
 /// 下部コントロールバー描画内容の一意キー（量子化済み）。
@@ -322,7 +368,9 @@ impl ControlBarOverlayCache {
         let raster_started = crate::model::perf_stages::start();
         let width = key.surface_width;
         let base_height = key.bar_height_px;
-        let headroom_px = effective_control_bar_headroom_px(key.as_ref());
+        let (badge_headroom_px, seek_headroom_px) =
+            effective_control_bar_headroom_breakdown(key.as_ref());
+        let headroom_px = badge_headroom_px + seek_headroom_px;
         let total_height = base_height + headroom_px;
         let base_byte_len = width as usize * base_height as usize * 4;
         let headroom_bytes = width as usize * headroom_px as usize * 4;
@@ -348,7 +396,7 @@ impl ControlBarOverlayCache {
             }
             self.rgba[headroom_bytes..].copy_from_slice(&self.static_rgba);
         } else {
-            // ホバー時刻ピル消去時の残像を防ぐため、ヘッドルーム全体を透明化し、
+            // ホバー時刻ピル・狭幅バッジ消去時の残像を防ぐため、ヘッドルーム全体を透明化し、
             // ベースバー内の動的変更行帯を静的ベース RGBA から丸ごと復元する。
             if headroom_bytes > 0 {
                 self.rgba[..headroom_bytes].fill(0);
@@ -366,15 +414,16 @@ impl ControlBarOverlayCache {
                 &mut self.rgba,
                 key.as_ref(),
                 font.as_deref(),
-                headroom_px,
+                badge_headroom_px,
+                seek_headroom_px,
             );
         }
-        if key.status_badge != PlaybackStatusBadge::None {
-            rasterize_status_badge_overlay(
-                &mut self.rgba[headroom_bytes..],
+        if key.status_badge != PlaybackStatusBadge::None && badge_headroom_px > 0 {
+            rasterize_status_badge_above_bar(
+                &mut self.rgba,
                 key.as_ref(),
                 font.as_deref(),
-                false,
+                badge_headroom_px,
             );
         }
 
@@ -860,7 +909,8 @@ fn rasterize_control_bar_static(
             scale,
             key.status_badge,
             font,
-            true,
+            StatusBadgeSlot::StaticRow2,
+            0.0,
         );
     }
 
@@ -876,7 +926,7 @@ fn status_badge_text_rgba(badge: PlaybackStatusBadge) -> [f32; 4] {
     }
 }
 
-/// 静的状態バッジ（アニメーションなし）を `row2`（静的層）または狭幅時の `row1`（動的層上）へ描画する。
+/// 静的状態バッジ（アニメーションなし）を `StaticRow2`（静的層）または `AboveBar`（上端外透明帯）へ描画する。
 #[allow(clippy::too_many_arguments)]
 fn draw_status_badge(
     buf: &mut [u8],
@@ -887,20 +937,19 @@ fn draw_status_badge(
     scale: f64,
     badge: PlaybackStatusBadge,
     font: Option<&Font>,
-    only_static_row2: bool,
+    target_slot: StatusBadgeSlot,
+    base_bar_y_offset_px: f32,
 ) {
-    let Some(label) = badge.label() else {
+    let Some(placement) = compute_status_badge_placement(layout) else {
         return;
     };
-    let Some((rect, in_static_row2)) = compute_status_badge_placement(layout) else {
-        return;
-    };
-    if in_static_row2 != only_static_row2 {
+    if placement.slot != target_slot {
         return;
     }
+    let rect = placement.rect;
     let s = scale as f32;
     let bx = (rect.x * scale) as f32;
-    let by = ((rect.y - bar_top) * scale) as f32;
+    let by = (((rect.y - bar_top) * scale) as f32 + base_bar_y_offset_px).max(0.0);
     let bw = (rect.width * scale) as f32;
     let bh = (rect.height * scale) as f32;
     let fg = status_badge_text_rgba(badge);
@@ -923,34 +972,36 @@ fn draw_status_badge(
     draw_circle_sdf(buf, w, h, dot_cx, by + bh * 0.5, dot_r, fg);
 
     if let Some(font) = font {
-        let font_size = (10.5 * s).clamp(9.0, 24.0);
-        let text_x = dot_cx + dot_r + (4.0 * s).max(2.0);
-        let text_w = (bx + bw - pad_x * 0.7 - text_x).max(0.0);
-        draw_text_in_box(
-            buf,
-            w,
-            h,
-            font,
-            label,
-            font_size,
-            text_x,
-            by,
-            text_w,
-            bh,
-            TextAlign::Center,
-            fg,
-        );
+        if let Some(label) = resolve_status_badge_label(badge, font) {
+            let font_size = (10.5 * s).clamp(9.0, 24.0);
+            let text_x = dot_cx + dot_r + (4.0 * s).max(2.0);
+            let text_w = (bx + bw - pad_x * 0.7 - text_x).max(0.0);
+            draw_text_in_box(
+                buf,
+                w,
+                h,
+                font,
+                label,
+                font_size,
+                text_x,
+                by,
+                text_w,
+                bh,
+                TextAlign::Center,
+                fg,
+            );
+        }
     }
 }
 
-fn rasterize_status_badge_overlay(
-    base_buf: &mut [u8],
+fn rasterize_status_badge_above_bar(
+    buf: &mut [u8],
     key: &ControlBarVisualKey,
     font: Option<&Font>,
-    only_static_row2: bool,
+    badge_headroom_px: u32,
 ) {
     let w = key.surface_width as usize;
-    let h = key.bar_height_px as usize;
+    let h = badge_headroom_px as usize;
     let scale = (key.scale_milli as f64 / 1000.0).max(0.25);
     let logical_w = key.surface_width as f64 / scale;
     let logical_h = key.surface_height as f64 / scale;
@@ -960,7 +1011,7 @@ fn rasterize_status_badge_overlay(
         return;
     };
     draw_status_badge(
-        base_buf,
+        buf,
         w,
         h,
         &layout,
@@ -968,7 +1019,8 @@ fn rasterize_status_badge_overlay(
         scale,
         key.status_badge,
         font,
-        only_static_row2,
+        StatusBadgeSlot::AboveBar,
+        badge_headroom_px as f32,
     );
 }
 
@@ -977,11 +1029,13 @@ fn rasterize_control_bar_dynamic(
     buf: &mut [u8],
     key: &ControlBarVisualKey,
     font: Option<&Font>,
-    headroom_px: u32,
+    badge_headroom_px: u32,
+    seek_headroom_px: u32,
 ) {
     let w = key.surface_width as usize;
-    let h = (key.bar_height_px + headroom_px) as usize;
-    let y_off = headroom_px as f32;
+    let total_headroom_px = badge_headroom_px + seek_headroom_px;
+    let h = (key.bar_height_px + total_headroom_px) as usize;
+    let y_off = total_headroom_px as f32;
     let scale = (key.scale_milli as f64 / 1000.0).max(0.25);
     let logical_w = key.surface_width as f64 / scale;
     let logical_h = key.surface_height as f64 / scale;
@@ -1070,7 +1124,7 @@ fn rasterize_control_bar_dynamic(
             let pill_h = geom.pill_h;
             let pill_x =
                 (hover_x_px as f32 - pill_w * 0.5).clamp(2.0, (w as f32 - pill_w - 2.0).max(2.0));
-            let pill_y = geom.pill_y;
+            let pill_y = (badge_headroom_px as f32 + geom.pill_y).max(badge_headroom_px as f32);
             draw_rounded_rect_sdf(
                 buf,
                 w,
