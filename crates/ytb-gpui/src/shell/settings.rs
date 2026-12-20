@@ -198,6 +198,7 @@ impl ShellView {
                 cx.notify();
             }
             TabSwitchDecision::Switch => {
+                self.blur_any_focused_text_input(window, cx);
                 self.switch_tab(tab, cx);
                 cx.notify();
             }
@@ -870,6 +871,12 @@ impl ShellView {
     }
 
     /// `/settings` タブ本体を描画する。
+    /// 設定画面のセクション一覧スクロールハンドルを再生成し、自動スクロールを解除する。
+    pub(in crate::shell) fn reset_settings_scroll(&mut self, cx: &mut Context<Self>) {
+        self.settings.sections_scroll_handle = gpui::ScrollHandle::new();
+        self.cancel_autoscroll(cx);
+    }
+
     pub(super) fn render_settings_tab(
         &self,
         viewport_width: f32,
@@ -913,8 +920,7 @@ impl ShellView {
                         return;
                     }
                     this.settings.active_category = category;
-                    this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
-                    this.cancel_autoscroll(cx);
+                    this.reset_settings_scroll(cx);
                     let filter_focused = this
                         .settings
                         .filter_input
@@ -1041,6 +1047,13 @@ impl ShellView {
             }),
             on_toggle_confirm_unsaved: mk_unit(|this, _, cx| {
                 this.settings.form.confirm_unsaved = !this.settings.form.confirm_unsaved;
+                cx.notify();
+            }),
+            on_clear_ytdlp_path: mk_unit(|this, _, cx| {
+                this.settings.form.ytdlp_path.clear();
+                this.settings
+                    .ytdlp_path_input
+                    .update(cx, |i, cx| i.set_text("", cx));
                 cx.notify();
             }),
             on_clear_deno_path: mk_unit(|this, _, cx| {

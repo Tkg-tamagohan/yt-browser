@@ -42,11 +42,13 @@ pub struct LibrarySessionState {
 
     // お気に入りタブ
     pub favorites: Vec<FavoriteEntry>,
+    pub favorites_loading: bool,
     pub favorites_req: RequestGeneration,
     pub favorites_prefetch_guard: PrefetchGuard,
 
     // あとで見るタブ
     pub watch_later: Vec<WatchLaterEntry>,
+    pub watch_later_loading: bool,
     pub watch_later_req: RequestGeneration,
     pub watch_later_prefetch_guard: PrefetchGuard,
 
@@ -89,9 +91,11 @@ impl LibrarySessionState {
             history_removed_during_load: HashSet::new(),
             history_prefetch_guard: PrefetchGuard::default(),
             favorites: Vec::new(),
+            favorites_loading: false,
             favorites_req: RequestGeneration::new(),
             favorites_prefetch_guard: PrefetchGuard::default(),
             watch_later: Vec::new(),
+            watch_later_loading: false,
             watch_later_req: RequestGeneration::new(),
             watch_later_prefetch_guard: PrefetchGuard::default(),
             search_query: String::new(),
@@ -232,6 +236,7 @@ impl LibrarySessionState {
 
     /// お気に入り一覧取得開始。
     pub fn begin_favorites_load(&mut self) -> GenerationToken {
+        self.favorites_loading = true;
         self.favorites_req.issue()
     }
 
@@ -240,8 +245,18 @@ impl LibrarySessionState {
         if !self.favorites_req.is_current(req) {
             return false;
         }
+        self.favorites_loading = false;
         self.favorites = items;
         self.favorites_prefetch_guard.clear();
+        true
+    }
+
+    /// お気に入り一覧取得失敗完了。最新世代なら `favorites_loading` を解除し `true`。
+    pub fn finish_favorites_err(&mut self, req: GenerationToken) -> bool {
+        if !self.favorites_req.is_current(req) {
+            return false;
+        }
+        self.favorites_loading = false;
         true
     }
 
@@ -259,6 +274,7 @@ impl LibrarySessionState {
 
     /// あとで見る一覧取得開始。
     pub fn begin_watch_later_load(&mut self) -> GenerationToken {
+        self.watch_later_loading = true;
         self.watch_later_req.issue()
     }
 
@@ -267,8 +283,18 @@ impl LibrarySessionState {
         if !self.watch_later_req.is_current(req) {
             return false;
         }
+        self.watch_later_loading = false;
         self.watch_later = items;
         self.watch_later_prefetch_guard.clear();
+        true
+    }
+
+    /// あとで見る一覧取得失敗完了。最新世代なら `watch_later_loading` を解除し `true`。
+    pub fn finish_watch_later_err(&mut self, req: GenerationToken) -> bool {
+        if !self.watch_later_req.is_current(req) {
+            return false;
+        }
+        self.watch_later_loading = false;
         true
     }
 

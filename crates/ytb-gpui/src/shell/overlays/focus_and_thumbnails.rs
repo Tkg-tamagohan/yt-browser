@@ -366,11 +366,10 @@ impl ShellView {
         }
     }
 
-    fn is_activate_target_focused(&self, _window: &Window, _cx: &App) -> bool {
-        // 現行 GPUI のボタン類は FocusHandle を持たず、SeekBar・SetupWizard へ残る
-        // フォーカスで Enter（選択行再生）を恒久抑止しないよう false とする。
-        // 将来フォーカス可能なボタン／リンクを導入した際はここへ判定を追加する。
-        false
+    fn is_activate_target_focused(&self, window: &Window, _cx: &App) -> bool {
+        // Opt-in フォーカス可能なナビタブへフォーカスがある間は、一覧ショートカットの Enter を抑止する。
+        // SeekBar・SetupWizard フォーカス時は一覧ショートカット Enter を引き続き維持する。
+        self.nav_tab_focus.iter().any(|fh| fh.is_focused(window))
     }
 
     fn visible_video_rows(&self) -> VisibleVideoRowsIter<'_> {

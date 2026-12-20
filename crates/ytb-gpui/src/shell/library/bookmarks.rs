@@ -54,7 +54,7 @@ impl ShellView {
                         }
                     }
                     Ok(Err(e)) => {
-                        if view.library.session.favorites_req.is_current(req) {
+                        if view.library.session.finish_favorites_err(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -64,7 +64,7 @@ impl ShellView {
                         }
                     }
                     Err(e) => {
-                        if view.library.session.favorites_req.is_current(req) {
+                        if view.library.session.finish_favorites_err(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -123,7 +123,7 @@ impl ShellView {
                         }
                     }
                     Ok(Err(e)) => {
-                        if view.library.session.watch_later_req.is_current(req) {
+                        if view.library.session.finish_watch_later_err(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -133,7 +133,7 @@ impl ShellView {
                         }
                     }
                     Err(e) => {
-                        if view.library.session.watch_later_req.is_current(req) {
+                        if view.library.session.finish_watch_later_err(req) {
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),

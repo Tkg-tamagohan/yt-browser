@@ -126,7 +126,25 @@ impl ShellView {
         if q.is_empty() {
             return;
         }
-        let seq = self.search.session.begin_initial_request();
+        self.search_submit_query(q, cx);
+    }
+
+    pub(super) fn search_retry(&mut self, cx: &mut Context<Self>) {
+        if self.search.session.searching {
+            return;
+        }
+        let q = self.search.session.last_attempted_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.search
+            .query_input
+            .update(cx, |i, cx| i.set_text(q.clone(), cx));
+        self.search_submit_query(q, cx);
+    }
+
+    fn search_submit_query(&mut self, q: String, cx: &mut Context<Self>) {
+        let seq = self.search.session.begin_initial_request_for(q.clone());
         let db = self.db.clone();
         let ytapi = Arc::clone(&self.ytapi);
         let resolver = self.ytdlp_resolver.clone();
@@ -170,8 +188,12 @@ impl ShellView {
                         }
                     }
                     Ok(Err(e)) => {
-                        if view.search.session.finish_err(seq) {
-                            let msg = e.to_string();
+                        let msg = e.to_string();
+                        if view
+                            .search
+                            .session
+                            .finish_err_with_message(seq, msg.clone())
+                        {
                             view.push_toast(
                                 t_fmt(view.lang, "search.failed", &[("message", &msg)]),
                                 ToastKind::Danger,
@@ -180,8 +202,12 @@ impl ShellView {
                         }
                     }
                     Err(e) => {
-                        if view.search.session.finish_err(seq) {
-                            let msg = e.to_string();
+                        let msg = e.to_string();
+                        if view
+                            .search
+                            .session
+                            .finish_err_with_message(seq, msg.clone())
+                        {
                             view.push_toast(
                                 t_fmt(view.lang, "search.failed", &[("message", &msg)]),
                                 ToastKind::Danger,
@@ -573,6 +599,7 @@ impl ShellView {
         };
 
         let e_search = cx.entity().clone();
+        let e_retry = cx.entity().clone();
         render_search_page(
             &self.search,
             query_non_empty,
@@ -584,6 +611,9 @@ impl ShellView {
                     e_search.update(cx, |this, cx| this.search_submit(cx));
                 }),
                 on_load_more,
+                on_retry: Rc::new(move |_, cx| {
+                    e_retry.update(cx, |this, cx| this.search_retry(cx));
+                }),
             },
         )
     }

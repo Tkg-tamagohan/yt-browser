@@ -225,6 +225,25 @@ pub struct LibraryPlaylistCallbacks {
     pub playlists_list_autoscroll: Option<AutoScrollBind>,
 }
 
+/// ライブラリ単一コレクションタブ（お気に入り・あとで見る）の表示状態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryCollectionViewState {
+    Items,
+    Loading,
+    Empty,
+}
+
+/// 一覧要素有無と読込中フラグから表示状態を決定する。
+pub fn library_collection_view_state(has_items: bool, loading: bool) -> LibraryCollectionViewState {
+    if has_items {
+        LibraryCollectionViewState::Items
+    } else if loading {
+        LibraryCollectionViewState::Loading
+    } else {
+        LibraryCollectionViewState::Empty
+    }
+}
+
 /// 動画行ごとのコールバック束（履歴・お気に入り・あとで見る・横断検索で共用）。
 #[derive(Clone)]
 pub struct LibraryRowCallbacks {
@@ -332,7 +351,7 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "related.loading").to_string())
+                    .child(t(lang, "common.loading").to_string())
                     .into_any_element()
             } else {
                 let empty_key = if state.session.history_query.trim().is_empty() {
@@ -351,7 +370,7 @@ pub fn render_library_page(
                     let on_more = Rc::clone(&callbacks.on_history_load_more);
                     let busy = state.session.history_loading || state.session.history_loading_more;
                     let label = if busy {
-                        t(lang, "related.loading")
+                        t(lang, "common.loading")
                     } else {
                         t(lang, "library.history.loadMore")
                     };
@@ -379,23 +398,29 @@ pub fn render_library_page(
                 .child(content)
                 .into_any_element()
         }
-        LibraryTab::Favorites => {
-            if let Some(list_el) = list_element {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(list_el)
-                    .into_any_element()
-            } else {
-                div()
-                    .p_4()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(t(lang, "library.favorite.empty").to_string())
-                    .into_any_element()
-            }
-        }
+        LibraryTab::Favorites => match library_collection_view_state(
+            list_element.is_some(),
+            state.session.favorites_loading,
+        ) {
+            LibraryCollectionViewState::Items => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list_element.expect("checked is_some"))
+                .into_any_element(),
+            LibraryCollectionViewState::Loading => div()
+                .p_4()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(t(lang, "common.loading").to_string())
+                .into_any_element(),
+            LibraryCollectionViewState::Empty => div()
+                .p_4()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(t(lang, "library.favorite.empty").to_string())
+                .into_any_element(),
+        },
         LibraryTab::Playlists => playlists::render_library_playlists_body(
             state,
             list_element,
@@ -409,23 +434,29 @@ pub fn render_library_page(
             callbacks.playlist,
             cx,
         ),
-        LibraryTab::WatchLater => {
-            if let Some(list_el) = list_element {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(list_el)
-                    .into_any_element()
-            } else {
-                div()
-                    .p_4()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(t(lang, "library.watchLater.empty").to_string())
-                    .into_any_element()
-            }
-        }
+        LibraryTab::WatchLater => match library_collection_view_state(
+            list_element.is_some(),
+            state.session.watch_later_loading,
+        ) {
+            LibraryCollectionViewState::Items => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list_element.expect("checked is_some"))
+                .into_any_element(),
+            LibraryCollectionViewState::Loading => div()
+                .p_4()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(t(lang, "common.loading").to_string())
+                .into_any_element(),
+            LibraryCollectionViewState::Empty => div()
+                .p_4()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child(t(lang, "library.watchLater.empty").to_string())
+                .into_any_element(),
+        },
         LibraryTab::Search => {
             let search_bar = div()
                 .w_full()
@@ -452,7 +483,7 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "related.loading").to_string())
+                    .child(t(lang, "common.loading").to_string())
                     .into_any_element()
             } else {
                 div()
@@ -494,4 +525,72 @@ pub fn render_library_page(
         .child(tab_bar)
         .child(tab_body)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+
+    /// LB-EMPTY-01: お気に入り・あとで見るの読込中と空表示を分離し、エラー時は最新世代のみ解除する。
+    #[test]
+    fn lb_empty_01_favorites_and_watch_later_loading_vs_empty() {
+        let mut s = LibrarySessionState::new();
+        assert_eq!(
+            library_collection_view_state(!s.favorites.is_empty(), s.favorites_loading),
+            LibraryCollectionViewState::Empty
+        );
+        assert_eq!(
+            library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
+            LibraryCollectionViewState::Empty
+        );
+
+        let fav_req1 = s.begin_favorites_load();
+        assert!(s.favorites_loading);
+        assert_eq!(
+            library_collection_view_state(!s.favorites.is_empty(), s.favorites_loading),
+            LibraryCollectionViewState::Loading
+        );
+        let fav_req2 = s.begin_favorites_load();
+        assert!(!s.finish_favorites_err(fav_req1));
+        assert!(s.favorites_loading);
+        assert!(s.finish_favorites_err(fav_req2));
+        assert!(!s.favorites_loading);
+        assert_eq!(
+            library_collection_view_state(!s.favorites.is_empty(), s.favorites_loading),
+            LibraryCollectionViewState::Empty
+        );
+
+        let fav_req3 = s.begin_favorites_load();
+        assert!(s.favorites_loading);
+        assert!(s.apply_favorites(fav_req3, Vec::new()));
+        assert!(!s.favorites_loading);
+        assert_eq!(
+            library_collection_view_state(!s.favorites.is_empty(), s.favorites_loading),
+            LibraryCollectionViewState::Empty
+        );
+
+        let wl_req1 = s.begin_watch_later_load();
+        assert!(s.watch_later_loading);
+        assert_eq!(
+            library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
+            LibraryCollectionViewState::Loading
+        );
+        let wl_req2 = s.begin_watch_later_load();
+        assert!(!s.finish_watch_later_err(wl_req1));
+        assert!(s.watch_later_loading);
+        assert!(s.finish_watch_later_err(wl_req2));
+        assert!(!s.watch_later_loading);
+        assert_eq!(
+            library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
+            LibraryCollectionViewState::Empty
+        );
+
+        let wl_req3 = s.begin_watch_later_load();
+        assert!(s.apply_watch_later(wl_req3, Vec::new()));
+        assert!(!s.watch_later_loading);
+        assert_eq!(
+            library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
+            LibraryCollectionViewState::Empty
+        );
+    }
 }

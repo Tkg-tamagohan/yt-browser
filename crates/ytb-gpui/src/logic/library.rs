@@ -115,33 +115,38 @@ pub fn can_play_from_start(entry: &WatchHistory) -> bool {
     !entry.completed && entry.position_sec > 0
 }
 
-/// 秒数を視聴時間の和文表記に整形する（`src/lib/stats-logic.ts` 準拠）。
+/// 秒数を視聴時間の言語別表記に整形する（`src/lib/stats-logic.ts` 準拠）。
 ///
-/// - 1 時間以上: `N時間M分`（秒切り捨て、分 0 なら `N時間`）
-/// - 1 時間未満: `M分S秒`（秒 0 なら `M分`）
-/// - 1 分未満: `S秒`
-/// - 0 以下: `0秒`
-pub fn fmt_watch_sec(sec: i64) -> String {
+/// - 1 時間以上: `N時間M分` / `Nh Mm`（秒切り捨て、分 0 なら `N時間` / `Nh`）
+/// - 1 時間未満: `M分S秒` / `Mm Ss`（秒 0 なら `M分` / `Mm`）
+/// - 1 分未満: `S秒` / `Ss`
+/// - 0 以下: `0秒` / `0s`
+pub fn fmt_watch_sec(lang: Language, sec: i64) -> String {
     if sec <= 0 {
-        return "0秒".to_string();
+        return t_fmt(lang, "library.stats.dur.s", &[("s", "0")]);
     }
     let h = sec / 3600;
     let m = (sec % 3600) / 60;
     let s = sec % 60;
     if h > 0 {
+        let hs = h.to_string();
         if m > 0 {
-            format!("{h}時間{m}分")
+            let ms = m.to_string();
+            t_fmt(lang, "library.stats.dur.hm", &[("h", &hs), ("m", &ms)])
         } else {
-            format!("{h}時間")
+            t_fmt(lang, "library.stats.dur.h", &[("h", &hs)])
         }
     } else if m > 0 {
+        let ms = m.to_string();
         if s > 0 {
-            format!("{m}分{s}秒")
+            let ss = s.to_string();
+            t_fmt(lang, "library.stats.dur.ms", &[("m", &ms), ("s", &ss)])
         } else {
-            format!("{m}分")
+            t_fmt(lang, "library.stats.dur.m", &[("m", &ms)])
         }
     } else {
-        format!("{s}秒")
+        let ss = s.to_string();
+        t_fmt(lang, "library.stats.dur.s", &[("s", &ss)])
     }
 }
 
@@ -477,24 +482,34 @@ mod tests {
         assert!(!can_play_from_start(&at_zero));
     }
 
-    /// LB-03: `fmt_watch_sec` の各境界（0 以下・1 分未満・1 時間未満・1 時間以上）。
+    /// LB-03: `fmt_watch_sec` の各境界（0 以下・1 分未満・1 時間未満・1 時間以上、JA/EN）。
     #[test]
     fn lb_03_fmt_watch_sec_boundaries() {
-        assert_eq!(fmt_watch_sec(0), "0秒");
-        assert_eq!(fmt_watch_sec(-1), "0秒");
-        assert_eq!(fmt_watch_sec(-3600), "0秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, 0), "0秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, -1), "0秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, -3600), "0秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, 1), "1秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, 59), "59秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, 60), "1分");
+        assert_eq!(fmt_watch_sec(Language::Ja, 75), "1分15秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, 3599), "59分59秒");
+        assert_eq!(fmt_watch_sec(Language::Ja, 3600), "1時間");
+        assert_eq!(fmt_watch_sec(Language::Ja, 3659), "1時間");
+        assert_eq!(fmt_watch_sec(Language::Ja, 3661), "1時間1分");
+        assert_eq!(fmt_watch_sec(Language::Ja, 45296), "12時間34分");
 
-        assert_eq!(fmt_watch_sec(1), "1秒");
-        assert_eq!(fmt_watch_sec(59), "59秒");
-
-        assert_eq!(fmt_watch_sec(60), "1分");
-        assert_eq!(fmt_watch_sec(75), "1分15秒");
-        assert_eq!(fmt_watch_sec(3599), "59分59秒");
-
-        assert_eq!(fmt_watch_sec(3600), "1時間");
-        assert_eq!(fmt_watch_sec(3659), "1時間");
-        assert_eq!(fmt_watch_sec(3661), "1時間1分");
-        assert_eq!(fmt_watch_sec(45296), "12時間34分");
+        assert_eq!(fmt_watch_sec(Language::En, 0), "0s");
+        assert_eq!(fmt_watch_sec(Language::En, -1), "0s");
+        assert_eq!(fmt_watch_sec(Language::En, -3600), "0s");
+        assert_eq!(fmt_watch_sec(Language::En, 1), "1s");
+        assert_eq!(fmt_watch_sec(Language::En, 59), "59s");
+        assert_eq!(fmt_watch_sec(Language::En, 60), "1m");
+        assert_eq!(fmt_watch_sec(Language::En, 75), "1m 15s");
+        assert_eq!(fmt_watch_sec(Language::En, 3599), "59m 59s");
+        assert_eq!(fmt_watch_sec(Language::En, 3600), "1h");
+        assert_eq!(fmt_watch_sec(Language::En, 3659), "1h");
+        assert_eq!(fmt_watch_sec(Language::En, 3661), "1h 1m");
+        assert_eq!(fmt_watch_sec(Language::En, 45296), "12h 34m");
     }
 
     /// LB-04: 横断検索クエリの正規化（前後空白のみトリム・中間空白保持）。

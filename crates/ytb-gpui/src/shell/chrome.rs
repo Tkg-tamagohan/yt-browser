@@ -108,6 +108,9 @@ impl ShellView {
         self.search.sync_theme_and_lang(self.theme, lang, cx);
         self.library.sync_theme_and_lang(self.theme, lang, cx);
         self.settings.sync_theme_and_lang(self.theme, lang, cx);
+        self.toast_overlay.update(cx, |v, cx| {
+            v.set_lang(lang, cx);
+        });
         let theme = self.theme;
         let tz = self.tz_offset_minutes;
         for panel in self.chat_panels.values() {
@@ -175,11 +178,10 @@ impl ShellView {
     pub(super) fn handle_toast_action(&mut self, action: ToastAction, cx: &mut Context<Self>) {
         match action {
             ToastAction::OpenDeps => {
-                // 既存の節検索フィルタ・カテゴリ絞り込みで依存・診断節が隠れないよう解除してから遷移する（FR-95）
+                // 既存の節検索フィルタを解除し、依存ツールとデータ保守カテゴリへ直接遷移する（FR-95）
                 self.settings.filter_query.clear();
-                self.settings.active_category = None;
-                self.settings.sections_scroll_handle = gpui::ScrollHandle::new();
-                self.cancel_autoscroll(cx);
+                self.settings.active_category = Some(open_deps_target_category());
+                self.reset_settings_scroll(cx);
                 self.settings
                     .filter_input
                     .update(cx, |i, cx| i.set_text("", cx));
@@ -189,14 +191,32 @@ impl ShellView {
             ToastAction::OpenLogs => {
                 if let Err(e) = std::fs::create_dir_all(&self.paths.log_dir) {
                     tracing::warn!(error = %e, "ログフォルダの作成に失敗しました");
+                    let msg = e.to_string();
+                    self.push_toast(
+                        t_fmt(self.lang, "toast.openFolderFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
                 } else if let Err(e) = platform::reveal_path(&self.paths.log_dir) {
                     tracing::warn!(error = %e, "ログフォルダを開けませんでした");
+                    let msg = e.to_string();
+                    self.push_toast(
+                        t_fmt(self.lang, "toast.openFolderFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
                 }
             }
             ToastAction::OpenFolder(path) => {
                 let target = path.parent().unwrap_or(&path);
                 if let Err(e) = platform::reveal_path(target) {
                     tracing::warn!(error = %e, "フォルダを開けませんでした");
+                    let msg = e.to_string();
+                    self.push_toast(
+                        t_fmt(self.lang, "toast.openFolderFailed", &[("message", &msg)]),
+                        ToastKind::Danger,
+                        cx,
+                    );
                 }
             }
             ToastAction::RestoreFavorite(entry) => {
@@ -589,6 +609,9 @@ impl ShellView {
                     .flex()
                     .items_center()
                     .gap(item_gap)
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .text_sm()
                     .whitespace_nowrap()
                     .text_color(if active {
@@ -599,6 +622,23 @@ impl ShellView {
                     .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                     .when(!active, |el| el.hover(move |s| s.text_color(theme.fg)))
                     .active(move |s| s.opacity(0.75))
+                    .track_focus(&self.nav_tab_focus[tab as usize])
+                    .focus(move |s| s.border_color(theme.accent_bright))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_key_down(
+                        cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                            if crate::components::button::is_activate_key(ev.keystroke.key.as_str())
+                            {
+                                cx.stop_propagation();
+                                this.request_switch_tab(tab, window, cx);
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.request_switch_tab(tab, window, cx);
                     }))
@@ -699,7 +739,7 @@ impl ShellView {
                 (Some(v), Some(p)) => format!("{v} — {p}"),
                 (Some(v), None) => v.clone(),
                 (None, Some(p)) => p.clone(),
-                (None, None) => "-".to_string(),
+                (None, None) => "—".to_string(),
             };
             let mut badges = div().flex().items_center().gap_1p5().flex_shrink_0();
             if is_managed {
@@ -748,13 +788,23 @@ impl ShellView {
                                 .flex_col()
                                 .min_w_0()
                                 .child(div().text_sm().text_color(theme.fg).child(dep.name.clone()))
-                                .child(
-                                    div()
+                                .child({
+                                    let detail_tooltip = detail.clone();
+                                    let el = div()
+                                        .id(("deps-detail", idx))
                                         .text_xs()
                                         .text_color(theme.fg_muted)
                                         .truncate()
-                                        .child(detail),
-                                ),
+                                        .child(detail);
+                                    if detail_tooltip != "—" {
+                                        el.tooltip(crate::components::tooltip::text_tooltip(
+                                            detail_tooltip,
+                                            theme,
+                                        ))
+                                    } else {
+                                        el
+                                    }
+                                }),
                         )
                         .child(badges),
                 );
@@ -876,5 +926,26 @@ impl ShellView {
                 this.refresh_deps_status(cx);
             }),
         )))
+    }
+}
+
+/// `ToastAction::OpenDeps` 遷移先の設定カテゴリを返す。
+pub(super) fn open_deps_target_category() -> crate::logic::settings::SettingsCategory {
+    crate::logic::settings::SettingsCategory::DepsAndData
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logic::settings::SettingsCategory;
+
+    /// CH-OPEN-DEPS-01: `ToastAction::OpenDeps` が `DepsAndData` カテゴリへ遷移し、失敗通知キーが JA/EN 双方に定義されている。
+    #[test]
+    fn ch_open_deps_01_target_category_and_open_folder_error_key() {
+        assert_eq!(open_deps_target_category(), SettingsCategory::DepsAndData);
+        let ja = t(Language::Ja, "toast.openFolderFailed");
+        let en = t(Language::En, "toast.openFolderFailed");
+        assert!(ja.contains("{message}") && ja != "toast.openFolderFailed");
+        assert!(en.contains("{message}") && en != "toast.openFolderFailed");
     }
 }

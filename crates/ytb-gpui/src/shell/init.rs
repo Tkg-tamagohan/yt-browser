@@ -492,7 +492,9 @@ impl ShellView {
                     this.handle_toast_action(act, cx);
                 });
             });
-            cx.new(|_| ToastOverlayView::new(5, theme, Some(on_action)))
+            let overlay = cx.new(|_| ToastOverlayView::new(5, theme, Some(on_action)));
+            overlay.update(cx, |v, cx| v.set_lang(init.initial_lang, cx));
+            overlay
         };
         let sponsor_show_segments =
             setting_off_disabled(init.db.setting_get(SETTING_SHOW_SEGMENTS).ok().flatten());
@@ -708,6 +710,8 @@ impl ShellView {
             ui_frame_perf: Self::init_ui_frame_perf(),
             toast_overlay,
             notice_history: NoticeHistoryStore::default(),
+            nav_tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            dropdown_focus: cx.focus_handle().tab_stop(false),
         };
 
         for state in initial_players {

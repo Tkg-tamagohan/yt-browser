@@ -35,6 +35,17 @@ use crate::platform;
 use super::super::overlays::PlayDropdownKind;
 use super::super::{PlayerCardEntry, ShellView};
 
+/// 再生状態バッジの i18n キーを返す。
+pub(super) fn play_status_label_key(status: PlayStatus) -> &'static str {
+    match status {
+        PlayStatus::Idle => "player.status.idle",
+        PlayStatus::Playing => "player.status.playing",
+        PlayStatus::Paused => "player.status.paused",
+        PlayStatus::Buffering => "player.status.buffering",
+        PlayStatus::Ended => "player.status.ended",
+    }
+}
+
 impl ShellView {
     pub(super) fn render_player_card(
         &self,
@@ -56,13 +67,7 @@ impl ShellView {
                 clean.to_string()
             }
         };
-        let status_label = match st.state {
-            PlayStatus::Idle => "IDLE",
-            PlayStatus::Playing => "PLAYING",
-            PlayStatus::Paused => "PAUSED",
-            PlayStatus::Buffering => "BUFFERING",
-            PlayStatus::Ended => "ENDED",
-        };
+        let status_label = t(lang, play_status_label_key(st.state));
 
         // チャンネル名＋購読ボタン
         let channel_title = entry
@@ -918,5 +923,35 @@ impl ShellView {
         }
 
         card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Language;
+
+    /// PL-I18N-01: プレイヤー状態バッジ 5 種が JA/EN 双方で定義済み・非空・相互に異なる。
+    #[test]
+    fn pl_i18n_01_play_status_badges_localized() {
+        let statuses = [
+            PlayStatus::Idle,
+            PlayStatus::Playing,
+            PlayStatus::Paused,
+            PlayStatus::Buffering,
+            PlayStatus::Ended,
+        ];
+        let mut ja_labels = std::collections::HashSet::new();
+        let mut en_labels = std::collections::HashSet::new();
+        for status in statuses {
+            let key = play_status_label_key(status);
+            let ja = t(Language::Ja, key);
+            let en = t(Language::En, key);
+            assert!(!ja.is_empty() && ja != key, "missing ja key {key}");
+            assert!(!en.is_empty() && en != key, "missing en key {key}");
+            assert_ne!(ja, en, "ja and en label should differ for {key}");
+            assert!(ja_labels.insert(ja), "duplicate ja label for {key}");
+            assert!(en_labels.insert(en), "duplicate en label for {key}");
+        }
     }
 }

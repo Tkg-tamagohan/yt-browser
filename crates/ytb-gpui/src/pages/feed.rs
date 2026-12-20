@@ -1366,7 +1366,7 @@ pub fn render_feed_load_more_row(
     on_load_more: FeedClickCb,
 ) -> AnyElement {
     let label = if loading_more {
-        SharedString::new_static(t(lang, "related.loading"))
+        SharedString::new_static(t(lang, "common.loading"))
     } else {
         SharedString::new_static(t(lang, "feed.items.loadMore"))
     };
@@ -1898,7 +1898,7 @@ pub fn render_feed_page(
         );
         if should_show_empty_load_more(state.items.len(), state.feed_has_more) {
             let label = if state.loading_more {
-                SharedString::new_static(t(lang, "related.loading"))
+                SharedString::new_static(t(lang, "common.loading"))
             } else {
                 SharedString::new_static(t(lang, "feed.items.loadMore"))
             };
