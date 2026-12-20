@@ -17,6 +17,12 @@ use crate::logic::seek::{
 };
 use crate::theme::{ResolvedTheme, Theme};
 
+/// シークバー全体の固定高（行 1: 16px + 行間: 4px + トラック: 14px = 34px）。
+pub const SEEK_BAR_TOTAL_HEIGHT_PX: f32 = 34.0;
+const SEEK_BAR_LABEL_ROW_HEIGHT_PX: f32 = 16.0;
+const SEEK_BAR_GAP_PX: f32 = 4.0;
+const SEEK_BAR_TRACK_HEIGHT_PX: f32 = 14.0;
+
 /// シークバーからの発火イベント。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekBarEvent {
@@ -286,7 +292,7 @@ impl Render for SeekBar {
             .id("ytb-seek-track")
             .relative()
             .w_full()
-            .h(px(14.0))
+            .h(px(SEEK_BAR_TRACK_HEIGHT_PX))
             .flex()
             .items_center()
             .track_focus(&self.focus_handle)
@@ -374,17 +380,22 @@ impl Render for SeekBar {
 
         div()
             .w_full()
+            .h(px(SEEK_BAR_TOTAL_HEIGHT_PX))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(SEEK_BAR_GAP_PX))
             .child(
                 div()
+                    .w_full()
+                    .h(px(SEEK_BAR_LABEL_ROW_HEIGHT_PX))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(format!(
+                    .child(div().flex_shrink_0().whitespace_nowrap().child(format!(
                         "{} / {}",
                         fmt_duration(shown_pos),
                         if self.has_valid_duration() {
@@ -392,9 +403,16 @@ impl Render for SeekBar {
                         } else {
                             t(self.lang, "player.noDuration").to_string()
                         }
-                    ))
+                    )))
                     .when_some(tooltip_text, |el, tip| {
-                        el.child(div().text_xs().text_color(theme.accent).child(tip))
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.accent)
+                                .child(tip),
+                        )
                     }),
             )
             .child(track)
@@ -615,5 +633,18 @@ mod tests {
             true,
             Some((0.0, 600.0)),
         ));
+    }
+
+    /// SB-LAYOUT-01: `Entity<SeekBar>::cached()` 用の固定高契約（16px + 4px + 14px = 34px）を検証する。
+    #[test]
+    fn sb_layout_01_fixed_total_height_matches_rows_and_gap() {
+        assert_eq!(SEEK_BAR_TOTAL_HEIGHT_PX, 34.0);
+        assert_eq!(SEEK_BAR_LABEL_ROW_HEIGHT_PX, 16.0);
+        assert_eq!(SEEK_BAR_GAP_PX, 4.0);
+        assert_eq!(SEEK_BAR_TRACK_HEIGHT_PX, 14.0);
+        assert_eq!(
+            SEEK_BAR_LABEL_ROW_HEIGHT_PX + SEEK_BAR_GAP_PX + SEEK_BAR_TRACK_HEIGHT_PX,
+            SEEK_BAR_TOTAL_HEIGHT_PX
+        );
     }
 }

@@ -27,19 +27,10 @@ pub fn player_state_unchanged(prev: &PlayerState, next: &PlayerState) -> bool {
         && prev.is_live == next.is_live
 }
 
-/// プレイヤーカード本体の描画項目（整数秒・再生状態・タイトル・音量・速度・画質/字幕/音声先・ライブ判定等）が
-/// 変化したかを判定する（`GPUI-OPT-04 第 1 段`: 4 Hz の小数秒更新でカード全体を再描画しない）。
+/// プレイヤーカード本体の描画項目（動画 ID・再生状態・タイトル・音量・速度・画質/字幕/音声先・ライブ判定等）が
+/// 変化したかを判定する（`GPUI-NEW-01`: 時刻表示は `SeekBar` 側が担うため再生位置の変化ではカード全体を再描画しない）。
 pub fn player_card_display_changed(prev: &PlayerState, next: &PlayerState) -> bool {
-    let prev_sec = prev
-        .position
-        .is_finite()
-        .then(|| prev.position.floor() as i64);
-    let next_sec = next
-        .position
-        .is_finite()
-        .then(|| next.position.floor() as i64);
-    prev_sec != next_sec
-        || prev.video_id != next.video_id
+    prev.video_id != next.video_id
         || prev.pause != next.pause
         || prev.duration.to_bits() != next.duration.to_bits()
         || prev.fps.to_bits() != next.fps.to_bits()
@@ -53,6 +44,18 @@ pub fn player_card_display_changed(prev: &PlayerState, next: &PlayerState) -> bo
         || (!Arc::ptr_eq(&prev.sub_tracks, &next.sub_tracks) && prev.sub_tracks != next.sub_tracks)
         || prev.sid != next.sid
         || prev.is_live != next.is_live
+}
+
+/// ブックマーク追加クリック時点で対象 `video_id` に一致するカードの最新再生位置を返す（`GPUI-NEW-01`）。
+///
+/// 描画時の再生位置キャプチャを撤去したため、終了済みカードや別動画へ切り替わったカードでの誤登録を防ぐ。
+pub fn resolve_bookmark_position_for_card(
+    state: Option<&PlayerState>,
+    expected_video_id: &str,
+) -> Option<f64> {
+    state
+        .filter(|st| st.video_id == expected_video_id)
+        .map(|st| st.position)
 }
 
 /// ライブ配信視聴中のみ「ライブへ戻る」ボタンを表示するか判定する。
@@ -272,24 +275,25 @@ mod tests {
         };
         base.sub_tracks = Arc::from([track_a.clone()]);
 
-        // -0.0 vs +0.0 はビット不一致（状態変化あり）かつ同一整数秒 0（カード表示変化なし）
+        // -0.0 vs +0.0 はビット不一致（状態変化あり）かつ位置無視によりカード表示変化なし
         let mut neg_zero = base.clone();
         neg_zero.position = -0.0;
         assert!(!player_state_unchanged(&base, &neg_zero));
         assert!(!player_card_display_changed(&base, &neg_zero));
 
-        // 負の小数秒から 0.0 への遷移は floor 結果 -1 -> 0 でカード表示変化あり
+        // 負の小数秒から 0.0 への遷移も位置変化のみのためカード表示変化なし
         let mut neg_frac = base.clone();
         neg_frac.position = -0.1;
-        assert!(player_card_display_changed(&neg_frac, &base));
+        assert!(!player_state_unchanged(&neg_frac, &base));
+        assert!(!player_card_display_changed(&neg_frac, &base));
 
-        // 非有限値（NaN / +inf）: 有限秒 -> NaN は変化あり、NaN -> +inf は共に None で変化なし
+        // 非有限値（NaN / +inf）も state_unchanged のみ検出し、カード表示変化には影響しない
         let mut nan_pos = base.clone();
         nan_pos.position = f64::NAN;
         let mut inf_pos = base.clone();
         inf_pos.position = f64::INFINITY;
         assert!(!player_state_unchanged(&base, &nan_pos));
-        assert!(player_card_display_changed(&base, &nan_pos));
+        assert!(!player_card_display_changed(&base, &nan_pos));
         assert!(!player_state_unchanged(&nan_pos, &inf_pos));
         assert!(!player_card_display_changed(&nan_pos, &inf_pos));
 
@@ -368,14 +372,14 @@ mod tests {
         assert!(!is_ytdlp_ready(Some("   "), Some("2025.01.01")));
     }
 
-    /// GPUI-OPT-04 / GPUI-OPT-14: `PlayerState` 同値ガードおよび整数秒カード描画ガードを検証する。
+    /// PL-DISP-01: 再生位置（小数秒・整数秒跨ぎ・非有限値）の変化でカード再描画せず、メタ変化のみ検出することを検証する。
     #[test]
-    fn gpui_opt_04_and_14_player_state_equality_and_card_display_guard() {
+    fn pl_disp_01_card_display_ignores_position_ticks_and_keeps_meta_changes() {
         let base = sample_player_state(false, PlayStatus::Playing);
         assert!(player_state_unchanged(&base, &base));
         assert!(!player_card_display_changed(&base, &base));
 
-        // 同一整数秒内の小数秒更新（12.0 -> 12.25 -> 12.75）は state 変化あり・カード表示変化なし
+        // 同一整数秒内の小数秒更新（12.25 -> 12.75）は state 変化あり・カード表示変化なし
         let mut tick_subsec = base.clone();
         tick_subsec.position = base.position.floor() + 0.25;
         let mut tick_subsec2 = base.clone();
@@ -383,10 +387,15 @@ mod tests {
         assert!(!player_state_unchanged(&tick_subsec, &tick_subsec2));
         assert!(!player_card_display_changed(&tick_subsec, &tick_subsec2));
 
-        // 整数秒が跨いだ瞬間（12.75 -> 13.0）はカード表示変化あり
+        // 整数秒跨ぎ・大幅シーク（12.75 -> 13.0 -> 300.5）もカード表示変化なし
         let mut next_sec = tick_subsec2.clone();
         next_sec.position = base.position.floor() + 1.0;
-        assert!(player_card_display_changed(&tick_subsec2, &next_sec));
+        let mut jumped = next_sec.clone();
+        jumped.position = 300.5;
+        assert!(!player_state_unchanged(&tick_subsec2, &next_sec));
+        assert!(!player_card_display_changed(&tick_subsec2, &next_sec));
+        assert!(!player_state_unchanged(&next_sec, &jumped));
+        assert!(!player_card_display_changed(&next_sec, &jumped));
 
         // paused / title / volume / speed / is_live 変化時は同一秒でもカード表示変化あり
         let mut paused = tick_subsec.clone();
@@ -408,5 +417,36 @@ mod tests {
         let mut live = tick_subsec.clone();
         live.is_live = true;
         assert!(player_card_display_changed(&tick_subsec, &live));
+    }
+
+    /// PL-BM-POS-01: ブックマーク追加位置が最新 `PlayerState` と `video_id` 一致検証から解決されることを検証する。
+    #[test]
+    fn pl_bm_pos_01_resolve_bookmark_position_for_card_checks_video_id() {
+        let mut state = sample_player_state(false, PlayStatus::Playing);
+        state.position = 123.75;
+        let vid = state.video_id.clone();
+
+        // 存在しないカード（終了済み）は None
+        assert_eq!(resolve_bookmark_position_for_card(None, &vid), None);
+
+        // 同一 video_id はクリック時点の最新再生位置を返す
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&state), &vid),
+            Some(123.75)
+        );
+
+        // 位置が 0.0 へシーク済みでも video_id 一致なら Some(0.0)
+        state.position = 0.0;
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&state), &vid),
+            Some(0.0)
+        );
+
+        // 動画が切り替わった後（video_id 不一致）は誤登録防止のため None
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&state), "aqz-KE-bpKQ"),
+            None
+        );
+        assert_eq!(resolve_bookmark_position_for_card(Some(&state), ""), None);
     }
 }
