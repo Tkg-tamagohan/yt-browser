@@ -2438,6 +2438,47 @@ pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
             self.assertIn("LOCAL_PROTECTED_SETTINGS のキー一覧表記が見つからない", blank_joined)
             self.assertIn("ENCRYPTED_LOCAL_SETTINGS のキー一覧表記が見つからない", blank_joined)
 
+            # 見出し直後（空行なし）の括弧付き注記や次箇条書きは別ブロックとして誤検知せず、
+            # 正しい一覧・同一段落内 1 行折り返し（箇条書き継続行含む）は引き続き検査されること
+            _write_text(
+                features_md,
+                """
+### ローカル保護 3 キー
+（`environment.json` を参照）
+### `ENCRYPTED_LOCAL_SETTINGS` 1 キー
+（`environment.json` を参照）
+- ローカル保護 3 キー
+- （`other.note` を参照）
+- ローカル保護 3 キー
+  （`alpha.key`、`beta.key`、`gamma.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー
+（`alpha.key`）を暗号化する。
+""",
+            )
+            res_heading_ok = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_heading_ok.worst(), cdc.OK, res_heading_ok.items)
+
+            # 見出し直後に別ブロック注記を置いた状態でも、誤記された折り返し一覧は見逃さないこと
+            _write_text(
+                features_md,
+                """
+### ローカル保護 3 キー
+（`environment.json` を参照）
+ローカル保護 3 キー
+（`alpha.key`、`beta.key`、`typo.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー（`alpha.key`）を暗号化する。
+""",
+            )
+            res_heading_bad = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_heading_bad.worst(), cdc.ERROR)
+            heading_bad_joined = "\n".join(m for _, m in res_heading_bad.items)
+            self.assertNotIn("environment.json", heading_bad_joined)
+            self.assertIn("typo.key", heading_bad_joined)
+
     def test_sc06_consistency_package_unified_reexports(self) -> None:
         import rust_cycle_check
         from _consistency import dev_assets, model, rust_cfg, rust_invariants, rust_lex

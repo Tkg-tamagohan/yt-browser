@@ -174,6 +174,36 @@ def _extract_rust_str_slice_const(
     return keys
 
 
+_MARKDOWN_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}(?:\s|$)")
+_MARKDOWN_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+
+
+def _split_markdown_paragraphs(text: str) -> list[str]:
+    """簡易ブロック境界（空行・ATX 見出し・箇条書き開始）で Markdown 段落へ分割する。"""
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            if current:
+                paragraphs.append("\n".join(current))
+                current = []
+            continue
+        if _MARKDOWN_HEADING_RE.match(line):
+            if current:
+                paragraphs.append("\n".join(current))
+                current = []
+            paragraphs.append(line)
+            continue
+        if _MARKDOWN_LIST_ITEM_RE.match(line) and current:
+            paragraphs.append("\n".join(current))
+            current = [line]
+            continue
+        current.append(line)
+    if current:
+        paragraphs.append("\n".join(current))
+    return paragraphs
+
+
 def _check_docs_setting_mentions(
     docs_text: str,
     *,
@@ -199,7 +229,8 @@ def _check_docs_setting_mentions(
                     f"実装定義（{expected_count} 件）と不一致"
                 )
 
-    list_matches = list(key_list_re.finditer(docs_text))
+    paragraphs = _split_markdown_paragraphs(docs_text)
+    list_matches = [m for para in paragraphs for m in key_list_re.finditer(para)]
     if not list_matches:
         findings.error(f"{rel_label} に {label} のキー一覧表記が見つからない")
     else:
