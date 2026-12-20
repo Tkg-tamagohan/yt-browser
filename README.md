@@ -12,7 +12,7 @@
 - フィルタ：チャンネルブロックと、対象（`video_desc` 含む）と方式（部分一致、正規表現、ハイライト）を選べる NG フィルタ、NG ユーザーの専用管理
 - ライブチャット：リアルタイム表示、終了済み配信のリプレイ同期、別ウィンドウへのポップアップ（位置とサイズ保存、表示カスタマイズ）
 - ライブラリ：視聴履歴（レジューム、検索とページング）、お気に入り、あとで見る、プレイリスト（取り込みと差分同期と並べ替え、任意 API キー設定時は公式 API 優先）、ライブラリ横断検索、視聴統計
-- 調整：再生バックエンド（既定は同梱 `ytb-player`、設定で外部 `mpv` へ切替可能）、画質、再生窓の初期位置とサイズ、一括整列、起動ディスプレイ、初期速度と音量、HDR と mpv 引数、HW デコード、音声出力先、テーマ、表示密度、一覧幅、日英 UI 切替
+- 調整：再生バックエンド（既定は同梱 `ytb-player`、設定で外部 `mpv` へ切替可能）、Windows SMTC 連携（`player.smtc`、`ytb-player` のみ）、画質、再生窓の初期位置とサイズ、一括整列、起動ディスプレイ、初期速度と音量、HDR と mpv 引数、HW デコード、音声出力先、テーマ、表示密度、UI フォント、一覧幅、日英 UI 切替
 - 外部連携：ブラウザ拡張（Chrome や Edge などの Chromium 系）からの起動、再生位置引き継ぎ、キューやプレイリストへの追加、`yt-browser://` スキーム、Native Messaging
 - 更新と保守：Windows NSIS 版の GitHub Releases 自動更新（minisign 署名検証）、設定や購読のエクスポートとインポート、DB メンテナンス、診断情報 zip エクスポート、通知履歴
 
@@ -23,7 +23,9 @@
 - Rust（stable、1.100 以降。`.cargo/config.toml` の `global-min-publish-age` 適用に必要）
 - Python 3.10+（整合チェック・ビルド補助スクリプト用、標準ライブラリのみ）
 - Node.js 24+（Chrome 拡張 `extension/shared.test.js` の `node --test`・`node --check` 実行用、npm 依存なし）
-- 実行依存：yt-dlp（PATH または設定 `ytdlp.path` から解決）
+- 実行依存：`yt-dlp` と `deno`
+  `yt-dlp` は「設定 `ytdlp.path` → 同梱リソース → アプリ管理ディレクトリ → PATH」の 4 段、`deno` は「設定 `deno.path` → アプリ管理ディレクトリ → PATH」の 3 段で解決する。
+  いずれも初回セットアップや設定画面の「診断」節からアプリ管理ディレクトリへ自動導入（SHA-256 検証付き）でき、`winget` 等によるシステム導入も使える。
   Windows 配布物には既定の再生ワーカー `ytb-player.exe` と FFmpeg 9.1 LGPLv3 共有 DLL 群を同梱するため、外部 `mpv` の導入は不要（設定で `mpv` バックエンドを選ぶ場合のみ外部 `mpv` が必要）
 - ソースビルド依存（`ytb-player`）：LLVM（`LIBCLANG_PATH`）および `python scripts/download_ffmpeg.py` で取得する FFmpeg 9.1 LGPLv3 共有ライブラリ（詳細は [docs/ffmpeg-lgpl.md](docs/ffmpeg-lgpl.md) を参照）
 - インストーラ生成（任意）：NSIS（`makensis`）
@@ -49,13 +51,15 @@ python scripts/ci_changes.py --local-base origin/main --run  # 差分連動ロ�
 
 ## yt-dlp まわりの運用メモ
 
-- yt-dlp の解決順は「設定 `ytdlp.path` → 同梱リソース → PATH の `yt-dlp`」とする。
-  現在の運用はシステムインストール前提のため配布物はアプリ本体のみとし、同梱は今後の選択肢として残す
-- YouTube 解読のため yt-dlp が外部 JS ランタイムを要求する環境がある。
-  `deno` を PATH に入れておく
-- PO Token を要求される環境では、設定 `ytdlp.po_token`（設定画面の「依存コマンド」節）で値を yt-dlp 呼び出しへ伝達できる。
-  yt-dlp 側の手順（`--cookies` や外部プロバイダ）の利用も引き続き可能（bot 判定の回避手順は [docs/user-guide.md](docs/user-guide.md) の「bot 判定の回避（cookies.txt）」を参照）
-- アプリ内の「yt-dlp 更新」ボタンは `yt-dlp -U` を呼ぶ。システム管理のパスでは権限不足で失敗し得る
+- `yt-dlp` の解決順は「設定 `ytdlp.path` → 同梱リソース → アプリ管理ディレクトリ → PATH」の 4 段とする。
+  配布物には `yt-dlp` を同梱しないため、アプリ管理導入またはシステムインストールを使う。
+- YouTube 解読のため `yt-dlp` が外部 JS ランタイムを要求する環境がある。
+  `deno` の解決順は「設定 `deno.path` → アプリ管理ディレクトリ → PATH」の 3 段とし、アプリ管理ディレクトリまたは `deno.path` で解決したときは `--js-runtimes deno:<絶対パス>` で明示伝達する。
+- PO Token を要求される環境では、設定 `ytdlp.po_token`（設定画面の「依存コマンド」節）で値を `yt-dlp` 呼び出しへ伝達できる。
+  Windows では SQLite 保管時に DPAPI で暗号化される。
+  `yt-dlp` 側の手順（`--cookies` や外部プロバイダ）の利用も引き続き可能である（bot 判定の回避手順は [docs/user-guide.md](docs/user-guide.md) の「bot 判定の回避（cookies.txt）」を参照）。
+- アプリ内の「yt-dlp 更新」ボタンは、アプリ管理ディレクトリの `yt-dlp` なら検証付き再導入を実行し、それ以外のパスでは `yt-dlp -U` を呼ぶ。
+  システム管理のパスでは権限不足で失敗し得る。
 
 ## 文書
 

@@ -146,7 +146,7 @@ pub enum YtError {
 /// deno も同じ解決器から「設定 `deno.path` → 管理ディレクトリ → PATH」の順で解決する。
 #[derive(Clone)]
 pub struct YtDlpResolver {
-    /// 同梱リソース探索用のディレクトリ。Tauri の resource_dir を起動時に確定して保持する。
+    /// 同梱リソースのディレクトリを起動時に確定して保持する。
     resource_dir: Option<std::path::PathBuf>,
     /// アプリ管理ディレクトリ（`deps::managed` が検証付きで配置する `bin`）。未指定なら探索しない。
     managed_bin_dir: Option<PathBuf>,
