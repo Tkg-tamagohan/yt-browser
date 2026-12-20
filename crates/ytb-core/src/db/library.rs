@@ -13,6 +13,41 @@ pub struct PlaylistImportItem {
     pub published_at: Option<String>,
 }
 
+/// `library_search` Step B の点引き SQL。`playlist_items` は v29 の `idx_playlist_items_video`、
+/// `favorites` / `watch_later` は主キーの被覆索引を使って `EXISTS` を `SEARCH` 化する。
+const LIBRARY_SEARCH_STEP_B_SOURCES: [(LibrarySource, &str); 3] = [
+    (
+        LibrarySource::Favorites,
+        "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
+                v.channel_title, v.thumbnail_url
+         FROM videos v
+         WHERE v.video_id IN (SELECT value FROM json_each(?2))
+           AND (v.title LIKE ?1 ESCAPE '\\'
+                OR v.channel_title LIKE ?1 ESCAPE '\\')
+           AND EXISTS (SELECT 1 FROM favorites i WHERE i.video_id = v.video_id)",
+    ),
+    (
+        LibrarySource::Playlists,
+        "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
+                v.channel_title, v.thumbnail_url
+         FROM videos v
+         WHERE v.video_id IN (SELECT value FROM json_each(?2))
+           AND (v.title LIKE ?1 ESCAPE '\\'
+                OR v.channel_title LIKE ?1 ESCAPE '\\')
+           AND EXISTS (SELECT 1 FROM playlist_items i WHERE i.video_id = v.video_id)",
+    ),
+    (
+        LibrarySource::WatchLater,
+        "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
+                v.channel_title, v.thumbnail_url
+         FROM videos v
+         WHERE v.video_id IN (SELECT value FROM json_each(?2))
+           AND (v.title LIKE ?1 ESCAPE '\\'
+                OR v.channel_title LIKE ?1 ESCAPE '\\')
+           AND EXISTS (SELECT 1 FROM watch_later i WHERE i.video_id = v.video_id)",
+    ),
+];
+
 impl Db {
     /// `videos` 台帳への登録（お気に入り・プレイリスト追加の前段）。
     /// フィード由来でない動画は channel_id を `VideoRef` の値（または空文字）で
@@ -975,38 +1010,6 @@ impl Db {
                  LIMIT ?2",
             ),
         ];
-        const STEP_B_SOURCES: [(LibrarySource, &str); 3] = [
-            (
-                LibrarySource::Favorites,
-                "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
-                        v.channel_title, v.thumbnail_url
-                 FROM videos v
-                 WHERE v.video_id IN (SELECT value FROM json_each(?2))
-                   AND (v.title LIKE ?1 ESCAPE '\\'
-                        OR v.channel_title LIKE ?1 ESCAPE '\\')
-                   AND EXISTS (SELECT 1 FROM favorites i WHERE i.video_id = v.video_id)",
-            ),
-            (
-                LibrarySource::Playlists,
-                "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
-                        v.channel_title, v.thumbnail_url
-                 FROM videos v
-                 WHERE v.video_id IN (SELECT value FROM json_each(?2))
-                   AND (v.title LIKE ?1 ESCAPE '\\'
-                        OR v.channel_title LIKE ?1 ESCAPE '\\')
-                   AND EXISTS (SELECT 1 FROM playlist_items i WHERE i.video_id = v.video_id)",
-            ),
-            (
-                LibrarySource::WatchLater,
-                "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
-                        v.channel_title, v.thumbnail_url
-                 FROM videos v
-                 WHERE v.video_id IN (SELECT value FROM json_each(?2))
-                   AND (v.title LIKE ?1 ESCAPE '\\'
-                        OR v.channel_title LIKE ?1 ESCAPE '\\')
-                   AND EXISTS (SELECT 1 FROM watch_later i WHERE i.video_id = v.video_id)",
-            ),
-        ];
         self.with_read_tx(|conn| {
             let mut items: Vec<LibrarySearchItem> = Vec::new();
             let mut index: std::collections::HashMap<String, usize> =
@@ -1064,7 +1067,7 @@ impl Db {
             }
             // Step B: Step A で取り切っていないソースだけを対象に、採用済み video_id 集合を
             // 点引きして sources ラベルと空欄メタを補完する。
-            for (slot, &(source, sql)) in STEP_B_SOURCES.iter().enumerate() {
+            for (slot, &(source, sql)) in LIBRARY_SEARCH_STEP_B_SOURCES.iter().enumerate() {
                 if exhausted[slot] || items.is_empty() {
                     continue;
                 }
@@ -1347,5 +1350,76 @@ mod tests {
         assert_eq!(ch_id, "UC1234567890123456789012");
         assert_eq!(ch_title.as_deref(), Some("元CH"));
         assert_eq!(thumb.as_deref(), Some("https://t/new"));
+    }
+
+    fn explain_plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let n = stmt.parameter_count();
+        stmt.query_map(rusqlite::params_from_iter(vec!["x"; n]), |r| {
+            Ok(format!(
+                "{}|{}|{}|{}",
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    #[test]
+    fn library_search_step_b_uses_covering_indexes_without_scan() {
+        let db = Db::connect_in_memory().unwrap();
+        let conn = db.lock().unwrap();
+        for &(source, sql) in &LIBRARY_SEARCH_STEP_B_SOURCES {
+            let plan = explain_plan(&conn, sql);
+            assert!(
+                plan.contains("SEARCH i EXISTS USING COVERING INDEX")
+                    && plan.contains("(video_id=?)"),
+                "{source:?} の Step B 実行計画が video_id 索引検索になっていません:\n{plan}"
+            );
+            assert!(
+                !plan.contains("SCAN i"),
+                "{source:?} の Step B 実行計画に SCAN i が残っています:\n{plan}"
+            );
+            if source == LibrarySource::Playlists {
+                assert!(
+                    plan.contains("idx_playlist_items_video"),
+                    "Playlists の Step B が idx_playlist_items_video を使っていません:\n{plan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn migrate_v29_adds_playlist_items_video_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        for m in migrations::MIGRATIONS.iter().filter(|m| m.version < 29) {
+            conn.execute_batch(m.sql).unwrap();
+        }
+        let pl_sql = LIBRARY_SEARCH_STEP_B_SOURCES
+            .iter()
+            .find(|&&(s, _)| s == LibrarySource::Playlists)
+            .unwrap()
+            .1;
+        let before = explain_plan(&conn, pl_sql);
+        assert!(
+            before.contains("SCAN i EXISTS"),
+            "v28 までは SCAN i EXISTS が発生する前提:\n{before}"
+        );
+        for m in migrations::MIGRATIONS.iter().filter(|m| m.version == 29) {
+            conn.execute_batch(m.sql).unwrap();
+        }
+        let after = explain_plan(&conn, pl_sql);
+        assert!(
+            after.contains(
+                "SEARCH i EXISTS USING COVERING INDEX idx_playlist_items_video (video_id=?)"
+            ),
+            "v29 適用後に idx_playlist_items_video の索引検索になっていません:\n{after}"
+        );
+        assert!(!after.contains("SCAN i"), "{after}");
     }
 }
