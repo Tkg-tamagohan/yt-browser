@@ -529,6 +529,7 @@ pub struct SettingsCallbacks {
     pub on_select_quality: StrCb,
     pub on_select_player_backend: StrCb,
     pub on_toggle_navigate_on_play: UnitCb,
+    pub on_toggle_player_smtc: UnitCb,
     pub on_select_window_screen: StrCb,
     pub on_toggle_close_on_eof: UnitCb,
     pub on_select_tone_mapping: StrCb,

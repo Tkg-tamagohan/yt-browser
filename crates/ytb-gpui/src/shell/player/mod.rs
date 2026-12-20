@@ -328,6 +328,7 @@ impl ShellView {
             queue_title_changed = queue_panel_title_updated;
             self.apply_queue_effects(q_fx, cx);
         }
+        self.sync_smtc_meta_for_instance(instance_id, cx);
 
         should_notify_shell_on_player_state(PlayerStateNotifyInput {
             active_tab,

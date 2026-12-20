@@ -661,6 +661,14 @@ impl ShellView {
             .queue_store
             .queue_at(Some(pl_id))
             .and_then(|q| q.instance_id);
+        if let Some(inst_id) = running_id {
+            if self.player_switch_in_flight.contains(&inst_id) {
+                permit.release();
+                cx.notify();
+                return;
+            }
+            self.player_switch_in_flight.insert(inst_id);
+        }
 
         let players = Arc::clone(&self.players);
         let db = self.db.clone();
@@ -694,6 +702,9 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 permit.release();
+                if let Some(inst_id) = running_id {
+                    view.player_switch_in_flight.remove(&inst_id);
+                }
                 match res {
                     Ok(Ok(instance_id)) => {
                         if view

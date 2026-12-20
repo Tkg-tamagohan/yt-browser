@@ -2,20 +2,21 @@
 use super::manifest_cache::ManifestCache;
 use super::player::{
     prune_mpv_logs, screenshot_file_name, sync_wheel_lua, EndedSignal, EventPumpFn,
-    FrameDropSnapshot, MpvPlayer, SpawnOptions, LOADING_GRACE, MAX_RESTARTS, MPV_LOG_KEEP,
-    RECOVERY_WINDOW,
+    FrameDropSnapshot, MpvPlayer, SmtcMetaUpdate, SpawnOptions, LOADING_GRACE, MAX_RESTARTS,
+    MPV_LOG_KEEP, RECOVERY_WINDOW,
 };
 use super::prefetch::{PrefetchContext, PrefetchStatus};
 use super::{
     close_instance_on_end, close_on_eof_enabled, demuxer_max_back_bytes_arg, demuxer_max_bytes_arg,
     hwdec_mode, initial_speed, initial_volume, is_valid_hdr_compute_peak, is_valid_pip_geometry,
-    is_valid_tone_mapping, network_timeout_ms, player_backend, resolve_worker_program,
-    screen_index_of, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT,
-    SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING, SETTING_MPV_DEMUXER_MAX_BACK_BYTES,
-    SETTING_MPV_DEMUXER_MAX_BYTES, SETTING_MPV_EXTRA_ARGS, SETTING_MPV_HWDEC,
-    SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_GEOMETRY, SETTING_PLAYER_BACKEND,
-    SETTING_PLAYER_CLOSE_ON_EOF, SETTING_PLAYER_INITIAL_SPEED, SETTING_PLAYER_INITIAL_VOLUME,
-    SETTING_WHEEL_VOLUME_DELTA, SETTING_WINDOW_SCREEN,
+    is_valid_tone_mapping, network_timeout_ms, parse_default_on_bool, player_backend,
+    resolve_worker_program, screen_index_of, MpvError, PlayerBackend, DEFAULT_PIP_GEOMETRY,
+    DEFAULT_YTDL_FORMAT, SETTING_HDR_COMPUTE_PEAK, SETTING_HDR_TONE_MAPPING,
+    SETTING_MPV_DEMUXER_MAX_BACK_BYTES, SETTING_MPV_DEMUXER_MAX_BYTES, SETTING_MPV_EXTRA_ARGS,
+    SETTING_MPV_HWDEC, SETTING_MPV_NETWORK_TIMEOUT_MS, SETTING_PIP_GEOMETRY,
+    SETTING_PLAYER_BACKEND, SETTING_PLAYER_CLOSE_ON_EOF, SETTING_PLAYER_INITIAL_SPEED,
+    SETTING_PLAYER_INITIAL_VOLUME, SETTING_PLAYER_SMTC, SETTING_WHEEL_VOLUME_DELTA,
+    SETTING_WINDOW_SCREEN,
 };
 use crate::db::Db;
 use crate::model::{PlayerAction, PlayerEnded, PlayerState, QueueArmItem};
@@ -309,6 +310,9 @@ impl PlayerManager {
                     .setting_get(SETTING_PLAYER_INITIAL_VOLUME)
                     .ok()
                     .flatten(),
+            ),
+            smtc_enabled: parse_default_on_bool(
+                self.db.setting_get(SETTING_PLAYER_SMTC).ok().flatten(),
             ),
         };
         let prefetch_ctx = Some(PrefetchContext {
@@ -686,6 +690,57 @@ impl PlayerManager {
         for p in players {
             p.reevaluate_prefetch();
         }
+    }
+
+    /// 指定インスタンスの同梱 `ytb-player` へ `set-smtc-meta` を送信する（Issue #514）。
+    /// 外部 `mpv` バックエンドでは何もせず `Ok(())` を返す。
+    pub async fn set_smtc_meta(
+        &self,
+        instance_id: u32,
+        update: SmtcMetaUpdate,
+    ) -> Result<(), MpvError> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        }
+        .ok_or(MpvError::NoSuchInstance(instance_id))?;
+        player.set_smtc_meta(&update).await
+    }
+
+    /// `player.smtc` 設定の変更を稼働中の全 `ytb-player` インスタンスへ即時反映する（Issue #514）。
+    /// `spawn_opts` / 再反映スナップショットは同期的に更新したうえで、各 IPC 送信を並行実行する。
+    /// 外部 `mpv` バックエンドでは何もしない。
+    pub async fn set_smtc_enabled_all(&self, enabled: bool) {
+        let targets: Vec<Arc<MpvPlayer>> = {
+            let players = lock(&self.players);
+            players
+                .values()
+                .filter(|e| e.player.record_smtc_enabled(enabled))
+                .map(|e| e.player.clone())
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let patch = SmtcMetaUpdate {
+            enabled: Some(enabled),
+            ..SmtcMetaUpdate::default()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for p in targets {
+            let patch = patch.clone();
+            set.spawn(async move {
+                if let Err(e) = p.set_smtc_meta(&patch).await {
+                    tracing::warn!(
+                        instance_id = p.instance_id(),
+                        enabled,
+                        error = %e,
+                        "SMTC 有効状態の即時反映に失敗"
+                    );
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
     }
 
     /// `player_close` の実体。最終位置を保存してから mpv を止める。

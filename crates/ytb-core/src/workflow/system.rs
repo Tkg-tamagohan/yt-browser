@@ -105,6 +105,12 @@ pub async fn settings_set(
         players.refresh_prefetch_all();
     }
 
+    // SMTC 有効設定（Issue #514）の変更を稼働中全 `ytb-player` へ即時反映する。
+    if key == crate::mpv::SETTING_PLAYER_SMTC {
+        let enabled = crate::mpv::parse_default_on_bool(Some(value.to_string()));
+        players.set_smtc_enabled_all(enabled).await;
+    }
+
     // コミット済みの値を載せて変更を通知する。秘匿設定はイベント経路への露出を
     // 防ぐため空文字へ伏せる（設計書 §3.2、FR-97）。
     let emit_value = mask_setting_event_value(key, value.to_string());
@@ -204,6 +210,10 @@ pub async fn data_import(
     // 稼働中インスタンスの旧条件先読みを即時破棄して再評価する。
     players.refresh_prefetch_all();
     for (key, after) in outcome.changed {
+        if key == crate::mpv::SETTING_PLAYER_SMTC {
+            let enabled = crate::mpv::parse_default_on_bool(after.clone());
+            players.set_smtc_enabled_all(enabled).await;
+        }
         let value = mask_setting_event_value(&key, after.unwrap_or_default());
         emit_event(
             sink,

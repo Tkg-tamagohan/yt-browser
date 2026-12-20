@@ -68,6 +68,9 @@ pub(crate) struct SpawnOptions {
     /// `--volume` に渡す初期音量（設定 `player.initial_volume`、
     /// FR-39・仕様決定 BO）。呼び出し側で受理範囲へ解決済み。
     pub(crate) initial_volume: f64,
+    /// Windows SMTC 連携を有効にするか（設定 `player.smtc`、Issue #514）。
+    /// `PlayerBackend::YtbPlayer` の起動時のみ `--smtc=yes` / `--smtc=no` として付与する。
+    pub(crate) smtc_enabled: bool,
 }
 
 /// SpawnOptions から mpv の起動引数を組み立てる。初回 spawn と自動再起動
@@ -167,6 +170,11 @@ pub(super) fn mpv_args(
     // 再生開始時の字幕は既定オフとする（Issue #428）。
     // `mpv.extra_args` より前に配置して後勝ち上書きを維持する。
     args.push("--sid=no".into());
+    // Windows SMTC 連携（Issue #514）。同梱 ytb-player 専用フラグのため外部 mpv へは絶対に渡さない。
+    if opts.backend == PlayerBackend::YtbPlayer {
+        let value = if opts.smtc_enabled { "yes" } else { "no" };
+        args.push(format!("--smtc={value}"));
+    }
     // 汎用追加引数は末尾に置き、必要なら固定引数を上書きできるようにする。
     // 無効な引数は mpv の起動失敗として MpvError::Spawn の通知経路に乗る（暫定）
     if let Some(extra) = &opts.extra_args {
@@ -501,6 +509,7 @@ mod tests {
             log_dir: Some(dir.clone()),
             initial_speed: 1.0,
             initial_volume: 100.0,
+            smtc_enabled: true,
         };
         let mpv_log = log_file_path(&opts, 1, 1).unwrap();
         assert!(mpv_log
@@ -597,6 +606,7 @@ mod tests {
             log_dir: None,
             initial_speed: 1.0,
             initial_volume: 100.0,
+            smtc_enabled: true,
         };
         let args = mpv_args(&opts, Path::new("/tmp/test.sock"), None);
         assert!(
@@ -637,6 +647,7 @@ mod tests {
             log_dir: None,
             initial_speed: 1.0,
             initial_volume: 100.0,
+            smtc_enabled: true,
         };
         let raw_args = |opts: &SpawnOptions| -> Vec<String> {
             mpv_args(opts, Path::new("/tmp/test.sock"), None)
@@ -707,6 +718,7 @@ mod tests {
             log_dir: None,
             initial_speed: 1.0,
             initial_volume: 100.0,
+            smtc_enabled: true,
         };
         let args = mpv_args(&opts, Path::new("/tmp/test.sock"), None);
         let default_pos = args
@@ -721,5 +733,66 @@ mod tests {
             default_pos < extra_pos,
             "--sid=no は extra_args より手前に配置して後勝ち上書きを維持すること: {args:?}"
         );
+    }
+
+    #[test]
+    fn mpv_args_passes_smtc_only_for_ytb_player() {
+        let base = |backend: PlayerBackend, smtc_enabled: bool| SpawnOptions {
+            backend,
+            worker_program: PathBuf::from(if backend == PlayerBackend::YtbPlayer {
+                "ytb-player"
+            } else {
+                "mpv"
+            }),
+            video_id: "vid".into(),
+            start_sec: 0.0,
+            ytdl_format: "best".into(),
+            ytdlp_path: None,
+            po_token: None,
+            js_runtime_deno: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            window_geometry: crate::mpv::DEFAULT_PIP_GEOMETRY.to_string(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 0,
+            hwdec: "auto-safe".into(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+            smtc_enabled,
+        };
+
+        let ytb_on = mpv_args(
+            &base(PlayerBackend::YtbPlayer, true),
+            Path::new("/tmp/test.sock"),
+            None,
+        );
+        assert!(ytb_on.iter().any(|a| a == "--smtc=yes"));
+        assert!(!ytb_on.iter().any(|a| a == "--smtc=no"));
+
+        let ytb_off = mpv_args(
+            &base(PlayerBackend::YtbPlayer, false),
+            Path::new("/tmp/test.sock"),
+            None,
+        );
+        assert!(ytb_off.iter().any(|a| a == "--smtc=no"));
+        assert!(!ytb_off.iter().any(|a| a == "--smtc=yes"));
+
+        for smtc in [true, false] {
+            let mpv = mpv_args(
+                &base(PlayerBackend::Mpv, smtc),
+                Path::new("/tmp/test.sock"),
+                None,
+            );
+            assert!(
+                !mpv.iter().any(|a| a.starts_with("--smtc")),
+                "外部 mpv へ --smtc を渡さないこと: {mpv:?}"
+            );
+        }
     }
 }

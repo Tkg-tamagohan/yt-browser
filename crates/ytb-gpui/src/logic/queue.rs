@@ -13,6 +13,7 @@ use ytb_core::model::{
     PlayerEnded, PlaylistEntry, PlaylistQueueState, QueueArmItem, QueueItem, QueueSnapshot,
     VideoRef,
 };
+use ytb_core::ports::MediaTransportAction;
 pub use ytb_core::workflow::queue::MAX_QUEUE_ITEMS;
 
 /// キュー項目数が上限（`MAX_QUEUE_ITEMS`）に達して追加できないことを表すエラー。
@@ -318,6 +319,87 @@ impl SavePlaylistInputState {
                 || self.target_key != Some(selected_key)
                 || !selected_queue_has_items)
     }
+}
+
+/// SMTC の次曲・前曲アクションに対するキュー遷移先情報（Issue #514）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueStepTarget {
+    pub key: QueueKey,
+    pub target_index: usize,
+    pub target_uid: i64,
+    pub target_video_id: String,
+}
+
+/// キューの長さ・現在位置・ループモード・再生中フラグから、SMTC 次曲・前曲の遷移先位置を返す。
+/// 単発再生や空キュー、`LoopMode::All` での 1 件キューでは `None` を返す。
+pub fn smtc_step_target_index(
+    len: usize,
+    index: usize,
+    loop_mode: LoopMode,
+    playing_current: bool,
+    action: MediaTransportAction,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if loop_mode == LoopMode::All {
+        if len < 2 {
+            return None;
+        }
+        return match action {
+            MediaTransportAction::Next => {
+                if !playing_current {
+                    Some(index % len)
+                } else {
+                    Some((index + 1) % len)
+                }
+            }
+            MediaTransportAction::Previous => {
+                if index == 0 {
+                    Some(len - 1)
+                } else {
+                    Some((index - 1).min(len - 1))
+                }
+            }
+        };
+    }
+    match action {
+        MediaTransportAction::Next => {
+            if !playing_current {
+                (index < len).then_some(index)
+            } else {
+                (index + 1 < len).then_some(index + 1)
+            }
+        }
+        MediaTransportAction::Previous => (index > 0).then(|| (index - 1).min(len - 1)),
+    }
+}
+
+/// キューの長さ・現在位置・ループモード・再生中フラグから `(can_next, can_previous)` を返す。
+pub fn smtc_nav_availability_for(
+    len: usize,
+    index: usize,
+    loop_mode: LoopMode,
+    playing_current: bool,
+) -> (bool, bool) {
+    (
+        smtc_step_target_index(
+            len,
+            index,
+            loop_mode,
+            playing_current,
+            MediaTransportAction::Next,
+        )
+        .is_some(),
+        smtc_step_target_index(
+            len,
+            index,
+            loop_mode,
+            playing_current,
+            MediaTransportAction::Previous,
+        )
+        .is_some(),
+    )
 }
 
 /// 非エラーの `player://ended` で通常終了トーストを送出すべきか判定する（仕様決定 AA）。
@@ -788,6 +870,78 @@ impl QueueStore {
             .get(&instance_id)
             .copied()
             .unwrap_or(LoopMode::None)
+    }
+
+    /// 指定インスタンスにおける SMTC の `(can_next, can_previous)` を返す（Issue #514）。
+    /// 単発再生（キュー非所属）は `(false, false)`、`LoopMode::All` かつ 2 件以上なら `(true, true)`。
+    pub fn smtc_nav_availability(&self, instance_id: u32) -> (bool, bool) {
+        let Some(key) = self.queue_key_of_instance(instance_id) else {
+            return (false, false);
+        };
+        let Some(q) = self.queues.get(&key) else {
+            return (false, false);
+        };
+        smtc_nav_availability_for(
+            q.items.len(),
+            q.index,
+            self.loop_mode(instance_id),
+            q.playing_current,
+        )
+    }
+
+    /// 指定インスタンスに対する SMTC 次曲・前曲アクションの遷移先項目を返す（Issue #514）。
+    pub fn smtc_step_target(
+        &self,
+        instance_id: u32,
+        action: MediaTransportAction,
+    ) -> Option<QueueStepTarget> {
+        let key = self.queue_key_of_instance(instance_id)?;
+        let q = self.queues.get(&key)?;
+        let target_index = smtc_step_target_index(
+            q.items.len(),
+            q.index,
+            self.loop_mode(instance_id),
+            q.playing_current,
+            action,
+        )?;
+        let entry = q.items.get(target_index)?;
+        Some(QueueStepTarget {
+            key,
+            target_index,
+            target_uid: entry.uid,
+            target_video_id: entry.video_id.clone(),
+        })
+    }
+
+    /// SMTC 操作による `player_switch` 成功後にキュー位置を更新し、永続化と再武装を積む。
+    pub fn apply_smtc_step_switched(
+        &mut self,
+        key: QueueKey,
+        instance_id: u32,
+        target_uid: i64,
+        target_video_id: &str,
+    ) -> QueueEffects {
+        let mut fx = QueueEffects::default();
+        let Some(q) = self.queues.get_mut(&key) else {
+            return fx;
+        };
+        if q.instance_id != Some(instance_id) || q.items.is_empty() {
+            return fx;
+        }
+        if let Some(pos) = q.items.iter().position(|item| item.uid == target_uid) {
+            q.index = pos;
+            q.playing_current = true;
+        } else {
+            q.index = q.index.min(q.items.len() - 1);
+            q.playing_current = false;
+        }
+        self.persist_for_key(key, &mut fx);
+        fx.push_arm(ArmTarget::Latest {
+            instance_id,
+            is_cycle_loop: false,
+            override_video_id: Some(target_video_id.to_string()),
+        });
+        fx
     }
 
     pub fn armed_seq(&self, instance_id: u32) -> u64 {
@@ -2453,5 +2607,147 @@ mod tests {
         // open == true でも target_key == None のときは不一致として閉鎖（true）
         st.target_key = None;
         assert!(st.should_close_after_effects(None, false, true));
+    }
+
+    /// QL-SMTC: SMTC の `(can_next, can_previous)` と `Next`/`Previous` 純粋ステップ（Issue #514）。
+    #[test]
+    fn ql_smtc_nav_availability_and_step_targets() {
+        let mut store = QueueStore::new();
+        // 単発再生（キュー非所属）
+        assert_eq!(store.smtc_nav_availability(99), (false, false));
+        assert!(store
+            .smtc_step_target(99, MediaTransportAction::Next)
+            .is_none());
+        assert!(store
+            .smtc_step_target(99, MediaTransportAction::Previous)
+            .is_none());
+
+        // 1 件キュー（LoopMode::All でもラップ遷移しない）
+        let single = vec![store.new_entry("v1")];
+        let _ = store.start_queue(None, String::new(), single, 0, 1);
+        assert_eq!(store.smtc_nav_availability(1), (false, false));
+        let _ = store.cycle_loop(1); // All
+        assert_eq!(store.loop_mode(1), LoopMode::All);
+        assert_eq!(store.smtc_nav_availability(1), (false, false));
+        assert!(store
+            .smtc_step_target(1, MediaTransportAction::Next)
+            .is_none());
+
+        // 3 件キュー（LoopMode::None）: 先頭・中央・末尾
+        let e1 = store.new_entry("a");
+        let e2 = store.new_entry("b");
+        let e3 = store.new_entry("c");
+        let (u1, u2, u3) = (e1.uid, e2.uid, e3.uid);
+        let _ = store.start_queue(Some(7), "PL".into(), vec![e1, e2, e3], 0, 2);
+        assert_eq!(store.smtc_nav_availability(2), (true, false));
+        assert!(store
+            .smtc_step_target(2, MediaTransportAction::Previous)
+            .is_none());
+        let step_next = store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .unwrap();
+        assert_eq!(
+            (
+                step_next.target_index,
+                step_next.target_uid,
+                step_next.target_video_id.as_str()
+            ),
+            (1, u2, "b")
+        );
+
+        let fx = store.apply_smtc_step_switched(Some(7), 2, u2, "b");
+        assert!(!fx.persist_jobs.is_empty());
+        assert_eq!(
+            fx.arm_targets,
+            vec![ArmTarget::Latest {
+                instance_id: 2,
+                is_cycle_loop: false,
+                override_video_id: Some("b".to_string()),
+            }]
+        );
+        assert_eq!(store.smtc_nav_availability(2), (true, true));
+        let step_prev = store
+            .smtc_step_target(2, MediaTransportAction::Previous)
+            .unwrap();
+        assert_eq!(
+            (
+                step_prev.target_index,
+                step_prev.target_uid,
+                step_prev.target_video_id.as_str()
+            ),
+            (0, u1, "a")
+        );
+
+        let _ = store.apply_smtc_step_switched(Some(7), 2, u3, "c");
+        assert_eq!(store.smtc_nav_availability(2), (false, true));
+        assert!(store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .is_none());
+
+        // LoopMode::All で 2 件以上なら両方向ラップ可
+        let _ = store.cycle_loop(2); // All
+        assert_eq!(store.loop_mode(2), LoopMode::All);
+        assert_eq!(store.smtc_nav_availability(2), (true, true));
+        let wrap_next = store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .unwrap();
+        assert_eq!((wrap_next.target_index, wrap_next.target_uid), (0, u1));
+        let _ = store.apply_smtc_step_switched(Some(7), 2, u1, "a");
+        let wrap_prev = store
+            .smtc_step_target(2, MediaTransportAction::Previous)
+            .unwrap();
+        assert_eq!((wrap_prev.target_index, wrap_prev.target_uid), (2, u3));
+
+        // LoopMode::One でも手動の SMTC Next/Previous は隣接項目へ遷移可（端では無効、1 件キューも不可）
+        let _ = store.cycle_loop(1); // One
+        assert_eq!(store.loop_mode(1), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(1), (false, false));
+        assert!(store
+            .smtc_step_target(1, MediaTransportAction::Next)
+            .is_none());
+        assert!(store
+            .smtc_step_target(1, MediaTransportAction::Previous)
+            .is_none());
+
+        let _ = store.cycle_loop(2); // One（現在位置は u1 / index 0）
+        assert_eq!(store.loop_mode(2), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(2), (true, false));
+        assert!(store
+            .smtc_step_target(2, MediaTransportAction::Previous)
+            .is_none());
+        let one_next = store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .unwrap();
+        assert_eq!((one_next.target_index, one_next.target_uid), (1, u2));
+        let _ = store.apply_smtc_step_switched(Some(7), 2, u2, "b");
+        assert_eq!(store.loop_mode(2), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(2), (true, true));
+        let one_prev = store
+            .smtc_step_target(2, MediaTransportAction::Previous)
+            .unwrap();
+        assert_eq!((one_prev.target_index, one_prev.target_uid), (0, u1));
+        let one_mid_next = store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .unwrap();
+        assert_eq!(
+            (one_mid_next.target_index, one_mid_next.target_uid),
+            (2, u3)
+        );
+        let _ = store.apply_smtc_step_switched(Some(7), 2, u3, "c");
+        assert_eq!(store.loop_mode(2), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(2), (false, true));
+        assert!(store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .is_none());
+
+        // 再生中項目削除直後（playing_current == false）は index 自身を Next 対象とする
+        assert_eq!(
+            smtc_nav_availability_for(2, 1, LoopMode::None, false),
+            (true, true)
+        );
+        assert_eq!(
+            smtc_step_target_index(2, 1, LoopMode::None, false, MediaTransportAction::Next),
+            Some(1)
+        );
     }
 }

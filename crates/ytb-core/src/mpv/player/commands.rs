@@ -14,6 +14,90 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
+/// `ytb-player` 向け `set-smtc-meta` IPC コマンドの差分更新ペイロード（Issue #514）。
+///
+/// `None` のフィールドは送信対象から省略し、`Some(None)` は `null`（クリア）として送る。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SmtcMetaUpdate {
+    pub title: Option<Option<String>>,
+    pub artist: Option<Option<String>>,
+    pub can_next: Option<bool>,
+    pub can_previous: Option<bool>,
+    pub enabled: Option<bool>,
+}
+
+impl SmtcMetaUpdate {
+    /// 全フィールドが未指定なら `true` を返す。
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.artist.is_none()
+            && self.can_next.is_none()
+            && self.can_previous.is_none()
+            && self.enabled.is_none()
+    }
+
+    /// 既存スナップショットへ差分パッチを上書き反映する（`respawn` 再反映用）。
+    pub(super) fn merge_from(&mut self, patch: &Self) {
+        if let Some(ref title) = patch.title {
+            self.title = Some(title.clone());
+        }
+        if let Some(ref artist) = patch.artist {
+            self.artist = Some(artist.clone());
+        }
+        if let Some(can_next) = patch.can_next {
+            self.can_next = Some(can_next);
+        }
+        if let Some(can_previous) = patch.can_previous {
+            self.can_previous = Some(can_previous);
+        }
+        if let Some(enabled) = patch.enabled {
+            self.enabled = Some(enabled);
+        }
+    }
+}
+
+/// PR 3A 契約の `["set-smtc-meta", {...}]` IPC コマンド配列を組み立てる。
+/// 全フィールドが未指定のときは送信不要として `None` を返す。
+pub(super) fn build_set_smtc_meta_command(
+    update: &SmtcMetaUpdate,
+) -> Option<Vec<serde_json::Value>> {
+    if update.is_empty() {
+        return None;
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(ref title) = update.title {
+        payload.insert(
+            "title".to_string(),
+            match title {
+                Some(t) => json!(t),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+    if let Some(ref artist) = update.artist {
+        payload.insert(
+            "artist".to_string(),
+            match artist {
+                Some(a) => json!(a),
+                None => serde_json::Value::Null,
+            },
+        );
+    }
+    if let Some(can_next) = update.can_next {
+        payload.insert("can_next".to_string(), json!(can_next));
+    }
+    if let Some(can_previous) = update.can_previous {
+        payload.insert("can_previous".to_string(), json!(can_previous));
+    }
+    if let Some(enabled) = update.enabled {
+        payload.insert("enabled".to_string(), json!(enabled));
+    }
+    Some(vec![
+        json!("set-smtc-meta"),
+        serde_json::Value::Object(payload),
+    ])
+}
+
 impl MpvPlayer {
     /// `ytb-player` / 外部 `mpv` 双方で共通の `set_property` IPC を送信する。
     async fn set_property_ipc(
@@ -322,6 +406,35 @@ impl MpvPlayer {
                 .and_then(foreground::native_window_id),
             PlayerBackend::Mpv => None,
         }
+    }
+
+    /// 最新の SMTC 有効フラグを `spawn_opts` と再反映スナップショットへ記録する。
+    /// 外部 `mpv` では何もせず `false` を返す。
+    pub(crate) fn record_smtc_enabled(&self, enabled: bool) -> bool {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return false;
+        }
+        lock(&self.spawn_opts).smtc_enabled = enabled;
+        lock(&self.last_smtc_meta).enabled = Some(enabled);
+        true
+    }
+
+    /// 同梱 `ytb-player` へ `set-smtc-meta` IPC を送信する（外部 `mpv` 時は no-op）。
+    /// `respawn` 時に最新状態を再反映できるよう、IPC 送信前に内部スナップショットと
+    /// `spawn_opts.smtc_enabled` を更新する。
+    pub(crate) async fn set_smtc_meta(&self, update: &SmtcMetaUpdate) -> Result<(), MpvError> {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return Ok(());
+        }
+        lock(&self.last_smtc_meta).merge_from(update);
+        if let Some(enabled) = update.enabled {
+            lock(&self.spawn_opts).smtc_enabled = enabled;
+        }
+        let Some(cmd) = build_set_smtc_meta_command(update) else {
+            return Ok(());
+        };
+        self.ipc.read().await.command(cmd).await?;
+        Ok(())
     }
 
     /// 再生窓の一括整列。格子セル geometry（`WxH+x+y`）を上限枠として動画 DAR へ

@@ -227,6 +227,14 @@ pub fn diff_settings_form_state(
         saved.navigate_on_play,
         current.navigate_on_play,
     );
+    push_toggle(
+        &mut items,
+        ytb_core::mpv::SETTING_PLAYER_SMTC,
+        "settings.player.title",
+        "settings.player.smtc",
+        saved.player_smtc,
+        current.player_smtc,
+    );
 
     // 4. 再生窓
     push_select(

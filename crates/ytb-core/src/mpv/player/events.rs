@@ -5,7 +5,7 @@ use crate::model::{PlayStatus, PlayerAction};
 use crate::mpv::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
 use crate::mpv::player_args::video_aspect_of;
 use crate::mpv::IpcEvent;
-use crate::ports::{emit_event, AppEvent};
+use crate::ports::{emit_event, AppEvent, MediaTransportAction};
 use crate::util::lock;
 use std::future::Future;
 use std::pin::Pin;
@@ -164,6 +164,17 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     player.mark_healthy();
                     player.on_file_loaded_for_prefetch();
                 }
+                "smtc-action" => {
+                    if let Some(action) = parse_smtc_action(&data) {
+                        emit_event(
+                            player.events.as_ref(),
+                            AppEvent::PlayerMediaAction {
+                                instance_id: player.instance_id(),
+                                action,
+                            },
+                        );
+                    }
+                }
                 _ => {}
             },
             IpcEvent::Disconnected => {
@@ -183,6 +194,16 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                 let _ = player.ended_tx.send(EndedSignal::plain("process_exit"));
             }
         }
+    }
+}
+
+/// `smtc-action` IPC イベントペイロードを `MediaTransportAction` へ変換する。
+/// 未知の `action` 値や文字列以外の値は `None` を返して無視する。
+pub(super) fn parse_smtc_action(data: &serde_json::Value) -> Option<MediaTransportAction> {
+    match data.get("action").and_then(serde_json::Value::as_str) {
+        Some("next") => Some(MediaTransportAction::Next),
+        Some("previous") => Some(MediaTransportAction::Previous),
+        _ => None,
     }
 }
 

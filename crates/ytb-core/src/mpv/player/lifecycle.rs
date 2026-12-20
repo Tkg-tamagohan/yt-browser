@@ -1,4 +1,5 @@
 //! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
+use super::commands::{build_set_smtc_meta_command, SmtcMetaUpdate};
 use super::guarded_state::GuardedPlayerState;
 use super::state::{
     clone_ipc_error, ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState,
@@ -90,6 +91,21 @@ pub(super) fn respawn_sid_arg(sid: &str) -> Option<String> {
     }
 }
 
+/// 自動再起動（`respawn`）後に `ytb-player` へ再反映する `SmtcMetaUpdate` を構築する。
+/// 外部 `mpv` 時および一度もメタ情報を保持していない場合（`--smtc=yes|no` のみで足りる）は `None`。
+pub(super) fn respawn_smtc_meta_update(
+    backend: PlayerBackend,
+    smtc_enabled: bool,
+    last_meta: &SmtcMetaUpdate,
+) -> Option<SmtcMetaUpdate> {
+    if backend != PlayerBackend::YtbPlayer || last_meta.is_empty() {
+        return None;
+    }
+    let mut restore = last_meta.clone();
+    restore.enabled = Some(smtc_enabled);
+    Some(restore)
+}
+
 impl MpvPlayer {
     /// mpv を起動し、IPC ソケットに接続してプロパティ監視とファイルロードを行う。
     /// イベントポンプ（IPC イベント→状態変換）は player 内部が所有し、
@@ -166,6 +182,7 @@ impl MpvPlayer {
             runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
+            last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {
@@ -456,6 +473,16 @@ impl MpvPlayer {
                 .command(vec![json!("set_property"), json!(name), value])
                 .await;
         }
+        // `ytb-player` 再起動後に最新の SMTC 有効状態と直前メタ情報を再反映する。
+        // 起動引数 `--smtc=` の構築後に設定が更新されていても最新値を引き継ぐ。
+        let smtc_restore = {
+            let current_enabled = lock(&self.spawn_opts).smtc_enabled;
+            let last_meta = lock(&self.last_smtc_meta).clone();
+            respawn_smtc_meta_update(opts.backend, current_enabled, &last_meta)
+        };
+        if let Some(cmd) = smtc_restore.as_ref().and_then(build_set_smtc_meta_command) {
+            let _ = self.ipc.read().await.command(cmd).await;
+        }
         Ok(())
     }
 
@@ -596,6 +623,7 @@ impl MpvPlayer {
             log_dir: None,
             initial_speed: 1.0,
             initial_volume: 100.0,
+            smtc_enabled: true,
         };
         Arc::new(Self {
             instance_id,
@@ -616,6 +644,7 @@ impl MpvPlayer {
             runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
+            last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {
@@ -761,6 +790,7 @@ impl MpvPlayer {
             log_dir: None,
             initial_speed: 1.0,
             initial_volume: 100.0,
+            smtc_enabled: true,
         };
         Arc::new(Self {
             instance_id,
@@ -781,6 +811,7 @@ impl MpvPlayer {
             runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
+            last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {
@@ -903,6 +934,7 @@ impl MpvPlayer {
             log_dir: None,
             initial_speed: 1.0,
             initial_volume: 100.0,
+            smtc_enabled: true,
         };
         let player = Arc::new(Self {
             instance_id: 1,
@@ -923,6 +955,7 @@ impl MpvPlayer {
             runtime_errors: Mutex::new(RuntimeErrorLogBuffer::default()),
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
+            last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {
