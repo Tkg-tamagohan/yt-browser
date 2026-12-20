@@ -821,49 +821,148 @@ fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mute
     }
 }
 
-/// 転送層の疑似サーバは OS ごとに別実装（Unix は UnixListener、Windows は
-/// NamedPipeServer）なので、テストモジュールも cfg で分割する。
-#[cfg(all(test, unix))]
-mod tests {
+/// Unix / Windows 双方のテストモジュールから共有する OS 非依存の疑似サーバと検証ケース。
+#[cfg(test)]
+mod shared_tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::UnixListener;
+    use tokio::io::{AsyncRead, AsyncWrite};
 
-    /// 疑似 mpv: コマンドを 1 つ受けて応答し、イベント行を 1 つ流す。
-    async fn fake_mpv_server(sock: &Path, event_line: &'static str) -> tokio::task::JoinHandle<()> {
-        let listener = UnixListener::bind(sock).unwrap();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (r, mut w) = stream.into_split();
-            let mut lines = BufReader::new(r).lines();
-            // コマンド 1 件を受けて応答し、イベント行を 1 つ流す
-            if let Ok(Some(line)) = lines.next_line().await {
-                let v: Value = serde_json::from_str(&line).unwrap();
-                let req_id = v["request_id"].as_u64().unwrap();
-                let cmd = v["command"][0].as_str().unwrap();
-                let reply = if cmd == "get_property" {
-                    json!({"request_id": req_id, "error": "success", "data": 42.0})
-                } else {
-                    json!({"request_id": req_id, "error": "success"})
-                };
-                w.write_all((reply.to_string() + "\n").as_bytes())
-                    .await
-                    .unwrap();
-                if !event_line.is_empty() {
-                    w.write_all(event_line.as_bytes()).await.unwrap();
-                    w.write_all(b"\n").await.unwrap();
-                }
+    /// 疑似 mpv: コマンドを 1 つ受けて応答し、必要ならイベント行を 1 つ流す。
+    pub(super) async fn serve_mpv_session<R, W>(reader: R, mut writer: W, event_line: &'static str)
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let mut lines = BufReader::new(reader).lines();
+        if let Ok(Some(line)) = lines.next_line().await {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let req_id = v["request_id"].as_u64().unwrap();
+            let cmd = v["command"][0].as_str().unwrap();
+            let reply = if cmd == "get_property" {
+                json!({"request_id": req_id, "error": "success", "data": 42.0})
+            } else {
+                json!({"request_id": req_id, "error": "success"})
+            };
+            writer
+                .write_all((reply.to_string() + "\n").as_bytes())
+                .await
+                .unwrap();
+            if !event_line.is_empty() {
+                writer.write_all(event_line.as_bytes()).await.unwrap();
+                writer.write_all(b"\n").await.unwrap();
             }
-        })
+        }
     }
 
-    #[tokio::test]
-    async fn command_reply_matched_by_request_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("t.sock");
-        let server = fake_mpv_server(&sock, "").await;
+    /// 接続を受けて応答せず保持し、コマンド行を 1 件読んだら `got_tx` を通知して `drop_rx` で切断する。
+    pub(super) async fn serve_disconnect_session<R, W>(
+        reader: R,
+        _writer: W,
+        got_tx: oneshot::Sender<()>,
+        drop_rx: oneshot::Receiver<()>,
+    ) where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let mut lines = BufReader::new(reader).lines();
+        if lines.next_line().await.unwrap().is_some() {
+            let _ = got_tx.send(());
+        }
+        let _ = drop_rx.await;
+    }
+
+    /// 3 件のコマンドを受信後、逆順かつ 2 件目を mpv エラーにして応答する。
+    pub(super) async fn serve_batch_reverse_replies<R, W>(reader: R, mut writer: W)
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let mut lines = BufReader::new(reader).lines();
+        let mut reqs = Vec::new();
+        for _ in 0..3 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            reqs.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        let replies = [
+            json!({"request_id": reqs[2]["request_id"], "error": "success", "data": "c"}),
+            json!({"request_id": reqs[1]["request_id"], "error": "property unavailable"}),
+            json!({"request_id": reqs[0]["request_id"], "error": "success", "data": 1}),
+        ];
+        for r in replies {
+            writer
+                .write_all((r.to_string() + "\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        writer.flush().await.unwrap();
+    }
+
+    /// 指定行数を読み終えたら `got_tx` で通知し、`release_rx` まで接続を保持する。
+    pub(super) async fn serve_hold_after_lines<R, W>(
+        reader: R,
+        _writer: W,
+        line_count: usize,
+        got_tx: oneshot::Sender<()>,
+        release_rx: oneshot::Receiver<()>,
+    ) where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let mut lines = BufReader::new(reader).lines();
+        for _ in 0..line_count {
+            let _ = lines.next_line().await.unwrap();
+        }
+        let _ = got_tx.send(());
+        let _ = release_rx.await;
+    }
+
+    /// 受信側を読まずに保持し、合図後に `property-change` イベントを 1 行送出する。
+    pub(super) async fn serve_stalled_event_session<R, W>(
+        _reader: R,
+        mut writer: W,
+        allow_event_rx: oneshot::Receiver<()>,
+        done_rx: oneshot::Receiver<()>,
+    ) where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let _ = allow_event_rx.await;
+        writer
+            .write_all(br#"{"event":"property-change","id":1,"name":"pause","data":true}"#)
+            .await
+            .unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let _ = done_rx.await;
+    }
+
+    /// 4 MiB 超過行を先に流した直後に正常応答を返す。
+    pub(super) async fn serve_oversized_then_reply<R, W>(reader: R, mut writer: W)
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let mut lines = BufReader::new(reader).lines();
+        let req_line = lines.next_line().await.unwrap().unwrap();
+        let v: Value = serde_json::from_str(&req_line).unwrap();
+        let req_id = v["request_id"].as_u64().unwrap();
+        let mut huge = vec![b'a'; MAX_IPC_LINE_BYTES + 128];
+        huge.push(b'\n');
+        writer.write_all(&huge).await.unwrap();
+        let reply = json!({"request_id": req_id, "error": "success", "data": 99});
+        writer
+            .write_all((reply.to_string() + "\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    pub(super) async fn case_command_reply_matched_by_request_id(
+        path: &Path,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         let data = client
             .command(vec![json!("get_property"), json!("volume")])
             .await
@@ -872,17 +971,12 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn property_change_is_delivered_to_event_channel() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("t.sock");
-        let server = fake_mpv_server(
-            &sock,
-            r#"{"event":"property-change","id":1,"name":"time-pos","data":12.5}"#,
-        )
-        .await;
+    pub(super) async fn case_property_change_is_delivered_to_event_channel(
+        path: &Path,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, mut rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         client
             .command(vec![json!("set_property"), json!("pause"), json!(true)])
             .await
@@ -898,26 +992,14 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn disconnect_fails_pending_and_notifies() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("t.sock");
-        // 接続を受けて応答せず保持するサーバ。コマンド行を 1 つ読んだ時点で「送信済み」を
-        // got_tx で通知し、drop_tx を落とすとストリームも drop される
-        let listener = UnixListener::bind(&sock).unwrap();
-        let (drop_tx, drop_rx) = oneshot::channel::<()>();
-        let (got_tx, got_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut lines = BufReader::new(stream).lines();
-            if lines.next_line().await.unwrap().is_some() {
-                let _ = got_tx.send(());
-            }
-            let _ = drop_rx.await;
-            // lines 内の stream drop で切断
-        });
+    pub(super) async fn case_disconnect_fails_pending_and_notifies(
+        path: &Path,
+        got_rx: oneshot::Receiver<()>,
+        drop_tx: oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, mut rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         // 応答の来ないコマンドを in-flight にしてから切断する
         let cmd = tokio::spawn(async move {
             client
@@ -945,37 +1027,12 @@ mod tests {
         assert!(saw_disconnect);
     }
 
-    /// IPC-BATCH-01: 複数コマンドを単一バッチで送信し、順不同応答や部分エラーを
-    /// 入力順に復元したうえで pending が空になることを確認する。
-    #[tokio::test]
-    async fn command_batch_preserves_order_and_partial_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("batch.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (r, mut w) = stream.into_split();
-            let mut lines = BufReader::new(r).lines();
-            let mut reqs = Vec::new();
-            for _ in 0..3 {
-                let line = lines.next_line().await.unwrap().unwrap();
-                reqs.push(serde_json::from_str::<Value>(&line).unwrap());
-            }
-            // わざと逆順で応答し、2 件目だけ mpv エラーにする
-            let replies = [
-                json!({"request_id": reqs[2]["request_id"], "error": "success", "data": "c"}),
-                json!({"request_id": reqs[1]["request_id"], "error": "property unavailable"}),
-                json!({"request_id": reqs[0]["request_id"], "error": "success", "data": 1}),
-            ];
-            for r in replies {
-                w.write_all((r.to_string() + "\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-            w.flush().await.unwrap();
-        });
+    pub(super) async fn case_command_batch_preserves_order_and_partial_errors(
+        path: &Path,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         let results = client
             .command_batch(vec![
                 vec![json!("observe_property"), json!(1), json!("pause")],
@@ -992,39 +1049,22 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// IPC-BATCH-02: 空バッチは通信せず空 Vec を返す。
-    #[tokio::test]
-    async fn command_batch_empty_returns_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("batch-empty.sock");
-        let _listener = UnixListener::bind(&sock).unwrap();
+    pub(super) async fn case_command_batch_empty_returns_empty(path: &Path) {
         let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         let res = client.command_batch(Vec::new()).await.unwrap();
         assert!(res.is_empty());
         assert_eq!(client.pending_len(), 0);
     }
 
-    /// IPC-BATCH-03: バッチ全体タイムアウト時に Err(IpcError::Timeout) を返し、
-    /// Drop ガードで未完了 request_id をすべて pending から削除する。
-    #[tokio::test]
-    async fn command_batch_timeout_cleans_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("batch-timeout.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let (got_tx, got_rx) = oneshot::channel::<()>();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (r, _w) = stream.into_split();
-            let mut lines = BufReader::new(r).lines();
-            let _ = lines.next_line().await.unwrap();
-            let _ = lines.next_line().await.unwrap();
-            let _ = got_tx.send(());
-            let _ = release_rx.await;
-        });
+    pub(super) async fn case_command_batch_timeout_cleans_pending(
+        path: &Path,
+        got_rx: oneshot::Receiver<()>,
+        release_tx: oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         let err = client
             .command_batch_with_timeout(
                 vec![
@@ -1042,26 +1082,14 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// IPC-BATCH-04: in-flight の command_batch future がキャンセル（drop）されたとき、
-    /// Drop ガードで未完了 request_id をすべて pending から削除する。
-    #[tokio::test]
-    async fn command_batch_cancel_drops_pending_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("batch-cancel.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let (got_tx, got_rx) = oneshot::channel::<()>();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (r, _w) = stream.into_split();
-            let mut lines = BufReader::new(r).lines();
-            let _ = lines.next_line().await.unwrap();
-            let _ = lines.next_line().await.unwrap();
-            let _ = got_tx.send(());
-            let _ = release_rx.await;
-        });
+    pub(super) async fn case_command_batch_cancel_drops_pending_entries(
+        path: &Path,
+        got_rx: oneshot::Receiver<()>,
+        release_tx: oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, _rx) = mpsc::channel(8);
-        let client = Arc::new(IpcClient::connect(&sock, tx).await.unwrap());
+        let client = Arc::new(IpcClient::connect(path, tx).await.unwrap());
         let c = client.clone();
         let handle = tokio::spawn(async move {
             let _ = c
@@ -1080,24 +1108,14 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// B-2 回帰テスト: 単発 `command` キャンセル時も `PendingGuard` で `pending` が掃除される。
-    #[tokio::test]
-    async fn command_cancel_drops_pending_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("single-cancel.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let (got_tx, got_rx) = oneshot::channel::<()>();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (r, _w) = stream.into_split();
-            let mut lines = BufReader::new(r).lines();
-            let _ = lines.next_line().await.unwrap();
-            let _ = got_tx.send(());
-            let _ = release_rx.await;
-        });
+    pub(super) async fn case_command_cancel_drops_pending_entry(
+        path: &Path,
+        got_rx: oneshot::Receiver<()>,
+        release_tx: oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, _rx) = mpsc::channel(8);
-        let client = Arc::new(IpcClient::connect(&sock, tx).await.unwrap());
+        let client = Arc::new(IpcClient::connect(path, tx).await.unwrap());
         let c = client.clone();
         let handle = tokio::spawn(async move {
             let _ = c.command(vec![json!("get_property"), json!("pause")]).await;
@@ -1111,29 +1129,14 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// B-2 案 A 回帰テスト: 書込途中タイムアウト時に `broken` を立てて後続コマンドを即 `Closed` にしつつ
-    /// `reader` タスクは維持してイベント受信できることを検証する。
-    #[tokio::test]
-    async fn write_timeout_sets_broken_and_keeps_reader_alive() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("write-timeout.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let (allow_event_tx, allow_event_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (_r, mut w) = stream.into_split();
-            // 受信側を読まずに保持して送信バッファを詰まらせる
-            let _ = allow_event_rx.await;
-            w.write_all(br#"{"event":"property-change","id":1,"name":"pause","data":true}"#)
-                .await
-                .unwrap();
-            w.write_all(b"\n").await.unwrap();
-            w.flush().await.unwrap();
-            let _ = done_rx.await;
-        });
+    pub(super) async fn case_write_timeout_sets_broken_and_keeps_reader_alive(
+        path: &Path,
+        allow_event_tx: oneshot::Sender<()>,
+        done_tx: oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, mut rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         client.test_stall_write.store(true, Ordering::Release);
         let err = client
             .command_with_timeout(
@@ -1164,31 +1167,12 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// B-3 回帰テスト: 4 MiB 超過行を受信しても残余を読み捨てて次行の正常応答を処理できる。
-    #[tokio::test]
-    async fn oversized_ipc_line_is_discarded_and_next_reply_succeeds() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("oversize.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (r, mut w) = stream.into_split();
-            let mut lines = BufReader::new(r).lines();
-            let req_line = lines.next_line().await.unwrap().unwrap();
-            let v: Value = serde_json::from_str(&req_line).unwrap();
-            let req_id = v["request_id"].as_u64().unwrap();
-            // 4 MiB + 128 バイトの超過行を先に流し、その直後に正常応答を送る
-            let mut huge = vec![b'a'; MAX_IPC_LINE_BYTES + 128];
-            huge.push(b'\n');
-            w.write_all(&huge).await.unwrap();
-            let reply = json!({"request_id": req_id, "error": "success", "data": 99});
-            w.write_all((reply.to_string() + "\n").as_bytes())
-                .await
-                .unwrap();
-            w.flush().await.unwrap();
-        });
+    pub(super) async fn case_oversized_ipc_line_is_discarded_and_next_reply_succeeds(
+        path: &Path,
+        server: tokio::task::JoinHandle<()>,
+    ) {
         let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&sock, tx).await.unwrap();
+        let client = IpcClient::connect(path, tx).await.unwrap();
         let res = client
             .command(vec![json!("get_property"), json!("volume")])
             .await
@@ -1198,15 +1182,174 @@ mod tests {
     }
 }
 
-/// Unix 版 tests と同じ 3 ケースを NamedPipeServer で検証する。
+/// 転送層の疑似サーバは OS ごとに別実装（Unix は UnixListener、Windows は
+/// NamedPipeServer）なので、テストモジュールも cfg で分割する。
+#[cfg(all(test, unix))]
+mod tests {
+    use super::shared_tests;
+    use std::future::Future;
+    use std::path::Path;
+    use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::net::UnixListener;
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
+
+    fn spawn_session<F, Fut>(sock: &Path, session: F) -> JoinHandle<()>
+    where
+        F: FnOnce(OwnedReadHalf, OwnedWriteHalf) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let listener = UnixListener::bind(sock).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, w) = stream.into_split();
+            session(r, w).await;
+        })
+    }
+
+    #[tokio::test]
+    async fn command_reply_matched_by_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("t.sock");
+        let server = spawn_session(&sock, |r, w| shared_tests::serve_mpv_session(r, w, ""));
+        shared_tests::case_command_reply_matched_by_request_id(&sock, server).await;
+    }
+
+    #[tokio::test]
+    async fn property_change_is_delivered_to_event_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("t.sock");
+        let server = spawn_session(&sock, |r, w| {
+            shared_tests::serve_mpv_session(
+                r,
+                w,
+                r#"{"event":"property-change","id":1,"name":"time-pos","data":12.5}"#,
+            )
+        });
+        shared_tests::case_property_change_is_delivered_to_event_channel(&sock, server).await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_fails_pending_and_notifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("t.sock");
+        let (drop_tx, drop_rx) = oneshot::channel::<()>();
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let server = spawn_session(&sock, move |r, w| {
+            shared_tests::serve_disconnect_session(r, w, got_tx, drop_rx)
+        });
+        shared_tests::case_disconnect_fails_pending_and_notifies(&sock, got_rx, drop_tx, server)
+            .await;
+    }
+
+    /// IPC-BATCH-01: 複数コマンドを単一バッチで送信し、順不同応答や部分エラーを
+    /// 入力順に復元したうえで pending が空になることを確認する。
+    #[tokio::test]
+    async fn command_batch_preserves_order_and_partial_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch.sock");
+        let server = spawn_session(&sock, shared_tests::serve_batch_reverse_replies);
+        shared_tests::case_command_batch_preserves_order_and_partial_errors(&sock, server).await;
+    }
+
+    /// IPC-BATCH-02: 空バッチは通信せず空 Vec を返す。
+    #[tokio::test]
+    async fn command_batch_empty_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch-empty.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        shared_tests::case_command_batch_empty_returns_empty(&sock).await;
+    }
+
+    /// IPC-BATCH-03: バッチ全体タイムアウト時に Err(IpcError::Timeout) を返し、
+    /// Drop ガードで未完了 request_id をすべて pending から削除する。
+    #[tokio::test]
+    async fn command_batch_timeout_cleans_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch-timeout.sock");
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = spawn_session(&sock, move |r, w| {
+            shared_tests::serve_hold_after_lines(r, w, 2, got_tx, release_rx)
+        });
+        shared_tests::case_command_batch_timeout_cleans_pending(&sock, got_rx, release_tx, server)
+            .await;
+    }
+
+    /// IPC-BATCH-04: in-flight の command_batch future がキャンセル（drop）されたとき、
+    /// Drop ガードで未完了 request_id をすべて pending から削除する。
+    #[tokio::test]
+    async fn command_batch_cancel_drops_pending_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("batch-cancel.sock");
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = spawn_session(&sock, move |r, w| {
+            shared_tests::serve_hold_after_lines(r, w, 2, got_tx, release_rx)
+        });
+        shared_tests::case_command_batch_cancel_drops_pending_entries(
+            &sock, got_rx, release_tx, server,
+        )
+        .await;
+    }
+
+    /// B-2 回帰テスト: 単発 `command` キャンセル時も `PendingGuard` で `pending` が掃除される。
+    #[tokio::test]
+    async fn command_cancel_drops_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("single-cancel.sock");
+        let (got_tx, got_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = spawn_session(&sock, move |r, w| {
+            shared_tests::serve_hold_after_lines(r, w, 1, got_tx, release_rx)
+        });
+        shared_tests::case_command_cancel_drops_pending_entry(&sock, got_rx, release_tx, server)
+            .await;
+    }
+
+    /// B-2 案 A 回帰テスト: 書込途中タイムアウト時に `broken` を立てて後続コマンドを即 `Closed` にしつつ
+    /// `reader` タスクは維持してイベント受信できることを検証する。
+    #[tokio::test]
+    async fn write_timeout_sets_broken_and_keeps_reader_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("write-timeout.sock");
+        let (allow_event_tx, allow_event_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server = spawn_session(&sock, move |r, w| {
+            shared_tests::serve_stalled_event_session(r, w, allow_event_rx, done_rx)
+        });
+        shared_tests::case_write_timeout_sets_broken_and_keeps_reader_alive(
+            &sock,
+            allow_event_tx,
+            done_tx,
+            server,
+        )
+        .await;
+    }
+
+    /// B-3 回帰テスト: 4 MiB 超過行を受信しても残余を読み捨てて次行の正常応答を処理できる。
+    #[tokio::test]
+    async fn oversized_ipc_line_is_discarded_and_next_reply_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("oversize.sock");
+        let server = spawn_session(&sock, shared_tests::serve_oversized_then_reply);
+        shared_tests::case_oversized_ipc_line_is_discarded_and_next_reply_succeeds(&sock, server)
+            .await;
+    }
+}
+
+/// Unix 版 tests と同じ 10 ケース（および名前付きパイプ再利用 1 ケース）を NamedPipeServer で検証する。
 /// パイプはファイルシステム上のパスではなく `\\.\pipe\` 名前空間の名前なので、
 /// テストごとに一意の名前を生成する。
 #[cfg(all(test, windows))]
 mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use super::{json, mpsc, shared_tests, AtomicU64, IpcClient, Ordering};
+    use std::future::Future;
+    use std::path::{Path, PathBuf};
+    use tokio::io::{ReadHalf, WriteHalf};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
 
     /// 並行実行されるテスト間でパイプ名が衝突しないよう連番で一意化する。
     static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1220,118 +1363,58 @@ mod tests {
         ))
     }
 
-    /// 疑似 mpv: コマンドを 1 つ受けて応答し、イベント行を 1 つ流す。
     /// ServerOptions::create は同期 API なので spawn 前に作成済みにしておく
     ///（存在しないパイプへの open は BUSY ではなく即時エラーになる）。
-    async fn fake_mpv_server(pipe: &Path, event_line: &'static str) -> tokio::task::JoinHandle<()> {
-        let server = ServerOptions::new().create(pipe).unwrap();
+    fn spawn_session_with<F, Fut>(server: NamedPipeServer, session: F) -> JoinHandle<()>
+    where
+        F: FnOnce(ReadHalf<NamedPipeServer>, WriteHalf<NamedPipeServer>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         tokio::spawn(async move {
             server.connect().await.unwrap();
-            let (r, mut w) = tokio::io::split(server);
-            let mut lines = BufReader::new(r).lines();
-            if let Ok(Some(line)) = lines.next_line().await {
-                let v: Value = serde_json::from_str(&line).unwrap();
-                let req_id = v["request_id"].as_u64().unwrap();
-                let cmd = v["command"][0].as_str().unwrap();
-                let reply = if cmd == "get_property" {
-                    json!({"request_id": req_id, "error": "success", "data": 42.0})
-                } else {
-                    json!({"request_id": req_id, "error": "success"})
-                };
-                w.write_all((reply.to_string() + "\n").as_bytes())
-                    .await
-                    .unwrap();
-                if !event_line.is_empty() {
-                    w.write_all(event_line.as_bytes()).await.unwrap();
-                    w.write_all(b"\n").await.unwrap();
-                }
-            }
+            let (r, w) = tokio::io::split(server);
+            session(r, w).await;
         })
+    }
+
+    fn spawn_session<F, Fut>(pipe: &Path, session: F) -> JoinHandle<()>
+    where
+        F: FnOnce(ReadHalf<NamedPipeServer>, WriteHalf<NamedPipeServer>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        spawn_session_with(ServerOptions::new().create(pipe).unwrap(), session)
     }
 
     #[tokio::test]
     async fn command_reply_matched_by_request_id() {
         let pipe = pipe_path();
-        let server = fake_mpv_server(&pipe, "").await;
-        let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        let data = client
-            .command(vec![json!("get_property"), json!("volume")])
-            .await
-            .unwrap();
-        assert_eq!(data, json!(42.0));
-        server.await.unwrap();
+        let server = spawn_session(&pipe, |r, w| shared_tests::serve_mpv_session(r, w, ""));
+        shared_tests::case_command_reply_matched_by_request_id(&pipe, server).await;
     }
 
     #[tokio::test]
     async fn property_change_is_delivered_to_event_channel() {
         let pipe = pipe_path();
-        let server = fake_mpv_server(
-            &pipe,
-            r#"{"event":"property-change","id":1,"name":"time-pos","data":12.5}"#,
-        )
-        .await;
-        let (tx, mut rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        client
-            .command(vec![json!("set_property"), json!("pause"), json!(true)])
-            .await
-            .unwrap();
-        match rx.recv().await.unwrap() {
-            IpcEvent::PropertyChange { id, name, data } => {
-                assert_eq!(id, 1);
-                assert_eq!(name, "time-pos");
-                assert_eq!(data, json!(12.5));
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        server.await.unwrap();
+        let server = spawn_session(&pipe, |r, w| {
+            shared_tests::serve_mpv_session(
+                r,
+                w,
+                r#"{"event":"property-change","id":1,"name":"time-pos","data":12.5}"#,
+            )
+        });
+        shared_tests::case_property_change_is_delivered_to_event_channel(&pipe, server).await;
     }
 
     #[tokio::test]
     async fn disconnect_fails_pending_and_notifies() {
         let pipe = pipe_path();
-        // 接続を受けて応答せず保持するサーバ。コマンド行を 1 つ読んだ時点で「送信済み」を
-        // got_tx で通知し、drop_tx を落とすとサーバも drop される
-        let server = ServerOptions::new().create(&pipe).unwrap();
         let (drop_tx, drop_rx) = oneshot::channel::<()>();
         let (got_tx, got_rx) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            server.connect().await.unwrap();
-            let mut lines = BufReader::new(server).lines();
-            if lines.next_line().await.unwrap().is_some() {
-                let _ = got_tx.send(());
-            }
-            let _ = drop_rx.await;
-            // lines 内の server drop で切断
+        let server = spawn_session(&pipe, move |r, w| {
+            shared_tests::serve_disconnect_session(r, w, got_tx, drop_rx)
         });
-        let (tx, mut rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        // 応答の来ないコマンドを in-flight にしてから切断する
-        let cmd = tokio::spawn(async move {
-            client
-                .command(vec![json!("get_property"), json!("pause")])
-                .await
-        });
-        // サーバがコマンド行を読み取る＝送信完了を待ってから切断（固定待機は置かない）
-        got_rx.await.unwrap();
-        drop(drop_tx);
-        server_task.await.unwrap();
-        // in-flight コマンドは Closed で失敗する
-        let result = tokio::time::timeout(Duration::from_secs(2), cmd)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(result, Err(IpcError::Closed)));
-        // 切断通知が届く
-        let mut saw_disconnect = false;
-        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
-            if matches!(ev, IpcEvent::Disconnected) {
-                saw_disconnect = true;
-                break;
-            }
-        }
-        assert!(saw_disconnect);
+        shared_tests::case_disconnect_fails_pending_and_notifies(&pipe, got_rx, drop_tx, server)
+            .await;
     }
 
     /// IPC-BATCH-01: Windows 名前付きパイプ上で複数コマンドを単一バッチ送信し、
@@ -1339,44 +1422,8 @@ mod tests {
     #[tokio::test]
     async fn command_batch_preserves_order_and_partial_errors() {
         let pipe = pipe_path();
-        let server = ServerOptions::new().create(&pipe).unwrap();
-        let server_task = tokio::spawn(async move {
-            server.connect().await.unwrap();
-            let (r, mut w) = tokio::io::split(server);
-            let mut lines = BufReader::new(r).lines();
-            let mut reqs = Vec::new();
-            for _ in 0..3 {
-                let line = lines.next_line().await.unwrap().unwrap();
-                reqs.push(serde_json::from_str::<Value>(&line).unwrap());
-            }
-            let replies = [
-                json!({"request_id": reqs[2]["request_id"], "error": "success", "data": "c"}),
-                json!({"request_id": reqs[1]["request_id"], "error": "property unavailable"}),
-                json!({"request_id": reqs[0]["request_id"], "error": "success", "data": 1}),
-            ];
-            for r in replies {
-                w.write_all((r.to_string() + "\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-            w.flush().await.unwrap();
-        });
-        let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        let results = client
-            .command_batch(vec![
-                vec![json!("observe_property"), json!(1), json!("pause")],
-                vec![json!("observe_property"), json!(2), json!("bad-prop")],
-                vec![json!("observe_property"), json!(3), json!("volume")],
-            ])
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].as_ref().unwrap(), &json!(1));
-        assert!(matches!(results[1], Err(IpcError::Mpv(ref m)) if m == "property unavailable"));
-        assert_eq!(results[2].as_ref().unwrap(), &json!("c"));
-        assert_eq!(client.pending_len(), 0);
-        server_task.await.unwrap();
+        let server = spawn_session(&pipe, shared_tests::serve_batch_reverse_replies);
+        shared_tests::case_command_batch_preserves_order_and_partial_errors(&pipe, server).await;
     }
 
     /// IPC-BATCH-02: 空バッチは通信せず空 Vec を返す。
@@ -1384,11 +1431,7 @@ mod tests {
     async fn command_batch_empty_returns_empty() {
         let pipe = pipe_path();
         let _server = ServerOptions::new().create(&pipe).unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        let res = client.command_batch(Vec::new()).await.unwrap();
-        assert!(res.is_empty());
-        assert_eq!(client.pending_len(), 0);
+        shared_tests::case_command_batch_empty_returns_empty(&pipe).await;
     }
 
     /// IPC-BATCH-03: バッチ全体タイムアウト時に Err(IpcError::Timeout) を返し、
@@ -1396,34 +1439,13 @@ mod tests {
     #[tokio::test]
     async fn command_batch_timeout_cleans_pending() {
         let pipe = pipe_path();
-        let server = ServerOptions::new().create(&pipe).unwrap();
         let (got_tx, got_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            server.connect().await.unwrap();
-            let mut lines = BufReader::new(server).lines();
-            let _ = lines.next_line().await.unwrap();
-            let _ = lines.next_line().await.unwrap();
-            let _ = got_tx.send(());
-            let _ = release_rx.await;
+        let server = spawn_session(&pipe, move |r, w| {
+            shared_tests::serve_hold_after_lines(r, w, 2, got_tx, release_rx)
         });
-        let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        let err = client
-            .command_batch_with_timeout(
-                vec![
-                    vec![json!("observe_property"), json!(1), json!("pause")],
-                    vec![json!("observe_property"), json!(2), json!("volume")],
-                ],
-                Duration::from_millis(50),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, IpcError::Timeout));
-        assert_eq!(client.pending_len(), 0);
-        let _ = got_rx.await;
-        let _ = release_tx.send(());
-        server_task.await.unwrap();
+        shared_tests::case_command_batch_timeout_cleans_pending(&pipe, got_rx, release_tx, server)
+            .await;
     }
 
     /// IPC-BATCH-04: in-flight の command_batch future がキャンセル（drop）されたとき、
@@ -1431,64 +1453,28 @@ mod tests {
     #[tokio::test]
     async fn command_batch_cancel_drops_pending_entries() {
         let pipe = pipe_path();
-        let server = ServerOptions::new().create(&pipe).unwrap();
         let (got_tx, got_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            server.connect().await.unwrap();
-            let mut lines = BufReader::new(server).lines();
-            let _ = lines.next_line().await.unwrap();
-            let _ = lines.next_line().await.unwrap();
-            let _ = got_tx.send(());
-            let _ = release_rx.await;
+        let server = spawn_session(&pipe, move |r, w| {
+            shared_tests::serve_hold_after_lines(r, w, 2, got_tx, release_rx)
         });
-        let (tx, _rx) = mpsc::channel(8);
-        let client = Arc::new(IpcClient::connect(&pipe, tx).await.unwrap());
-        let c = client.clone();
-        let handle = tokio::spawn(async move {
-            let _ = c
-                .command_batch(vec![
-                    vec![json!("observe_property"), json!(1), json!("pause")],
-                    vec![json!("observe_property"), json!(2), json!("volume")],
-                ])
-                .await;
-        });
-        got_rx.await.unwrap();
-        assert_eq!(client.pending_len(), 2);
-        handle.abort();
-        let _ = handle.await;
-        assert_eq!(client.pending_len(), 0);
-        let _ = release_tx.send(());
-        server_task.await.unwrap();
+        shared_tests::case_command_batch_cancel_drops_pending_entries(
+            &pipe, got_rx, release_tx, server,
+        )
+        .await;
     }
 
     /// B-2 回帰テスト: 単発 `command` キャンセル時も `PendingGuard` で `pending` が掃除される。
     #[tokio::test]
     async fn command_cancel_drops_pending_entry() {
         let pipe = pipe_path();
-        let server = ServerOptions::new().create(&pipe).unwrap();
         let (got_tx, got_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            server.connect().await.unwrap();
-            let mut lines = BufReader::new(server).lines();
-            let _ = lines.next_line().await.unwrap();
-            let _ = got_tx.send(());
-            let _ = release_rx.await;
+        let server = spawn_session(&pipe, move |r, w| {
+            shared_tests::serve_hold_after_lines(r, w, 1, got_tx, release_rx)
         });
-        let (tx, _rx) = mpsc::channel(8);
-        let client = Arc::new(IpcClient::connect(&pipe, tx).await.unwrap());
-        let c = client.clone();
-        let handle = tokio::spawn(async move {
-            let _ = c.command(vec![json!("get_property"), json!("pause")]).await;
-        });
-        got_rx.await.unwrap();
-        assert_eq!(client.pending_len(), 1);
-        handle.abort();
-        let _ = handle.await;
-        assert_eq!(client.pending_len(), 0);
-        let _ = release_tx.send(());
-        server_task.await.unwrap();
+        shared_tests::case_command_cancel_drops_pending_entry(&pipe, got_rx, release_tx, server)
+            .await;
     }
 
     /// B-2 案 A 回帰テスト: 書込途中タイムアウト時に `broken` を立てて後続コマンドを即 `Closed` にしつつ
@@ -1496,93 +1482,39 @@ mod tests {
     #[tokio::test]
     async fn write_timeout_sets_broken_and_keeps_reader_alive() {
         let pipe = pipe_path();
-        let server = ServerOptions::new()
+        let pipe_server = ServerOptions::new()
             .in_buffer_size(1024)
             .out_buffer_size(1024)
             .create(&pipe)
             .unwrap();
         let (allow_event_tx, allow_event_rx) = oneshot::channel::<()>();
         let (done_tx, done_rx) = oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            server.connect().await.unwrap();
-            let (_r, mut w) = tokio::io::split(server);
-            // 受信側を読まずに保持して送信パイプを詰まらせる
-            let _ = allow_event_rx.await;
-            w.write_all(br#"{"event":"property-change","id":1,"name":"pause","data":true}"#)
-                .await
-                .unwrap();
-            w.write_all(b"\n").await.unwrap();
-            w.flush().await.unwrap();
-            let _ = done_rx.await;
+        let server = spawn_session_with(pipe_server, move |r, w| {
+            shared_tests::serve_stalled_event_session(r, w, allow_event_rx, done_rx)
         });
-        let (tx, mut rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        client.test_stall_write.store(true, Ordering::Release);
-        let err = client
-            .command_with_timeout(
-                vec![json!("get_property"), json!("pause")],
-                Duration::from_millis(30),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, IpcError::Timeout));
-        assert_eq!(client.pending_len(), 0);
-
-        let err2 = client
-            .command(vec![json!("get_property"), json!("pause")])
-            .await
-            .unwrap_err();
-        assert!(matches!(err2, IpcError::Closed));
-
-        let _ = allow_event_tx.send(());
-        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(ev, IpcEvent::PropertyChange { name, .. } if name == "pause"));
-        assert_eq!(client.idle_for(), Duration::MAX);
-        let _ = done_tx.send(());
-        server_task.await.unwrap();
+        shared_tests::case_write_timeout_sets_broken_and_keeps_reader_alive(
+            &pipe,
+            allow_event_tx,
+            done_tx,
+            server,
+        )
+        .await;
     }
 
     /// B-3 回帰テスト: 4 MiB 超過行を受信しても残余を読み捨てて次行の正常応答を処理できる。
     #[tokio::test]
     async fn oversized_ipc_line_is_discarded_and_next_reply_succeeds() {
         let pipe = pipe_path();
-        let server = ServerOptions::new().create(&pipe).unwrap();
-        let server_task = tokio::spawn(async move {
-            server.connect().await.unwrap();
-            let (r, mut w) = tokio::io::split(server);
-            let mut lines = BufReader::new(r).lines();
-            let req_line = lines.next_line().await.unwrap().unwrap();
-            let v: Value = serde_json::from_str(&req_line).unwrap();
-            let req_id = v["request_id"].as_u64().unwrap();
-            let mut huge = vec![b'a'; MAX_IPC_LINE_BYTES + 128];
-            huge.push(b'\n');
-            w.write_all(&huge).await.unwrap();
-            let reply = json!({"request_id": req_id, "error": "success", "data": 99});
-            w.write_all((reply.to_string() + "\n").as_bytes())
-                .await
-                .unwrap();
-            w.flush().await.unwrap();
-        });
-        let (tx, _rx) = mpsc::channel(8);
-        let client = IpcClient::connect(&pipe, tx).await.unwrap();
-        let res = client
-            .command(vec![json!("get_property"), json!("volume")])
-            .await
-            .unwrap();
-        assert_eq!(res, json!(99));
-        server_task.await.unwrap();
+        let server = spawn_session(&pipe, shared_tests::serve_oversized_then_reply);
+        shared_tests::case_oversized_ipc_line_is_discarded_and_next_reply_succeeds(&pipe, server)
+            .await;
     }
 
     #[tokio::test]
     async fn from_stream_reuses_connected_pipe() {
         let pipe = pipe_path();
-        let server = fake_mpv_server(&pipe, "").await;
-        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
-            .open(&pipe)
-            .unwrap();
+        let server = spawn_session(&pipe, |r, w| shared_tests::serve_mpv_session(r, w, ""));
+        let stream = ClientOptions::new().open(&pipe).unwrap();
         let (tx, _rx) = mpsc::channel(8);
         let client = IpcClient::from_stream(stream, tx);
         let res = client

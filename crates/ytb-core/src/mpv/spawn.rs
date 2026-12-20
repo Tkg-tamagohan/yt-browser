@@ -319,21 +319,112 @@ mod tests {
         assert_eq!(d, Duration::from_millis(12));
     }
 
-    /// IPC 疑似サーバが UnixListener 前提のため Unix のみ。
+    /// Unix / Windows 双方のテストモジュールから共有する OS 非依存の疑似応答ループと検証ケース。
+    mod shared_ipc_tests {
+        use crate::mpv::spawn::{
+            configure_ytdl_logging, enable_ytdl_verbose_once, observe_properties,
+        };
+        use crate::mpv::{IpcClient, IpcError};
+        use crate::util::lock;
+        use serde_json::{json, Value};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+        use tokio::task::JoinHandle;
+
+        /// 受信コマンドを記録し、`replies` の応答を順に返して終端で切断する。
+        pub(super) async fn serve_fake_replies<R, W>(
+            reader: R,
+            mut writer: W,
+            replies: &'static [&'static str],
+            received: Arc<Mutex<Vec<Value>>>,
+        ) where
+            R: AsyncRead + Unpin + Send,
+            W: AsyncWrite + Unpin + Send,
+        {
+            let mut lines = BufReader::new(reader).lines();
+            let mut count = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let req_id = v["request_id"].as_u64().unwrap();
+                lock(&received).push(v["command"].clone());
+                let error = replies[count.min(replies.len() - 1)];
+                count += 1;
+                let reply = json!({"request_id": req_id, "error": error});
+                writer
+                    .write_all((reply.to_string() + "\n").as_bytes())
+                    .await
+                    .unwrap();
+                if count >= replies.len() {
+                    break;
+                }
+            }
+        }
+
+        pub(super) async fn case_configure_ytdl_logging_sends_log_messages_only_and_tolerates_errors(
+            client: &IpcClient,
+            server: JoinHandle<()>,
+            received: Arc<Mutex<Vec<Value>>>,
+        ) {
+            configure_ytdl_logging(client).await;
+            server.await.unwrap();
+            assert_eq!(
+                *lock(&received),
+                vec![json!(["request_log_messages", "error"])]
+            );
+        }
+
+        pub(super) async fn case_observe_properties_batches_and_fails_on_partial_error(
+            client: &IpcClient,
+            server: JoinHandle<()>,
+            received: Arc<Mutex<Vec<Value>>>,
+        ) {
+            let err = observe_properties(client, &[(1, "pause"), (2, "bad"), (3, "volume")])
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert!(matches!(err, IpcError::Mpv(ref m) if m == "invalid parameter"));
+            assert_eq!(
+                *lock(&received),
+                vec![
+                    json!(["observe_property", 1, "pause"]),
+                    json!(["observe_property", 2, "bad"]),
+                    json!(["observe_property", 3, "volume"]),
+                ]
+            );
+        }
+
+        pub(super) async fn case_enable_ytdl_verbose_once_sends_only_once(
+            client: &IpcClient,
+            server: JoinHandle<()>,
+            received: Arc<Mutex<Vec<Value>>>,
+        ) {
+            let flag = AtomicBool::new(false);
+            assert!(enable_ytdl_verbose_once(&flag, client).await);
+            assert!(!enable_ytdl_verbose_once(&flag, client).await);
+            server.await.unwrap();
+            assert_eq!(
+                *lock(&received),
+                vec![json!([
+                    "change-list",
+                    "ytdl-raw-options",
+                    "append",
+                    "verbose="
+                ])]
+            );
+        }
+    }
+
+    /// Unix ドメインソケット疑似サーバ（UnixListener）での IPC 起動シーケンス検証。
     #[cfg(unix)]
     mod ipc_tests {
-        use crate::mpv::spawn::{
-            configure_ytdl_logging, enable_ytdl_verbose_once, ipc_endpoint, loadfile_replace,
-            observe_properties,
-        };
-        use crate::mpv::{IpcClient, IpcError, IpcEvent};
+        use super::shared_ipc_tests;
+        use crate::mpv::spawn::{ipc_endpoint, loadfile_replace};
+        use crate::mpv::{IpcClient, IpcEvent};
         use crate::util::lock;
         use serde_json::{json, Value};
         use std::path::Path;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::Arc;
-        use std::sync::Mutex;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use std::sync::{Arc, Mutex};
         use tokio::net::UnixListener;
         use tokio::sync::mpsc;
         use tokio::task::JoinHandle;
@@ -349,23 +440,8 @@ mod tests {
             let listener = UnixListener::bind(sock).unwrap();
             let handle = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
-                let (r, mut w) = stream.into_split();
-                let mut lines = BufReader::new(r).lines();
-                let mut count = 0usize;
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let v: Value = serde_json::from_str(&line).unwrap();
-                    let req_id = v["request_id"].as_u64().unwrap();
-                    lock(&received_task).push(v["command"].clone());
-                    let error = replies[count.min(replies.len() - 1)];
-                    count += 1;
-                    let reply = json!({"request_id": req_id, "error": error});
-                    w.write_all((reply.to_string() + "\n").as_bytes())
-                        .await
-                        .unwrap();
-                    if count >= replies.len() {
-                        break;
-                    }
-                }
+                let (r, w) = stream.into_split();
+                shared_ipc_tests::serve_fake_replies(r, w, replies, received_task).await;
             });
             (handle, received)
         }
@@ -424,10 +500,10 @@ mod tests {
             let sock = ipc_endpoint(dir.path(), 1);
             let (server, received) = spawn_fake_mpv(&sock, &["property unavailable"]).await;
             let (client, _rx) = connect(&sock).await;
-            configure_ytdl_logging(&client).await;
-            server.await.unwrap();
-            let received = lock(&received).clone();
-            assert_eq!(received, vec![json!(["request_log_messages", "error"])]);
+            shared_ipc_tests::case_configure_ytdl_logging_sends_log_messages_only_and_tolerates_errors(
+                &client, server, received,
+            )
+            .await;
         }
 
         /// SPAWN-02: `observe_properties` が全件一括送信し、1 件でもエラーがあれば Err を返す。
@@ -438,19 +514,10 @@ mod tests {
             let (server, received) =
                 spawn_fake_mpv(&sock, &["success", "invalid parameter", "success"]).await;
             let (client, _rx) = connect(&sock).await;
-            let err = observe_properties(&client, &[(1, "pause"), (2, "bad"), (3, "volume")])
-                .await
-                .unwrap_err();
-            server.await.unwrap();
-            assert!(matches!(err, IpcError::Mpv(ref m) if m == "invalid parameter"));
-            assert_eq!(
-                *lock(&received),
-                vec![
-                    json!(["observe_property", 1, "pause"]),
-                    json!(["observe_property", 2, "bad"]),
-                    json!(["observe_property", 3, "volume"]),
-                ]
-            );
+            shared_ipc_tests::case_observe_properties_batches_and_fails_on_partial_error(
+                &client, server, received,
+            )
+            .await;
         }
 
         /// SPAWN-03: `enable_ytdl_verbose_once` は初回リトライ時のみ 1 回だけ
@@ -461,38 +528,27 @@ mod tests {
             let sock = ipc_endpoint(dir.path(), 3);
             let (server, received) = spawn_fake_mpv(&sock, &["invalid parameter"]).await;
             let (client, _rx) = connect(&sock).await;
-            let flag = AtomicBool::new(false);
-            assert!(enable_ytdl_verbose_once(&flag, &client).await);
-            assert!(!enable_ytdl_verbose_once(&flag, &client).await);
-            server.await.unwrap();
-            assert_eq!(
-                *lock(&received),
-                vec![json!([
-                    "change-list",
-                    "ytdl-raw-options",
-                    "append",
-                    "verbose="
-                ])]
-            );
+            shared_ipc_tests::case_enable_ytdl_verbose_once_sends_only_once(
+                &client, server, received,
+            )
+            .await;
         }
     }
 
     /// Windows 向け IPC 疑似サーバ（NamedPipeServer）での診断コマンド送出・退避確認。
     #[cfg(windows)]
     mod win_ipc_tests {
-        use crate::mpv::spawn::{
-            configure_ytdl_logging, enable_ytdl_verbose_once, observe_properties,
-            observe_properties_and_configure_logging,
-        };
+        use super::shared_ipc_tests;
+        use crate::mpv::spawn::observe_properties_and_configure_logging;
         use crate::mpv::{IpcClient, IpcError};
         use crate::util::lock;
         use serde_json::{json, Value};
-        use std::path::PathBuf;
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::windows::named_pipe::ServerOptions;
         use tokio::sync::mpsc;
+        use tokio::task::JoinHandle;
 
         fn test_pipe_path() -> PathBuf {
             static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -504,31 +560,16 @@ mod tests {
         }
 
         async fn spawn_fake_pipe_mpv(
-            pipe: &std::path::Path,
+            pipe: &Path,
             replies: &'static [&'static str],
-        ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+        ) -> (JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
             let server = ServerOptions::new().create(pipe).unwrap();
             let received = Arc::new(Mutex::new(Vec::new()));
             let received_task = received.clone();
             let handle = tokio::spawn(async move {
                 server.connect().await.unwrap();
-                let (r, mut w) = tokio::io::split(server);
-                let mut lines = BufReader::new(r).lines();
-                let mut count = 0usize;
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let v: Value = serde_json::from_str(&line).unwrap();
-                    let req_id = v["request_id"].as_u64().unwrap();
-                    lock(&received_task).push(v["command"].clone());
-                    let error = replies[count.min(replies.len() - 1)];
-                    count += 1;
-                    let reply = json!({"request_id": req_id, "error": error});
-                    w.write_all((reply.to_string() + "\n").as_bytes())
-                        .await
-                        .unwrap();
-                    if count >= replies.len() {
-                        break;
-                    }
-                }
+                let (r, w) = tokio::io::split(server);
+                shared_ipc_tests::serve_fake_replies(r, w, replies, received_task).await;
             });
             (handle, received)
         }
@@ -542,12 +583,10 @@ mod tests {
             let (handle, received) = spawn_fake_pipe_mpv(&pipe, &["property unavailable"]).await;
             let (tx, _rx) = mpsc::channel(8);
             let client = IpcClient::connect(&pipe, tx).await.unwrap();
-            configure_ytdl_logging(&client).await;
-            handle.await.unwrap();
-            assert_eq!(
-                *lock(&received),
-                vec![json!(["request_log_messages", "error"])]
-            );
+            shared_ipc_tests::case_configure_ytdl_logging_sends_log_messages_only_and_tolerates_errors(
+                &client, handle, received,
+            )
+            .await;
         }
 
         /// SPAWN-02: Windows 名前付きパイプ上で `observe_properties` が全件一括送信し、
@@ -559,19 +598,10 @@ mod tests {
                 spawn_fake_pipe_mpv(&pipe, &["success", "invalid parameter", "success"]).await;
             let (tx, _rx) = mpsc::channel(8);
             let client = IpcClient::connect(&pipe, tx).await.unwrap();
-            let err = observe_properties(&client, &[(1, "pause"), (2, "bad"), (3, "volume")])
-                .await
-                .unwrap_err();
-            handle.await.unwrap();
-            assert!(matches!(err, IpcError::Mpv(ref m) if m == "invalid parameter"));
-            assert_eq!(
-                *lock(&received),
-                vec![
-                    json!(["observe_property", 1, "pause"]),
-                    json!(["observe_property", 2, "bad"]),
-                    json!(["observe_property", 3, "volume"]),
-                ]
-            );
+            shared_ipc_tests::case_observe_properties_batches_and_fails_on_partial_error(
+                &client, handle, received,
+            )
+            .await;
         }
 
         /// SPAWN-03: Windows 名前付きパイプ上で `enable_ytdl_verbose_once` が初回リトライ時のみ
@@ -582,19 +612,10 @@ mod tests {
             let (handle, received) = spawn_fake_pipe_mpv(&pipe, &["invalid parameter"]).await;
             let (tx, _rx) = mpsc::channel(8);
             let client = IpcClient::connect(&pipe, tx).await.unwrap();
-            let flag = AtomicBool::new(false);
-            assert!(enable_ytdl_verbose_once(&flag, &client).await);
-            assert!(!enable_ytdl_verbose_once(&flag, &client).await);
-            handle.await.unwrap();
-            assert_eq!(
-                *lock(&received),
-                vec![json!([
-                    "change-list",
-                    "ytdl-raw-options",
-                    "append",
-                    "verbose="
-                ])]
-            );
+            shared_ipc_tests::case_enable_ytdl_verbose_once_sends_only_once(
+                &client, handle, received,
+            )
+            .await;
         }
 
         /// CORE-OPT-09A: `observe_properties_and_configure_logging` は 1 バッチで送信し、
