@@ -26,6 +26,8 @@ const LOG_KEEP: usize = 10;
 /// 1 ファイルあたりの取り込み上限。超過時は末尾側だけ残す
 /// （直近の行ほど障害再現時の診断価値が高いため）。
 const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// `read_tail` のバッファ初期容量上限（1 MiB）。
+const READ_TAIL_INITIAL_CAP: u64 = 1024 * 1024;
 
 /// アプリログのファイル名プレフィックス（lib.rs の init_tracing と同一値）。
 const APP_LOG_PREFIX: &str = "yt-browser.log";
@@ -473,13 +475,19 @@ fn read_tail(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     if len <= limit {
-        let mut buf = Vec::with_capacity(len as usize);
-        f.read_to_end(&mut buf)?;
+        let mut buf = Vec::with_capacity(len.min(READ_TAIL_INITIAL_CAP) as usize);
+        f.take(limit).read_to_end(&mut buf)?;
         return Ok(buf);
     }
-    f.seek(SeekFrom::End(-(limit as i64)))?;
-    let mut buf = Vec::with_capacity(limit as usize);
-    f.read_to_end(&mut buf)?;
+    let offset = i64::try_from(limit).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tail limit exceeds i64::MAX",
+        )
+    })?;
+    f.seek(SeekFrom::End(-offset))?;
+    let mut buf = Vec::with_capacity(limit.min(READ_TAIL_INITIAL_CAP) as usize);
+    f.take(limit).read_to_end(&mut buf)?;
     let marker = format!("# ...（先頭 {} バイトは省略）...\n", len - limit);
     let mut out = marker.into_bytes();
     out.append(&mut buf);
@@ -689,6 +697,29 @@ mod tests {
         assert!(text.ends_with(&"0123456789".repeat(10)));
         let out = read_tail(&p, u64::MAX).unwrap();
         assert_eq!(out, body.as_bytes());
+        // limit == len 境界（省略なし）
+        let exact = read_tail(&p, body.len() as u64).unwrap();
+        assert_eq!(exact, body.as_bytes());
+        // limit == len - 1 境界（先頭 1 バイト省略）
+        let minus_one = read_tail(&p, body.len() as u64 - 1).unwrap();
+        let minus_one_text = String::from_utf8_lossy(&minus_one);
+        assert!(
+            minus_one_text.contains("先頭 1 バイトは省略"),
+            "{minus_one_text}"
+        );
+        assert!(minus_one_text.ends_with(&body[1..]));
+        // limit == 0 境界（本文 0 バイト + 省略マーカー）
+        let zero = read_tail(&p, 0).unwrap();
+        let zero_text = String::from_utf8_lossy(&zero);
+        assert!(
+            zero_text.contains(&format!("先頭 {} バイトは省略", body.len())),
+            "{zero_text}"
+        );
+        assert!(zero_text.ends_with("...\n"));
+        // 空ファイル + limit == 0（省略なし・空）
+        let empty = dir.path().join("empty.log");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_tail(&empty, 0).unwrap().is_empty());
     }
 
     /// DB-DG-09: export_bundle が zip を生成し、ログ・設定・環境情報と

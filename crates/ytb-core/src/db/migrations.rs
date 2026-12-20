@@ -570,4 +570,14 @@ pub const MIGRATIONS: &[Migration] = &[
                WHERE published_at IS NOT NULL
                  AND published_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]+00:00';",
     },
+    // CORE-NEW-04: watch_history の (last_watched_at DESC, rowid DESC) 走査を
+    // TEMP B-TREE なしで満たすため、idx_history_recent を昇順索引（暗黙の rowid ASC を含む）
+    // へ置き換える。逆方向走査により HistoryCursor（last_watched_at, rowid）を変えずに
+    // (last_watched_at DESC, rowid DESC) の完全順序が得られる。
+    Migration {
+        version: 29,
+        name: "history_recent_asc_index",
+        sql: "DROP INDEX IF EXISTS idx_history_recent;
+              CREATE INDEX idx_history_recent ON watch_history(last_watched_at);",
+    },
 ];

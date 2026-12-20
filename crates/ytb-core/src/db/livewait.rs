@@ -13,12 +13,14 @@ impl Db {
     /// 待機登録。同一動画の重複は主キーで抑止し、実際に挿入したかを返す。
     pub fn live_wait_insert(&self, entry: &LiveWait) -> Result<bool, DbError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "INSERT OR IGNORE INTO live_waits
-               (video_id, title, channel_id, channel_title, thumbnail_url,
-                scheduled_start_ms, registered_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![
+        let n = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO live_waits
+                   (video_id, title, channel_id, channel_title, thumbnail_url,
+                    scheduled_start_ms, registered_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(rusqlite::params![
                 entry.video_id,
                 entry.title,
                 entry.channel_id,
@@ -26,15 +28,14 @@ impl Db {
                 entry.thumbnail_url,
                 entry.scheduled_start_ms,
                 entry.registered_ms,
-            ],
-        )?;
+            ])?;
         Ok(n > 0)
     }
 
     /// 登録済みの待機一覧。予定時刻の昇順（未定は末尾）→ 登録順で返す。
     pub fn live_wait_list(&self) -> Result<Vec<LiveWait>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT video_id, title, channel_id, channel_title, thumbnail_url,
                         scheduled_start_ms, registered_ms
                  FROM live_waits
@@ -53,13 +54,12 @@ impl Db {
     /// 1 件の取得。未登録は None。
     pub fn live_wait_get(&self, video_id: &str) -> Result<Option<LiveWait>, DbError> {
         self.with_read_conn(|conn| {
-            conn.query_row(
+            conn.prepare_cached(
                 "SELECT video_id, title, channel_id, channel_title, thumbnail_url,
                         scheduled_start_ms, registered_ms
                  FROM live_waits WHERE video_id = ?1",
-                [video_id],
-                read_wait,
-            )
+            )?
+            .query_row([video_id], read_wait)
             .optional()
             .map_err(DbError::from)
         })
@@ -68,7 +68,9 @@ impl Db {
     /// 個別解除。戻り値は削除したか（未登録なら false）。
     pub fn live_wait_remove(&self, video_id: &str) -> Result<bool, DbError> {
         let conn = self.lock()?;
-        let n = conn.execute("DELETE FROM live_waits WHERE video_id = ?1", [video_id])?;
+        let n = conn
+            .prepare_cached("DELETE FROM live_waits WHERE video_id = ?1")?
+            .execute([video_id])?;
         Ok(n > 0)
     }
 
@@ -80,12 +82,12 @@ impl Db {
         scheduled_ms: Option<i64>,
     ) -> Result<(), DbError> {
         let conn = self.lock()?;
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE live_waits SET scheduled_start_ms = ?2
              WHERE video_id = ?1
                AND scheduled_start_ms IS NOT ?2",
-            rusqlite::params![video_id, scheduled_ms],
-        )?;
+        )?
+        .execute(rusqlite::params![video_id, scheduled_ms])?;
         Ok(())
     }
 }

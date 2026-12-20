@@ -25,9 +25,9 @@ impl Db {
         };
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM queue_items", [])?;
+        tx.prepare_cached("DELETE FROM queue_items")?.execute([])?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO queue_items
                    (position, uid, video_id, title, channel_title, thumbnail_url)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -43,11 +43,11 @@ impl Db {
                 ])?;
             }
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO queue_state (id, current_index) VALUES (1, ?1)
              ON CONFLICT (id) DO UPDATE SET current_index = excluded.current_index",
-            [index],
-        )?;
+        )?
+        .execute([index])?;
         tx.commit()?;
         Ok(())
     }
@@ -57,14 +57,11 @@ impl Db {
         self.with_read_tx(|conn| {
             // 未保存（行無し）は 0。行以外のエラーは丸めずに返す
             let current_index: i64 = conn
-                .query_row(
-                    "SELECT current_index FROM queue_state WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT current_index FROM queue_state WHERE id = 1")?
+                .query_row([], |r| r.get(0))
                 .optional()?
                 .unwrap_or(0);
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT uid, video_id, title, channel_title, thumbnail_url
                  FROM queue_items ORDER BY position",
             )?;
@@ -101,14 +98,10 @@ impl Db {
     pub fn queue_playlist_save(&self, playlist_id: i64, current_index: i64) -> Result<(), DbError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM queue_state WHERE playlist_id = ?1",
-            [playlist_id],
-        )?;
-        tx.execute(
-            "INSERT INTO queue_state (playlist_id, current_index) VALUES (?1, ?2)",
-            rusqlite::params![playlist_id, current_index.max(0)],
-        )?;
+        tx.prepare_cached("DELETE FROM queue_state WHERE playlist_id = ?1")?
+            .execute([playlist_id])?;
+        tx.prepare_cached("INSERT INTO queue_state (playlist_id, current_index) VALUES (?1, ?2)")?
+            .execute(rusqlite::params![playlist_id, current_index.max(0)])?;
         tx.commit()?;
         Ok(())
     }
@@ -118,10 +111,8 @@ impl Db {
     /// その後の呼び出しは空操作になる
     pub fn queue_playlist_clear(&self, playlist_id: i64) -> Result<(), DbError> {
         let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM queue_state WHERE playlist_id = ?1",
-            [playlist_id],
-        )?;
+        conn.prepare_cached("DELETE FROM queue_state WHERE playlist_id = ?1")?
+            .execute([playlist_id])?;
         Ok(())
     }
 
@@ -130,7 +121,7 @@ impl Db {
     /// 外部キー無効で残った場合も INNER JOIN でこぼさない
     pub fn queue_playlist_load(&self) -> Result<Vec<PlaylistQueueState>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT s.playlist_id, p.name, s.current_index
                  FROM queue_state s JOIN playlists p ON p.id = s.playlist_id
                  WHERE s.playlist_id IS NOT NULL
@@ -156,39 +147,37 @@ impl Db {
         self.with_read_tx(|conn| {
             // 行無しは None。行以外のエラーは丸めずに返す
             let from_videos = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT title, NULLIF(channel_id, ''), channel_title, thumbnail_url
                      FROM videos WHERE video_id = ?1",
-                    [video_id],
-                    |r| {
-                        Ok(VideoRef {
-                            video_id: video_id.to_string(),
-                            title: r.get(0)?,
-                            channel_id: r.get(1)?,
-                            channel_title: r.get(2)?,
-                            thumbnail_url: r.get(3)?,
-                        })
-                    },
-                )
+                )?
+                .query_row([video_id], |r| {
+                    Ok(VideoRef {
+                        video_id: video_id.to_string(),
+                        title: r.get(0)?,
+                        channel_id: r.get(1)?,
+                        channel_title: r.get(2)?,
+                        thumbnail_url: r.get(3)?,
+                    })
+                })
                 .optional()?;
             if let Some(v) = from_videos {
                 return Ok(Some(v));
             }
             let from_history = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT title, NULLIF(channel_id, ''), channel_title
                      FROM watch_history WHERE video_id = ?1",
-                    [video_id],
-                    |r| {
-                        Ok(VideoRef {
-                            video_id: video_id.to_string(),
-                            title: r.get(0)?,
-                            channel_id: r.get(1)?,
-                            channel_title: r.get(2)?,
-                            thumbnail_url: None,
-                        })
-                    },
-                )
+                )?
+                .query_row([video_id], |r| {
+                    Ok(VideoRef {
+                        video_id: video_id.to_string(),
+                        title: r.get(0)?,
+                        channel_id: r.get(1)?,
+                        channel_title: r.get(2)?,
+                        thumbnail_url: None,
+                    })
+                })
                 .optional()?;
             Ok(from_history)
         })

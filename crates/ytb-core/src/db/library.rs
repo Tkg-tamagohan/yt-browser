@@ -18,13 +18,33 @@ impl Db {
     /// フィード由来でない動画は channel_id を `VideoRef` の値（または空文字）で
     /// 登録する。空のチャンネル ID は `channels` に JOIN しないためフィードに
     /// 現れない。既存行は非空の値だけで上書きし、is_read は触らない。
-    /// インポート（export.rs）の項目メタ補完でも同じ規則を使うため
-    /// `pub(crate)` で共有する。
     pub(crate) fn video_upsert(
         conn: &Connection,
         v: &crate::model::VideoRef,
     ) -> Result<(), DbError> {
         Self::video_upsert_with_published(conn, v, None)
+    }
+
+    /// 借用スライスから `videos` 台帳へ登録する（`import_dump` のクローン回避用）。
+    /// 規則は `video_upsert` と同じ（既存行は非空の値だけで補強し、`is_read` と
+    /// 既存の `published_at` は上書きしない）。
+    pub(crate) fn video_upsert_borrowed(
+        conn: &Connection,
+        video_id: &str,
+        title: &str,
+        channel_id: Option<&str>,
+        channel_title: Option<&str>,
+        thumbnail_url: Option<&str>,
+    ) -> Result<(), DbError> {
+        Self::video_upsert_with_published_borrowed(
+            conn,
+            video_id,
+            title,
+            channel_id,
+            channel_title,
+            thumbnail_url,
+            None,
+        )
     }
 
     /// `published_at`（`+00:00` 正規化済み）付きの `videos` 台帳登録（FR-99）。
@@ -33,6 +53,26 @@ impl Db {
     pub(crate) fn video_upsert_with_published(
         conn: &Connection,
         v: &crate::model::VideoRef,
+        published_at: Option<&str>,
+    ) -> Result<(), DbError> {
+        Self::video_upsert_with_published_borrowed(
+            conn,
+            &v.video_id,
+            &v.title,
+            v.channel_id.as_deref(),
+            v.channel_title.as_deref(),
+            v.thumbnail_url.as_deref(),
+            published_at,
+        )
+    }
+
+    fn video_upsert_with_published_borrowed(
+        conn: &Connection,
+        video_id: &str,
+        title: &str,
+        channel_id: Option<&str>,
+        channel_title: Option<&str>,
+        thumbnail_url: Option<&str>,
         published_at: Option<&str>,
     ) -> Result<(), DbError> {
         let published_at = published_at
@@ -52,11 +92,11 @@ impl Db {
                published_at = COALESCE(videos.published_at, excluded.published_at)",
         )?;
         stmt.execute(rusqlite::params![
-            v.video_id,
-            v.channel_id.as_deref().unwrap_or(""),
-            v.channel_title,
-            v.title,
-            v.thumbnail_url,
+            video_id,
+            channel_id.unwrap_or(""),
+            channel_title,
+            title,
+            thumbnail_url,
             published_at,
         ])?;
         Ok(())
@@ -887,14 +927,91 @@ impl Db {
         limit: u32,
     ) -> Result<Vec<LibrarySearchItem>, DbError> {
         let trimmed = query.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let max_items = limit as usize;
         let pattern = like_pattern(trimmed);
+        // Step A: 既存先出順を維持したまま最大 `limit` 件の候補 video_id を有界取得する。
+        // 境界を跨ぐ重複動画の sources 欠落と空欄メタ補完漏れは Step B の点引きで解消する。
+        const STEP_A_SOURCES: [(LibrarySource, &str); 3] = [
+            (
+                LibrarySource::Favorites,
+                "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
+                        v.channel_title, v.thumbnail_url
+                 FROM favorites i JOIN videos v ON v.video_id = i.video_id
+                 WHERE v.title LIKE ?1 ESCAPE '\\'
+                    OR v.channel_title LIKE ?1 ESCAPE '\\'
+                 ORDER BY i.added_at DESC
+                 LIMIT ?2",
+            ),
+            (
+                LibrarySource::Playlists,
+                "SELECT video_id, title, channel_id, channel_title, thumbnail_url
+                 FROM (
+                   SELECT i.video_id, v.title, NULLIF(v.channel_id, '') AS channel_id,
+                          v.channel_title, v.thumbnail_url,
+                          i.playlist_id, i.position,
+                          ROW_NUMBER() OVER (
+                            PARTITION BY i.video_id
+                            ORDER BY i.playlist_id, i.position
+                          ) AS rn
+                   FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
+                   WHERE v.title LIKE ?1 ESCAPE '\\'
+                      OR v.channel_title LIKE ?1 ESCAPE '\\'
+                 )
+                 WHERE rn = 1
+                 ORDER BY playlist_id, position
+                 LIMIT ?2",
+            ),
+            (
+                LibrarySource::WatchLater,
+                "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
+                        v.channel_title, v.thumbnail_url
+                 FROM watch_later i JOIN videos v ON v.video_id = i.video_id
+                 WHERE v.title LIKE ?1 ESCAPE '\\'
+                    OR v.channel_title LIKE ?1 ESCAPE '\\'
+                 ORDER BY i.added_at DESC
+                 LIMIT ?2",
+            ),
+        ];
+        const STEP_B_SOURCES: [(LibrarySource, &str); 3] = [
+            (
+                LibrarySource::Favorites,
+                "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
+                        v.channel_title, v.thumbnail_url
+                 FROM videos v
+                 WHERE v.video_id IN (SELECT value FROM json_each(?2))
+                   AND (v.title LIKE ?1 ESCAPE '\\'
+                        OR v.channel_title LIKE ?1 ESCAPE '\\')
+                   AND EXISTS (SELECT 1 FROM favorites i WHERE i.video_id = v.video_id)",
+            ),
+            (
+                LibrarySource::Playlists,
+                "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
+                        v.channel_title, v.thumbnail_url
+                 FROM videos v
+                 WHERE v.video_id IN (SELECT value FROM json_each(?2))
+                   AND (v.title LIKE ?1 ESCAPE '\\'
+                        OR v.channel_title LIKE ?1 ESCAPE '\\')
+                   AND EXISTS (SELECT 1 FROM playlist_items i WHERE i.video_id = v.video_id)",
+            ),
+            (
+                LibrarySource::WatchLater,
+                "SELECT v.video_id, v.title, NULLIF(v.channel_id, ''),
+                        v.channel_title, v.thumbnail_url
+                 FROM videos v
+                 WHERE v.video_id IN (SELECT value FROM json_each(?2))
+                   AND (v.title LIKE ?1 ESCAPE '\\'
+                        OR v.channel_title LIKE ?1 ESCAPE '\\')
+                   AND EXISTS (SELECT 1 FROM watch_later i WHERE i.video_id = v.video_id)",
+            ),
+        ];
         self.with_read_tx(|conn| {
             let mut items: Vec<LibrarySearchItem> = Vec::new();
             let mut index: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
+            let mut exhausted = [false; 3];
             {
                 // 履歴は自身の列に加えて videos 台帳のメタでも照合する
                 // （履歴行の channel 列が未入力でも台帳にあれば拾う。
@@ -911,82 +1028,79 @@ impl Db {
                         OR w.channel_title LIKE ?1 ESCAPE '\\'
                         OR v.title LIKE ?1 ESCAPE '\\'
                         OR v.channel_title LIKE ?1 ESCAPE '\\'
-                     ORDER BY w.last_watched_at DESC, w.rowid DESC",
+                     ORDER BY w.last_watched_at DESC, w.rowid DESC
+                     LIMIT ?2",
                 )?;
-                let mut rows = stmt.query([&pattern])?;
+                let mut rows = stmt.query(rusqlite::params![&pattern, i64::from(limit)])?;
                 while let Some(row) = rows.next()? {
-                    merge_search_hit(&mut items, &mut index, LibrarySource::History, row)?;
+                    merge_search_hit_bounded(
+                        &mut items,
+                        &mut index,
+                        LibrarySource::History,
+                        row,
+                        max_items,
+                    )?;
                 }
             }
-            for (source, sql) in [
-                (
-                    LibrarySource::Favorites,
-                    "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
-                            v.channel_title, v.thumbnail_url
-                     FROM favorites i JOIN videos v ON v.video_id = i.video_id
-                     WHERE v.title LIKE ?1 ESCAPE '\\'
-                        OR v.channel_title LIKE ?1 ESCAPE '\\'
-                     ORDER BY i.added_at DESC",
-                ),
-                (
-                    LibrarySource::Playlists,
-                    "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
-                            v.channel_title, v.thumbnail_url
-                     FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
-                     WHERE v.title LIKE ?1 ESCAPE '\\'
-                        OR v.channel_title LIKE ?1 ESCAPE '\\'
-                     ORDER BY i.playlist_id, i.position",
-                ),
-                (
-                    LibrarySource::WatchLater,
-                    "SELECT i.video_id, v.title, NULLIF(v.channel_id, ''),
-                            v.channel_title, v.thumbnail_url
-                     FROM watch_later i JOIN videos v ON v.video_id = i.video_id
-                     WHERE v.title LIKE ?1 ESCAPE '\\'
-                        OR v.channel_title LIKE ?1 ESCAPE '\\'
-                     ORDER BY i.added_at DESC",
-                ),
-            ] {
+            for (slot, &(source, sql)) in STEP_A_SOURCES.iter().enumerate() {
+                if items.len() >= max_items {
+                    break;
+                }
+                let fetch_limit = i64::from(limit).saturating_add(index.len() as i64);
                 // 動画メタは videos 台帳から JOIN で取る（一覧取得と同じ規則）
                 let mut stmt = conn.prepare_cached(sql)?;
-                let mut rows = stmt.query([&pattern])?;
+                let mut rows = stmt.query(rusqlite::params![&pattern, fetch_limit])?;
+                let mut row_count = 0i64;
+                let mut broke_early = false;
                 while let Some(row) = rows.next()? {
-                    merge_search_hit(&mut items, &mut index, source, row)?;
+                    row_count += 1;
+                    merge_search_hit_bounded(&mut items, &mut index, source, row, max_items)?;
+                    if items.len() >= max_items {
+                        broke_early = true;
+                        break;
+                    }
+                }
+                exhausted[slot] = !broke_early && row_count < fetch_limit;
+            }
+            // Step B: Step A で取り切っていないソースだけを対象に、採用済み video_id 集合を
+            // 点引きして sources ラベルと空欄メタを補完する。
+            for (slot, &(source, sql)) in STEP_B_SOURCES.iter().enumerate() {
+                if exhausted[slot] || items.is_empty() {
+                    continue;
+                }
+                let missing_ids: Vec<&str> = items
+                    .iter()
+                    .filter(|it| !it.sources.contains(&source))
+                    .map(|it| it.video_id.as_str())
+                    .collect();
+                if missing_ids.is_empty() {
+                    continue;
+                }
+                let ids_json = serde_json::to_string(&missing_ids)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                let mut stmt = conn.prepare_cached(sql)?;
+                let mut rows = stmt.query(rusqlite::params![&pattern, ids_json])?;
+                while let Some(row) = rows.next()? {
+                    merge_search_hit_existing(&mut items, &index, source, row)?;
                 }
             }
-            items.truncate(limit as usize);
             Ok(items)
         })
     }
 }
 
-/// `library_search` の 1 行分の統合。同一動画の 2 件目以降は
-/// `sources` への区分追加と空欄メタの補完だけを行う。
-fn merge_search_hit(
+/// `library_search` Step A の 1 行分の統合。新規挿入は `max_items` 未満のときだけ行う。
+fn merge_search_hit_bounded(
     items: &mut Vec<LibrarySearchItem>,
     index: &mut std::collections::HashMap<String, usize>,
     source: LibrarySource,
     row: &rusqlite::Row<'_>,
+    max_items: usize,
 ) -> Result<(), rusqlite::Error> {
     let video_id: String = row.get(0)?;
     if let Some(&i) = index.get(&video_id) {
-        let it = &mut items[i];
-        if it.title.is_empty() {
-            it.title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-        }
-        if it.channel_id.is_none() {
-            it.channel_id = row.get(2)?;
-        }
-        if it.channel_title.is_none() {
-            it.channel_title = row.get(3)?;
-        }
-        if it.thumbnail_url.is_none() {
-            it.thumbnail_url = row.get(4)?;
-        }
-        if !it.sources.contains(&source) {
-            it.sources.push(source);
-        }
-    } else {
+        merge_search_hit_into(&mut items[i], source, row)?;
+    } else if items.len() < max_items {
         index.insert(video_id.clone(), items.len());
         items.push(LibrarySearchItem {
             video_id,
@@ -998,4 +1112,240 @@ fn merge_search_hit(
         });
     }
     Ok(())
+}
+
+/// `library_search` Step B の 1 行分の統合。採用済みの `video_id` にだけ
+/// `sources` への区分追加と空欄メタの補完を行う。
+fn merge_search_hit_existing(
+    items: &mut [LibrarySearchItem],
+    index: &std::collections::HashMap<String, usize>,
+    source: LibrarySource,
+    row: &rusqlite::Row<'_>,
+) -> Result<(), rusqlite::Error> {
+    let video_id: String = row.get(0)?;
+    if let Some(&i) = index.get(&video_id) {
+        merge_search_hit_into(&mut items[i], source, row)?;
+    }
+    Ok(())
+}
+
+fn merge_search_hit_into(
+    it: &mut LibrarySearchItem,
+    source: LibrarySource,
+    row: &rusqlite::Row<'_>,
+) -> Result<(), rusqlite::Error> {
+    if it.title.is_empty() {
+        it.title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+    }
+    if it.channel_id.is_none() {
+        it.channel_id = row.get(2)?;
+    }
+    if it.channel_title.is_none() {
+        it.channel_title = row.get(3)?;
+    }
+    if it.thumbnail_url.is_none() {
+        it.thumbnail_url = row.get(4)?;
+    }
+    if !it.sources.contains(&source) {
+        it.sources.push(source);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::VideoRef;
+
+    fn video(
+        id: &str,
+        title: &str,
+        channel_id: Option<&str>,
+        channel_title: Option<&str>,
+    ) -> VideoRef {
+        VideoRef {
+            video_id: id.to_string(),
+            title: title.to_string(),
+            channel_id: channel_id.map(str::to_string),
+            channel_title: channel_title.map(str::to_string),
+            thumbnail_url: None,
+        }
+    }
+
+    #[test]
+    fn library_search_boundary_duplicates_and_order() {
+        let db = Db::connect_in_memory().unwrap();
+        let conn = db.lock().unwrap();
+        // 履歴に v1, v2（v1 が最新）
+        conn.execute(
+            "INSERT INTO watch_history (video_id, title, channel_title, last_watched_at)
+             VALUES ('vid_dup_001', '共通タイトル 1', 'CH', '2026-01-03 00:00:00'),
+                    ('vid_dup_002', '共通タイトル 2', 'CH', '2026-01-02 00:00:00'),
+                    ('vid_hist_on', '共通履歴のみ', 'CH', '2026-01-01 00:00:00')",
+            [],
+        )
+        .unwrap();
+        // videos 台帳に別タイトルの vid_hist_on を置く（お気に入りにも入るが LIKE 非一致）
+        Db::video_upsert_borrowed(
+            &conn,
+            "vid_dup_001",
+            "共通タイトル 1",
+            None,
+            Some("CH"),
+            Some("https://t/1"),
+        )
+        .unwrap();
+        Db::video_upsert_borrowed(
+            &conn,
+            "vid_dup_002",
+            "共通タイトル 2",
+            None,
+            Some("CH"),
+            None,
+        )
+        .unwrap();
+        Db::video_upsert_borrowed(&conn, "vid_hist_on", "別名動画", None, Some("別CH"), None)
+            .unwrap();
+        // favorites に別動画 f1..f4 をより新しい時刻で入れ、vid_dup_001/002 を limit 外へ押し出す
+        conn.execute(
+            "INSERT INTO favorites (video_id, added_at) VALUES
+             ('vid_fav_001', '2026-02-05 00:00:00'),
+             ('vid_fav_002', '2026-02-04 00:00:00'),
+             ('vid_dup_001', '2026-02-01 00:00:00'),
+             ('vid_dup_002', '2026-01-31 00:00:00'),
+             ('vid_hist_on', '2026-01-30 00:00:00')",
+            [],
+        )
+        .unwrap();
+        Db::video_upsert_borrowed(
+            &conn,
+            "vid_fav_001",
+            "共通お気に入り 1",
+            None,
+            Some("CH"),
+            None,
+        )
+        .unwrap();
+        Db::video_upsert_borrowed(
+            &conn,
+            "vid_fav_002",
+            "共通お気に入り 2",
+            None,
+            Some("CH"),
+            None,
+        )
+        .unwrap();
+        // playlist 2 本で順序境界を確認: vid_pl_00a は (1,5) と (2,0)、vid_pl_00b は (1,2)
+        // 先出順は vid_pl_00b -> vid_pl_00a になる必要がある。
+        conn.execute(
+            "INSERT INTO playlists (id, name, sort_order) VALUES (1, 'P1', 0), (2, 'P2', 1)",
+            [],
+        )
+        .unwrap();
+        Db::video_upsert_borrowed(&conn, "vid_pl_000a", "共通PL A", None, Some("CH"), None)
+            .unwrap();
+        Db::video_upsert_borrowed(&conn, "vid_pl_000b", "共通PL B", None, Some("CH"), None)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, video_id, position) VALUES
+             (1, 'vid_pl_000b', 2),
+             (1, 'vid_pl_000a', 5),
+             (2, 'vid_pl_000a', 0),
+             (2, 'vid_dup_001', 1),
+             (2, 'vid_hist_on', 2)",
+            [],
+        )
+        .unwrap();
+        // watch_later にも vid_dup_001 を配置（limit 境界を跨ぐ重複）
+        conn.execute(
+            "INSERT INTO watch_later (video_id, added_at) VALUES
+             ('vid_wl_0001', '2026-03-02 00:00:00'),
+             ('vid_wl_0002', '2026-03-01 00:00:00'),
+             ('vid_dup_001', '2026-01-01 00:00:00')",
+            [],
+        )
+        .unwrap();
+        Db::video_upsert_borrowed(
+            &conn,
+            "vid_wl_0001",
+            "共通後で見る 1",
+            None,
+            Some("CH"),
+            None,
+        )
+        .unwrap();
+        drop(conn);
+
+        // limit = 0 は空
+        assert!(db.library_search("共通", 0).unwrap().is_empty());
+
+        // limit = 2: 履歴の上位 2 件 (vid_dup_001, vid_dup_002) のみだが、
+        // 他ソースの limit 外重複でも sources が欠落しない
+        let top2 = db.library_search("共通", 2).unwrap();
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].video_id, "vid_dup_001");
+        assert_eq!(
+            top2[0].sources,
+            vec![
+                LibrarySource::History,
+                LibrarySource::Favorites,
+                LibrarySource::Playlists,
+                LibrarySource::WatchLater,
+            ]
+        );
+        assert_eq!(top2[0].thumbnail_url.as_deref(), Some("https://t/1"));
+        assert_eq!(top2[1].video_id, "vid_dup_002");
+        assert_eq!(
+            top2[1].sources,
+            vec![LibrarySource::History, LibrarySource::Favorites]
+        );
+
+        // limit = 3: 履歴のみ LIKE 一致の vid_hist_on は videos.title が非一致なので
+        // Favorites / Playlists を誤付与しない
+        let top3 = db.library_search("共通", 3).unwrap();
+        assert_eq!(top3[2].video_id, "vid_hist_on");
+        assert_eq!(top3[2].sources, vec![LibrarySource::History]);
+
+        // limit = 7: playlist_items の先出順が (1,2)=vid_pl_000b -> (1,5)=vid_pl_000a
+        let top7 = db.library_search("共通", 7).unwrap();
+        let ids: Vec<&str> = top7.iter().map(|it| it.video_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "vid_dup_001",
+                "vid_dup_002",
+                "vid_hist_on",
+                "vid_fav_001",
+                "vid_fav_002",
+                "vid_pl_000b",
+                "vid_pl_000a",
+            ]
+        );
+    }
+
+    #[test]
+    fn video_upsert_borrowed_matches_video_upsert_rules() {
+        let db = Db::connect_in_memory().unwrap();
+        let conn = db.lock().unwrap();
+        let v = video(
+            "vid_bor_001",
+            "元タイトル",
+            Some("UC1234567890123456789012"),
+            Some("元CH"),
+        );
+        Db::video_upsert(&conn, &v).unwrap();
+        Db::video_upsert_borrowed(&conn, "vid_bor_001", "", None, None, Some("https://t/new"))
+            .unwrap();
+        let (title, ch_id, ch_title, thumb): (String, String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT title, channel_id, channel_title, thumbnail_url FROM videos WHERE video_id = 'vid_bor_001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "元タイトル");
+        assert_eq!(ch_id, "UC1234567890123456789012");
+        assert_eq!(ch_title.as_deref(), Some("元CH"));
+        assert_eq!(thumb.as_deref(), Some("https://t/new"));
+    }
 }

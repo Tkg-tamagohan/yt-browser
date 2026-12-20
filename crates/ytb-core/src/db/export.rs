@@ -41,8 +41,8 @@ pub(crate) fn is_encrypted_local_setting(key: &str) -> bool {
 
 /// プレイリスト項目の `channel_id` を正規化する（FR-94、仕様決定 DX）。
 /// 正規 UC 形式（`is_channel_id`）のみ通し、非 UC 値は `None` に倒す。
-fn normalize_playlist_item_channel_id(channel_id: Option<&str>) -> Option<String> {
-    channel_id.filter(|s| is_channel_id(s)).map(str::to_string)
+fn normalize_playlist_item_channel_id(channel_id: Option<&str>) -> Option<&str> {
+    channel_id.filter(|s| is_channel_id(s))
 }
 
 /// インポート検証エラー。形式版の不一致や参照先の欠落など、
@@ -301,17 +301,13 @@ impl Db {
                     for it in &p.items {
                         // 表示メタの補完登録（台帳の既存メタは非空の値だけで補強する）。
                         // channel_id の非 UC 値のみ None へ正規化する（FR-94、仕様決定 DX）。
-                        Self::video_upsert(
+                        Self::video_upsert_borrowed(
                             &tx,
-                            &crate::model::VideoRef {
-                                video_id: it.video_id.clone(),
-                                title: it.title.clone().unwrap_or_default(),
-                                channel_id: normalize_playlist_item_channel_id(
-                                    it.channel_id.as_deref(),
-                                ),
-                                channel_title: it.channel_title.clone(),
-                                thumbnail_url: it.thumbnail_url.clone(),
-                            },
+                            &it.video_id,
+                            it.title.as_deref().unwrap_or(""),
+                            normalize_playlist_item_channel_id(it.channel_id.as_deref()),
+                            it.channel_title.as_deref(),
+                            it.thumbnail_url.as_deref(),
                         )?;
                         item_stmt.execute(rusqlite::params![p.id, it.video_id, it.position])?;
                     }
