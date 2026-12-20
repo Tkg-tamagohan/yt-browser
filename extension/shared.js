@@ -73,6 +73,51 @@ export function withTimeParam(url, seconds) {
 }
 
 /**
+ * 再生位置（秒）をボタン表示用の `M:SS` / `H:MM:SS` 形式へ整形する。
+ * 引き継ぎ対象外の再生位置（1 秒未満・非数等）は null を返す
+ */
+export function formatPositionPreview(seconds) {
+  if (!hasUsablePosition(seconds)) return null;
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+/**
+ * Native Messaging 呼び出し失敗時のエラー文言を種別ごとに整形する。
+ * タイムアウト・ホスト未登録・その他の通信切断・アプリ応答エラーを分岐する
+ */
+export function formatNativeErrorReason(err, response) {
+  if (err) {
+    const rawMsg = typeof err.message === "string" ? err.message.trim() : "";
+    const detail =
+      rawMsg ||
+      (typeof err === "string" ? err.trim() : "") ||
+      err.name ||
+      "unknown";
+    if (err.name === "NativeTimeoutError") {
+      return `本体アプリの応答がタイムアウトしました（${detail}）。yt-browser が応答できる状態か確認してください`;
+    }
+    if (
+      /native messaging host not found|no such native application/i.test(detail)
+    ) {
+      return `アプリが未登録か見つかりません（${detail}）。yt-browser を一度起動すると登録されます`;
+    }
+    return `アプリとの通信が切断されました（${detail}）。yt-browser が起動できるか確認してください`;
+  }
+  const appError =
+    typeof response?.error === "string" && response.error.trim().length > 0
+      ? response.error.trim()
+      : "unknown";
+  return `アプリが失敗を返しました（${appError}）`;
+}
+
+/**
  * 非同期コールバック呼び出しへタイムアウトと二重確定防止（settled ガード）を付ける。
  * 期限までに完了しなければタイムアウトエラーで 1 回だけ onDone を呼び、
  * その後遅れて到着した応答は無視する
@@ -86,10 +131,11 @@ export function runWithTimeout(invokeFn, timeoutMs, onDone) {
     onDone(err, response);
   };
   const timer = setTimeout(() => {
-    finish(
-      new Error(`Native Messaging ホストの応答がタイムアウトしました（${timeoutMs}ms）`),
-      null,
+    const err = new Error(
+      `Native Messaging ホストの応答がタイムアウトしました（${timeoutMs}ms）`,
     );
+    err.name = "NativeTimeoutError";
+    finish(err, null);
   }, timeoutMs);
   invokeFn((response, err) => {
     finish(err ?? null, response);

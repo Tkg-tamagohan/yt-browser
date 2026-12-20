@@ -9,7 +9,12 @@
 // 起動と失敗表示は background 側に委譲する
 // （ボタンを押しても popup は閉じるだけで、結果の表示はバッジが担う）
 
-import { classifyKind, hasUsablePosition, withTimeParam } from "./shared.js";
+import {
+  classifyKind,
+  formatPositionPreview,
+  hasUsablePosition,
+  withTimeParam,
+} from "./shared.js";
 
 const openBtn = document.getElementById("open");
 const openTimeBtn = document.getElementById("openWithTime");
@@ -18,10 +23,37 @@ const plSelect = document.getElementById("plSelect");
 const plAddBtn = document.getElementById("plAdd");
 const statusMsg = document.getElementById("statusMsg");
 
+const OPEN_TIME_DEFAULT_LABEL = "再生位置を引き継いで開く";
+const statusMessages = [];
+
 function showStatus(text) {
-  if (!text) return;
-  statusMsg.textContent = text;
+  const normalized = typeof text === "string" ? text.trim() : "";
+  if (!normalized || statusMessages.includes(normalized)) return;
+  statusMessages.push(normalized);
+  statusMsg.textContent = statusMessages.join("\n");
   statusMsg.hidden = false;
+}
+
+function setPlaylistPlaceholder(text) {
+  plSelect.replaceChildren();
+  const opt = document.createElement("option");
+  opt.value = "";
+  opt.textContent = text;
+  plSelect.append(opt);
+  plSelect.disabled = true;
+  plAddBtn.disabled = true;
+}
+
+function requestStatus(tabId) {
+  const msg =
+    typeof tabId === "number"
+      ? { type: "get_status", tabId }
+      : { type: "get_status" };
+  chrome.runtime.sendMessage(msg, (st) => {
+    if (!chrome.runtime.lastError && st?.lastError) {
+      showStatus(st.lastError);
+    }
+  });
 }
 
 // 位置引き継ぎ用の状態。「再生位置を引き継いで開く」が有効な間だけ timedUrl が値を持つ
@@ -47,16 +79,17 @@ function invoke(action, extra = {}) {
   });
 }
 
-chrome.runtime.sendMessage({ type: "get_status" }, (st) => {
-  if (!chrome.runtime.lastError && st?.lastError) {
-    showStatus(st.lastError);
-  }
-});
-
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-  const url = tabs[0]?.url;
-  const tabId = tabs[0]?.id;
-  if (typeof url !== "string") return;
+  const queryError = chrome.runtime.lastError;
+  const tab = tabs?.[0];
+  const url = tab?.url;
+  const tabId = queryError ? undefined : tab?.id;
+  requestStatus(tabId);
+  if (queryError || typeof url !== "string") {
+    setPlaylistPlaceholder("タブ URL を取得できません");
+    openTimeBtn.title = "タブ URL を取得できません";
+    return;
+  }
   activeTabId = tabId;
   activeUrl = url;
   const kind = classifyKind(url);
@@ -64,40 +97,73 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     openBtn.disabled = false;
   }
   // キュー追加・プレイリスト追加は動画のみ（プレイリスト単体は対象外）
-  if (kind !== "video") return;
+  if (kind !== "video") {
+    setPlaylistPlaceholder("動画ページでのみ利用できます");
+    openTimeBtn.title = "動画ページでのみ利用できます";
+    return;
+  }
   queueBtn.disabled = false;
   // 再生位置を引き継いで開く: 動画要素の現在位置が取れたときだけ有効。
-  // コンテントスクリプトが無い・位置が取れない場合は無効のまま
+  // コンテントスクリプトが無い・位置が取れない場合は無効のまま原因を title へ示す
   if (tabId !== undefined) {
+    openTimeBtn.title = "再生位置を取得中です";
     chrome.tabs.sendMessage(tabId, { type: "video_position" }, (pos) => {
-      if (chrome.runtime.lastError || !pos) return;
-      if (hasUsablePosition(pos.position)) {
-        timedUrl = withTimeParam(url, pos.position);
-        openTimeBtn.disabled = false;
+      if (chrome.runtime.lastError) {
+        openTimeBtn.title =
+          "動画ページから再生位置を取得できません（ページを再読み込みしてください）";
+        return;
       }
+      if (!pos) {
+        openTimeBtn.title =
+          "再生位置の応答がありません（ページを再読み込みしてください）";
+        return;
+      }
+      if (typeof pos.position !== "number" || !Number.isFinite(pos.position)) {
+        openTimeBtn.title = "広告再生中または再生可能な動画が見つかりません";
+        return;
+      }
+      if (!hasUsablePosition(pos.position)) {
+        openTimeBtn.title = "再生位置が 1 秒未満のため引き継げません";
+        return;
+      }
+      timedUrl = withTimeParam(url, pos.position);
+      const preview = formatPositionPreview(pos.position);
+      openTimeBtn.textContent = preview
+        ? `${OPEN_TIME_DEFAULT_LABEL}（${preview}）`
+        : OPEN_TIME_DEFAULT_LABEL;
+      openTimeBtn.title = preview
+        ? `${preview} から yt-browser で開きます`
+        : OPEN_TIME_DEFAULT_LABEL;
+      openTimeBtn.disabled = false;
     });
+  } else {
+    openTimeBtn.title = "タブ情報を取得できないため再生位置を参照できません";
   }
-  // プレイリスト一覧の取得。取れない・0 件のときは追加不可のまま
+  // プレイリスト一覧の取得。取れない・0 件のときは追加不可の確定状態へ遷移する
   chrome.runtime.sendMessage({ type: "list_playlists" }, (pl) => {
-    if (chrome.runtime.lastError || !pl) return;
-    plSelect.replaceChildren();
-    const list = pl.playlists;
-    if (!Array.isArray(list) || list.length === 0) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent =
-        list === null
-          ? "プレイリストを取得できません"
-          : "プレイリストがありません";
-      plSelect.append(opt);
-      if (list === null && statusMsg.hidden) {
-        showStatus(
-          pl.error ??
-            "本体アプリに接続できません。yt-browser を一度起動してください",
-        );
-      }
+    if (chrome.runtime.lastError || !pl) {
+      setPlaylistPlaceholder("プレイリストを取得できません");
+      showStatus(
+        chrome.runtime.lastError?.message
+          ? `プレイリスト取得の通信に失敗しました（${chrome.runtime.lastError.message}）`
+          : "プレイリストを取得できませんでした",
+      );
       return;
     }
+    const list = pl.playlists;
+    if (!Array.isArray(list)) {
+      setPlaylistPlaceholder("プレイリストを取得できません");
+      showStatus(
+        pl.error ??
+          "本体アプリに接続できません。yt-browser を一度起動してください",
+      );
+      return;
+    }
+    if (list.length === 0) {
+      setPlaylistPlaceholder("プレイリストがありません");
+      return;
+    }
+    plSelect.replaceChildren();
     for (const p of list) {
       const opt = document.createElement("option");
       opt.value = String(p.id);

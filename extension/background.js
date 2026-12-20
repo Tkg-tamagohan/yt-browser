@@ -24,6 +24,7 @@
 import {
   classify,
   classifyKind,
+  formatNativeErrorReason,
   isTrustedExtensionSender,
   runWithTimeout,
   schemePrefix,
@@ -61,9 +62,7 @@ function sendToApp(targetUrl, action, extra = {}) {
       void setIndicator(null, extra.tabId);
       return;
     }
-    const reason = err
-      ? `アプリに接続できません（${err.message}）。yt-browser を一度起動すると登録されます`
-      : `アプリが失敗を返しました（${response?.error ?? "unknown"}）`;
+    const reason = formatNativeErrorReason(err, response);
     void setIndicator(reason, extra.tabId);
     openViaScheme(targetUrl, action, extra);
   });
@@ -96,9 +95,9 @@ function openViaScheme(targetUrl, action, extra = {}) {
 // 応答が重なっても表示が最後の結果に収束するよう、更新を 1 本の
 // Promise 連鎖で直列化する（途中で別の更新が割り込まない）
 let indicatorChain = Promise.resolve();
-// ポップアップへの失敗理由表示に使う直近エラー（成功でクリア）
-let lastFailureReason = null;
-const failedTabIds = new Set();
+// タブ単位およびタブ非特定の直近エラー（成功・タブ閉鎖でクリア）
+const failureReasonsByTab = new Map();
+let globalFailureReason = null;
 
 // reason が null なら失敗表示を消し、文字列なら失敗表示にする
 function setIndicator(reason, tabId) {
@@ -109,9 +108,8 @@ function setIndicator(reason, tabId) {
 }
 
 async function showFailure(reason, tabId) {
-  lastFailureReason = reason;
   if (typeof tabId === "number") {
-    failedTabIds.add(tabId);
+    failureReasonsByTab.set(tabId, reason);
     await chrome.action.setBadgeText({ text: "!", tabId });
     await chrome.action.setBadgeBackgroundColor({ color: "#d93025", tabId });
     await chrome.action.setTitle({
@@ -119,6 +117,7 @@ async function showFailure(reason, tabId) {
       tabId,
     });
   } else {
+    globalFailureReason = reason;
     await chrome.action.setBadgeText({ text: "!" });
     await chrome.action.setBadgeBackgroundColor({ color: "#d93025" });
     await chrome.action.setTitle({ title: `${DEFAULT_TITLE}\n前回の失敗: ${reason}` });
@@ -126,15 +125,15 @@ async function showFailure(reason, tabId) {
 }
 
 async function clearFailure(tabId) {
-  lastFailureReason = null;
   if (typeof tabId === "number") {
-    failedTabIds.delete(tabId);
+    failureReasonsByTab.delete(tabId);
     await chrome.action.setBadgeText({ text: "", tabId });
     await chrome.action.setTitle({ title: DEFAULT_TITLE, tabId });
   } else {
+    globalFailureReason = null;
     await chrome.action.setBadgeText({ text: "" });
     await chrome.action.setTitle({ title: DEFAULT_TITLE });
-    for (const id of failedTabIds) {
+    for (const id of failureReasonsByTab.keys()) {
       try {
         await chrome.action.setBadgeText({ text: "", tabId: id });
         await chrome.action.setTitle({ title: DEFAULT_TITLE, tabId: id });
@@ -142,7 +141,7 @@ async function clearFailure(tabId) {
         // すでに閉じられたタブは無視する
       }
     }
-    failedTabIds.clear();
+    failureReasonsByTab.clear();
   }
 }
 
@@ -183,7 +182,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  failedTabIds.delete(tabId);
+  failureReasonsByTab.delete(tabId);
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
@@ -205,7 +204,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
   if (msg?.type === "get_status") {
-    sendResponse({ lastError: lastFailureReason });
+    const lastError =
+      typeof msg.tabId === "number"
+        ? (failureReasonsByTab.get(msg.tabId) ?? globalFailureReason)
+        : globalFailureReason;
+    sendResponse({ lastError });
     return;
   }
   // ポップアップのプレイリスト選択肢。ホストへそのまま中継し、
@@ -220,9 +223,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             : [],
         });
       } else {
-        const reason = err
-          ? `アプリに接続できません（${err.message}）。yt-browser を一度起動すると登録されます`
-          : `アプリが失敗を返しました（${response?.error ?? "unknown"}）`;
+        const reason = formatNativeErrorReason(err, response);
         sendResponse({ playlists: null, error: reason });
       }
     });
