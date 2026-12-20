@@ -161,14 +161,33 @@ fn normalize_channel_id(id: &str) -> String {
 /// そのまま `<img src>` に使うため、YouTube 系ホスト以外は採用しない暫定仕様
 /// （WebView の CSP img-src とも一致させる）。
 fn is_allowed_thumbnail(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("");
-    host == "ytimg.com"
-        || host.ends_with(".ytimg.com")
-        || host == "ggpht.com"
-        || host.ends_with(".ggpht.com")
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    // WHATWG URL パーサは空の userinfo（`https://:@host` 等）を正規化で除去するため、
+    // 生の authority 部でも `@` を拒否する。
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.port().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    !host.starts_with('.')
+        && (host == "ytimg.com"
+            || host.ends_with(".ytimg.com")
+            || host == "ggpht.com"
+            || host.ends_with(".ggpht.com"))
 }
 
 /// Atom XML をパースする。YouTube のチャンネルフィードは固定構造
@@ -1413,5 +1432,50 @@ mod w2a_feed_tests {
         assert_eq!(total_reqs.load(Ordering::SeqCst), 6);
 
         srv.abort();
+    }
+
+    /// CD-04: `is_allowed_thumbnail` が userinfo・非既定ポート・クエリ/フラグメント偽装・
+    /// 接尾辞偽装・非 HTTPS を拒否し、正当ホストとクエリ文字列・既定ポートを許可する。
+    #[test]
+    fn cd04_is_allowed_thumbnail_rejects_userinfo_port_query_fragment_spoof() {
+        // 許可される正当 URL
+        assert!(is_allowed_thumbnail(
+            "https://ytimg.com/vi/abc/hqdefault.jpg"
+        ));
+        assert!(is_allowed_thumbnail(
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg?sqp=abc&rs=def"
+        ));
+        assert!(is_allowed_thumbnail(
+            "https://i.ytimg.com:443/vi/abc/hqdefault.jpg"
+        ));
+        assert!(is_allowed_thumbnail("https://i.ytimg.com?sqp=abc"));
+        assert!(is_allowed_thumbnail("https://ggpht.com/avatar.jpg"));
+        assert!(is_allowed_thumbnail(
+            "https://yt3.ggpht.com/ytc/abc=s88-c-k-c0x00ffffff-no-rj"
+        ));
+
+        // 拒否される偽装・不正 URL
+        for rejected in [
+            "http://i.ytimg.com/vi/abc/hqdefault.jpg",
+            "https://i.ytimg.com@evil.example/a.jpg",
+            "https://user:pass@i.ytimg.com/a.jpg",
+            "https://:@i.ytimg.com/a.jpg",
+            "https://i.ytimg.com:8443/a.jpg",
+            "https://i.ytimg.com:80/a.jpg",
+            "https://evil.example?https://i.ytimg.com/a.jpg",
+            "https://evil.example#i.ytimg.com",
+            "https://i.ytimg.com.evil.example/a.jpg",
+            "https://evilytimg.com/a.jpg",
+            "https://evilggpht.com/a.jpg",
+            "https://.ytimg.com/a.jpg",
+            "https://i.ytimg.com./a.jpg",
+            "https://evil.example\\@i.ytimg.com/a.jpg",
+            "not a url",
+        ] {
+            assert!(
+                !is_allowed_thumbnail(rejected),
+                "expected thumbnail URL to be rejected: {rejected}"
+            );
+        }
     }
 }

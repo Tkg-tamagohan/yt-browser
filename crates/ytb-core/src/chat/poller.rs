@@ -433,11 +433,27 @@ impl ChatPoller {
                 .map(|(sec, _)| (sec * 1000.0) as i64)
                 .or(last_pos)
                 .unwrap_or(0);
+            // 先読みの追記前に後方シークを判定してカーソルを戻し、
+            // シーク先〜旧送出位置の間の遅着チャットが誤って破棄されないようにする。
+            let pre_rewind_emit_idx = emit_idx;
+            let rewound = last_pos.is_some_and(|lp| pos < lp - REPLAY_SEEK_BACK_MS);
+            if rewound {
+                emit_idx = replay_partition_point(&items, pos);
+            }
             // 位置 + LOOKAHEAD までバッファが無ければ継続を先読みする
             while cont.is_some() {
                 // 未送出の先読みが上限なら、送出が進むまで追加取得を休む。
-                // 高頻度チャットの LOOKAHEAD 窓でも items が肥大しないようにする
-                if items.len() - emit_idx >= REPLAY_BUF_MAX {
+                // 高頻度チャットの LOOKAHEAD 窓でも items が肥大しないようにする。
+                // 巻き戻し周回は再表示待ちに戻った既送出分を上限に数えず、
+                // 巻き戻し前の未送出残量と絶対上限（2 倍）で取得可否を判定する。
+                let cap_idx = if rewound {
+                    pre_rewind_emit_idx
+                } else {
+                    emit_idx
+                };
+                if items.len().saturating_sub(cap_idx) >= REPLAY_BUF_MAX
+                    || items.len() >= REPLAY_BUF_MAX.saturating_mul(2)
+                {
                     break;
                 }
                 let tail = items.back().map(|(o, _)| *o).unwrap_or(i64::MIN);
@@ -507,7 +523,13 @@ impl ChatPoller {
                                 PremiereCorrection::None => 0,
                             };
                         }
-                        append_replay_events(&mut items, events, correction_ms);
+                        append_replay_events(
+                            &mut items,
+                            emit_idx,
+                            &mut dropped_upto,
+                            events,
+                            correction_ms,
+                        );
                         // リプレイ経路では `liveChatReplayContinuationData` のみを
                         // 辿る。併存する `playerSeekContinuationData`（シーク用）は
                         // バッファ方式では使わない（仕様決定 AQ）
@@ -543,10 +565,10 @@ impl ChatPoller {
                     }
                 }
             }
-            // 後方シークの検知 → 未送出カーソルを近接時点へ戻して再アンカー。
+            // 先読み完了後にシーク先の境界を再計算し、世代更新と表示リセットは 1 回だけ行う。
             // 世代を進めるので、その時点より先の既送出分は新しい接尾辞で
             // 再度流れ、表示側では新しい行として再生される
-            if last_pos.is_some_and(|lp| pos < lp - REPLAY_SEEK_BACK_MS) {
+            if rewound {
                 emit_idx = replay_partition_point(&items, pos);
                 gen += 1;
                 // drain で捨てた区間の発言は再送できない。シーク先が
@@ -608,7 +630,9 @@ impl ChatPoller {
             // 後方シークではその区間のチャットは再送されない）
             if emit_idx > REPLAY_REWIND_KEEP {
                 let drop_n = emit_idx - REPLAY_REWIND_KEEP;
-                dropped_upto = items.get(drop_n - 1).map(|(o, _)| *o);
+                if let Some((o, _)) = items.get(drop_n - 1) {
+                    dropped_upto = Some(dropped_upto.map_or(*o, |prev| prev.max(*o)));
+                }
                 items.drain(..drop_n);
                 emit_idx -= drop_n;
             }
@@ -700,7 +724,12 @@ pub(crate) fn premiere_correction_ms(w: &crate::innertube::BroadcastWindow) -> P
     let (Some(start), Some(end), Some(len_secs)) = (w.start_ms, w.end_ms, w.length_secs) else {
         return PremiereCorrection::Unestimable;
     };
-    let diff = end - start - len_secs * 1000;
+    let Some(diff) = len_secs
+        .checked_mul(1000)
+        .and_then(|len_ms| end.checked_sub(start).and_then(|d| d.checked_sub(len_ms)))
+    else {
+        return PremiereCorrection::Unestimable;
+    };
     if diff > 30_000 && diff <= 6 * 3_600_000 {
         PremiereCorrection::Apply(diff)
     } else if diff > 6 * 3_600_000 {
@@ -743,17 +772,33 @@ pub(crate) fn premiere_correction_decide(
     }
 }
 
-/// リプレイバッファへイベント列を追記し、既存末尾より前または到着順が逆転した場合のみソートする。
+/// リプレイバッファへイベント列を追記する。
+/// 既送出区間（`items[..fixed_len]`）は固定不変とし、その末尾オフセットより前に
+/// 遅着したイベントは破棄して `dropped_upto` を単調非減少（`max`）で更新する。
+/// 未送出区間（`items[fixed_len..]`）で既存末尾より前または到着順が逆転した場合のみ
+/// `fixed_len..` をソートする。
 fn append_replay_events(
     items: &mut VecDeque<(i64, ChatEvent)>,
+    emit_idx: usize,
+    dropped_upto: &mut Option<i64>,
     events: Vec<ChatEvent>,
     correction_ms: i64,
 ) {
+    let fixed_len = emit_idx.min(items.len());
+    let fixed_tail = if fixed_len > 0 {
+        items.get(fixed_len - 1).map(|(o, _)| *o)
+    } else {
+        None
+    };
     let mut prev_off = items.back().map(|(o, _)| *o).unwrap_or(i64::MIN);
     let mut needs_sort = false;
     for e in events {
         // 補正後の動画内時刻。オフセットを持たない項目は 0 扱い
-        let off = e.video_offset_ms.unwrap_or(0) - correction_ms;
+        let off = e.video_offset_ms.unwrap_or(0).saturating_sub(correction_ms);
+        if fixed_tail.is_some_and(|ft| off < ft) {
+            *dropped_upto = Some(dropped_upto.map_or(off, |prev| prev.max(off)));
+            continue;
+        }
         if off < prev_off {
             needs_sort = true;
         }
@@ -761,7 +806,8 @@ fn append_replay_events(
         items.push_back((off, e));
     }
     if needs_sort {
-        items.make_contiguous().sort_unstable_by_key(|(o, _)| *o);
+        let contiguous = items.make_contiguous();
+        contiguous[fixed_len..].sort_unstable_by_key(|(o, _)| *o);
     }
 }
 
@@ -896,7 +942,14 @@ mod tests {
         };
 
         let mut items = std::collections::VecDeque::new();
-        super::append_replay_events(&mut items, vec![mk("a", 1000), mk("b", 2000)], 500);
+        let mut dropped_upto = None;
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("a", 1000), mk("b", 2000)],
+            500,
+        );
         assert_eq!(
             items
                 .iter()
@@ -906,7 +959,13 @@ mod tests {
         );
 
         // 順序逆転あり（既存末尾 1500 より前の 1000 を含む）
-        super::append_replay_events(&mut items, vec![mk("d", 3000), mk("c", 1500)], 500);
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("d", 3000), mk("c", 1500)],
+            500,
+        );
         assert_eq!(
             items
                 .iter()
@@ -914,6 +973,141 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(500, "a"), (1000, "c"), (1500, "b"), (2500, "d")]
         );
+        assert_eq!(dropped_upto, None);
+    }
+
+    /// CD-02: 既送出区間 `items[0..fixed_len]` を不変に保ち、境界前の遅着は破棄して
+    /// `dropped_upto` を `max` 更新、境界後（および同値境界）の逆転は未送出区間のみ整列する。
+    #[test]
+    fn cd02_append_replay_events_preserves_emitted_prefix_and_tracks_dropped() {
+        use crate::model::{ChatEvent, ChatKind};
+        let mk = |id: &str, offset_ms: i64| ChatEvent {
+            video_id: "v".to_string(),
+            item_id: id.to_string(),
+            kind: ChatKind::Text,
+            author_name: None,
+            author_channel_id: None,
+            message: id.to_string(),
+            amount_display: None,
+            posted_at_usec: 0,
+            video_offset_ms: Some(offset_ms),
+            ng: false,
+            hl: false,
+        };
+
+        let mut items = std::collections::VecDeque::from([
+            (500, mk("a", 500)),
+            (1000, mk("b", 1000)),
+            (2000, mk("c", 2000)),
+        ]);
+        let mut dropped_upto = Some(300);
+
+        super::append_replay_events(
+            &mut items,
+            2,
+            &mut dropped_upto,
+            vec![
+                mk("too_old", 200),
+                mk("late", 800),
+                mk("at_boundary", 1000),
+                mk("after_boundary", 1500),
+            ],
+            0,
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|(o, e)| (*o, e.item_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (500, "a"),
+                (1000, "b"),
+                (1000, "at_boundary"),
+                (1500, "after_boundary"),
+                (2000, "c"),
+            ]
+        );
+        assert_eq!(dropped_upto, Some(800));
+
+        // より古い遅着が来ても `dropped_upto` は後退しない
+        super::append_replay_events(&mut items, 2, &mut dropped_upto, vec![mk("older", 600)], 0);
+        assert_eq!(dropped_upto, Some(800));
+    }
+
+    /// CD-02: 極端なオフセット補正・プレミアずれ推定でオーバーフローせず飽和／`Unestimable` になる。
+    #[test]
+    fn cd02_append_replay_events_and_premiere_correction_no_overflow() {
+        use crate::innertube::BroadcastWindow;
+        use crate::model::{ChatEvent, ChatKind};
+        let mk = |id: &str, offset_ms: i64| ChatEvent {
+            video_id: "v".to_string(),
+            item_id: id.to_string(),
+            kind: ChatKind::Text,
+            author_name: None,
+            author_channel_id: None,
+            message: id.to_string(),
+            amount_display: None,
+            posted_at_usec: 0,
+            video_offset_ms: Some(offset_ms),
+            ng: false,
+            hl: false,
+        };
+
+        let mut items = std::collections::VecDeque::new();
+        let mut dropped_upto = None;
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("min", i64::MIN)],
+            1000,
+        );
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("max", i64::MAX)],
+            -1000,
+        );
+        assert_eq!(items[0].0, i64::MIN);
+        assert_eq!(items[1].0, i64::MAX);
+
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(0),
+                end_ms: Some(1_000),
+                length_secs: Some(i64::MAX),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Unestimable
+        ));
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(i64::MIN),
+                end_ms: Some(1_000),
+                length_secs: Some(10),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Unestimable
+        ));
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(0),
+                end_ms: Some(i64::MIN),
+                length_secs: Some(10_000),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Unestimable
+        ));
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(1_000_000),
+                end_ms: Some(1_120_000),
+                length_secs: Some(60),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Apply(60_000)
+        ));
     }
 
     /// CORE-OPT-12: `VecDeque` がリング折り返し（2 スライス分割）状態でも
@@ -958,32 +1152,56 @@ mod tests {
 
     struct CaptureEventSink {
         chat_ids: std::sync::Mutex<Vec<String>>,
+        reset_count: std::sync::Mutex<usize>,
+        warn_messages: std::sync::Mutex<Vec<String>>,
     }
 
     impl CaptureEventSink {
         fn new() -> Self {
             Self {
                 chat_ids: std::sync::Mutex::new(Vec::new()),
+                reset_count: std::sync::Mutex::new(0),
+                warn_messages: std::sync::Mutex::new(Vec::new()),
             }
         }
 
         fn ids(&self) -> Vec<String> {
             super::lock(&self.chat_ids).clone()
         }
+
+        fn reset_count(&self) -> usize {
+            *super::lock(&self.reset_count)
+        }
+
+        fn warn_messages(&self) -> Vec<String> {
+            super::lock(&self.warn_messages).clone()
+        }
     }
 
     impl crate::ports::EventSink for CaptureEventSink {
         fn emit(&self, event: std::sync::Arc<crate::ports::AppEvent>) {
-            if let crate::ports::AppEvent::ChatMessage(items) = event.as_ref() {
-                let mut g = super::lock(&self.chat_ids);
-                for item in items {
-                    g.push(item.item_id.clone());
+            match event.as_ref() {
+                crate::ports::AppEvent::ChatMessage(items) => {
+                    let mut g = super::lock(&self.chat_ids);
+                    for item in items {
+                        g.push(item.item_id.clone());
+                    }
                 }
+                crate::ports::AppEvent::ChatReset(_) => {
+                    *super::lock(&self.reset_count) += 1;
+                }
+                crate::ports::AppEvent::ChatStatus(st) if st.level == "warn" => {
+                    super::lock(&self.warn_messages).push(st.message.clone());
+                }
+                _ => {}
             }
         }
     }
 
-    fn replay_response_json(msgs: &[(&str, i64)]) -> serde_json::Value {
+    fn replay_response_json_with_cont(
+        msgs: &[(&str, i64)],
+        cont: Option<&str>,
+    ) -> serde_json::Value {
         let actions: Vec<serde_json::Value> = msgs
             .iter()
             .map(|(id, offset_ms)| {
@@ -1007,13 +1225,25 @@ mod tests {
                 })
             })
             .collect();
+        let mut lcc = serde_json::json!({
+            "actions": actions
+        });
+        if let Some(tok) = cont {
+            lcc["continuations"] = serde_json::json!([{
+                "liveChatReplayContinuationData": {
+                    "continuation": tok
+                }
+            }]);
+        }
         serde_json::json!({
             "continuationContents": {
-                "liveChatContinuation": {
-                    "actions": actions
-                }
+                "liveChatContinuation": lcc
             }
         })
+    }
+
+    fn replay_response_json(msgs: &[(&str, i64)]) -> serde_json::Value {
+        replay_response_json_with_cont(msgs, None)
     }
 
     fn build_replay_test_harness() -> (
@@ -1299,5 +1529,213 @@ mod tests {
         emitter_handle.abort();
         replay_handle.abort();
         players.remove_test_player(20);
+    }
+
+    /// RPLRWD-01: 巻き戻しを処理する周回の先読みでシーク先〜旧送出位置の間の発言が遅着しても、
+    /// 先読み前のカーソル巻き戻しによって破棄されず、`ChatReset` が 1 回だけ発行されて
+    /// 再生時刻到達時に新世代 ID で送出されることを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_rewind_keeps_late_message_between_seek_and_old_pos() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let player =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(30, "vid_rewind_01", 100.0, true)
+                .await;
+        players.insert_test_player(player.clone());
+
+        let fetch_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fetch_calls_task = Arc::clone(&fetch_calls);
+        let poller_task = Arc::clone(&poller);
+        let handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_rewind_01",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    Some(30),
+                    move |tok| {
+                        let calls = Arc::clone(&fetch_calls_task);
+                        async move {
+                            super::lock(&calls).push(tok.clone());
+                            if tok == "c0" {
+                                // REPLAY_BUF_MAX (2000) 件で先読みを一時停止し、
+                                // 末尾を 100s + LOOKAHEAD(120s) 未満に留めて継続 c1 を残す
+                                let mut msgs: Vec<(String, i64)> =
+                                    Vec::with_capacity(super::REPLAY_BUF_MAX);
+                                msgs.push(("m90".to_string(), 90_000));
+                                msgs.push(("m100".to_string(), 100_000));
+                                for i in 0..(super::REPLAY_BUF_MAX - 2) {
+                                    msgs.push((format!("f{i}"), 101_000 + i as i64));
+                                }
+                                let refs: Vec<(&str, i64)> =
+                                    msgs.iter().map(|(id, off)| (id.as_str(), *off)).collect();
+                                Ok(replay_response_json_with_cont(&refs, Some("c1")))
+                            } else {
+                                // シーク先 (90s) と旧送出位置 (100s) の間に遅着する発言
+                                Ok(replay_response_json_with_cont(
+                                    &[("late99", 99_000), ("after220", 220_000)],
+                                    None,
+                                ))
+                            }
+                        }
+                    },
+                    None,
+                )
+                .await;
+        });
+
+        settle_tasks().await;
+        assert_eq!(*super::lock(&fetch_calls), vec!["c0".to_string()]);
+        assert_eq!(capture.ids(), vec!["m90".to_string(), "m100".to_string()]);
+        assert_eq!(capture.reset_count(), 0);
+
+        // 90 秒へ巻き戻し、仮想クロックで次周回を実行（この周回で c1 を先読みする）
+        player.set_test_playback_state("vid_rewind_01", 90.0, true);
+        tokio::time::advance(Duration::from_millis(super::REPLAY_TICK_MS)).await;
+        settle_tasks().await;
+        assert_eq!(
+            *super::lock(&fetch_calls),
+            vec!["c0".to_string(), "c1".to_string()]
+        );
+        assert_eq!(capture.reset_count(), 1);
+        assert!(
+            !capture
+                .warn_messages()
+                .iter()
+                .any(|m| m.contains("巻き戻し可能な範囲")),
+            "unexpected rewind-limit warn: {:?}",
+            capture.warn_messages()
+        );
+        assert_eq!(capture.ids(), vec!["m90".to_string(), "m100".to_string()]);
+
+        // 99.5 秒まで進めると遅着した 99 秒の発言が新世代で送出され、100 秒の発言はまだ出ない
+        player.set_test_playback_state("vid_rewind_01", 99.5, true);
+        settle_tasks().await;
+        assert_eq!(
+            capture.ids(),
+            vec![
+                "m90".to_string(),
+                "m100".to_string(),
+                "late99#g1".to_string()
+            ]
+        );
+        assert_eq!(capture.reset_count(), 1);
+
+        // 100.5 秒まで進めると既存の 100 秒の発言も新世代で送出される
+        player.set_test_playback_state("vid_rewind_01", 100.5, true);
+        settle_tasks().await;
+        assert_eq!(
+            capture.ids(),
+            vec![
+                "m90".to_string(),
+                "m100".to_string(),
+                "late99#g1".to_string(),
+                "m100#g1".to_string()
+            ]
+        );
+        assert_eq!(capture.reset_count(), 1);
+
+        handle.abort();
+        players.remove_test_player(30);
+    }
+
+    /// RPLRWD-02: 巻き戻し前の未送出が `REPLAY_BUF_MAX - 1` 件、巻き戻し後の再表示待ち込みで
+    /// ちょうど `REPLAY_BUF_MAX` 件になる状態から巻き戻しても継続ページが取得され、
+    /// シーク先〜旧送出位置の間の遅着発言が破棄されず再生順に送出されることを検証する。
+    #[tokio::test(start_paused = true)]
+    async fn replay_rewind_fetches_continuation_when_reemit_hits_buf_max() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (poller, players, capture) = build_replay_test_harness();
+        let player =
+            crate::mpv::player::MpvPlayer::new_for_replay_test(31, "vid_rewind_02", 100.0, true)
+                .await;
+        players.insert_test_player(player.clone());
+
+        let fetch_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fetch_calls_task = Arc::clone(&fetch_calls);
+        let poller_task = Arc::clone(&poller);
+        let handle = tokio::spawn(async move {
+            poller_task
+                .run_replay_with(
+                    "vid_rewind_02",
+                    Some("c0".to_string()),
+                    crate::innertube::BroadcastWindow::default(),
+                    Some(31),
+                    move |tok| {
+                        let calls = Arc::clone(&fetch_calls_task);
+                        async move {
+                            super::lock(&calls).push(tok.clone());
+                            if tok == "c0" {
+                                // 100.0s で m99_95 のみ送出（emit_idx=1）され、
+                                // 未送出は REPLAY_BUF_MAX - 1 = 1999 件、
+                                // 90.0s への巻き戻し後の再表示待ちはちょうど 2000 件になる。
+                                let mut msgs: Vec<(String, i64)> =
+                                    Vec::with_capacity(super::REPLAY_BUF_MAX);
+                                msgs.push(("m99_95".to_string(), 99_950));
+                                msgs.push(("m100_05".to_string(), 100_050));
+                                for i in 0..(super::REPLAY_BUF_MAX - 2) {
+                                    msgs.push((format!("f{i}"), 101_000 + i as i64));
+                                }
+                                let refs: Vec<(&str, i64)> =
+                                    msgs.iter().map(|(id, off)| (id.as_str(), *off)).collect();
+                                Ok(replay_response_json_with_cont(&refs, Some("c1")))
+                            } else {
+                                // 巻き戻し先 (90s) 〜 旧後続発言 (100.05s) の間に遅着する発言
+                                Ok(replay_response_json_with_cont(
+                                    &[("late99_98", 99_980), ("after220", 220_000)],
+                                    None,
+                                ))
+                            }
+                        }
+                    },
+                    None,
+                )
+                .await;
+        });
+
+        settle_tasks().await;
+        assert_eq!(*super::lock(&fetch_calls), vec!["c0".to_string()]);
+        assert_eq!(capture.ids(), vec!["m99_95".to_string()]);
+        assert_eq!(capture.reset_count(), 0);
+
+        // 90.0s へ巻き戻す周回で c1 が先読みされること（再表示待ち 2000 件でも停止しない）
+        player.set_test_playback_state("vid_rewind_02", 90.0, true);
+        tokio::time::advance(Duration::from_millis(super::REPLAY_TICK_MS)).await;
+        settle_tasks().await;
+        assert_eq!(
+            *super::lock(&fetch_calls),
+            vec!["c0".to_string(), "c1".to_string()]
+        );
+        assert_eq!(capture.reset_count(), 1);
+        assert!(
+            !capture
+                .warn_messages()
+                .iter()
+                .any(|m| m.contains("巻き戻し可能な範囲")),
+            "unexpected rewind-limit warn: {:?}",
+            capture.warn_messages()
+        );
+        assert_eq!(capture.ids(), vec!["m99_95".to_string()]);
+
+        // 100.15s までまとめて進んでも、先読み済みの late99_98 が破棄されず順序通り送出される
+        player.set_test_playback_state("vid_rewind_02", 100.15, true);
+        settle_tasks().await;
+        assert_eq!(
+            capture.ids(),
+            vec![
+                "m99_95".to_string(),
+                "m99_95#g1".to_string(),
+                "late99_98#g1".to_string(),
+                "m100_05#g1".to_string()
+            ]
+        );
+        assert_eq!(capture.reset_count(), 1);
+
+        handle.abort();
+        players.remove_test_player(31);
     }
 }

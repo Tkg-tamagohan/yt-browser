@@ -664,3 +664,210 @@ async fn b10_livewait_db_err_defers_next_at_and_avoids_busy_loop() {
         "expected deferred wait around DB_RETRY_WAIT, got {wait:?}"
     );
 }
+
+#[derive(Default)]
+struct CaptureLiveWaitEvents {
+    events: Mutex<Vec<Arc<AppEvent>>>,
+}
+
+impl EventSink for CaptureLiveWaitEvents {
+    fn emit(&self, event: Arc<AppEvent>) {
+        lock(&self.events).push(event);
+    }
+}
+
+fn new_test_poller_with_events(
+    db: Db,
+    ytapi: Arc<YtApi>,
+    tube: Arc<InnerTube>,
+    events: Arc<CaptureLiveWaitEvents>,
+) -> Arc<LiveWaitPoller> {
+    Arc::new(LiveWaitPoller {
+        db,
+        events: Some(events),
+        players: None,
+        ytapi,
+        innertube: tube,
+        sched: Mutex::new(HashMap::new()),
+        wake: Notify::new(),
+        test_skip_network: false,
+        test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
+        test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
+        test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+        test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+    })
+}
+
+/// CD-01: `meta_snapshot` 待機中に待機項目が解除された場合、`Ok(snap)` 先頭の
+/// `ensure_wait_exists` で中断し、復帰通知・feed 同期・開始動作・`sched` 再登録を行わない。
+#[tokio::test]
+async fn cd01_poll_one_innertube_aborts_if_removed_during_meta_snapshot() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let db = Db::connect_in_memory().unwrap();
+    let now_ms = epoch_ms();
+    let vid = "cd01_lw_rm1";
+    let wait = LiveWait {
+        video_id: vid.to_string(),
+        title: "Removed During Fetch".to_string(),
+        channel_id: None,
+        channel_title: None,
+        thumbnail_url: None,
+        scheduled_start_ms: Some(now_ms + 3_600_000),
+        registered_ms: now_ms,
+    };
+    db.setting_set(SETTING_LIVE_WAIT_ACTION, "play").unwrap();
+    db.live_wait_insert(&wait).unwrap();
+
+    let server_db = db.clone();
+    let tube_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tube_addr = tube_listener.local_addr().unwrap();
+    let tube_srv = tokio::spawn(async move {
+        let html = r#"<script>ytcfg.set({"INNERTUBE_API_KEY":"k","INNERTUBE_CONTEXT_CLIENT_VERSION":"v","VISITOR_DATA":"d"});</script>"#;
+        while let Ok((mut stream, _)) = tube_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("GET ") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                )
+            } else {
+                // `meta_snapshot` 応答直前に待機項目を削除し、取得中の解除競合を再現する
+                let _ = server_db.live_wait_remove("cd01_lw_rm1");
+                let body = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"cd01_lw_rm1","isLiveContent":true},"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":true,"startTimestamp":"2026-11-27T10:00:00+00:00"}}}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let events = Arc::new(CaptureLiveWaitEvents::default());
+    let ytapi = Arc::new(YtApi::new(None));
+    let tube = Arc::new(InnerTube::with_test_urls(
+        format!("http://{tube_addr}/watch"),
+        format!("http://{tube_addr}/api"),
+        Duration::from_secs(5),
+    ));
+    let poller = new_test_poller_with_events(db.clone(), ytapi, tube, events.clone());
+    // もし誤って `after_success` が走れば復帰通知と `sched` 再挿入が観測される
+    lock(&poller.sched).insert(
+        vid.to_string(),
+        WaitSchedule {
+            next_at: Some(Instant::now()),
+            consecutive_failures: FAIL_NOTIFY_THRESHOLD,
+            degraded: true,
+        },
+    );
+
+    poller.poll_one_innertube(&wait).await;
+
+    assert!(db.live_wait_get(vid).unwrap().is_none());
+    assert!(!lock(&poller.sched).contains_key(vid));
+    assert!(lock(&events.events).is_empty());
+
+    tube_srv.abort();
+}
+
+/// CD-01: `remove_entry` の DB 削除エラー時は `sched` を維持したまま `DB_RETRY_WAIT` へ先送りし、
+/// 自動再生や各種通知を行わない。
+#[tokio::test(start_paused = true)]
+async fn cd01_remove_entry_db_error_keeps_sched_defers_and_skips_autoplay() {
+    use std::sync::atomic::Ordering;
+
+    let db = Db::connect_in_memory().unwrap();
+    let now_ms = epoch_ms();
+    let vid = "cd01_lw_err";
+    let wait = LiveWait {
+        video_id: vid.to_string(),
+        title: "Remove Error Item".to_string(),
+        channel_id: None,
+        channel_title: None,
+        thumbnail_url: None,
+        scheduled_start_ms: Some(now_ms + 3_600_000),
+        registered_ms: now_ms,
+    };
+    db.setting_set(SETTING_LIVE_WAIT_ACTION, "play").unwrap();
+    db.live_wait_insert(&wait).unwrap();
+
+    let events = Arc::new(CaptureLiveWaitEvents::default());
+    let ytapi = Arc::new(YtApi::new(None));
+    let tube = Arc::new(InnerTube::with_test_urls(
+        "http://127.0.0.1:9/watch".to_string(),
+        "http://127.0.0.1:9/api".to_string(),
+        Duration::from_millis(100),
+    ));
+    let poller = new_test_poller_with_events(db.clone(), ytapi, tube, events.clone());
+    poller.test_fail_wait_remove.store(true, Ordering::SeqCst);
+    lock(&poller.sched).insert(
+        vid.to_string(),
+        WaitSchedule {
+            next_at: Some(Instant::now()),
+            ..Default::default()
+        },
+    );
+
+    poller.on_live(&wait).await;
+
+    assert!(db.live_wait_get(vid).unwrap().is_some());
+    assert!(lock(&poller.sched).contains_key(vid));
+    let deferred = poller
+        .next_sleep_duration(Instant::now())
+        .expect("wait item should remain scheduled after remove error");
+    assert!(
+        deferred > Duration::from_secs(5) && deferred <= DB_RETRY_WAIT,
+        "expected deferred wait around DB_RETRY_WAIT, got {deferred:?}"
+    );
+    assert!(lock(&events.events).is_empty());
+
+    // `remove_wait` 経路でも同様に通知せず `sched` を維持する
+    poller.remove_wait(&wait, "info", "ended".to_string());
+    assert!(lock(&poller.sched).contains_key(vid));
+    assert!(lock(&events.events).is_empty());
+}
+
+/// CD-01: すでに DB から削除済みの項目に対して `on_live` / `remove_wait` を呼んでも
+/// 自動再生や通知を実行せず、`sched` のみ整理する。
+#[tokio::test(start_paused = true)]
+async fn cd01_on_live_skips_action_when_already_removed() {
+    let db = Db::connect_in_memory().unwrap();
+    let now_ms = epoch_ms();
+    let vid = "cd01_lw_gone";
+    let wait = LiveWait {
+        video_id: vid.to_string(),
+        title: "Already Removed".to_string(),
+        channel_id: None,
+        channel_title: None,
+        thumbnail_url: None,
+        scheduled_start_ms: Some(now_ms + 3_600_000),
+        registered_ms: now_ms,
+    };
+    db.setting_set(SETTING_LIVE_WAIT_ACTION, "play").unwrap();
+    db.live_wait_insert(&wait).unwrap();
+    assert!(db.live_wait_remove(vid).unwrap());
+
+    let events = Arc::new(CaptureLiveWaitEvents::default());
+    let ytapi = Arc::new(YtApi::new(None));
+    let tube = Arc::new(InnerTube::with_test_urls(
+        "http://127.0.0.1:9/watch".to_string(),
+        "http://127.0.0.1:9/api".to_string(),
+        Duration::from_millis(100),
+    ));
+    let poller = new_test_poller_with_events(db, ytapi, tube, events.clone());
+    lock(&poller.sched).insert(vid.to_string(), WaitSchedule::default());
+
+    poller.on_live(&wait).await;
+
+    assert!(!lock(&poller.sched).contains_key(vid));
+    assert!(lock(&events.events).is_empty());
+
+    poller.remove_wait(&wait, "info", "ended".to_string());
+    assert!(lock(&events.events).is_empty());
+}

@@ -975,3 +975,118 @@ fn playlist_create_with_items_sets_sync_meta_and_dedupes() {
     assert_eq!(stored[0].video_id, "vid00000001");
     assert_eq!(stored[1].video_id, "vid00000002");
 }
+
+/// CD-03: 既存項目の `position` が `i64::MAX` に達している場合、`playlist_add` /
+/// `playlist_add_many` / `playlist_item_restore`（元位置占有時）がラップアラウンドせず
+/// `DbError::Io(InvalidData)` で拒否し、DB 状態を維持することを検証する。
+#[test]
+fn cd03_playlist_add_and_restore_reject_i64_max_position_overflow() {
+    let db = Db::connect_in_memory().unwrap();
+    let pl = db.playlist_create("上限テスト").unwrap();
+    let v0 = vref("cd03vid0001", "先頭");
+    let v1 = vref("cd03vid0002", "追加1");
+    let v2 = vref("cd03vid0003", "追加2");
+    db.playlist_add(pl.id, &v0).unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl.id, v0.video_id, i64::MAX],
+        )
+        .unwrap();
+    }
+
+    assert!(matches!(
+        db.playlist_add(pl.id, &v1),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert!(matches!(
+        db.playlist_add_many(pl.id, std::slice::from_ref(&v1)),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert!(matches!(
+        db.playlist_item_restore(pl.id, &v1, i64::MAX),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].position, i64::MAX);
+
+    // ループ境界: `i64::MAX - 1` からの「新規 1 件＋既存重複」は `i64::MAX` まで追記でき、
+    // 「新規 2 件」は 2 件目で `i64::MAX` 超過のためトランザクション全体が `InvalidData` でロールバックされる
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl.id, v0.video_id, i64::MAX - 1],
+        )
+        .unwrap();
+    }
+    db.playlist_add_many(pl.id, &[v1.clone(), v0.clone()])
+        .unwrap();
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].video_id, v0.video_id);
+    assert_eq!(stored[0].position, i64::MAX - 1);
+    assert_eq!(stored[1].video_id, v1.video_id);
+    assert_eq!(stored[1].position, i64::MAX);
+
+    db.playlist_remove(pl.id, &v1.video_id).unwrap();
+    assert!(matches!(
+        db.playlist_add_many(pl.id, &[v1.clone(), v2.clone()]),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].position, i64::MAX - 1);
+
+    // 負の復元位置は引き続き `InvalidData` で拒否し、
+    // 旧版 DB 由来の `> u32::MAX` や負値の既存行があっても `i64` オーバーフローしない限り追記・復元は壊れない
+    assert!(matches!(
+        db.playlist_item_restore(pl.id, &v1, -1),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    let legacy_pos = crate::db::library::MAX_PLAYLIST_ITEM_POSITION + 1;
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl.id, v0.video_id, legacy_pos],
+        )
+        .unwrap();
+    }
+    let restored_occ = db.playlist_item_restore(pl.id, &v1, legacy_pos).unwrap();
+    assert_eq!(restored_occ.position, legacy_pos + 1);
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (v0.video_id.as_str(), legacy_pos),
+            (v1.video_id.as_str(), legacy_pos + 1),
+        ]
+    );
+
+    // 全既存行が負値でも `MAX(position) + 1 = 0` で追記できる（既存行は書き換えない）
+    let pl_neg = db.playlist_create("負値旧行テスト").unwrap();
+    db.playlist_add(pl_neg.id, &v0).unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = -1 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_neg.id, v0.video_id],
+        )
+        .unwrap();
+    }
+    db.playlist_add(pl_neg.id, &v1).unwrap();
+    assert_eq!(
+        db.playlist_items(pl_neg.id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![(v0.video_id.as_str(), -1), (v1.video_id.as_str(), 0)]
+    );
+}

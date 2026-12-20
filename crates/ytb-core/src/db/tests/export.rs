@@ -893,3 +893,471 @@ fn export_dump_batches_playlist_items_preserving_order() {
     }
     assert!(empty_db.export_dump().unwrap().playlists.is_empty());
 }
+
+/// CD-03: `validate_dump` がプレイリスト項目の `position` 範囲外（負値・`u32::MAX` 超過）を拒否し、
+/// `u32::MAX` 上限値は受理することを検証する。
+#[test]
+fn cd03_validate_dump_rejects_playlist_item_position_over_u32_max() {
+    let db = Db::connect_in_memory().unwrap();
+    let (_cat, _pl) = seed(&db);
+    let base = db.export_dump().unwrap();
+
+    for (pos, label) in [
+        (-1, "-1"),
+        (i64::from(u32::MAX) + 1, "u32::MAX+1"),
+        (i64::MAX, "i64::MAX"),
+    ] {
+        let mut bad = base.clone();
+        bad.playlists[0].items[0].position = pos;
+        assert!(
+            matches!(db.import_dump(&bad), Err(DbError::Import(_))),
+            "expected out-of-range playlist item position={label} to be rejected"
+        );
+    }
+
+    let mut at_max = base;
+    at_max.playlists[0].items[0].position = i64::from(u32::MAX);
+    Db::connect_in_memory()
+        .unwrap()
+        .import_dump(&at_max)
+        .expect("u32::MAX playlist item position should be accepted");
+}
+
+/// PLPOS-01: `u32::MAX`（`MAX_PLAYLIST_ITEM_POSITION`）を含むバックアップを復元した際の
+/// 順序保持正規化・追加・同期・削除取り消し・再エクスポート・再復元に加え、
+/// 既存行の `position` を書き換えないことで同期後も `playlist_items_page` の
+/// ページングカーソルが破綻しないことを検証する。
+#[test]
+fn plpos01_u32_max_backup_restore_add_reexport_and_reimport() {
+    use crate::db::library::MAX_PLAYLIST_ITEM_POSITION;
+    use crate::db::PlaylistImportItem;
+    use crate::model::VideoRef;
+
+    let mk_video = |id: &str, title: &str| VideoRef {
+        video_id: id.to_string(),
+        title: title.to_string(),
+        channel_id: None,
+        channel_title: Some("テストチャンネル".to_string()),
+        thumbnail_url: None,
+    };
+
+    let src = Db::connect_in_memory().unwrap();
+    let (_cat, pl_id) = seed(&src);
+    let mut dump = src.export_dump().unwrap();
+    let orig_vid_0 = dump.playlists[0].items[0].video_id.clone();
+    let orig_vid_1 = dump.playlists[0].items[1].video_id.clone();
+    dump.playlists[0].items[0].position = MAX_PLAYLIST_ITEM_POSITION;
+
+    // 1) u32::MAX を含むバックアップを復元 → 単体追加・同期・削除取り消し → 再エクスポート → 再復元
+    //    items[0] を u32::MAX に移したため、表示順（position 昇順・同値は元順維持）は
+    //    orig_vid_1(0) → orig_vid_0(1) へ正規化され、追加・同期は末尾へ続く
+    let db = Db::connect_in_memory().unwrap();
+    db.import_dump(&dump).unwrap();
+    db.playlist_set_sync_meta(pl_id, "PLpos00001", "2026-05-01T00:00:00+00:00")
+        .unwrap();
+    let v_single = mk_video("plposvid001", "単体追加");
+    let v_sync = mk_video("plposvid002", "同期追加");
+    db.playlist_add(pl_id, &v_single).unwrap();
+    let (_, epoch) = db.playlist_get_with_epoch(pl_id).unwrap().unwrap();
+    let (_, added) = db
+        .playlist_sync_apply(
+            pl_id,
+            "PLpos00001",
+            epoch,
+            &[PlaylistImportItem {
+                video: v_sync.clone(),
+                published_at: None,
+            }],
+            "2026-05-02T00:00:00+00:00",
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+
+    let removed_mid = db.playlist_remove(pl_id, &orig_vid_0).unwrap().unwrap();
+    assert_eq!(removed_mid.position, 1);
+    let restored_mid = db
+        .playlist_item_restore_with_epoch(
+            pl_id,
+            &mk_video(&orig_vid_0, "復元"),
+            removed_mid.position,
+            removed_mid.import_epoch,
+        )
+        .unwrap();
+    assert_eq!(restored_mid.position, 1);
+
+    let expected = vec![
+        (orig_vid_1.as_str(), 0),
+        (orig_vid_0.as_str(), 1),
+        (v_single.video_id.as_str(), 2),
+        (v_sync.video_id.as_str(), 3),
+    ];
+    assert_eq!(
+        db.playlist_items(pl_id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    let reexported = db.export_dump().unwrap();
+    let db2 = Db::connect_in_memory().unwrap();
+    db2.import_dump(&reexported).unwrap();
+    assert_eq!(
+        db2.playlist_items(pl_id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    // 2) DB 上に u32::MAX を直接持つプレイリストへ同期適用しても既存行を再採番せず、
+    //    同期前の playlist_items_page カーソルで次ページを取りこぼさないこと
+    let db_cur = Db::connect_in_memory().unwrap();
+    let pl_cur = db_cur.playlist_create("カーソル維持").unwrap();
+    db_cur
+        .playlist_set_sync_meta(pl_cur.id, "PLcur00001", "2026-05-01T00:00:00+00:00")
+        .unwrap();
+    let c0 = mk_video("plposcur001", "c0");
+    let c1 = mk_video("plposcur002", "c1");
+    let c2 = mk_video("plposcur003", "c2");
+    db_cur.playlist_add(pl_cur.id, &c0).unwrap();
+    db_cur.playlist_add(pl_cur.id, &c1).unwrap();
+    {
+        let conn = db_cur.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = 10 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_cur.id, c0.video_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_cur.id, c1.video_id, MAX_PLAYLIST_ITEM_POSITION],
+        )
+        .unwrap();
+    }
+    let page1 = db_cur
+        .playlist_items_page(pl_cur.id, None, Some(1))
+        .unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].video_id, c0.video_id);
+    assert_eq!(page1[0].position, 10);
+    let cursor = page1[0].position;
+
+    let (_, cur_epoch) = db_cur.playlist_get_with_epoch(pl_cur.id).unwrap().unwrap();
+    let (_, cur_added) = db_cur
+        .playlist_sync_apply(
+            pl_cur.id,
+            "PLcur00001",
+            cur_epoch,
+            &[
+                PlaylistImportItem {
+                    video: c0.clone(),
+                    published_at: None,
+                },
+                PlaylistImportItem {
+                    video: c2.clone(),
+                    published_at: None,
+                },
+            ],
+            "2026-05-02T00:00:00+00:00",
+        )
+        .unwrap();
+    assert_eq!(cur_added, 1);
+
+    let page2 = db_cur
+        .playlist_items_page(pl_cur.id, Some(cursor), Some(10))
+        .unwrap();
+    assert_eq!(
+        page2
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (c1.video_id.as_str(), MAX_PLAYLIST_ITEM_POSITION),
+            (c2.video_id.as_str(), MAX_PLAYLIST_ITEM_POSITION + 1),
+        ]
+    );
+    let cur_export = db_cur.export_dump().unwrap();
+    let db_cur_reimported = Db::connect_in_memory().unwrap();
+    db_cur_reimported.import_dump(&cur_export).unwrap();
+    assert_eq!(
+        db_cur_reimported
+            .playlist_items(pl_cur.id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (c0.video_id.as_str(), 0),
+            (c1.video_id.as_str(), 1),
+            (c2.video_id.as_str(), 2),
+        ]
+    );
+
+    // 3) 同値 position のバックアップ + u32::MAX のインポート時安定正規化と一括追加
+    let db_bulk_src = Db::connect_in_memory().unwrap();
+    let pl_bulk = db_bulk_src.playlist_create("一括再採番").unwrap();
+    let b0 = mk_video("plposblk001", "b0");
+    let b1 = mk_video("plposblk002", "b1");
+    let b2 = mk_video("plposblk003", "b2");
+    let b3 = mk_video("plposblk004", "b3");
+    let b4 = mk_video("plposblk005", "b4");
+    db_bulk_src.playlist_add(pl_bulk.id, &b0).unwrap();
+    db_bulk_src.playlist_add(pl_bulk.id, &b1).unwrap();
+    db_bulk_src.playlist_add(pl_bulk.id, &b2).unwrap();
+    let mut bulk_dump = db_bulk_src.export_dump().unwrap();
+    bulk_dump.playlists[0].items[0].position = 10;
+    bulk_dump.playlists[0].items[1].position = 10;
+    bulk_dump.playlists[0].items[2].position = MAX_PLAYLIST_ITEM_POSITION;
+    let db_bulk = Db::connect_in_memory().unwrap();
+    db_bulk.import_dump(&bulk_dump).unwrap();
+    db_bulk
+        .playlist_add_many(pl_bulk.id, &[b3.clone(), b4.clone()])
+        .unwrap();
+    assert_eq!(
+        db_bulk
+            .playlist_items(pl_bulk.id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (b0.video_id.as_str(), 0),
+            (b1.video_id.as_str(), 1),
+            (b2.video_id.as_str(), 2),
+            (b3.video_id.as_str(), 3),
+            (b4.video_id.as_str(), 4),
+        ]
+    );
+    let bulk_export = db_bulk.export_dump().unwrap();
+    Db::connect_in_memory()
+        .unwrap()
+        .import_dump(&bulk_export)
+        .expect("normalized bulk playlist export should re-import cleanly");
+
+    // 4) 削除取り消し境界: 元位置 u32::MAX が空きなら元位置へ復元、
+    //    占有時は既存行を書き換えずに末尾（u32::MAX + 1）へ追記し、export/import で正規化される
+    let db_restore = Db::connect_in_memory().unwrap();
+    let pl_r = db_restore.playlist_create("削除復元境界").unwrap();
+    let r0 = mk_video("plposrst001", "r0");
+    let r1 = mk_video("plposrst002", "r1");
+    let r2 = mk_video("plposrst003", "r2");
+    db_restore.playlist_add(pl_r.id, &r0).unwrap();
+    db_restore.playlist_add(pl_r.id, &r1).unwrap();
+    {
+        let conn = db_restore.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_r.id, r1.video_id, MAX_PLAYLIST_ITEM_POSITION],
+        )
+        .unwrap();
+    }
+    let removed = db_restore
+        .playlist_remove(pl_r.id, &r1.video_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.position, MAX_PLAYLIST_ITEM_POSITION);
+    let restored_free = db_restore
+        .playlist_item_restore_with_epoch(pl_r.id, &r1, removed.position, removed.import_epoch)
+        .unwrap();
+    assert_eq!(restored_free.position, MAX_PLAYLIST_ITEM_POSITION);
+
+    let restored_occ = db_restore
+        .playlist_item_restore_with_epoch(
+            pl_r.id,
+            &r2,
+            MAX_PLAYLIST_ITEM_POSITION,
+            removed.import_epoch,
+        )
+        .unwrap();
+    assert_eq!(restored_occ.position, MAX_PLAYLIST_ITEM_POSITION + 1);
+    assert_eq!(
+        db_restore
+            .playlist_items(pl_r.id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (r0.video_id.as_str(), 0),
+            (r1.video_id.as_str(), MAX_PLAYLIST_ITEM_POSITION),
+            (r2.video_id.as_str(), MAX_PLAYLIST_ITEM_POSITION + 1),
+        ]
+    );
+    let restore_export = db_restore.export_dump().unwrap();
+    let db_restore_reimported = Db::connect_in_memory().unwrap();
+    db_restore_reimported
+        .import_dump(&restore_export)
+        .expect("normalized restore playlist export should re-import cleanly");
+    assert_eq!(
+        db_restore_reimported
+            .playlist_items(pl_r.id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (r0.video_id.as_str(), 0),
+            (r1.video_id.as_str(), 1),
+            (r2.video_id.as_str(), 2),
+        ]
+    );
+
+    // 負値の復元位置は DbError::Io(InvalidData) で拒否
+    assert!(matches!(
+        db_restore.playlist_item_restore_with_epoch(
+            pl_r.id,
+            &mk_video("plposbad001", "bad"),
+            -1,
+            removed.import_epoch,
+        ),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+}
+
+/// 旧版 DB 互換: `position = u32::MAX + 1`（`4_294_967_296`）を直接持つ行の削除→
+/// 「元に戻す」復元が成功し、その後の `export_dump`（`ORDER BY i.position, i.rowid` 正規化）→
+/// 別 DB への `import_dump` も成功すること。通常範囲の非連番（1, 3, 5）はそのまま保持されること。
+#[test]
+fn legacy_over_u32_max_position_restore_and_export_reimport() {
+    use crate::db::library::MAX_PLAYLIST_ITEM_POSITION;
+    use crate::model::VideoRef;
+
+    let mk_video = |id: &str, title: &str| VideoRef {
+        video_id: id.to_string(),
+        title: title.to_string(),
+        channel_id: None,
+        channel_title: Some("旧版互換CH".to_string()),
+        thumbnail_url: None,
+    };
+
+    let over_max = MAX_PLAYLIST_ITEM_POSITION + 1;
+    assert_eq!(over_max, 4_294_967_296);
+
+    let db = Db::connect_in_memory().unwrap();
+    let pl_legacy = db.playlist_create("旧版上限超過").unwrap();
+    let pl_normal = db.playlist_create("通常非連番").unwrap();
+    let l0 = mk_video("legacyv0001", "l0");
+    let l1 = mk_video("legacyv0002", "l1");
+    let l2 = mk_video("legacyv0003", "l2");
+    let l3 = mk_video("legacyv0004", "l3");
+    let n0 = mk_video("normalv0001", "n0");
+    let n1 = mk_video("normalv0002", "n1");
+    let n2 = mk_video("normalv0003", "n2");
+    for v in [&l0, &l1, &l2, &l3] {
+        db.playlist_add(pl_legacy.id, v).unwrap();
+    }
+    for v in [&n0, &n1, &n2] {
+        db.playlist_add(pl_normal.id, v).unwrap();
+    }
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = 10 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_legacy.id, l0.video_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_legacy.id, l1.video_id, over_max],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id IN (?2, ?4)",
+            rusqlite::params![pl_legacy.id, l2.video_id, over_max + 1, l3.video_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = 1 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_normal.id, n0.video_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = 3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_normal.id, n1.video_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = 5 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl_normal.id, n2.video_id],
+        )
+        .unwrap();
+    }
+
+    let removed = db
+        .playlist_remove(pl_legacy.id, &l1.video_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.position, over_max);
+    let restored = db
+        .playlist_item_restore_with_epoch(pl_legacy.id, &l1, removed.position, removed.import_epoch)
+        .unwrap();
+    assert_eq!(restored.position, over_max);
+
+    let dump = db.export_dump().unwrap();
+    let exported_legacy = dump
+        .playlists
+        .iter()
+        .find(|p| p.id == pl_legacy.id)
+        .unwrap();
+    assert_eq!(
+        exported_legacy
+            .items
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (l0.video_id.as_str(), 0),
+            (l1.video_id.as_str(), 1),
+            (l2.video_id.as_str(), 2),
+            (l3.video_id.as_str(), 3),
+        ]
+    );
+    let exported_normal = dump
+        .playlists
+        .iter()
+        .find(|p| p.id == pl_normal.id)
+        .unwrap();
+    assert_eq!(
+        exported_normal
+            .items
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (n0.video_id.as_str(), 1),
+            (n1.video_id.as_str(), 3),
+            (n2.video_id.as_str(), 5),
+        ]
+    );
+
+    let dst = Db::connect_in_memory().unwrap();
+    dst.import_dump(&dump).unwrap();
+    assert_eq!(
+        dst.playlist_items(pl_legacy.id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (l0.video_id.as_str(), 0),
+            (l1.video_id.as_str(), 1),
+            (l2.video_id.as_str(), 2),
+            (l3.video_id.as_str(), 3),
+        ]
+    );
+    assert_eq!(
+        dst.playlist_items(pl_normal.id)
+            .unwrap()
+            .iter()
+            .map(|it| (it.video_id.as_str(), it.position))
+            .collect::<Vec<_>>(),
+        vec![
+            (n0.video_id.as_str(), 1),
+            (n1.video_id.as_str(), 3),
+            (n2.video_id.as_str(), 5),
+        ]
+    );
+}
