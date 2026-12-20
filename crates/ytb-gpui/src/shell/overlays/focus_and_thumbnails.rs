@@ -106,6 +106,7 @@ pub(in crate::shell) struct ModalPrevFocus(ModalPrevFocusKind);
 enum ModalPrevFocusKind {
     TextInput(TextInputSlotId),
     Handle(FocusHandle),
+    NavTab(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,7 +308,7 @@ impl ShellView {
         self.clear_all_text_input_marked_text(cx);
     }
 
-    /// 現在フォーカス中の可視かつ有効な非モーダル要素（`TextInput` または `/play` の `SeekBar`）を検出する。
+    /// 現在フォーカス中の可視かつ有効な非モーダル要素（`TextInput`・`/play` の `SeekBar`・上部ナビタブ）を検出する。
     fn detect_current_non_modal_focus(&self, window: &Window, cx: &App) -> Option<ModalPrevFocus> {
         let mut found_input: Option<TextInputSlotId> = None;
         self.visit_text_inputs(|slot, input, visible| {
@@ -328,6 +329,13 @@ impl ShellView {
                     return Some(ModalPrevFocus(ModalPrevFocusKind::Handle(fh)));
                 }
             }
+        }
+        if let Some(idx) = self
+            .nav_tab_focus
+            .iter()
+            .position(|fh| fh.is_focused(window))
+        {
+            return Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(idx)));
         }
         None
     }
@@ -404,6 +412,11 @@ impl ShellView {
                     if can_restore_seek_bar_focus(on_play_tab, handle_alive) {
                         window.focus(&fh, cx);
                     }
+                }
+            }
+            ModalPrevFocusKind::NavTab(idx) => {
+                if let Some(fh) = self.nav_tab_focus.get(idx) {
+                    window.focus(fh, cx);
                 }
             }
         }
@@ -1548,5 +1561,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn modal_prev_focus_preserves_and_restores_nav_tab() {
+        let mut modal_prev: Option<ModalPrevFocus> = None;
+        let mut mouse_down_prev: Option<ModalPrevFocus> = None;
+
+        // Tab+Enter で未保存確認モーダルを開いた際のナビタブ退避（先着保持）
+        capture_modal_prev_focus_target(
+            &mut modal_prev,
+            &mut mouse_down_prev,
+            Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(3))),
+        );
+        capture_modal_prev_focus_target(
+            &mut modal_prev,
+            &mut mouse_down_prev,
+            Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(1))),
+        );
+
+        // モーダル表示中は取り出さず保持し続ける
+        assert!(take_modal_prev_focus_if_all_closed(false, true, &mut modal_prev).is_none());
+        assert!(take_modal_prev_focus_if_all_closed(true, false, &mut modal_prev).is_none());
+
+        // 全モーダル閉鎖後に元のナビタブインデックスが復元対象として取り出されスロットは空になる
+        let restored = take_modal_prev_focus_if_all_closed(false, false, &mut modal_prev);
+        assert!(matches!(
+            restored,
+            Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(3)))
+        ));
+        assert!(modal_prev.is_none());
     }
 }
