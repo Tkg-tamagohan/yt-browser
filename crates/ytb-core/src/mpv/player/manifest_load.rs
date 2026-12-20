@@ -6,7 +6,8 @@ use super::state::{
 };
 use super::{LoadMeasureKind, MpvPlayer, LOAD_RETRY_DELAY};
 use crate::model::PlayStatus;
-use crate::mpv::prefetch::{build_load_manifest_command, PrefetchKey};
+use crate::mpv::ipc::IpcBatchCommand;
+use crate::mpv::prefetch::{build_load_manifest_command_raw, PrefetchKey};
 use crate::mpv::spawn::{enable_ytdl_verbose_once, loadfile_replace};
 use crate::mpv::{IpcError, MpvError, PlayerBackend};
 use crate::util::lock;
@@ -17,7 +18,7 @@ use std::time::Instant;
 
 /// `ytb-player` 向け 1 バッチロードのコマンド列と各エントリの位置索引。
 struct YtbPlayerLoadBatch {
-    commands: Vec<Vec<serde_json::Value>>,
+    commands: Vec<IpcBatchCommand>,
     sync_len: usize,
     load_idx: usize,
     pause_idx: usize,
@@ -30,30 +31,43 @@ struct YtbPlayerLoadBatch {
 /// フルスクリーン再保証 → A-B リピート解除）を組み立てる。
 fn build_ytb_player_load_batch(
     sync_cmds: Vec<Vec<serde_json::Value>>,
-    load_cmd: Vec<serde_json::Value>,
+    load_cmd: IpcBatchCommand,
     reassert_fs: bool,
 ) -> YtbPlayerLoadBatch {
     let sync_len = sync_cmds.len();
-    let mut commands = sync_cmds;
+    let mut commands: Vec<IpcBatchCommand> =
+        sync_cmds.into_iter().map(IpcBatchCommand::Json).collect();
     let load_idx = commands.len();
     commands.push(load_cmd);
     let pause_idx = commands.len();
-    commands.push(vec![json!("set_property"), json!("pause"), json!(false)]);
+    commands.push(IpcBatchCommand::Json(vec![
+        json!("set_property"),
+        json!("pause"),
+        json!(false),
+    ]));
     let fs_idx = if reassert_fs {
         let idx = commands.len();
-        commands.push(vec![
+        commands.push(IpcBatchCommand::Json(vec![
             json!("set_property"),
             json!("fullscreen"),
             json!(true),
-        ]);
+        ]));
         Some(idx)
     } else {
         None
     };
     let ab_a_idx = commands.len();
-    commands.push(vec![json!("set_property"), json!("ab-loop-a"), json!("no")]);
+    commands.push(IpcBatchCommand::Json(vec![
+        json!("set_property"),
+        json!("ab-loop-a"),
+        json!("no"),
+    ]));
     let ab_b_idx = commands.len();
-    commands.push(vec![json!("set_property"), json!("ab-loop-b"), json!("no")]);
+    commands.push(IpcBatchCommand::Json(vec![
+        json!("set_property"),
+        json!("ab-loop-b"),
+        json!("no"),
+    ]));
     YtbPlayerLoadBatch {
         commands,
         sync_len,
@@ -318,7 +332,7 @@ impl MpvPlayer {
         po_token: Option<&str>,
         ytdlp_program: &str,
         js_runtime_deno: Option<&std::path::Path>,
-    ) -> Option<Vec<serde_json::Value>> {
+    ) -> Option<String> {
         match self.backend {
             PlayerBackend::YtbPlayer => {
                 let target_key = PrefetchKey {
@@ -332,7 +346,7 @@ impl MpvPlayer {
                     .take_or_await_for_load(&target_key)
                     .await
                     .and_then(|entry| {
-                        build_load_manifest_command(&entry.manifest, start_sec, Some(url))
+                        build_load_manifest_command_raw(&entry.manifest, start_sec, Some(url))
                     })
             }
             PlayerBackend::Mpv => None,
@@ -350,7 +364,13 @@ impl MpvPlayer {
         effective_format: &str,
         effective_po_token: Option<&str>,
     ) -> Result<(), MpvError> {
-        let results = match self.ipc.read().await.command_batch(batch.commands).await {
+        let results = match self
+            .ipc
+            .read()
+            .await
+            .command_batch_mixed(batch.commands)
+            .await
+        {
             Ok(results) => results,
             Err(e) => {
                 self.clear_load_requested_at();
@@ -529,8 +549,11 @@ impl MpvPlayer {
                         *lock(&self.play_requested_at) =
                             Some((LoadMeasureKind::QueueSwitch("load-manifest"), started));
                     }
-                    let batch =
-                        build_ytb_player_load_batch(sync_cmds, load_manifest_cmd, reassert_fs);
+                    let batch = build_ytb_player_load_batch(
+                        sync_cmds,
+                        IpcBatchCommand::RawJsonArray(load_manifest_cmd),
+                        reassert_fs,
+                    );
                     self.dispatch_ytb_player_batch_load(
                         batch,
                         true,
@@ -553,7 +576,11 @@ impl MpvPlayer {
                         json!(-1),
                         options,
                     ];
-                    let batch = build_ytb_player_load_batch(sync_cmds, loadfile_cmd, reassert_fs);
+                    let batch = build_ytb_player_load_batch(
+                        sync_cmds,
+                        IpcBatchCommand::Json(loadfile_cmd),
+                        reassert_fs,
+                    );
                     self.dispatch_ytb_player_batch_load(
                         batch,
                         false,

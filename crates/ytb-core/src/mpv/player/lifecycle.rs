@@ -7,12 +7,13 @@ use super::state::{
 use super::{observed_properties_for_backend, EventPumpFn, LoadMeasureKind, MpvPlayer, QUIT_GRACE};
 use crate::model::{PlayStatus, PlayerState};
 use crate::mpv::error_diag::{RuntimeErrorLogBuffer, YtdlErrorBuffer};
+use crate::mpv::ipc::IpcBatchCommand;
 use crate::mpv::manifest_cache::ManifestCache;
 use crate::mpv::player_args::{
     log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
 };
 use crate::mpv::prefetch::{
-    build_load_manifest_command, PrefetchContext, PrefetchController, PrefetchKey,
+    build_load_manifest_command_raw, PrefetchContext, PrefetchController, PrefetchKey,
     PrefetchResolverHook,
 };
 use crate::mpv::spawn::{ipc_endpoint, launch, loadfile_replace};
@@ -282,21 +283,23 @@ impl MpvPlayer {
                 self.prefetch
                     .get_cached_manifest(&target_key)
                     .and_then(|entry| {
-                        build_load_manifest_command(&entry.manifest, start_sec, Some(&url))
+                        build_load_manifest_command_raw(&entry.manifest, start_sec, Some(&url))
                     });
             if let Some(load_manifest_cmd) = cached_manifest_cmd {
-                let mut commands = self.build_worker_ytdl_sync_commands(
+                let sync_cmds = self.build_worker_ytdl_sync_commands(
                     &params.ytdl_format,
                     params.po_token.as_deref(),
                 );
-                let sync_len = commands.len();
-                commands.push(load_manifest_cmd);
+                let sync_len = sync_cmds.len();
+                let mut commands: Vec<IpcBatchCommand> =
+                    sync_cmds.into_iter().map(IpcBatchCommand::Json).collect();
+                commands.push(IpcBatchCommand::RawJsonArray(load_manifest_cmd));
                 self.arm_load_manifest(&url, options.clone());
                 let results = self
                     .ipc
                     .read()
                     .await
-                    .command_batch(commands)
+                    .command_batch_mixed(commands)
                     .await
                     .map_err(MpvError::Ipc)?;
                 if sync_len > 0

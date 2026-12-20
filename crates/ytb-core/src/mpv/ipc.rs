@@ -312,6 +312,65 @@ impl Drop for IpcClient {
     }
 }
 
+/// `command_batch_mixed` へ渡す 1 コマンド要素。
+/// 大容量の `load-manifest` 等は事前シリアライズ済み JSON 配列文字列（`RawJsonArray`）で
+/// 渡し、`Value` 構築と二重シリアライズを回避する。
+pub(crate) enum IpcBatchCommand {
+    Json(Vec<Value>),
+    RawJsonArray(String),
+}
+
+fn encode_batch_payload(
+    commands: &[IpcBatchCommand],
+    first_id: u64,
+) -> Result<(Vec<u64>, Vec<u8>), IpcError> {
+    use std::io::Write;
+
+    let count = commands.len();
+    let capacity: usize = commands
+        .iter()
+        .map(|cmd| match cmd {
+            IpcBatchCommand::Json(_) => 96,
+            IpcBatchCommand::RawJsonArray(raw) => raw.len() + 48,
+        })
+        .sum();
+    let mut ids = Vec::with_capacity(count);
+    let mut payload = Vec::with_capacity(capacity);
+    for (i, cmd) in commands.iter().enumerate() {
+        let request_id = first_id + i as u64;
+        ids.push(request_id);
+        match cmd {
+            IpcBatchCommand::Json(args) => {
+                let entry = IpcCommandPayload {
+                    command: args,
+                    request_id,
+                };
+                serde_json::to_writer(&mut payload, &entry).map_err(|e| {
+                    IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })?;
+                payload.push(b'\n');
+            }
+            IpcBatchCommand::RawJsonArray(raw) => {
+                if !raw.starts_with('[')
+                    || !raw.ends_with(']')
+                    || raw.bytes().any(|b| b == b'\n' || b == b'\r')
+                {
+                    return Err(IpcError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid raw JSON array command",
+                    )));
+                }
+                payload.extend_from_slice(br#"{"command":"#);
+                payload.extend_from_slice(raw.as_bytes());
+                payload.extend_from_slice(br#","request_id":"#);
+                write!(&mut payload, "{request_id}").map_err(IpcError::Io)?;
+                payload.extend_from_slice(b"}\n");
+            }
+        }
+    }
+    Ok((ids, payload))
+}
+
 impl IpcClient {
     /// ソケットへ接続し、読み取りタスクを起動する（テスト用）。
     /// 本番起動経路は `wait_for_socket` が返した接続済みストリームを `from_stream` で再利用する。
@@ -425,9 +484,28 @@ impl IpcClient {
             .await
     }
 
+    /// `Json` と事前シリアライズ済み `RawJsonArray` を混在させたバッチを
+    /// 単一の `write_all` + `flush` でパイプライン送信し、入力順に対応する応答列を返す。
+    pub(crate) async fn command_batch_mixed(
+        &self,
+        commands: Vec<IpcBatchCommand>,
+    ) -> Result<Vec<Result<Value, IpcError>>, IpcError> {
+        self.command_batch_mixed_with_timeout(commands, COMMAND_TIMEOUT)
+            .await
+    }
+
     async fn command_batch_with_timeout(
         &self,
         commands: Vec<Vec<Value>>,
+        timeout: Duration,
+    ) -> Result<Vec<Result<Value, IpcError>>, IpcError> {
+        let mixed = commands.into_iter().map(IpcBatchCommand::Json).collect();
+        self.command_batch_mixed_with_timeout(mixed, timeout).await
+    }
+
+    async fn command_batch_mixed_with_timeout(
+        &self,
+        commands: Vec<IpcBatchCommand>,
         timeout: Duration,
     ) -> Result<Vec<Result<Value, IpcError>>, IpcError> {
         if commands.is_empty() {
@@ -442,20 +520,7 @@ impl IpcClient {
         let first_id = self
             .next_request_id
             .fetch_add(count as u64, Ordering::Relaxed);
-        let mut ids = Vec::with_capacity(count);
-        let mut payload = Vec::with_capacity(count * 96);
-        for (i, args) in commands.iter().enumerate() {
-            let request_id = first_id + i as u64;
-            ids.push(request_id);
-            let cmd = IpcCommandPayload {
-                command: args,
-                request_id,
-            };
-            serde_json::to_writer(&mut payload, &cmd).map_err(|e| {
-                IpcError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })?;
-            payload.push(b'\n');
-        }
+        let (ids, payload) = encode_batch_payload(&commands, first_id)?;
 
         let mut receivers = Vec::with_capacity(count);
         {
@@ -1658,6 +1723,49 @@ mod bounded_read_tests {
                 assert_eq!(data["reason"], json!("eof"));
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn command_batch_mixed_serializes_raw_and_json_identically() {
+        let cmd1 = vec![json!("set_property"), json!("pause"), json!(false)];
+        let cmd2 = vec![
+            json!("load-manifest"),
+            json!({
+                "title": "テスト\n改行\"引用\"",
+                "subtitles": [{ "url": "https://example.com/a.vtt" }],
+            }),
+            json!("replace"),
+            json!({ "start": "12.5" }),
+        ];
+        let cmd3 = vec![json!("set_property"), json!("ab-loop-a"), json!("no")];
+
+        let json_only = vec![
+            IpcBatchCommand::Json(cmd1.clone()),
+            IpcBatchCommand::Json(cmd2.clone()),
+            IpcBatchCommand::Json(cmd3.clone()),
+        ];
+        let mixed = vec![
+            IpcBatchCommand::Json(cmd1),
+            IpcBatchCommand::RawJsonArray(serde_json::to_string(&cmd2).unwrap()),
+            IpcBatchCommand::Json(cmd3),
+        ];
+
+        let (ids_json, bytes_json) = encode_batch_payload(&json_only, 42).unwrap();
+        let (ids_mixed, bytes_mixed) = encode_batch_payload(&mixed, 42).unwrap();
+        assert_eq!(ids_json, vec![42, 43, 44]);
+        assert_eq!(ids_mixed, ids_json);
+        assert_eq!(bytes_mixed, bytes_json);
+
+        // 配列境界や生改行を欠いた不正文字列は IPC フレーム破損防止のため拒否する
+        for invalid in ["", "{}", "[1,2]\n[3,4]", "[\"a\rb\"]", "[\"unclosed\""] {
+            let err =
+                encode_batch_payload(&[IpcBatchCommand::RawJsonArray(invalid.to_string())], 1)
+                    .unwrap_err();
+            assert!(
+                matches!(err, IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData),
+                "unexpected error for {invalid:?}: {err:?}"
+            );
         }
     }
 }
