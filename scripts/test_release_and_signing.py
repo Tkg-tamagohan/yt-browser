@@ -472,6 +472,84 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIn('Delete "$INSTDIR\\uninstall.exe"', uninstall_after_lines)
         self.assertIn('DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"', uninstall_after_lines)
 
+        # EI-02: RMDir 直前に作業ディレクトリを親 / $TEMP へ退避する順序契約
+        rollback_before_active = _active_nsi_lines(rollback_before_rmdir)
+        self.assertTrue(rollback_before_active)
+        self.assertEqual(
+            rollback_before_active[-1],
+            'SetOutPath "$INSTDIR"',
+            "RollbackAllBundledFiles の RMDir \"$INSTDIR\\licenses\" 直前に SetOutPath \"$INSTDIR\" がありません",
+        )
+        uninstall_before_active = _active_nsi_lines(uninstall_before_rmdir)
+        self.assertTrue(uninstall_before_active)
+        self.assertEqual(
+            uninstall_before_active[-1],
+            'SetOutPath "$INSTDIR"',
+            "Uninstall の RMDir \"$INSTDIR\\licenses\" 直前に SetOutPath \"$INSTDIR\" がありません",
+        )
+        self.assertIn('RMDir "$INSTDIR"', uninstall_after_lines)
+        rmdir_instdir_idx = uninstall_after_lines.index('RMDir "$INSTDIR"')
+        self.assertGreater(rmdir_instdir_idx, 0)
+        self.assertEqual(
+            uninstall_after_lines[rmdir_instdir_idx - 1],
+            'SetOutPath "$TEMP"',
+            "Uninstall の RMDir \"$INSTDIR\" 直前に SetOutPath \"$TEMP\" がありません",
+        )
+
+        # EI-01: URL スキームと 3 ブラウザ NativeMessagingHosts の HKCU キー削除契約（登録側定義と完全一致）
+        deep_link_rs = (
+            REPO_ROOT / "crates" / "ytb-gpui" / "src" / "platform" / "deep_link.rs"
+        ).read_text(encoding="utf-8")
+        m_url_scheme = re.search(
+            r'pub const URL_SCHEME:\s*&str\s*=\s*"([^"]+)"', deep_link_rs
+        )
+        self.assertIsNotNone(m_url_scheme)
+        assert m_url_scheme is not None
+        url_scheme = m_url_scheme.group(1)
+
+        native_host_rs = (
+            REPO_ROOT / "crates" / "ytb-core" / "src" / "native_host.rs"
+        ).read_text(encoding="utf-8")
+        m_host_name = re.search(
+            r'pub const HOST_NAME:\s*&str\s*=\s*"([^"]+)"', native_host_rs
+        )
+        self.assertIsNotNone(m_host_name)
+        assert m_host_name is not None
+        host_name = m_host_name.group(1)
+
+        m_win_regs = re.search(
+            r'(?s)const WINDOWS_REGISTRIES:\s*&\[&str\]\s*=\s*&\[(.*?)\];',
+            native_host_rs,
+        )
+        self.assertIsNotNone(m_win_regs)
+        assert m_win_regs is not None
+        win_reg_roots = re.findall(r'r"([^"]+)"', m_win_regs.group(1))
+        self.assertEqual(
+            win_reg_roots,
+            [
+                r"Software\Google\Chrome",
+                r"Software\Microsoft\Edge",
+                r"Software\Chromium",
+            ],
+        )
+
+        expected_extra_reg_deletes = [
+            f'DeleteRegKey HKCU "Software\\Classes\\{url_scheme}"',
+            *[
+                f'DeleteRegKey HKCU "{root}\\NativeMessagingHosts\\{host_name}"'
+                for root in win_reg_roots
+            ],
+        ]
+        uninstall_reg_idx = uninstall_after_lines.index(
+            'DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"'
+        )
+        self.assertLess(rmdir_instdir_idx, uninstall_reg_idx)
+        self.assertEqual(
+            uninstall_after_lines[uninstall_reg_idx + 1 :],
+            expected_extra_reg_deletes,
+            "Section \"Uninstall\" 末尾に URL スキーム / NativeMessagingHosts の DeleteRegKey HKCU 4 行が一致していません",
+        )
+
         expected_licenses = list(prepare_windows_licenses.EXPECTED_LICENSE_FILES)
         self.assertEqual(len(_active_nsi_lines(write_phase)), len(expected_licenses))
         for phase_label, region, pattern in (
