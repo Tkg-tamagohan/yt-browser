@@ -210,28 +210,36 @@ fn redact_url_path(rest: &str) -> String {
         let seg = segments[index];
         output.push_str(seg);
         if SENSITIVE_PATH_KEYS.contains(&seg.to_ascii_lowercase().as_str()) {
-            // 空セグメント（連続スラッシュ）を飛ばした先の非空セグメントを検査する。
-            let mut next_idx = index + 1;
-            while next_idx < segments.len() && segments[next_idx].is_empty() {
-                next_idx += 1;
-            }
-            if next_idx < segments.len() {
-                // 後続の非空セグメント自体も機微キーで、さらに後ろに非空セグメントがあるときは
-                // 次のキーを値として消費せず、次反復でそのキーの値側を伏せ字化する。
-                let next_is_key =
-                    SENSITIVE_PATH_KEYS.contains(&segments[next_idx].to_ascii_lowercase().as_str());
-                let has_value_after_next =
-                    next_is_key && segments[next_idx + 1..].iter().any(|s| !s.is_empty());
-                if !has_value_after_next {
-                    for _ in (index + 1)..next_idx {
+            // フェイルクローズ連鎖マスク:
+            // 直後の非空セグメントはキー名との衝突有無にかかわらず必ず <redacted> へ置換し、
+            // 置換前の値が機微キー名と一致する場合は後続の非空セグメントも連鎖して伏せる。
+            let mut key_idx = index;
+            loop {
+                let mut next_idx = key_idx + 1;
+                while next_idx < segments.len() && segments[next_idx].is_empty() {
+                    next_idx += 1;
+                }
+                if next_idx >= segments.len() {
+                    for _ in (key_idx + 1)..segments.len() {
                         output.push('/');
                     }
-                    output.push('/');
-                    output.push_str("<redacted>");
-                    index = next_idx + 1;
-                    continue;
+                    index = segments.len();
+                    break;
                 }
+                for _ in (key_idx + 1)..next_idx {
+                    output.push('/');
+                }
+                output.push('/');
+                output.push_str("<redacted>");
+                let replaced_is_key =
+                    SENSITIVE_PATH_KEYS.contains(&segments[next_idx].to_ascii_lowercase().as_str());
+                index = next_idx + 1;
+                if !replaced_is_key {
+                    break;
+                }
+                key_idx = next_idx;
             }
+            continue;
         }
         index += 1;
     }
@@ -695,27 +703,40 @@ mod tests {
         let dbl = ["SEC", "RET_", "DBL_3"].concat();
         let tail = ["SEC", "RET_", "TAIL_4"].concat();
         let pre_manifest = ["SEC", "RET_", "PRE_5"].concat();
+        let real_tok = ["REAL", "_TOK_6"].concat();
         let raw = format!(
             "https://cdn.example.com/auth/token/{jwt}/index.m3u8 \
              https://cdn.example.com/session/signature/{sig}/playlist.m3u8 \
              https://cdn.example.com/token//{dbl} \
              https://cdn.example.com/auth/{tail} \
              https://cdn.example.com/auth/token \
+             https://cdn.example.com/auth/token/ \
+             https://cdn.example.com/password/secret/index.m3u8 \
+             https://cdn.example.com/password/secret/token/{real_tok}/index.m3u8 \
+             https://cdn.example.com/token/password/playlist.m3u8 \
              https://cdn.example.com/token/{pre_manifest}/api/manifest/hls_playlist"
         );
         let redacted = redact_manifest_error_text(&raw);
-        for secret in [&jwt, &sig, &dbl, &tail, &pre_manifest] {
+        for secret in [&jwt, &sig, &dbl, &tail, &pre_manifest, &real_tok] {
             assert!(
                 !redacted.contains(secret),
                 "秘匿値が残存しています ({secret}): {redacted}"
             );
         }
-        assert!(redacted.contains("https://cdn.example.com/auth/token/<redacted>/index.m3u8"));
-        assert!(
-            redacted.contains("https://cdn.example.com/session/signature/<redacted>/playlist.m3u8")
-        );
+        assert!(redacted.contains("https://cdn.example.com/auth/<redacted>/<redacted>/index.m3u8"));
+        assert!(redacted
+            .contains("https://cdn.example.com/session/<redacted>/<redacted>/playlist.m3u8"));
         assert!(redacted.contains("https://cdn.example.com/token//<redacted>"));
-        assert!(redacted.contains("https://cdn.example.com/auth/<redacted>"));
+        assert!(redacted.contains("https://cdn.example.com/auth/<redacted> https://cdn.example.com/auth/<redacted> https://cdn.example.com/auth/<redacted>/ "));
+        assert!(redacted.contains("https://cdn.example.com/password/<redacted>/<redacted> "));
+        assert!(redacted.contains(
+            "https://cdn.example.com/password/<redacted>/<redacted>/<redacted>/index.m3u8"
+        ));
+        assert!(redacted.contains("https://cdn.example.com/token/<redacted>/<redacted> "));
+        assert!(!redacted.contains("/password/secret"));
+        assert!(!redacted.contains("/token/password"));
+        assert!(!redacted.contains("/auth/token"));
+        assert!(!redacted.contains("/session/signature"));
         assert!(
             redacted.contains("https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist")
         );
