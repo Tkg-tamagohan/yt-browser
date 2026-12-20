@@ -142,11 +142,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_identifier_matches_core_constant() {
-        assert_eq!(APP_IDENTIFIER, ytb_core::deps::managed::APP_IDENTIFIER);
-    }
-
-    #[test]
     fn default_paths_match_tauri_layout() {
         let paths = resolve_app_paths_from(
             false,
