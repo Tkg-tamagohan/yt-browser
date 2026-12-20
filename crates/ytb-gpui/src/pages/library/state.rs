@@ -263,6 +263,8 @@ impl LibrarySessionState {
     /// お気に入り一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
     pub fn remove_favorite_local(&mut self, video_id: &str) -> bool {
         self.favorites_req.invalidate();
+        // 先行取得応答を失効させるため、恒久的な読み込み中固着を防ぐ
+        self.favorites_loading = false;
         let before = self.favorites.len();
         self.favorites.retain(|f| f.video_id != video_id);
         let removed = self.favorites.len() != before;
@@ -301,6 +303,8 @@ impl LibrarySessionState {
     /// あとで見る一覧から指定 `video_id` を即時除去し、先行取得の世代を失効させて復活を防ぐ。
     pub fn remove_watch_later_local(&mut self, video_id: &str) -> bool {
         self.watch_later_req.invalidate();
+        // 先行取得応答を失効させるため、恒久的な読み込み中固着を防ぐ
+        self.watch_later_loading = false;
         let before = self.watch_later.len();
         self.watch_later.retain(|w| w.video_id != video_id);
         let removed = self.watch_later.len() != before;

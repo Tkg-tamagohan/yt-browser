@@ -569,6 +569,19 @@ mod ux_tests {
             LibraryCollectionViewState::Empty
         );
 
+        // 読込中にローカル除去で世代失効させた後、遅れて到着した先行応答でも loading が固着しない
+        let fav_stale = s.begin_favorites_load();
+        assert!(s.favorites_loading);
+        assert!(!s.remove_favorite_local("vid-missing"));
+        assert!(!s.favorites_loading);
+        assert!(!s.apply_favorites(fav_stale, Vec::new()));
+        assert!(!s.finish_favorites_err(fav_stale));
+        assert!(!s.favorites_loading);
+        assert_eq!(
+            library_collection_view_state(!s.favorites.is_empty(), s.favorites_loading),
+            LibraryCollectionViewState::Empty
+        );
+
         let wl_req1 = s.begin_watch_later_load();
         assert!(s.watch_later_loading);
         assert_eq!(
@@ -587,6 +600,18 @@ mod ux_tests {
 
         let wl_req3 = s.begin_watch_later_load();
         assert!(s.apply_watch_later(wl_req3, Vec::new()));
+        assert!(!s.watch_later_loading);
+        assert_eq!(
+            library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
+            LibraryCollectionViewState::Empty
+        );
+
+        let wl_stale = s.begin_watch_later_load();
+        assert!(s.watch_later_loading);
+        assert!(!s.remove_watch_later_local("vid-missing"));
+        assert!(!s.watch_later_loading);
+        assert!(!s.apply_watch_later(wl_stale, Vec::new()));
+        assert!(!s.finish_watch_later_err(wl_stale));
         assert!(!s.watch_later_loading);
         assert_eq!(
             library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
