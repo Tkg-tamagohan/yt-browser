@@ -2553,10 +2553,7 @@ fn cur_hide_04_rearms_cursor_hide_after_buffering_clears_without_showing_overlay
 
 #[test]
 fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
-    use crate::overlay::{
-        compute_status_badge_placement, popover_bottom_offset_for_status_badge, PopoverKind,
-        StatusBadgeSlot,
-    };
+    use crate::overlay::{compute_status_badge_placement, PopoverKind, StatusBadgeSlot};
 
     let link = Arc::new(WindowPlaybackLink::new());
     link.update_overlay_snapshot(|snap| {
@@ -2580,7 +2577,6 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
     let ctrl = compute_control_bar_layout(size, false, false).expect("360 ctrl");
     let badge = compute_status_badge_placement(&ctrl).expect("badge");
     assert_eq!(badge.slot, StatusBadgeSlot::AboveBar);
-    assert!(popover_bottom_offset_for_status_badge(&ctrl, true) > 0.0);
 
     let pop = app
         .current_popover_layout(size, &snap, false)
@@ -2624,10 +2620,10 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
     // 3) 通常幅（640x360, StaticRow2）では追加オフセット 0 であること。
     link.set_session_paused_for_cache(true);
     let wide_ctrl = compute_control_bar_layout((640.0, 360.0), false, false).expect("640 ctrl");
-    assert_eq!(
-        popover_bottom_offset_for_status_badge(&wide_ctrl, true),
-        0.0
-    );
+    let wide_pop = app
+        .current_popover_layout((640.0, 360.0), &snap, false)
+        .expect("wide popover");
+    assert!((wide_pop.rect.bottom() - (wide_ctrl.bar_rect.y - 6.0)).abs() < 1e-6);
 
     // 4) 狭幅かつ短高（360x270）で AboveBar バッジ表示中は行数を縮小して非重複を維持すること。
     let short_pop = app
@@ -2643,4 +2639,33 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
     assert!(app
         .current_popover_layout((360.0, 196.0), &snap, false)
         .is_none());
+
+    // 6) 400x216 論理 px でバッファ待ち（AboveBar）表示中に、横方向に離れた再生速度メニューが
+    //    通常位置のまま Some(...) で開き、2D AABB でバッジ矩形と非交差であること。
+    let speed_size = (400.0, 216.0);
+    app.open_popover = Some(PopoverKind::Speed);
+    let speed_ctrl = compute_control_bar_layout(speed_size, false, false).expect("400x216 ctrl");
+    let speed_badge = compute_status_badge_placement(&speed_ctrl).expect("400x216 badge");
+    assert_eq!(speed_badge.slot, StatusBadgeSlot::AboveBar);
+    let speed_pop = app
+        .current_popover_layout(speed_size, &snap, false)
+        .expect("400x216 speed popover must stay open");
+    assert!(
+        (speed_pop.rect.bottom() - (speed_ctrl.bar_rect.y - 6.0)).abs() < 1e-6,
+        "横方向に非交差な再生速度メニューは不要な縦オフセットを受けないこと"
+    );
+    let speed_overlaps = speed_pop.rect.x < speed_badge.rect.right()
+        && speed_pop.rect.right() > speed_badge.rect.x
+        && speed_pop.rect.y < speed_badge.rect.bottom()
+        && speed_pop.rect.bottom() > speed_badge.rect.y;
+    assert!(
+        !speed_overlaps,
+        "再生速度メニュー ({:?}) と AboveBar バッジ ({:?}) が 2D AABB で交差してはならない",
+        speed_pop.rect, speed_badge.rect
+    );
+    let speed_keys = app.build_overlay_visual_keys(400, 216);
+    assert_eq!(
+        speed_keys.popover.expect("speed popover key").y_px,
+        speed_pop.rect.y.round() as i32
+    );
 }

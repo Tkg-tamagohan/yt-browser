@@ -690,23 +690,6 @@ pub fn compute_control_bar_layout(
     })
 }
 
-/// 狭幅で `AboveBar` 状態バッジを同時表示している際のポップオーバー下端追加オフセット（論理 px）。
-/// `AboveBar` バッジが操作バー上端の外側 `STATUS_BADGE_HEADROOM_LOGICAL` 帯に収まるため、
-/// 同じ高さを差し引いてメニュー背景によるバッジ隠蔽を防ぐ。
-pub fn popover_bottom_offset_for_status_badge(
-    control_layout: &ControlBarLayout,
-    has_status_badge: bool,
-) -> f64 {
-    if has_status_badge
-        && compute_status_badge_placement(control_layout)
-            .is_some_and(|placement| placement.slot == StatusBadgeSlot::AboveBar)
-    {
-        STATUS_BADGE_HEADROOM_LOGICAL
-    } else {
-        0.0
-    }
-}
-
 /// ポップオーバー（再生速度 / 字幕トラック）の配置・可視件数・スクロール範囲を計算する。
 ///
 /// - アンカーボタン（`SpeedButton` / `SubtitleButton`）直上に下部バー上端から 6 px 空けて配置する。
@@ -720,24 +703,25 @@ pub fn compute_popover_layout(
     item_ids: &[PopoverItemId],
     scroll_offset: usize,
 ) -> Option<PopoverLayout> {
-    compute_popover_layout_with_offset(
+    compute_popover_layout_for_status_badge(
         kind,
         window_size_logical,
         control_layout,
         item_ids,
         scroll_offset,
-        0.0,
+        false,
     )
 }
 
-/// 下端追加オフセット（狭幅 `AboveBar` 状態バッジ回避用）を指定してポップオーバー配置を計算する。
-pub fn compute_popover_layout_with_offset(
+/// 状態バッジ表示有無を考慮し、`AboveBar` バッジ矩形と横方向に交差する場合のみ
+/// 縦オフセット（`STATUS_BADGE_HEADROOM_LOGICAL`）を適用する 2D AABB 非交差版ポップオーバー配置計算。
+pub fn compute_popover_layout_for_status_badge(
     kind: PopoverKind,
     window_size_logical: (f64, f64),
     control_layout: &ControlBarLayout,
     item_ids: &[PopoverItemId],
     scroll_offset: usize,
-    extra_bottom_offset_logical: f64,
+    has_status_badge: bool,
 ) -> Option<PopoverLayout> {
     let (win_w, win_h) = window_size_logical;
     if !win_w.is_finite()
@@ -755,8 +739,33 @@ pub fn compute_popover_layout_with_offset(
     };
     let anchor = control_layout.widget_rect(anchor_widget)?;
 
-    let extra_offset = if extra_bottom_offset_logical.is_finite() {
-        extra_bottom_offset_logical.max(0.0)
+    // 縦オフセットは横位置・幅と独立に決まるため先に横方向を確定し、
+    // `AboveBar` バッジと横交差するときのみ縦オフセットを適用して不要な縮退・閉鎖を防ぐ。
+    let max_allowed_w = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL * 2.0).max(0.0);
+    let preferred_w = match kind {
+        PopoverKind::Speed => POPOVER_SPEED_WIDTH_LOGICAL,
+        PopoverKind::Subtitle => POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL,
+    };
+    let popover_w = preferred_w.min(max_allowed_w);
+    if popover_w < 40.0 {
+        return None;
+    }
+    let ideal_x = anchor.x + anchor.width * 0.5 - popover_w * 0.5;
+    let min_x = RESIZE_SIDE_BOTTOM_LOGICAL;
+    let max_x = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL - popover_w).max(min_x);
+    let x = ideal_x.clamp(min_x, max_x);
+
+    let extra_offset = if has_status_badge {
+        match compute_status_badge_placement(control_layout) {
+            Some(placement)
+                if placement.slot == StatusBadgeSlot::AboveBar
+                    && x < placement.rect.right()
+                    && x + popover_w > placement.rect.x =>
+            {
+                STATUS_BADGE_HEADROOM_LOGICAL
+            }
+            _ => 0.0,
+        }
     } else {
         0.0
     };
@@ -781,23 +790,9 @@ pub fn compute_popover_layout_with_offset(
         return None;
     }
 
-    let max_allowed_w = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL * 2.0).max(0.0);
-    let preferred_w = match kind {
-        PopoverKind::Speed => POPOVER_SPEED_WIDTH_LOGICAL,
-        PopoverKind::Subtitle => POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL,
-    };
-    let popover_w = preferred_w.min(max_allowed_w);
-    if popover_w < 40.0 {
-        return None;
-    }
-
     let popover_h =
         visible_items as f64 * POPOVER_ROW_HEIGHT_LOGICAL + POPOVER_PADDING_Y_LOGICAL * 2.0;
     let y = (max_bottom - popover_h).max(min_y);
-    let ideal_x = anchor.x + anchor.width * 0.5 - popover_w * 0.5;
-    let min_x = RESIZE_SIDE_BOTTOM_LOGICAL;
-    let max_x = (win_w - RESIZE_SIDE_BOTTOM_LOGICAL - popover_w).max(min_x);
-    let x = ideal_x.clamp(min_x, max_x);
 
     let max_scroll_offset = total_items.saturating_sub(visible_items);
     let clamped_scroll = scroll_offset.min(max_scroll_offset);

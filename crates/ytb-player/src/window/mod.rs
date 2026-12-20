@@ -12,13 +12,12 @@ use crate::error::YtbError;
 use crate::model::{due_frame_tolerance, PlaybackStatusBadge, SidSelection, TimedYuv420Frame};
 use crate::overlay::{
     build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
-    compute_popover_layout_with_offset, control_bar_height_px, effective_overlay_scale,
-    hit_test_window_with_context, is_pos_in_window, popover_bottom_offset_for_status_badge,
-    quantize_duration_sec, quantize_position_sec, quantize_scale_milli, quantize_seek_fill_px,
-    quantize_speed_centi, quantize_volume_percent, seek_ratio_at_x, title_bar_height_px,
-    ControlBarOverlayCache, ControlBarVisualKey, ControlWidget, HitTestContext, HitZone,
-    OverlayFrameVisualKeys, PopoverItemId, PopoverKind, PopoverLayout, PopoverOverlayCache,
-    TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
+    compute_popover_layout_for_status_badge, control_bar_height_px, effective_overlay_scale,
+    hit_test_window_with_context, is_pos_in_window, quantize_duration_sec, quantize_position_sec,
+    quantize_scale_milli, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
+    seek_ratio_at_x, title_bar_height_px, ControlBarOverlayCache, ControlBarVisualKey,
+    ControlWidget, HitTestContext, HitZone, OverlayFrameVisualKeys, PopoverItemId, PopoverKind,
+    PopoverLayout, PopoverOverlayCache, TitleBarButton, TitleBarOverlayCache, TitleBarVisualKey,
 };
 #[cfg(windows)]
 use crate::render::D3d11WindowSurface;
@@ -471,17 +470,13 @@ impl PlayerWindowApp {
         let kind = self.open_popover?;
         let control_layout = compute_control_bar_layout(win_size_logical, snap.is_live, has_hour)?;
         let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
-        let extra_bottom = popover_bottom_offset_for_status_badge(
-            &control_layout,
-            self.active_status_badge() != PlaybackStatusBadge::None,
-        );
-        compute_popover_layout_with_offset(
+        compute_popover_layout_for_status_badge(
             kind,
             win_size_logical,
             &control_layout,
             &item_ids,
             self.popover_scroll_offset,
-            extra_bottom,
+            self.active_status_badge() != PlaybackStatusBadge::None,
         )
     }
 
@@ -927,17 +922,13 @@ impl PlayerWindowApp {
             self.open_popover.and_then(|kind| {
                 let ctrl = control_layout.as_ref()?;
                 let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
-                let extra_bottom = popover_bottom_offset_for_status_badge(
-                    ctrl,
-                    status_badge != PlaybackStatusBadge::None,
-                );
-                let layout = compute_popover_layout_with_offset(
+                let layout = compute_popover_layout_for_status_badge(
                     kind,
                     (logical_w, logical_h),
                     ctrl,
                     &item_ids,
                     self.popover_scroll_offset,
-                    extra_bottom,
+                    status_badge != PlaybackStatusBadge::None,
                 )?;
                 build_popover_visual_key(
                     &layout,
