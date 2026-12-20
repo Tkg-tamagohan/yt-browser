@@ -371,13 +371,17 @@ impl PlayerWindowApp {
     }
 
     #[cfg(windows)]
-    pub(super) fn reconfigure_surface(&mut self) {
+    pub(super) fn reconfigure_surface(&mut self) -> bool {
         self.current_frame_presented = false;
         self.surface_cleared = false;
-        let device_lost = {
+        #[cfg(test)]
+        if let Some(ok) = self.test_reconfigure_result {
+            return ok;
+        }
+        let (reconfigured, device_lost) = {
             let (Some(surface), Some(renderer)) = (self.surface.as_mut(), self.renderer.as_ref())
             else {
-                return;
+                return false;
             };
             let width = surface.width();
             let height = surface.height();
@@ -385,14 +389,15 @@ impl PlayerWindowApp {
             let color_space = surface.color_space();
             if let Err(error) = surface.reconfigure(renderer, width, height, format, color_space) {
                 tracing::warn!(%error, "D3D11 surface の再構成に失敗");
-                renderer.is_device_lost()
+                (false, renderer.is_device_lost())
             } else {
-                false
+                (true, false)
             }
         };
         if device_lost {
             self.handle_device_lost();
         }
+        reconfigured
     }
 
     #[cfg(any(windows, test))]
@@ -507,17 +512,39 @@ impl PlayerWindowApp {
     }
 
     #[cfg(not(windows))]
-    pub(super) fn reconfigure_surface(&mut self) {
+    pub(super) fn reconfigure_surface(&mut self) -> bool {
         self.current_frame_presented = false;
         self.surface_cleared = false;
+        #[cfg(test)]
+        if let Some(ok) = self.test_reconfigure_result {
+            return ok;
+        }
         let (Some(surface), Some(config), Some(renderer)) = (
             self.surface.as_ref(),
             self.surface_config.as_ref(),
             self.renderer.as_ref(),
         ) else {
-            return;
+            return false;
         };
         surface.configure(renderer.device(), config);
+        true
+    }
+
+    /// `Outdated | Lost` 発生時に再構成成功・可視・復旧健全の全条件を満たす場合のみ再描画を予約する。
+    pub(super) fn handle_surface_outdated_or_lost(&mut self) {
+        if self.reconfigure_surface()
+            && !self.is_window_hidden()
+            && self.is_device_recovery_healthy()
+        {
+            self.force_repaint = true;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            #[cfg(test)]
+            {
+                self.test_redraw_request_count += 1;
+            }
+        }
     }
 
     pub(super) fn handle_clear_result(&mut self, result: SurfaceDrawResult) {
@@ -525,7 +552,7 @@ impl PlayerWindowApp {
             SurfaceDrawResult::Presented => self.surface_cleared = true,
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
                 self.surface_cleared = false;
-                self.reconfigure_surface();
+                self.handle_surface_outdated_or_lost();
             }
             SurfaceDrawResult::DeviceLost => {
                 self.surface_cleared = false;
@@ -761,6 +788,10 @@ impl PlayerWindowApp {
     }
 
     pub(super) fn is_window_hidden(&self) -> bool {
+        #[cfg(test)]
+        if let Some(hidden) = self.test_window_hidden_override {
+            return hidden;
+        }
         self.window.as_ref().is_some_and(|window| {
             window.is_minimized() == Some(true)
                 || window.inner_size().width == 0
@@ -1154,10 +1185,7 @@ impl PlayerWindowApp {
             }
             SurfaceDrawResult::Outdated | SurfaceDrawResult::Lost => {
                 self.current_frame_presented = false;
-                self.reconfigure_surface();
-                if self.is_device_recovery_healthy() {
-                    self.force_repaint = true;
-                }
+                self.handle_surface_outdated_or_lost();
             }
             SurfaceDrawResult::DeviceLost => {
                 self.current_frame_presented = false;

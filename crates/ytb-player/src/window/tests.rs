@@ -2777,3 +2777,274 @@ fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
     assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
     assert_eq!(wake_count.load(Ordering::Acquire), wake_before_reg + 2);
 }
+
+/// PR-04: `PlayerWindowApp` のフィールド宣言順（`surface` → `renderer` → 非 Windows `instance` → `window`）
+/// および `Drop` での `surface` → `renderer` 明示先行解放を検証する。
+#[test]
+fn pr04_player_window_app_drop_releases_surface_and_renderer_before_window() {
+    let src = include_str!("mod.rs");
+    let struct_start = src
+        .find("struct PlayerWindowApp {")
+        .expect("PlayerWindowApp struct definition");
+    let struct_body = &src[struct_start..];
+    let struct_end = struct_body.find("\n}").expect("PlayerWindowApp struct end");
+    let struct_def = &struct_body[..struct_end];
+
+    let win_surface = struct_def
+        .find("surface: Option<D3d11WindowSurface>")
+        .expect("Windows surface field");
+    let nonwin_surface = struct_def
+        .find("surface: Option<wgpu::Surface<'static>>")
+        .expect("non-Windows surface field");
+    let renderer = struct_def
+        .find("renderer: Option<Arc<GpuYuvRenderer>>")
+        .expect("renderer field");
+    let instance = struct_def
+        .find("instance: Option<wgpu::Instance>")
+        .expect("non-Windows instance field");
+    let window = struct_def
+        .find("window: Option<Arc<Window>>")
+        .expect("window field");
+    assert!(win_surface < renderer);
+    assert!(nonwin_surface < renderer);
+    assert!(renderer < instance);
+    assert!(instance < window);
+
+    let drop_start = src
+        .find("impl Drop for PlayerWindowApp {")
+        .expect("PlayerWindowApp Drop impl");
+    let drop_body = &src[drop_start..];
+    let drop_end = drop_body.find("\n}").expect("PlayerWindowApp Drop end");
+    let drop_impl = &drop_body[..drop_end];
+
+    let drop_surface = drop_impl
+        .find("self.surface = None;")
+        .expect("explicit surface release in Drop");
+    let drop_renderer = drop_impl
+        .find("self.renderer = None;")
+        .expect("explicit renderer release in Drop");
+    let drop_instance = drop_impl
+        .find("self.instance = None;")
+        .expect("explicit instance release in Drop");
+    assert!(drop_surface < drop_renderer);
+    assert!(drop_renderer < drop_instance);
+    if let Some(drop_window) = drop_impl.find("self.window = None;") {
+        assert!(drop_instance < drop_window);
+    }
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let app = PlayerWindowApp::new(link, "pr04-drop-test".to_string(), None);
+    drop(app);
+}
+
+/// PR-05: `Outdated | Lost` 時に再構成成功・可視・復旧健全であれば `force_repaint = true` と
+/// 再描画要求を発行することを検証する。
+#[test]
+fn pr05_handle_clear_result_outdated_lost_sets_force_repaint_when_reconfigure_succeeds_and_healthy()
+{
+    use crate::render::SurfaceDrawResult;
+    for result in [SurfaceDrawResult::Outdated, SurfaceDrawResult::Lost] {
+        let link = Arc::new(WindowPlaybackLink::new());
+        let mut app = PlayerWindowApp::new(link, "pr05-ok".to_string(), None);
+        app.test_reconfigure_result = Some(true);
+        app.test_window_hidden_override = Some(false);
+        app.surface_cleared = true;
+        app.force_repaint = false;
+
+        app.handle_clear_result(result);
+
+        assert!(!app.surface_cleared);
+        assert!(app.force_repaint);
+        assert_eq!(app.test_redraw_request_count, 1);
+    }
+
+    // `redraw` 側の共通分岐（`handle_surface_outdated_or_lost`）も同じ条件で再描画を予約する。
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(link, "pr05-redraw-ok".to_string(), None);
+    app.test_reconfigure_result = Some(true);
+    app.test_window_hidden_override = Some(false);
+    app.handle_surface_outdated_or_lost();
+    assert!(app.force_repaint);
+    assert_eq!(app.test_redraw_request_count, 1);
+}
+
+/// PR-05: 再構成失敗・復旧非健全・ウィンドウ非表示のいずれかでは
+/// `Outdated | Lost` 後に `force_repaint` や再描画要求を立てないことを検証する。
+#[test]
+fn pr05_outdated_lost_does_not_schedule_repaint_when_reconfigure_fails_or_unhealthy_or_hidden() {
+    use crate::render::SurfaceDrawResult;
+    for case in ["reconfigure_fail", "unhealthy", "hidden"] {
+        for result in [SurfaceDrawResult::Outdated, SurfaceDrawResult::Lost] {
+            let link = Arc::new(WindowPlaybackLink::new());
+            let mut app = PlayerWindowApp::new(link, format!("pr05-{case}"), None);
+            app.test_reconfigure_result = Some(case != "reconfigure_fail");
+            app.test_window_hidden_override = Some(case == "hidden");
+            if case == "unhealthy" {
+                app.apply_device_recovery_failure(Instant::now(), "simulated failure".to_string());
+                assert!(!app.is_device_recovery_healthy());
+            }
+            app.force_repaint = false;
+
+            app.handle_clear_result(result);
+
+            assert!(!app.force_repaint, "case={case} should not force_repaint");
+            assert_eq!(
+                app.test_redraw_request_count, 0,
+                "case={case} should not request redraw"
+            );
+        }
+    }
+}
+
+/// PR-06: `set_fullscreen` / `set_maximized` / `set_ontop` が `window_control` ロック内で
+/// フラグ更新・保留通知除去・revision 加算を完了し、ロック解放後に `notify_wake()` を呼ぶことを検証する。
+#[test]
+fn pr06_set_window_flags_clear_pending_notification_before_revision_bump_and_wake() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    for case in ["fullscreen", "maximized", "ontop"] {
+        let link = Arc::new(WindowPlaybackLink::new());
+        let init_rev = link.window_control_revision();
+        match case {
+            "fullscreen" => link.set_fullscreen_from_ui(true),
+            "maximized" => assert!(link.sync_window_mode_if_revision(false, true, init_rev)),
+            "ontop" => link.set_ontop_from_ui(true),
+            _ => unreachable!(),
+        }
+
+        let rev_before = link.window_control_revision();
+        let expected_rev = rev_before + 1;
+        let woke = Arc::new(AtomicBool::new(false));
+        let observed_rev = Arc::new(AtomicU64::new(0));
+        let lock_released_on_wake = Arc::new(AtomicBool::new(false));
+        let notifications_empty_on_wake = Arc::new(AtomicBool::new(false));
+        let flag_updated_on_wake = Arc::new(AtomicBool::new(false));
+
+        let weak = Arc::downgrade(&link);
+        let woke_cb = Arc::clone(&woke);
+        let observed_rev_cb = Arc::clone(&observed_rev);
+        let lock_released_cb = Arc::clone(&lock_released_on_wake);
+        let notifications_empty_cb = Arc::clone(&notifications_empty_on_wake);
+        let flag_updated_cb = Arc::clone(&flag_updated_on_wake);
+        link.set_wake_notify(Some(Arc::new(move || {
+            let link = weak.upgrade().expect("link alive");
+            woke_cb.store(true, Ordering::Release);
+            let unlocked = link.is_window_control_unlocked_for_test();
+            lock_released_cb.store(unlocked, Ordering::Release);
+            observed_rev_cb.store(link.window_control_revision(), Ordering::Release);
+            notifications_empty_cb.store(
+                link.drain_window_notifications().is_empty(),
+                Ordering::Release,
+            );
+            let state = link.window_control_state();
+            let flag_ok = match case {
+                "fullscreen" => !state.fullscreen,
+                "maximized" => !state.maximized,
+                "ontop" => !state.ontop,
+                _ => false,
+            };
+            flag_updated_cb.store(flag_ok, Ordering::Release);
+        })));
+
+        match case {
+            "fullscreen" => link.set_fullscreen(false),
+            "maximized" => link.set_maximized(false),
+            "ontop" => link.set_ontop(false),
+            _ => unreachable!(),
+        }
+
+        assert!(woke.load(Ordering::Acquire), "{case}: wake not fired");
+        assert!(
+            lock_released_on_wake.load(Ordering::Acquire),
+            "{case}: window_control lock must be released before notify_wake"
+        );
+        assert_eq!(observed_rev.load(Ordering::Acquire), expected_rev);
+        assert!(
+            notifications_empty_on_wake.load(Ordering::Acquire),
+            "{case}: pending notification must be cleared before revision bump and wake"
+        );
+        assert!(
+            flag_updated_on_wake.load(Ordering::Acquire),
+            "{case}: flag must be updated before wake"
+        );
+    }
+}
+
+/// PR-11: `AdjustVolumeTicks` の逆順合算が `SetVolume` をまたいで行われないことを検証する。
+#[test]
+fn pr11_adjust_volume_ticks_does_not_coalesce_across_set_volume() {
+    let link = WindowPlaybackLink::new();
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.0));
+    link.push_input_event(WindowInputEvent::SetVolume(50.0));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(2.0));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(3.0));
+
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::AdjustVolumeTicks(1.0),
+            WindowInputEvent::SetVolume(50.0),
+            WindowInputEvent::AdjustVolumeTicks(5.0),
+        ]
+    );
+
+    // `SetVolume` を挟まない場合は従来どおり合算される。
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.0));
+    link.push_input_event(WindowInputEvent::TogglePause);
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(2.0));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::AdjustVolumeTicks(3.0),
+            WindowInputEvent::TogglePause,
+        ]
+    );
+}
+
+/// PR-12: 最大化中の全画面化で `pre_fullscreen_pos` をクリアし、
+/// 全画面解除時は通常復帰・最大化復帰・geometry 適用のいずれでも消費・クリアすることを検証する。
+#[test]
+fn pr12_fullscreen_from_maximized_clears_pre_fullscreen_pos_and_exit_consumes_it() {
+    let saved = PhysicalPosition::new(120, 80);
+    let mut pre_fullscreen_pos = None;
+
+    // 通常窓から全画面化 → 位置を保存。
+    borderless_win32::update_pre_fullscreen_pos_on_enter(
+        &mut pre_fullscreen_pos,
+        false,
+        Some(saved),
+    );
+    assert_eq!(pre_fullscreen_pos, Some(saved));
+
+    // 最大化中から全画面化 → 古い復帰位置をクリア。
+    borderless_win32::update_pre_fullscreen_pos_on_enter(
+        &mut pre_fullscreen_pos,
+        true,
+        Some(PhysicalPosition::new(0, 0)),
+    );
+    assert_eq!(pre_fullscreen_pos, None);
+
+    // 通常復帰時は保存位置を返しつつ消費する。
+    pre_fullscreen_pos = Some(saved);
+    assert_eq!(
+        borderless_win32::take_pre_fullscreen_pos_on_exit(&mut pre_fullscreen_pos, false, false),
+        Some(saved)
+    );
+    assert_eq!(pre_fullscreen_pos, None);
+
+    // 最大化復帰時は破棄する。
+    pre_fullscreen_pos = Some(saved);
+    assert_eq!(
+        borderless_win32::take_pre_fullscreen_pos_on_exit(&mut pre_fullscreen_pos, true, false),
+        None
+    );
+    assert_eq!(pre_fullscreen_pos, None);
+
+    // 新規 geometry 適用時も破棄する。
+    pre_fullscreen_pos = Some(saved);
+    assert_eq!(
+        borderless_win32::take_pre_fullscreen_pos_on_exit(&mut pre_fullscreen_pos, false, true),
+        None
+    );
+    assert_eq!(pre_fullscreen_pos, None);
+}

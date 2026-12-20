@@ -750,9 +750,11 @@ impl PlayerWindowApp {
         let exiting_fullscreen = previous.fullscreen && !desired.fullscreen;
         if entering_fullscreen {
             self.end_active_drag(false);
-            if !previous.maximized {
-                self.pre_fullscreen_pos = window.outer_position().ok();
-            }
+            update_pre_fullscreen_pos_on_enter(
+                &mut self.pre_fullscreen_pos,
+                previous.maximized,
+                window.outer_position().ok(),
+            );
         }
         if exiting_fullscreen {
             apply_fullscreen(&window);
@@ -832,11 +834,17 @@ impl PlayerWindowApp {
             self.applied_geometry_revision = Some(geometry_revision);
             applied_new_geometry = true;
         }
-        // フルスクリーン解除時は pre_fullscreen_pos と (reference_area_px, current_dar) へ復帰させる。
-        if exiting_fullscreen && !desired.maximized && !applied_new_geometry {
-            let dar = self.current_dar();
-            let restore_pos = self.pre_fullscreen_pos;
-            self.apply_dar_size_for_current_area(&window, dar, restore_pos);
+        // フルスクリーン解除時は pre_fullscreen_pos を消費し、最大化復帰または新規 geometry 適用時は破棄する。
+        if exiting_fullscreen {
+            let restore_pos = take_pre_fullscreen_pos_on_exit(
+                &mut self.pre_fullscreen_pos,
+                desired.maximized,
+                applied_new_geometry,
+            );
+            if !desired.maximized && !applied_new_geometry {
+                let dar = self.current_dar();
+                self.apply_dar_size_for_current_area(&window, dar, restore_pos);
+            }
         }
         #[cfg(windows)]
         if should_reapply_topmost_on_fullscreen_exit(desired.ontop, exiting_fullscreen) {
@@ -901,5 +909,32 @@ impl PlayerWindowApp {
                 win32_reapply_topmost(hwnd);
             }
         }
+    }
+}
+
+/// フルスクリーン突入時の復帰位置更新。最大化中からの全画面化では古い位置を残さない。
+pub(super) fn update_pre_fullscreen_pos_on_enter(
+    pre_fullscreen_pos: &mut Option<PhysicalPosition<i32>>,
+    previous_maximized: bool,
+    outer_position: Option<PhysicalPosition<i32>>,
+) {
+    *pre_fullscreen_pos = if previous_maximized {
+        None
+    } else {
+        outer_position
+    };
+}
+
+/// フルスクリーン解除時の復帰位置消費。最大化復帰または新規 geometry 適用時は破棄する。
+pub(super) fn take_pre_fullscreen_pos_on_exit(
+    pre_fullscreen_pos: &mut Option<PhysicalPosition<i32>>,
+    desired_maximized: bool,
+    applied_new_geometry: bool,
+) -> Option<PhysicalPosition<i32>> {
+    let restore_pos = pre_fullscreen_pos.take();
+    if desired_maximized || applied_new_geometry {
+        None
+    } else {
+        restore_pos
     }
 }
