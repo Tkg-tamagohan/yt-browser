@@ -470,6 +470,11 @@ impl MpvPlayer {
             && lock(&self.load_retry).is_prefetched_manifest()
     }
 
+    #[cfg(test)]
+    pub(crate) fn load_gen_for_test(&self) -> u64 {
+        self.load_gen.load(Ordering::SeqCst)
+    }
+
     pub(super) fn end_loading(&self) {
         *lock(&self.loading_since) = None;
     }
