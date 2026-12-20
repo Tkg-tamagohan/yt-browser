@@ -632,7 +632,7 @@ impl ShellView {
             ab_store: AbStore::new(),
             ab_in_flight: HashSet::new(),
             smtc_sync: crate::logic::smtc::SmtcMetaSyncCache::new(),
-            smtc_switch_in_flight: HashSet::new(),
+            player_switch_in_flight: HashSet::new(),
             bookmarks: Vec::new(),
             bookmarks_req: 0,
             bookmark_edit: BookmarkEditState::default(),
@@ -826,6 +826,9 @@ impl ShellView {
         self.prune_chat_panels_for_live_instances(&live, cx);
         self.ab_store.retain_instances(&live_ids);
         let q_fx = self.queue_store.retain_live_instances(&live_ids);
+        // 遅延で PlayerEnded / PlayerClosed / PlayerRestarted が欠落し得るため、
+        // 生存インスタンスの再送と終了済みエントリの破棄を兼ねて同期前に全消去する。
+        self.smtc_sync.clear();
         self.apply_queue_effects(q_fx, cx);
         for state in live {
             let _ = self.upsert_player_state(state, cx);

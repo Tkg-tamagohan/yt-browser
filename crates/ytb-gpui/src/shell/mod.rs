@@ -420,7 +420,7 @@ pub struct ShellView {
     ab_store: AbStore,
     ab_in_flight: HashSet<u32>,
     smtc_sync: crate::logic::smtc::SmtcMetaSyncCache,
-    smtc_switch_in_flight: HashSet<u32>,
+    player_switch_in_flight: HashSet<u32>,
 
     bookmarks: Vec<VideoBookmark>,
     bookmarks_req: u64,

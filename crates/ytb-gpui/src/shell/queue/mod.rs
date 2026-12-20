@@ -409,13 +409,13 @@ impl ShellView {
         action: ytb_core::ports::MediaTransportAction,
         cx: &mut Context<Self>,
     ) {
-        if self.smtc_switch_in_flight.contains(&instance_id) {
+        if self.player_switch_in_flight.contains(&instance_id) {
             return;
         }
         let Some(step) = self.queue_store.smtc_step_target(instance_id, action) else {
             return;
         };
-        self.smtc_switch_in_flight.insert(instance_id);
+        self.player_switch_in_flight.insert(instance_id);
         let players = Arc::clone(&self.players);
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
@@ -435,7 +435,7 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.smtc_switch_in_flight.remove(&instance_id);
+                view.player_switch_in_flight.remove(&instance_id);
                 match res {
                     Ok(Ok(())) => {
                         let fx = view.queue_store.apply_smtc_step_switched(

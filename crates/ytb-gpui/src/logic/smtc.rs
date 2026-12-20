@@ -103,6 +103,12 @@ impl SmtcMetaSyncCache {
     pub fn remove(&mut self, instance_id: u32) -> bool {
         self.sent.remove(&instance_id).is_some()
     }
+
+    /// イベントバス遅延復帰時に全インスタンスの送信済みキャッシュを破棄し、
+    /// 次回同期で初回フル更新を再生成できるようにする。
+    pub fn clear(&mut self) {
+        self.sent.clear();
+    }
 }
 
 #[cfg(test)]
@@ -177,5 +183,43 @@ mod tests {
         // 解放済みインスタンスは再送対象に戻るが、別インスタンスの抑止は維持される
         assert!(cache.prepare_update(1, snap.clone()).is_some());
         assert_eq!(cache.prepare_update(2, snap), None);
+    }
+
+    #[test]
+    fn smtc_cache_clear_regenerates_full_update_for_all_instances() {
+        let mut cache = SmtcMetaSyncCache::new();
+        let snap1 = SmtcMetaSnapshot::normalized(Some("Video 1"), Some("Author 1"), true, false);
+        let snap2 = SmtcMetaSnapshot::normalized(Some("Video 2"), Some("Author 2"), false, true);
+
+        assert!(cache.prepare_update(1, snap1.clone()).is_some());
+        assert!(cache.prepare_update(2, snap2.clone()).is_some());
+        assert_eq!(cache.prepare_update(1, snap1.clone()), None);
+        assert_eq!(cache.prepare_update(2, snap2.clone()), None);
+
+        cache.clear();
+
+        // clear 後は全インスタンスで初回フル更新（全フィールド Some、enabled は None）が再生成される
+        assert_eq!(
+            cache.prepare_update(1, snap1.clone()),
+            Some(SmtcMetaUpdate {
+                title: Some(Some("Video 1".to_string())),
+                artist: Some(Some("Author 1".to_string())),
+                can_next: Some(true),
+                can_previous: Some(false),
+                enabled: None,
+            })
+        );
+        assert_eq!(
+            cache.prepare_update(2, snap2.clone()),
+            Some(SmtcMetaUpdate {
+                title: Some(Some("Video 2".to_string())),
+                artist: Some(Some("Author 2".to_string())),
+                can_next: Some(false),
+                can_previous: Some(true),
+                enabled: None,
+            })
+        );
+        assert_eq!(cache.prepare_update(1, snap1), None);
+        assert_eq!(cache.prepare_update(2, snap2), None);
     }
 }

@@ -2698,6 +2698,48 @@ mod tests {
             .unwrap();
         assert_eq!((wrap_prev.target_index, wrap_prev.target_uid), (2, u3));
 
+        // LoopMode::One でも手動の SMTC Next/Previous は隣接項目へ遷移可（端では無効、1 件キューも不可）
+        let _ = store.cycle_loop(1); // One
+        assert_eq!(store.loop_mode(1), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(1), (false, false));
+        assert!(store
+            .smtc_step_target(1, MediaTransportAction::Next)
+            .is_none());
+        assert!(store
+            .smtc_step_target(1, MediaTransportAction::Previous)
+            .is_none());
+
+        let _ = store.cycle_loop(2); // One（現在位置は u1 / index 0）
+        assert_eq!(store.loop_mode(2), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(2), (true, false));
+        assert!(store
+            .smtc_step_target(2, MediaTransportAction::Previous)
+            .is_none());
+        let one_next = store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .unwrap();
+        assert_eq!((one_next.target_index, one_next.target_uid), (1, u2));
+        let _ = store.apply_smtc_step_switched(Some(7), 2, u2, "b");
+        assert_eq!(store.loop_mode(2), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(2), (true, true));
+        let one_prev = store
+            .smtc_step_target(2, MediaTransportAction::Previous)
+            .unwrap();
+        assert_eq!((one_prev.target_index, one_prev.target_uid), (0, u1));
+        let one_mid_next = store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .unwrap();
+        assert_eq!(
+            (one_mid_next.target_index, one_mid_next.target_uid),
+            (2, u3)
+        );
+        let _ = store.apply_smtc_step_switched(Some(7), 2, u3, "c");
+        assert_eq!(store.loop_mode(2), LoopMode::One);
+        assert_eq!(store.smtc_nav_availability(2), (false, true));
+        assert!(store
+            .smtc_step_target(2, MediaTransportAction::Next)
+            .is_none());
+
         // 再生中項目削除直後（playing_current == false）は index 自身を Next 対象とする
         assert_eq!(
             smtc_nav_availability_for(2, 1, LoopMode::None, false),
