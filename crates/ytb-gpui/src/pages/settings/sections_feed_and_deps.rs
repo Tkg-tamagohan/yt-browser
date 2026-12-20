@@ -9,7 +9,7 @@ use ytb_core::model::{YtApiAvailability, YtApiStatus};
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toggle::toggle;
 use crate::components::tooltip::text_tooltip;
-use crate::i18n::{t, t_fmt};
+use crate::i18n::{t, t_fmt, Language};
 use crate::logic::deps_install::{
     format_download_progress, is_managed_tool_path, managed_tool_for_dep_name, phase_label_key,
     ManagedInstallErrorKind, ManagedToolOverride, ToolInstallState,
@@ -19,8 +19,48 @@ use crate::logic::settings::{
     live_wait_action_label_key, should_show_ytapi_test_result, SettingsSectionId, LIVE_WAIT_ACTIONS,
 };
 use crate::pages::settings_mgmt::render_categories_section;
+use crate::theme::Theme;
 
-use super::{chip_select, field_block, section_card, SettingsSectionRenderCtx};
+use super::{chip_select, field_block, section_card, SettingsSectionRenderCtx, StrCb};
+
+fn unreadable_secret_notice(
+    id: &'static str,
+    key: &'static str,
+    disabled: bool,
+    theme: Theme,
+    lang: Language,
+    on_discard: StrCb,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .bg(theme.bg_subtle)
+        .border_1()
+        .border_color(theme.warn)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.warn)
+                .child(t(lang, "settings.deps.secretUnreadable.desc").to_string()),
+        )
+        .child(button(
+            id,
+            t(lang, "settings.deps.secretUnreadable.discard"),
+            ButtonVariant::Danger,
+            disabled,
+            theme,
+            move |_, win, cx| on_discard(key.to_string(), win, cx),
+        ))
+        .into_any_element()
+}
 
 fn ytapi_status_label_key(status: Option<&YtApiStatus>) -> &'static str {
     match status.map(|s| s.state) {
@@ -192,6 +232,7 @@ pub(super) fn push_deps_and_diag_sections(
         let on_clear_po = cb.on_clear_po_token.clone();
         let on_toggle_api = cb.on_toggle_show_api_key.clone();
         let on_clear_api = cb.on_clear_api_key.clone();
+        let on_discard_secret = cb.on_discard_unreadable_secret.clone();
         let on_test_api = cb.on_test_ytapi.clone();
 
         let badge_key = ytapi_status_label_key(state.ytapi_status.as_ref());
@@ -278,32 +319,49 @@ pub(super) fn push_deps_and_diag_sections(
             .child(field_block(
                 t(lang, "settings.deps.poToken"),
                 Some(t(lang, "settings.deps.poToken.desc").to_string().into()),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(state.po_token_input.clone()))
-                    .child(button(
-                        "set-po-toggle-vis",
-                        if state.show_po_token {
-                            t(lang, "settings.deps.youtubeApiKeyHide")
-                        } else {
-                            t(lang, "settings.deps.youtubeApiKeyShow")
-                        },
-                        ButtonVariant::Default,
-                        false,
-                        theme,
-                        move |_, win, cx| on_toggle_po(win, cx),
-                    ))
-                    .child(button(
-                        "set-po-clear",
-                        t(lang, "settings.deps.clear"),
-                        ButtonVariant::Default,
-                        busy || state.form.po_token.is_empty(),
-                        theme,
-                        move |_, win, cx| on_clear_po(win, cx),
-                    ))
-                    .into_any_element(),
+                {
+                    let mut col = div().flex().flex_col().gap_1p5().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(state.po_token_input.clone()))
+                            .child(button(
+                                "set-po-toggle-vis",
+                                if state.show_po_token {
+                                    t(lang, "settings.deps.youtubeApiKeyHide")
+                                } else {
+                                    t(lang, "settings.deps.youtubeApiKeyShow")
+                                },
+                                ButtonVariant::Default,
+                                false,
+                                theme,
+                                move |_, win, cx| on_toggle_po(win, cx),
+                            ))
+                            .child(button(
+                                "set-po-clear",
+                                t(lang, "settings.deps.clear"),
+                                ButtonVariant::Default,
+                                busy || state.form.po_token.is_empty(),
+                                theme,
+                                move |_, win, cx| on_clear_po(win, cx),
+                            )),
+                    );
+                    let po_key = ytb_core::yt::SETTING_PO_TOKEN;
+                    if state.unreadable_secrets.contains(po_key) {
+                        let discard_disabled =
+                            busy || state.discarding_secret_keys.contains(po_key);
+                        col = col.child(unreadable_secret_notice(
+                            "set-po-discard-unreadable",
+                            po_key,
+                            discard_disabled,
+                            theme,
+                            lang,
+                            on_discard_secret.clone(),
+                        ));
+                    }
+                    col.into_any_element()
+                },
                 theme,
             ))
             .child(field_block(
@@ -313,11 +371,8 @@ pub(super) fn push_deps_and_diag_sections(
                         .to_string()
                         .into(),
                 ),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
+                {
+                    let mut col = div().flex().flex_col().gap_1p5().child(
                         div()
                             .flex()
                             .items_center()
@@ -348,9 +403,22 @@ pub(super) fn push_deps_and_diag_sections(
                                 theme,
                                 move |_, win, cx| on_clear_api(win, cx),
                             )),
-                    )
-                    .child(ytapi_status_row)
-                    .into_any_element(),
+                    );
+                    let api_key = ytb_core::ytapi::SETTING_YOUTUBE_API_KEY;
+                    if state.unreadable_secrets.contains(api_key) {
+                        let discard_disabled =
+                            busy || state.discarding_secret_keys.contains(api_key);
+                        col = col.child(unreadable_secret_notice(
+                            "set-ytapi-discard-unreadable",
+                            api_key,
+                            discard_disabled,
+                            theme,
+                            lang,
+                            on_discard_secret,
+                        ));
+                    }
+                    col.child(ytapi_status_row).into_any_element()
+                },
                 theme,
             ));
 

@@ -1303,3 +1303,234 @@ fn st_player_smtc_load_diff_save_and_search() {
     assert!(filter_section_ids("smtc", Language::Ja).contains(&SettingsSectionId::Player));
     assert!(filter_section_ids("player.smtc", Language::En).contains(&SettingsSectionId::Player));
 }
+
+/// ST-UNREADABLE-01: `partition_loaded_secret_states` が `Unreadable` を空文字扱いで分離し、
+/// 復号不能キー集合にキー名のみを記録して値や暗号文断片を保持しない。
+#[test]
+fn st_unreadable_01_partition_separates_unreadable_without_secret_leak() {
+    use ytb_core::db::export::ENCRYPTED_LOCAL_SETTINGS;
+    use ytb_core::db::SecretSettingState;
+
+    assert_eq!(SETTING_KEYS.len(), 39);
+    for &key in ENCRYPTED_LOCAL_SETTINGS {
+        assert!(SETTING_KEYS.contains(&key));
+    }
+
+    let (values, unreadable) = partition_loaded_secret_states([
+        (
+            ytb_core::yt::SETTING_PO_TOKEN,
+            SecretSettingState::Unreadable,
+        ),
+        (
+            ytb_core::ytapi::SETTING_YOUTUBE_API_KEY,
+            SecretSettingState::Present("dummy-api-key".to_string()),
+        ),
+        (ytb_core::yt::SETTING_YTDLP_PATH, SecretSettingState::Unset),
+        ("ui.theme", SecretSettingState::Present("light".to_string())),
+    ]);
+
+    assert_eq!(
+        unreadable,
+        BTreeSet::from([ytb_core::yt::SETTING_PO_TOKEN.to_string()])
+    );
+    assert_eq!(values.get(ytb_core::yt::SETTING_PO_TOKEN), Some(&None));
+    assert_eq!(
+        values
+            .get(ytb_core::ytapi::SETTING_YOUTUBE_API_KEY)
+            .and_then(|v| v.as_deref()),
+        Some("dummy-api-key")
+    );
+    assert_eq!(values.get(ytb_core::yt::SETTING_YTDLP_PATH), Some(&None));
+
+    let form = parse_settings_form_state(&values);
+    assert!(form.po_token.is_empty());
+    assert_eq!(form.youtube_api_key, "dummy-api-key");
+    assert_eq!(form.ui_theme, "light");
+    assert!(form.player_smtc);
+
+    // 両機微キーが Unreadable の場合でもフォームは空文字・既定値に保たれる
+    let (both_values, both_unreadable) = partition_loaded_secret_states([
+        (
+            ytb_core::yt::SETTING_PO_TOKEN,
+            SecretSettingState::Unreadable,
+        ),
+        (
+            ytb_core::ytapi::SETTING_YOUTUBE_API_KEY,
+            SecretSettingState::Unreadable,
+        ),
+    ]);
+    assert_eq!(both_unreadable.len(), 2);
+    assert!(both_unreadable.contains(ytb_core::yt::SETTING_PO_TOKEN));
+    assert!(both_unreadable.contains(ytb_core::ytapi::SETTING_YOUTUBE_API_KEY));
+    let both_form = parse_settings_form_state(&both_values);
+    assert!(both_form.po_token.is_empty());
+    assert!(both_form.youtube_api_key.is_empty());
+    assert!(both_form.player_smtc);
+}
+
+/// ST-UNREADABLE-02: `Unreadable` 中に他設定を保存しても暗号文キーへの書込 op が生成されず、
+/// 新値入力時のみ対象キーへ書込 op が生成される（`i18n` 4 キー対称確認を含む）。
+#[test]
+fn st_unreadable_02_save_other_settings_preserves_ciphertext_and_i18n_keys() {
+    use ytb_core::db::SecretSettingState;
+
+    let (values, unreadable) = partition_loaded_secret_states([
+        (
+            ytb_core::yt::SETTING_PO_TOKEN,
+            SecretSettingState::Unreadable,
+        ),
+        (
+            ytb_core::ytapi::SETTING_YOUTUBE_API_KEY,
+            SecretSettingState::Unreadable,
+        ),
+    ]);
+    assert_eq!(unreadable.len(), 2);
+
+    let saved = parse_settings_form_state(&values);
+    let mut form = saved.clone();
+    form.ui_theme = "light".to_string();
+    form.player_smtc = false;
+
+    let diffs = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+    assert!(!diffs.iter().any(|d| d.id == ytb_core::yt::SETTING_PO_TOKEN));
+    assert!(!diffs
+        .iter()
+        .any(|d| d.id == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY));
+
+    let plan = build_save_plan(&saved, &form);
+    assert!(plan.validation_errors.is_empty());
+    assert!(plan.ops.iter().any(|op| op.db_key == "ui.theme"));
+    assert!(plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == ytb_core::mpv::SETTING_PLAYER_SMTC && op.write_value == "off"));
+    assert!(!plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == ytb_core::yt::SETTING_PO_TOKEN));
+    assert!(!plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY));
+
+    // 新値を入力したキーのみ保存計画へ含まれ、もう一方の暗号文は温存される
+    form.po_token = "new-po-token".to_string();
+    let plan_new = build_save_plan(&saved, &form);
+    assert!(plan_new.ops.iter().any(|op| {
+        op.db_key == ytb_core::yt::SETTING_PO_TOKEN
+            && op.committed == CommittedField::PoToken("new-po-token".to_string())
+    }));
+    assert!(!plan_new
+        .ops
+        .iter()
+        .any(|op| op.db_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY));
+
+    for key in [
+        "settings.deps.secretUnreadable.desc",
+        "settings.deps.secretUnreadable.discard",
+        "settings.deps.secretDiscarded",
+        "settings.deps.secretDiscardFailed",
+    ] {
+        for lang in [Language::Ja, Language::En] {
+            let text = t(lang, key);
+            assert!(
+                !text.is_empty() && text != key,
+                "i18n 未定義: {lang:?} {key}"
+            );
+        }
+    }
+}
+
+/// ST-UNREADABLE-03: 破棄操作ガードが対象キー・復号不能状態・二重送信・不変条件 #13 排他を強制する。
+#[test]
+fn st_unreadable_03_discard_guard_enforces_key_and_concurrency_rules() {
+    assert_eq!(SETTING_KEYS.len(), 39);
+
+    let ok_guard = DiscardSecretGuard {
+        initialized: true,
+        loading: false,
+        saving: false,
+        ops_busy: false,
+        ops_dialog_open: false,
+    };
+    let mut unreadable = BTreeSet::from([
+        ytb_core::yt::SETTING_PO_TOKEN.to_string(),
+        ytb_core::mpv::SETTING_PLAYER_SMTC.to_string(),
+    ]);
+    let mut discarding = BTreeSet::new();
+
+    assert!(can_discard_unreadable_secret(
+        ytb_core::yt::SETTING_PO_TOKEN,
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+    // 非機微キー（player.smtc や ui.theme 等）は集合にあっても破棄不可
+    assert!(!can_discard_unreadable_secret(
+        ytb_core::mpv::SETTING_PLAYER_SMTC,
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+    assert!(!can_discard_unreadable_secret(
+        "ui.theme",
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+    // Unreadable でない機微キーは破棄不可
+    assert!(!can_discard_unreadable_secret(
+        ytb_core::ytapi::SETTING_YOUTUBE_API_KEY,
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+    // すでに破棄処理中なら二重送信不可
+    discarding.insert(ytb_core::yt::SETTING_PO_TOKEN.to_string());
+    assert!(!can_discard_unreadable_secret(
+        ytb_core::yt::SETTING_PO_TOKEN,
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+    discarding.clear();
+
+    // 不変条件 #13 排他フラグ
+    for blocked in [
+        DiscardSecretGuard {
+            initialized: false,
+            ..ok_guard
+        },
+        DiscardSecretGuard {
+            loading: true,
+            ..ok_guard
+        },
+        DiscardSecretGuard {
+            saving: true,
+            ..ok_guard
+        },
+        DiscardSecretGuard {
+            ops_busy: true,
+            ..ok_guard
+        },
+        DiscardSecretGuard {
+            ops_dialog_open: true,
+            ..ok_guard
+        },
+    ] {
+        assert!(!can_discard_unreadable_secret(
+            ytb_core::yt::SETTING_PO_TOKEN,
+            blocked,
+            &unreadable,
+            &discarding
+        ));
+    }
+
+    unreadable.clear();
+    assert!(!can_discard_unreadable_secret(
+        ytb_core::yt::SETTING_PO_TOKEN,
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+}

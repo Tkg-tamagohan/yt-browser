@@ -9,7 +9,7 @@ mod draft;
 mod tests;
 mod validation;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::i18n::{t, Language};
 
@@ -615,4 +615,55 @@ pub fn settings_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
 /// 有効幅が閾値以上で左カテゴリサイドバー配置を使うべきか判定する。
 pub fn settings_use_sidebar_layout(viewport_width: f32, queue_open: bool) -> bool {
     settings_effective_width(viewport_width, queue_open) >= SETTINGS_SIDEBAR_BREAKPOINT_PX
+}
+
+/// 復号不能な機微設定キーの破棄可否判定に必要な状態（Issue #534）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscardSecretGuard {
+    pub initialized: bool,
+    pub loading: bool,
+    pub saving: bool,
+    pub ops_busy: bool,
+    pub ops_dialog_open: bool,
+}
+
+/// DB から読み込んだ三状態設定値をフォーム入力用マップと復号不能キー集合へ分離する（Issue #534）。
+///
+/// `Unreadable` は `None`（フォーム上は空文字）に倒し、キー名のみを集合へ記録して
+/// 値や暗号文断片は一切保持しない。
+pub fn partition_loaded_secret_states(
+    states: impl IntoIterator<Item = (&'static str, ytb_core::db::SecretSettingState)>,
+) -> (HashMap<String, Option<String>>, BTreeSet<String>) {
+    let mut values = HashMap::new();
+    let mut unreadable = BTreeSet::new();
+    for (key, state) in states {
+        match state {
+            ytb_core::db::SecretSettingState::Present(v) => {
+                values.insert(key.to_string(), Some(v));
+            }
+            ytb_core::db::SecretSettingState::Unset => {
+                values.insert(key.to_string(), None);
+            }
+            ytb_core::db::SecretSettingState::Unreadable => {
+                values.insert(key.to_string(), None);
+                unreadable.insert(key.to_string());
+            }
+        }
+    }
+    (values, unreadable)
+}
+
+/// 復号不能な機微設定キーの破棄操作を開始できるか判定する（Issue #534・不変条件 #13）。
+pub fn can_discard_unreadable_secret(
+    key: &str,
+    guard: DiscardSecretGuard,
+    unreadable_secrets: &BTreeSet<String>,
+    discarding_secret_keys: &BTreeSet<String>,
+) -> bool {
+    ytb_core::db::export::ENCRYPTED_LOCAL_SETTINGS.contains(&key)
+        && can_edit_or_save_settings(guard.initialized, guard.loading, guard.saving)
+        && !guard.ops_busy
+        && !guard.ops_dialog_open
+        && unreadable_secrets.contains(key)
+        && !discarding_secret_keys.contains(key)
 }
