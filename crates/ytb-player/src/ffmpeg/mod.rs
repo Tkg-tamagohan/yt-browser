@@ -29,7 +29,8 @@ use crate::model::TimedYuv420Frame;
 #[cfg(test)]
 use decoder::{
     copy_reused_transfer_scalar_props, is_hardware_video_frame, normalized_pts_seconds,
-    record_skipped_seek_frame, SeekEdgeFrame,
+    prepare_reused_transfer_buffer, record_skipped_seek_frame, HwFrameShape, HwTransferScratch,
+    SeekEdgeFrame,
 };
 #[cfg(test)]
 use ffmpeg::format::Pixel;
