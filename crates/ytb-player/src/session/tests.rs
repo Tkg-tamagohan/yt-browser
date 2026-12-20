@@ -6635,7 +6635,7 @@ fn pr14_spawn_load_thread_failure_invokes_fail_load() {
     }
     assert!(
         saw_error_end_file,
-        "スレッド起動失敗時に fail_load_locked 経由で end-file(error) が送出されること"
+        "スレッド起動失敗時に fail_load 経由で end-file(error) が送出されること"
     );
 }
 

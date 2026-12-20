@@ -51,7 +51,7 @@ impl PlayerSession {
         start: f64,
         resume_paused: bool,
     ) {
-        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
+        let operation = crate::sync::lock_or_recover(&self.playback_operation);
         let session = Arc::clone(self);
         let (ytdl_options, format_expression) = self.current_ytdl_options();
         let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
@@ -108,6 +108,8 @@ impl PlayerSession {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(load_task);
         } else {
+            // `spawn_load_thread_with` 失敗時に `fail_load` が `playback_operation` を取得するため先に解放する。
+            drop(operation);
             self.spawn_load_thread_with(generation, load_task, |task| {
                 std::thread::Builder::new()
                     .name("ytb-media-load".to_string())
@@ -125,11 +127,10 @@ impl PlayerSession {
     ) {
         if let Err(error) = spawner(Box::new(load_task)) {
             tracing::warn!(%error, "メディア読み込みスレッドの起動に失敗");
-            // 呼び出し元が playback_operation を保持しているため fail_load_locked でデッドロックを避ける。
-            self.fail_load_locked(
+            self.fail_load(
                 generation,
                 format!("メディア読み込みスレッドの起動に失敗しました: {error}"),
-                &[],
+                Vec::new(),
             );
         }
     }
@@ -141,7 +142,7 @@ impl PlayerSession {
         start: f64,
         resume_paused: bool,
     ) {
-        let _operation = crate::sync::lock_or_recover(&self.playback_operation);
+        let operation = crate::sync::lock_or_recover(&self.playback_operation);
         let session = Arc::clone(self);
         let ytdl_options = self.ytdl_options.clone();
         let (hwdec, cache_capacity_bytes, forward_capacity_bytes) = {
@@ -200,16 +201,19 @@ impl PlayerSession {
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(load_task);
-        } else if let Err(error) = std::thread::Builder::new()
-            .name("ytb-manifest-load".to_string())
-            .spawn(load_task)
-        {
-            tracing::warn!(%error, "マニフェスト読み込みスレッドの起動に失敗");
-            self.fail_load_locked(
-                generation,
-                format!("マニフェスト読み込みスレッドの起動に失敗しました: {error}"),
-                &[],
-            );
+        } else {
+            drop(operation);
+            if let Err(error) = std::thread::Builder::new()
+                .name("ytb-manifest-load".to_string())
+                .spawn(load_task)
+            {
+                tracing::warn!(%error, "マニフェスト読み込みスレッドの起動に失敗");
+                self.fail_load(
+                    generation,
+                    format!("マニフェスト読み込みスレッドの起動に失敗しました: {error}"),
+                    Vec::new(),
+                );
+            }
         }
     }
 
