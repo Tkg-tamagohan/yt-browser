@@ -370,6 +370,9 @@ impl VideoPlaybackShared {
 
     pub(super) fn set_decode_generation(&self, generation: u64) {
         let mut write = crate::sync::lock_or_recover(&self.decode_write);
+        if self.last_active_decode_generation.load(Ordering::Acquire) == u64::MAX {
+            return;
+        }
         *write = generation;
         if generation != u64::MAX {
             self.last_active_decode_generation
@@ -941,5 +944,36 @@ impl VideoPlaybackShared {
             self.notify_session_state();
         }
         stored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pm03_set_decode_generation_respects_permanent_block() {
+        let shared = VideoPlaybackShared::with_cache_capacity(
+            VideoParams {
+                width: 2,
+                height: 2,
+                fps: 30.0,
+                sar_num: 1,
+                sar_den: 1,
+            },
+            VideoColorMetadata::default(),
+            1024,
+        );
+        shared.block_decode_generation();
+        shared.set_decode_generation(2);
+        assert_eq!(shared.decode_generation(), 2);
+
+        shared.block_decode_permanently();
+        shared.set_decode_generation(3);
+        assert_eq!(shared.decode_generation(), u64::MAX);
+        assert_eq!(
+            shared.last_active_decode_generation.load(Ordering::Acquire),
+            u64::MAX
+        );
     }
 }
