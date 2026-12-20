@@ -164,10 +164,44 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                 with self.assertRaises(SystemExit, msg=f"bad_repo={bad_repo!r} が拒否されなかった"):
                     verify_release.verify_dist(bad_repo, "v1.2.3", dist)
 
-            # 厳格 SemVer 違反（vv・先頭 v 欠落・大文字 V・先頭ゼロ・末尾空白/改行）で失敗
-            for bad_tag in ("vv1.2.3", "1.2.3", "V1.2.3", "v01.2.3", "v1.2.3 ", "v1.2.3\n", "v1.2"):
+            # 厳格 SemVer 違反（vv・先頭 v 欠落・大文字 V・先頭ゼロ・末尾空白/改行・ビルドメタデータ）で失敗
+            for bad_tag in (
+                "vv1.2.3",
+                "1.2.3",
+                "V1.2.3",
+                "v01.2.3",
+                "v1.2.3 ",
+                "v1.2.3\n",
+                "v1.2",
+                "v1.2.3+build.1",
+                "v1.2.3-alpha.1+build.1",
+            ):
                 with self.assertRaises(SystemExit, msg=f"bad_tag={bad_tag!r} が拒否されなかった"):
                     verify_release.verify_dist(repo, bad_tag, dist)
+
+            # SEMVER_VERSION 単体でもビルドメタデータ (+...) を拒否する
+            self.assertIsNone(verify_release.SEMVER_VERSION.fullmatch("1.2.3+build.1"))
+            self.assertIsNone(verify_release.SEMVER_VERSION.fullmatch("1.2.3-alpha.1+build.1"))
+
+            # ビルドメタデータ付き成果物が揃っていても +... は明示拒否（URL の %2B 不一致と区別）
+            meta_dist = dist / "build_meta"
+            _create_valid_dist(
+                meta_dist,
+                tag="v1.2.3+build.1",
+                exe_name="yt-browser_1.2.3+build.1_x64-setup.exe",
+            )
+            with self.assertRaises(SystemExit) as cm:
+                verify_release.verify_dist(repo, "v1.2.3+build.1", meta_dist)
+            self.assertIn("ビルドメタデータ", str(cm.exception))
+
+            # プレリリース (-alpha.1) は urllib.parse.quote で非変換のため通過する
+            pre_dist = dist / "prerelease"
+            _create_valid_dist(
+                pre_dist,
+                tag="v1.2.3-alpha.1",
+                exe_name="yt-browser_1.2.3-alpha.1_x64-setup.exe",
+            )
+            verify_release.verify_dist(repo, "v1.2.3-alpha.1", pre_dist)
 
             # latest.json の version とタグの不一致で失敗
             with self.assertRaises(SystemExit):

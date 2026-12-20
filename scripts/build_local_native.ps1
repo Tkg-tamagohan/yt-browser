@@ -65,10 +65,20 @@ if ($FfmpegDir) {
     $FfmpegDir = (Resolve-Path -LiteralPath $FfmpegDir).ProviderPath
 }
 if ($LibclangPath) {
-    if (-not (Test-Path -LiteralPath $LibclangPath -PathType Container)) {
-        throw "指定された -LibclangPath が存在しないかディレクトリではありません: $LibclangPath"
+    # clang-sys はディレクトリと共有ライブラリ（.dll）の直接指定の双方を受け付ける
+    $isDir = Test-Path -LiteralPath $LibclangPath -PathType Container
+    $isFile = Test-Path -LiteralPath $LibclangPath -PathType Leaf
+    if (-not $isDir -and -not $isFile) {
+        throw "指定された -LibclangPath が存在しません: $LibclangPath"
     }
-    $LibclangPath = (Resolve-Path -LiteralPath $LibclangPath).ProviderPath
+    $resolvedLibclang = (Resolve-Path -LiteralPath $LibclangPath).ProviderPath
+    if (
+        $isFile -and
+        -not ([System.IO.Path]::GetExtension($resolvedLibclang).Equals(".dll", [System.StringComparison]::OrdinalIgnoreCase))
+    ) {
+        throw "指定された -LibclangPath はディレクトリまたは .dll ファイルである必要があります: $LibclangPath"
+    }
+    $LibclangPath = $resolvedLibclang
 }
 
 Push-Location $RepoRoot

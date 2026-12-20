@@ -6,7 +6,7 @@ release.yml の release ジョブで `rm -f dist/*.sig` を終えた後、
 
 検証内容:
   1. `<owner/repo>` が `Tkg-tamagohan/yt-browser` と大小文字を含めて一致し、
-     `<tag>` が厳格な `v<SemVer>`（`vv` 等の二重接頭辞や不正形式は拒否）である
+     `<tag>` が厳格な `v<SemVer>`（`vv` 等の二重接頭辞、不正形式、ビルドメタデータ `+...` は拒否）である
   2. `latest.json` が有効な JSON オブジェクトで、`version` が `<tag>`（先頭 v 除去）と一致する
   3. `latest.json` の `platforms` に `windows-x86_64` があり、
      厳格 RFC 4648 Base64・4 行 minisign 形式・単一 `file:<name>` 一致の `signature` と、
@@ -32,12 +32,13 @@ from typing import NoReturn, Sequence
 
 EXPECTED_REPO = "Tkg-tamagohan/yt-browser"
 REQUIRED_PLATFORMS = ("windows-x86_64",)
-# semver.org 準拠の厳格な ASCII SemVer（接頭辞 v は別チェックで 1 文字だけ許可する）
+# ビルドメタデータ（+...）は make_latest_json.py の URL エンコード（%2B）および
+# 更新クライアントのファイル名照合と非互換なため除外し、プレリリース（-...）まで許容する。
+# 接頭辞 v は別チェックで 1 文字だけ許可する。
 SEMVER_VERSION = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
-    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
-    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?",
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?",
     re.ASCII,
 )
 _CANONICAL_B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}", re.ASCII)
@@ -112,6 +113,8 @@ def verify_dist(repo: str, tag: str, dist: Path) -> None:
     if not isinstance(tag, str) or not tag.startswith("v"):
         fail(f"タグが不正です（先頭 v の SemVer が必要）: {tag!r}")
     version = tag[1:]
+    if "+" in version:
+        fail(f"タグのビルドメタデータ（+...）は非対応です: {tag!r}")
     if not SEMVER_VERSION.fullmatch(version):
         fail(f"タグが厳格な SemVer 形式ではありません: {tag!r}")
 
