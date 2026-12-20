@@ -7,6 +7,8 @@ use std::time::Duration;
 use ffmpeg::Packet;
 use ffmpeg_next as ffmpeg;
 
+use crate::model::DemuxReconnectSignal;
+
 pub(super) const PACKET_ACCOUNTING_OVERHEAD: usize = 256;
 
 /// ライブ配信で音声・映像・デマクサが共有する遅延確定 PTS アンカー。
@@ -137,6 +139,7 @@ impl LivePtsAnchor {
 pub(crate) struct DemuxLiveConfig {
     pub(crate) is_live: bool,
     pub(crate) live_pts_anchor: Option<Arc<LivePtsAnchor>>,
+    pub(crate) reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
 }
 
 /// seek 後の decoder flush や EOF を decoder worker へ届ける ordered event。

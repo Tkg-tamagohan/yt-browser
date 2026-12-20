@@ -9,7 +9,7 @@ use crate::audio::PlaybackShared;
 use crate::ffmpeg::VideoPlaybackShared;
 use crate::hdr::ToneMapping;
 pub use crate::model::OverlaySubTrack;
-use crate::model::{SidSelection, StreamErrorStage, StreamFailure};
+use crate::model::{DemuxReconnectSignal, SidSelection, StreamErrorStage, StreamFailure};
 use crate::render::GpuYuvRenderer;
 
 struct WindowPlaybackState {
@@ -17,6 +17,7 @@ struct WindowPlaybackState {
     audio: Option<Arc<PlaybackShared>>,
     /// (開始時刻, 基準位置, pause, duration, speed)
     fallback_clock: Option<(Instant, f64, bool, f64, f64)>,
+    demux_reconnect: Option<Arc<DemuxReconnectSignal>>,
     generation: u64,
 }
 
@@ -299,6 +300,7 @@ pub struct WindowPlaybackLink {
     window_mode: AtomicBool,
     session_paused_for_cache: AtomicBool,
     session_reconnecting: AtomicBool,
+    demux_reconnecting: AtomicBool,
     session_playback_error: AtomicBool,
     session_eof_reached: AtomicBool,
     first_frame_pending: AtomicBool,
@@ -327,6 +329,7 @@ impl WindowPlaybackLink {
                 video: None,
                 audio: None,
                 fallback_clock: None,
+                demux_reconnect: None,
                 generation: 0,
             }),
             window_control: Mutex::new(WindowControlState::default()),
@@ -347,6 +350,7 @@ impl WindowPlaybackLink {
             window_mode: AtomicBool::new(false),
             session_paused_for_cache: AtomicBool::new(false),
             session_reconnecting: AtomicBool::new(false),
+            demux_reconnecting: AtomicBool::new(false),
             session_playback_error: AtomicBool::new(false),
             session_eof_reached: AtomicBool::new(false),
             first_frame_pending: AtomicBool::new(true),
@@ -598,6 +602,51 @@ impl WindowPlaybackLink {
         self.session_reconnecting.load(Ordering::Acquire)
     }
 
+    /// 指定世代の `demux` 再接続シグナルを登録し、現在値をキャッシュへ同期する。
+    /// 世代不一致時は無視し、値変化時のみロック解放後に状態起床を送る。
+    pub fn set_demux_reconnect_signal(
+        &self,
+        generation: u64,
+        signal: Option<Arc<DemuxReconnectSignal>>,
+    ) {
+        let changed = {
+            let mut state = crate::sync::lock_or_recover(&self.state);
+            if state.generation != generation {
+                return;
+            }
+            let active = signal.as_ref().is_some_and(|s| s.is_active());
+            state.demux_reconnect = signal;
+            self.demux_reconnecting.swap(active, Ordering::AcqRel) != active
+        };
+        if changed {
+            self.notify_window_state_change();
+        }
+    }
+
+    /// 指定世代の `demux` 再接続シグナルから現在値を再評価し、キャッシュを同期する。
+    /// 世代不一致時は無視し、値変化時のみロック解放後に状態起床を送る。
+    pub fn sync_demux_reconnecting(&self, generation: u64) {
+        let changed = {
+            let state = crate::sync::lock_or_recover(&self.state);
+            if state.generation != generation {
+                return;
+            }
+            let active = state
+                .demux_reconnect
+                .as_ref()
+                .is_some_and(|s| s.is_active());
+            self.demux_reconnecting.swap(active, Ordering::AcqRel) != active
+        };
+        if changed {
+            self.notify_window_state_change();
+        }
+    }
+
+    /// `demux` 内部再接続エピソード実行中キャッシュをロックレス参照する。
+    pub fn demux_reconnecting(&self) -> bool {
+        self.demux_reconnecting.load(Ordering::Acquire)
+    }
+
     /// セッション側の終端再生エラー状態を共有し、値変化時は再描画なし起床を送る。
     pub fn set_session_playback_error(&self, has_error: bool) {
         if self
@@ -740,6 +789,8 @@ impl WindowPlaybackLink {
         state.video = video;
         state.audio = audio;
         state.fallback_clock = Some((Instant::now(), start_seconds, false, duration_seconds, 1.0));
+        state.demux_reconnect = None;
+        self.demux_reconnecting.store(false, Ordering::Release);
         drop(state);
         self.video_only_playback
             .store(has_video && !has_audio, Ordering::Release);
@@ -881,6 +932,8 @@ impl WindowPlaybackLink {
         state.video = None;
         state.audio = None;
         state.fallback_clock = None;
+        state.demux_reconnect = None;
+        self.demux_reconnecting.store(false, Ordering::Release);
         drop(state);
         self.video_only_playback.store(false, Ordering::Release);
         self.first_frame_pending.store(false, Ordering::Release);

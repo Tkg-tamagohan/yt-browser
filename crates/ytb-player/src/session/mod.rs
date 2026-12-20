@@ -70,6 +70,7 @@ struct LoadedMedia {
     duration: f64,
     is_live: bool,
     live_pts_anchor: Option<Arc<crate::demux::LivePtsAnchor>>,
+    demux_reconnect: Option<Arc<crate::model::DemuxReconnectSignal>>,
     title: String,
     subtitles: Vec<SubtitleTrack>,
 }

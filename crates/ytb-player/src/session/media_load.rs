@@ -10,7 +10,7 @@ use crate::demux::{
 };
 use crate::error::YtbError;
 use crate::ffmpeg::VideoPlaybackHandle;
-use crate::model::{AudioTrack, HwDecodeMode, StreamManifest, StreamSource};
+use crate::model::{AudioTrack, DemuxReconnectSignal, HwDecodeMode, StreamManifest, StreamSource};
 use crate::subtitle::subtitle_tracks_from_streams;
 use crate::window::WindowPlaybackLink;
 use crate::ytdl::{StreamResolver, YtdlDiagnostic, YtdlOptions, YtdlResolver};
@@ -206,6 +206,7 @@ fn load_media_file_lazy(
         duration: audio_duration.max(video_duration),
         is_live: false,
         live_pts_anchor: None,
+        demux_reconnect: None,
         title,
         subtitles: Vec::new(),
     })
@@ -224,6 +225,7 @@ pub(super) fn load_media_target_with_diagnostics(
     forward_capacity_bytes: usize,
     acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
+    reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
 ) -> (
     Result<LoadedMedia, crate::error::YtbError>,
     Vec<YtdlDiagnostic>,
@@ -261,6 +263,7 @@ pub(super) fn load_media_target_with_diagnostics(
         forward_capacity_bytes,
         acquire_shared_device,
         before_decoder_init,
+        reconnect_signal,
     );
     (result, resolver.take_diagnostics())
 }
@@ -294,6 +297,7 @@ pub(super) fn load_media_target_with_resolver_and_device_hook(
         forward_capacity_bytes,
         &|| shared_device.clone(),
         before_decoder_init,
+        None,
     )
 }
 
@@ -311,6 +315,7 @@ fn load_media_target_with_resolver_lazy(
     forward_capacity_bytes: usize,
     acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
+    reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let first = load_resolved_media_once(
         url,
@@ -325,6 +330,7 @@ fn load_media_target_with_resolver_lazy(
         forward_capacity_bytes,
         acquire_shared_device,
         before_decoder_init,
+        reconnect_signal.clone(),
     );
     match first {
         Err(error) if error.is_http_forbidden() => {
@@ -342,6 +348,7 @@ fn load_media_target_with_resolver_lazy(
                 forward_capacity_bytes,
                 acquire_shared_device,
                 before_decoder_init,
+                reconnect_signal,
             )
         }
         result => result,
@@ -405,6 +412,7 @@ fn load_resolved_media_once(
     forward_capacity_bytes: usize,
     acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
+    reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let manifest = resolver.resolve(url, format_expression)?;
     if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
@@ -425,6 +433,7 @@ fn load_resolved_media_once(
         acquire_shared_device,
         direct_manifest_probe,
         before_decoder_init,
+        reconnect_signal,
     )
 }
 
@@ -483,6 +492,7 @@ pub(super) fn load_stream_manifest_with_options<F>(
     acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     direct_manifest_probe: bool,
     before_decoder_init: F,
+    reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
 ) -> Result<LoadedMedia, crate::error::YtbError>
 where
     F: FnOnce(),
@@ -520,6 +530,7 @@ where
     let demux_live = DemuxLiveConfig {
         is_live,
         live_pts_anchor: live_pts_anchor.clone(),
+        reconnect_signal: reconnect_signal.clone(),
     };
     let mut demux_video = None;
     let mut demux_audio = None;
@@ -724,6 +735,7 @@ where
         duration,
         is_live,
         live_pts_anchor,
+        demux_reconnect: reconnect_signal,
         title: manifest.title.clone(),
         subtitles,
     })

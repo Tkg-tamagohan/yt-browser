@@ -11,7 +11,7 @@ use crate::error::redact_manifest_error_text;
 use crate::ffmpeg::VideoPlaybackHandle;
 #[cfg(test)]
 use crate::model::AudioTrack;
-use crate::model::{PlaybackControl, StreamManifest};
+use crate::model::{DemuxReconnectSignal, PlaybackControl, StreamManifest};
 use crate::protocol::{end_file_event, simple_event};
 use crate::subtitle::SubtitleTrack;
 use crate::ytdl::{YtdlDiagnostic, YtdlOptions};
@@ -37,6 +37,15 @@ impl PlayerSession {
 
     pub(super) fn current_hdr_compute_peak(&self) -> bool {
         crate::sync::lock_or_recover(&self.core).hdr_compute_peak
+    }
+
+    pub(super) fn make_demux_reconnect_signal(&self, generation: u64) -> Arc<DemuxReconnectSignal> {
+        let weak_link = Arc::downgrade(&self.window_link);
+        Arc::new(DemuxReconnectSignal::new(Some(Arc::new(move |_| {
+            if let Some(link) = weak_link.upgrade() {
+                link.sync_demux_reconnecting(generation);
+            }
+        }))))
     }
 
     pub(super) fn spawn_load(
@@ -69,6 +78,7 @@ impl PlayerSession {
             }
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
+        let reconnect_signal = self.make_demux_reconnect_signal(generation);
         let load_task = move || {
             let cached_device: OnceLock<SharedZeroCopyDevice> = OnceLock::new();
             let acquire_shared_device = || {
@@ -90,6 +100,7 @@ impl PlayerSession {
                 forward_capacity_bytes,
                 &acquire_shared_device,
                 &before_decoder,
+                Some(reconnect_signal),
             );
             match result {
                 Ok(media) => {
@@ -138,6 +149,7 @@ impl PlayerSession {
             }
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
+        let reconnect_signal = self.make_demux_reconnect_signal(generation);
         tokio::task::spawn_blocking(move || {
             let cached_device: OnceLock<SharedZeroCopyDevice> = OnceLock::new();
             let acquire_shared_device = || {
@@ -158,6 +170,7 @@ impl PlayerSession {
                 &acquire_shared_device,
                 true,
                 || session.join_previous_teardown(),
+                Some(reconnect_signal),
             );
             match result {
                 Ok(media) => {
@@ -178,6 +191,7 @@ impl PlayerSession {
             duration: track.duration,
             is_live: false,
             live_pts_anchor: None,
+            demux_reconnect: None,
             title: track.title.clone(),
             audio_track: Some(track),
             streaming_audio: None,
@@ -339,6 +353,8 @@ impl PlayerSession {
             media.duration,
             generation,
         );
+        self.window_link
+            .set_demux_reconnect_signal(generation, media.demux_reconnect);
         self.window_link.set_media_title(Some(media.title));
         self.window_link.set_is_live(media.is_live);
         self.window_link.set_paused(effective_paused);

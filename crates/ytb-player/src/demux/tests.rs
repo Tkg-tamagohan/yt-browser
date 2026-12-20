@@ -649,6 +649,7 @@ fn live_demux_open_forces_zero_duration_despite_probed_dvr_window() {
         DemuxLiveConfig {
             is_live: true,
             live_pts_anchor: Some(anchor),
+            reconnect_signal: None,
         },
     )
     .expect("ライブオープンに成功すること");
@@ -702,6 +703,7 @@ fn jtl_02_shared_packet_demuxer_jump_to_live_discards_old_packets_and_emits_live
         DemuxLiveConfig {
             is_live: true,
             live_pts_anchor: Some(anchor),
+            reconnect_signal: None,
         },
     )
     .expect("ライブオープンに成功すること");
@@ -810,6 +812,7 @@ fn jtl_10_jump_to_live_timeout_aborts_reopen_and_does_not_commit_late_live_jump(
         DemuxLiveConfig {
             is_live: true,
             live_pts_anchor: Some(anchor),
+            reconnect_signal: None,
         },
     )
     .expect("初期ライブオープンに成功すること");
@@ -2240,6 +2243,7 @@ fn build_i512_reconnect_test_state(
         audio_time_base: None,
         last_seek_target_seconds: Mutex::new(0.0),
         stream_positions: Mutex::new((None, None)),
+        reconnect_signal: None,
         after_reopen_for_reconnect_hook: None,
     };
     (state, video_stream)
@@ -2748,6 +2752,7 @@ fn demux_lock_03_local_positions_reset_on_seek_jump_and_reconnect() {
         audio_time_base: Some(ffmpeg::Rational::new(1, 1000)),
         last_seek_target_seconds: Mutex::new(0.0),
         stream_positions: Mutex::new((None, None)),
+        reconnect_signal: None,
         after_reopen_for_reconnect_hook: None,
     };
 
@@ -2984,5 +2989,208 @@ fn demux_lock_04_peer_empty_reevaluation_resumes_overflow_push_on_packet_and_con
             handle.join().expect("control drain pusher join"),
             "mode={mode}: 容量ゼロ制御イベントの空遷移で通知取りこぼしなく再開すること"
         );
+    }
+}
+
+#[test]
+fn demux_recon_badge_01_signal_refcount_edges_for_two_streams() {
+    let edges = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let edges_cb = Arc::clone(&edges);
+    let signal = DemuxReconnectSignal::new(Some(Arc::new(move |active| {
+        edges_cb.lock().expect("edges lock").push(active);
+    })));
+
+    assert!(!signal.is_active());
+    assert!(edges.lock().expect("edges lock").is_empty());
+
+    // 0 -> 1: on_edge(true) が 1 回だけ発火する。
+    let video_scope = signal.enter_episode();
+    assert!(signal.is_active());
+    assert_eq!(*edges.lock().expect("edges lock"), vec![true]);
+
+    // 1 -> 2: 2 本目（音声）の進入では重複通知しない。
+    let audio_scope = signal.enter_episode();
+    assert!(signal.is_active());
+    assert_eq!(*edges.lock().expect("edges lock"), vec![true]);
+
+    // 2 -> 1: 片側完了では活性を維持し、終了通知しない。
+    drop(video_scope);
+    assert!(signal.is_active());
+    assert_eq!(*edges.lock().expect("edges lock"), vec![true]);
+
+    // 1 -> 0: 最後のガード解放で on_edge(false) が 1 回だけ発火する。
+    drop(audio_scope);
+    assert!(!signal.is_active());
+    assert_eq!(*edges.lock().expect("edges lock"), vec![true, false]);
+
+    // 再進入でも 0 -> 1 -> 0 のエッジが正確に発火する。
+    let retry_scope = signal.enter_episode();
+    assert!(signal.is_active());
+    drop(retry_scope);
+    assert!(!signal.is_active());
+    assert_eq!(
+        *edges.lock().expect("edges lock"),
+        vec![true, false, true, false]
+    );
+}
+
+#[test]
+fn demux_recon_badge_02_attempt_reconnect_episode_all_outcomes_and_prechecks() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let clip = TempTestFile::new("mkv");
+    generate_av_clip(clip.path());
+    let local_input = MediaInput::local(clip.path());
+
+    let make_signal = || {
+        let edges = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let edges_cb = Arc::clone(&edges);
+        let signal = Arc::new(DemuxReconnectSignal::new(Some(Arc::new(move |active| {
+            edges_cb.lock().expect("edges lock").push(active);
+        }))));
+        (signal, edges)
+    };
+    let open_local = || {
+        open_media_input_with_interrupts(
+            &local_input,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("初期ローカルオープンに成功すること")
+    };
+
+    // 1) 事前 cancel=true はスコープへ入らず on_edge を発火しない。
+    {
+        let (signal, edges) = make_signal();
+        let (mut state, _) = build_i512_reconnect_test_state(local_input.clone());
+        state.reconnect_signal = Some(Arc::clone(&signal));
+        state.cancel.store(true, Ordering::Release);
+        let mut ictx = open_local();
+        assert_eq!(
+            attempt_reconnect_episode(&mut ictx, &state, "pre-cancel", 0.0, 1),
+            ReconnectEpisodeOutcome::Cancelled
+        );
+        assert!(!signal.is_active());
+        assert!(edges.lock().expect("edges lock").is_empty());
+    }
+
+    // 2) 事前 interrupt=true はスコープへ入らず on_edge を発火しない。
+    {
+        let (signal, edges) = make_signal();
+        let (mut state, _) = build_i512_reconnect_test_state(local_input.clone());
+        state.reconnect_signal = Some(Arc::clone(&signal));
+        state.interrupt.store(true, Ordering::Release);
+        let mut ictx = open_local();
+        assert_eq!(
+            attempt_reconnect_episode(&mut ictx, &state, "pre-interrupt", 0.0, 1),
+            ReconnectEpisodeOutcome::Interrupted
+        );
+        assert!(!signal.is_active());
+        assert!(edges.lock().expect("edges lock").is_empty());
+    }
+
+    // 3) Reconnected: 実行中は active=true、返却後は false・エッジは [true, false]。
+    {
+        let (signal, edges) = make_signal();
+        let (mut state, _) = build_i512_reconnect_test_state(local_input.clone());
+        state.reconnect_signal = Some(Arc::clone(&signal));
+        let hook_observed = Arc::new(AtomicBool::new(false));
+        let hook_observed_cb = Arc::clone(&hook_observed);
+        state.after_reopen_for_reconnect_hook = Some(Arc::new(move |st| {
+            let active = st.reconnect_signal.as_ref().is_some_and(|s| s.is_active());
+            hook_observed_cb.store(active, Ordering::Release);
+        }));
+        let mut ictx = open_local();
+        assert_eq!(
+            attempt_reconnect_episode(&mut ictx, &state, "simulated drop", 0.0, 1),
+            ReconnectEpisodeOutcome::Reconnected
+        );
+        assert!(hook_observed.load(Ordering::Acquire));
+        assert!(!signal.is_active());
+        assert_eq!(*edges.lock().expect("edges lock"), vec![true, false]);
+    }
+
+    // 4) Interrupted: 再オープン後の割り込みでも実行中は active=true、返却後は false。
+    {
+        let (signal, edges) = make_signal();
+        let (mut state, _) = build_i512_reconnect_test_state(local_input.clone());
+        state.reconnect_signal = Some(Arc::clone(&signal));
+        let hook_observed = Arc::new(AtomicBool::new(false));
+        let hook_observed_cb = Arc::clone(&hook_observed);
+        state.after_reopen_for_reconnect_hook = Some(Arc::new(move |st| {
+            let active = st.reconnect_signal.as_ref().is_some_and(|s| s.is_active());
+            hook_observed_cb.store(active, Ordering::Release);
+            st.pending_controls.fetch_add(1, Ordering::SeqCst);
+            st.interrupt.store(true, Ordering::SeqCst);
+        }));
+        let mut ictx = open_local();
+        assert_eq!(
+            attempt_reconnect_episode(&mut ictx, &state, "simulated drop", 0.0, 1),
+            ReconnectEpisodeOutcome::Interrupted
+        );
+        assert!(hook_observed.load(Ordering::Acquire));
+        assert!(!signal.is_active());
+        assert_eq!(*edges.lock().expect("edges lock"), vec![true, false]);
+    }
+
+    // 5) Cancelled: 再オープン後のキャンセルでも実行中は active=true、返却後は false。
+    {
+        let (signal, edges) = make_signal();
+        let (mut state, _) = build_i512_reconnect_test_state(local_input.clone());
+        state.reconnect_signal = Some(Arc::clone(&signal));
+        let hook_observed = Arc::new(AtomicBool::new(false));
+        let hook_observed_cb = Arc::clone(&hook_observed);
+        state.after_reopen_for_reconnect_hook = Some(Arc::new(move |st| {
+            let active = st.reconnect_signal.as_ref().is_some_and(|s| s.is_active());
+            hook_observed_cb.store(active, Ordering::Release);
+            st.cancel.store(true, Ordering::SeqCst);
+        }));
+        let mut ictx = open_local();
+        assert_eq!(
+            attempt_reconnect_episode(&mut ictx, &state, "simulated drop", 0.0, 1),
+            ReconnectEpisodeOutcome::Cancelled
+        );
+        assert!(hook_observed.load(Ordering::Acquire));
+        assert!(!signal.is_active());
+        assert_eq!(*edges.lock().expect("edges lock"), vec![true, false]);
+    }
+
+    // 6) Failed: 確定 HTTP 404 応答を返すループバックサーバで、応答返却前に active=true を同期検証する。
+    {
+        let (signal, edges) = make_signal();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server_signal = Arc::clone(&signal);
+        let server_edges = Arc::clone(&edges);
+        let server_join = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept loopback");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let active = server_signal.is_active();
+            let seen_edges = server_edges.lock().expect("edges lock").clone();
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            (active, seen_edges)
+        });
+        let remote_input = MediaInput::remote(
+            format!("http://{addr}/missing.mkv"),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
+        let (mut state, _) = build_i512_reconnect_test_state(remote_input);
+        state.reconnect_signal = Some(Arc::clone(&signal));
+        let mut ictx = open_local();
+        assert_eq!(
+            attempt_reconnect_episode(&mut ictx, &state, "simulated drop", 0.0, 1),
+            ReconnectEpisodeOutcome::Failed
+        );
+        let (observed_active, seen_edges) = server_join.join().expect("server join");
+        assert!(observed_active);
+        assert_eq!(seen_edges, vec![true]);
+        assert!(!signal.is_active());
+        assert_eq!(*edges.lock().expect("edges lock"), vec![true, false]);
     }
 }

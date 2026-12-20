@@ -21,7 +21,7 @@ use crate::error::{
     is_permanent_http_client_error_message, is_permanent_http_ffmpeg_error,
     redact_manifest_error_text, YtbError,
 };
-use crate::model::MediaInput;
+use crate::model::{DemuxReconnectSignal, MediaInput};
 
 pub use control::PreparedLiveJump;
 use control::{
@@ -83,6 +83,7 @@ pub(super) struct DemuxThreadState {
     /// 定常経路の PTS 更新は `run_demux_thread` の `local_positions` で行い、
     /// 本フィールドはシーク・再接続境界での同期リセットとテスト検証用に保持する。
     pub(super) stream_positions: Mutex<(Option<f64>, Option<f64>)>,
+    pub(super) reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
     #[cfg(test)]
     pub(super) after_reopen_for_reconnect_hook: Option<AfterReopenForReconnectHook>,
 }
@@ -263,6 +264,7 @@ impl SharedPacketDemuxer {
             audio_time_base: audio.as_ref().map(|stream| stream.time_base),
             last_seek_target_seconds: Mutex::new(0.0),
             stream_positions: Mutex::new((None, None)),
+            reconnect_signal: live.reconnect_signal,
             #[cfg(test)]
             after_reopen_for_reconnect_hook: None,
         };
