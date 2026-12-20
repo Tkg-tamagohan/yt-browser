@@ -29,12 +29,175 @@ const CPAL_PAUSE_FADEOUT_MS: usize = 3;
 /// 倍速リサンプル用 scratch の事前確保フレーム数。
 const SPEED_SCRATCH_PREALLOC_FRAMES: usize = 4096;
 
+/// 再生制御状態のロックレス共有コンテナ（6 フィールド Atomic 群）。
+/// 音声 RT コールバックからの読み取りと IPC 制御からの更新を Mutex なしで行う。
+struct AtomicPlaybackControl {
+    paused: AtomicBool,
+    volume_bits: AtomicU64,
+    muted: AtomicBool,
+    stop: AtomicBool,
+    speed_bits: AtomicU64,
+    output_epoch: AtomicU64,
+}
+
+impl AtomicPlaybackControl {
+    fn new(control: PlaybackControl) -> Self {
+        Self {
+            paused: AtomicBool::new(control.paused),
+            volume_bits: AtomicU64::new(control.volume.to_bits()),
+            muted: AtomicBool::new(control.muted),
+            stop: AtomicBool::new(control.stop),
+            speed_bits: AtomicU64::new(control.speed.to_bits()),
+            output_epoch: AtomicU64::new(control.output_epoch),
+        }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> PlaybackControl {
+        PlaybackControl {
+            paused: self.paused.load(Ordering::Acquire),
+            volume: f64::from_bits(self.volume_bits.load(Ordering::Acquire)),
+            muted: self.muted.load(Ordering::Acquire),
+            stop: self.stop.load(Ordering::Acquire),
+            speed: f64::from_bits(self.speed_bits.load(Ordering::Acquire)),
+            output_epoch: self.output_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    #[inline]
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    #[inline]
+    fn set_volume(&self, volume: f64) {
+        self.volume_bits.store(volume.to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
+    #[inline]
+    fn set_speed(&self, speed: f64) {
+        self.speed_bits.store(speed.to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn bump_output_epoch(&self) -> u64 {
+        self.output_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    #[inline]
+    fn output_epoch(&self) -> u64 {
+        self.output_epoch.load(Ordering::Acquire)
+    }
+}
+
+/// 連続メモリ（事前確保 `Vec<f32>`）と読み取りカーソル `read_pos` で管理する
+/// 倍速リサンプル用スクラッチバッファ。
+/// 消費ごとの前方シフトを避け、末尾空き容量が不足したときだけ未消費領域を先頭圧縮する。
+pub struct ContiguousScratch {
+    buf: Vec<f32>,
+    read_pos: usize,
+}
+
+impl ContiguousScratch {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+            read_pos: 0,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.read_pos)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.read_pos >= self.buf.len()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        &self.buf[self.read_pos..]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn read_pos(&self) -> usize {
+        self.read_pos
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.read_pos = 0;
+    }
+
+    /// 先頭から最大 `count` サンプルを消費し、全消費時は O(1) で先頭へ戻す。
+    #[inline]
+    pub fn consume(&mut self, count: usize) {
+        let advance = count.min(self.len());
+        self.read_pos += advance;
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        }
+    }
+
+    /// 末尾空き容量が `additional` サンプル未満のときのみ、未消費領域を先頭へ寄せる。
+    #[inline]
+    pub fn compact_for(&mut self, additional: usize) {
+        if self.read_pos == 0 {
+            return;
+        }
+        let free_tail = self.buf.capacity().saturating_sub(self.buf.len());
+        if free_tail < additional {
+            let remaining = self.len();
+            if remaining == 0 {
+                self.buf.clear();
+            } else {
+                self.buf.copy_within(self.read_pos.., 0);
+                self.buf.truncate(remaining);
+            }
+            self.read_pos = 0;
+        }
+    }
+
+    #[inline]
+    fn extend_from_stream(
+        &mut self,
+        stream: &StreamingPcmBuffer,
+        max_frames: usize,
+        channels: usize,
+    ) -> usize {
+        self.compact_for(max_frames.saturating_mul(channels));
+        stream.pop_frames_into(max_frames, &mut self.buf)
+    }
+}
+
 /// 音声トラック、消費クロック、制御状態をまとめた再生単位。
 pub struct PlaybackShared {
     pub track: AudioTrack,
     stream: Option<Arc<StreamingPcmBuffer>>,
     pub clock: AudioClock,
-    control: Mutex<PlaybackControl>,
+    control: AtomicPlaybackControl,
     ready: AtomicBool,
     eof_notified: AtomicBool,
     seek_epoch: AtomicU64,
@@ -50,15 +213,15 @@ pub struct PlaybackShared {
 pub struct SpeedResampleState {
     /// 入力フレーム位置の小数部。整数部は clock.consumed_frames。
     pub fraction: f64,
-    /// streaming 入力で interpolation に使う未消費フレームの scratch（インターリーブ）。
-    pub scratch: std::collections::VecDeque<f32>,
+    /// streaming 入力で interpolation に使う未消費フレームの連続 scratch（インターリーブ）。
+    pub scratch: ContiguousScratch,
 }
 
 impl SpeedResampleState {
     fn new(channels: usize) -> Self {
         Self {
             fraction: 0.0,
-            scratch: std::collections::VecDeque::with_capacity(
+            scratch: ContiguousScratch::with_capacity(
                 SPEED_SCRATCH_PREALLOC_FRAMES * channels.max(1),
             ),
         }
@@ -95,7 +258,7 @@ impl PlaybackShared {
             track,
             stream,
             clock: AudioClock::new(spec, start_seconds),
-            control: Mutex::new(control),
+            control: AtomicPlaybackControl::new(control),
             ready: AtomicBool::new(false),
             eof_notified: AtomicBool::new(false),
             seek_epoch: AtomicU64::new(0),
@@ -127,46 +290,42 @@ impl PlaybackShared {
     }
 
     pub fn control(&self) -> PlaybackControl {
-        *crate::sync::lock_or_recover(&self.control)
+        self.control.snapshot()
     }
 
     pub fn set_paused(&self, paused: bool) {
-        crate::sync::lock_or_recover(&self.control).paused = paused;
+        self.control.set_paused(paused);
         self.clock.reset_interpolation();
         self.notify_state_changed();
     }
 
     pub fn set_volume(&self, volume: f64) {
-        crate::sync::lock_or_recover(&self.control).volume = volume;
+        self.control.set_volume(volume);
     }
 
     pub fn set_muted(&self, muted: bool) {
-        crate::sync::lock_or_recover(&self.control).muted = muted;
+        self.control.set_muted(muted);
     }
 
     pub fn set_speed(&self, speed: f64) {
-        crate::sync::lock_or_recover(&self.control).speed = speed;
+        self.control.set_speed(speed);
         self.clock.reset_interpolation();
     }
 
     pub fn request_stop(&self) {
-        crate::sync::lock_or_recover(&self.control).stop = true;
+        self.control.request_stop();
         self.notify_state_changed();
     }
 
     /// 出力ストリームだけを再構築させる。再生位置は AudioClock をそのまま引き継ぐ。
     pub fn request_output_rebuild(&self) -> u64 {
-        let epoch = {
-            let mut control = crate::sync::lock_or_recover(&self.control);
-            control.output_epoch = control.output_epoch.wrapping_add(1);
-            control.output_epoch
-        };
+        let epoch = self.control.bump_output_epoch();
         self.notify_state_changed();
         epoch
     }
 
     pub fn output_epoch(&self) -> u64 {
-        crate::sync::lock_or_recover(&self.control).output_epoch
+        self.control.output_epoch()
     }
 
     pub fn position_seconds(&self) -> f64 {
@@ -1640,7 +1799,7 @@ where
         }
         return playback.is_eof();
     }
-    let written_frames = if let Some(stream) = playback.stream.as_ref() {
+    let Some(written_frames) = (if let Some(stream) = playback.stream.as_ref() {
         fill_output_streaming_speed::<T>(
             data,
             playback,
@@ -1661,6 +1820,11 @@ where
             volume,
             speed,
         )
+    }) else {
+        // speed_state 競合時は RT スレッドをブロックさせず無音出力とし、
+        // 未完了状態の誤 EOF 発火も避ける。
+        fill_silence(data);
+        return false;
     };
     let written_samples = written_frames * output_channels;
     if written_samples < data.len() {
@@ -1719,13 +1883,13 @@ fn fill_output_memory_speed<T>(
     output_channels: usize,
     volume: f32,
     speed: f64,
-) -> usize
+) -> Option<usize>
 where
     T: Sample + FromSample<f32>,
 {
     let total_frames = playback.track.frame_count();
     let start_frame = playback.clock.consumed_frames();
-    let mut state = crate::sync::lock_or_recover(&playback.speed_state);
+    let mut state = crate::sync::try_lock_or_recover(&playback.speed_state)?;
     let mut position = start_frame as f64 + state.fraction;
     let mut written_frames = 0_usize;
     for frame in 0..output_frames {
@@ -1758,7 +1922,7 @@ where
             .clock
             .advance_up_to(consumed - start_frame, total_frames);
     }
-    written_frames
+    Some(written_frames)
 }
 
 /// streaming PCM を線形補間で出力デバイス形式へ変換しながら消費する。
@@ -1773,39 +1937,45 @@ fn fill_output_streaming_speed<T>(
     output_channels: usize,
     volume: f32,
     speed: f64,
-) -> usize
+) -> Option<usize>
 where
     T: Sample + FromSample<f32>,
 {
-    let mut state = crate::sync::lock_or_recover(&playback.speed_state);
+    let mut state = crate::sync::try_lock_or_recover(&playback.speed_state)?;
     // position は scratch 先頭からの小数入力フレーム位置。
     let mut position = state.fraction;
     let mut written_frames = 0_usize;
     for frame in 0..output_frames {
         let index = position.floor().max(0.0) as usize;
         // index + 1 フレーム目まで scratch に必要。
-        while state.scratch.len() < (index + 2) * input_channels {
-            let before = state.scratch.len();
-            stream.pop_frames(1024, |_, sample| state.scratch.push_back(sample));
-            if state.scratch.len() == before {
+        let required_samples = (index + 2) * input_channels;
+        while state.scratch.len() < required_samples {
+            if state
+                .scratch
+                .extend_from_stream(stream, 1024, input_channels)
+                == 0
+            {
                 break;
             }
         }
-        let available_frames = state.scratch.len() / input_channels;
+        let samples = state.scratch.as_slice();
+        let available_frames = samples.len() / input_channels;
         if index >= available_frames {
             break;
         }
         let frac = (position - position.floor()) as f32;
         let has_next = index + 1 < available_frames;
+        let base = index * input_channels;
+        let next_base = base + input_channels;
         for output_channel in 0..output_channels {
             let sample = mapped_input_sample(
                 input_channels,
                 output_channels,
                 output_channel,
                 |input_channel| {
-                    let a = state.scratch[index * input_channels + input_channel];
+                    let a = samples[base + input_channel];
                     let b = if has_next {
-                        state.scratch[(index + 1) * input_channels + input_channel]
+                        samples[next_base + input_channel]
                     } else {
                         a
                     };
@@ -1823,7 +1993,7 @@ where
     if consumed > 0 {
         let drop_frames = consumed.min(state.scratch.len() / input_channels);
         if drop_frames > 0 {
-            state.scratch.drain(..drop_frames * input_channels);
+            state.scratch.consume(drop_frames * input_channels);
             playback.clock.advance(drop_frames as u64);
         }
     }
@@ -1831,7 +2001,7 @@ where
     playback
         .scratch_non_empty
         .store(!state.scratch.is_empty(), Ordering::Release);
-    written_frames
+    Some(written_frames)
 }
 
 /// 自動選択または環境変数指定に応じた音声シンクを作る。
@@ -2895,5 +3065,260 @@ mod tests {
         let resolved = sink.inner();
         assert_eq!(resolved.spec(), NullAudioSink::new().spec());
         assert!(resolved.supports_output_device("auto"));
+    }
+
+    /// PLAYER-NEW-03: AtomicPlaybackControl の全 6 フィールド更新・f64 ビット保持・世代ラップと
+    /// 複数スレッド並行アクセスでデータ不整合が起きないことを検証する。
+    #[test]
+    fn aud_rt_01_atomic_playback_control_roundtrip_and_epoch_wrap() {
+        let mut initial = PlaybackControl::new(true, 37.25);
+        initial.muted = true;
+        initial.speed = 1.75;
+        initial.output_epoch = u64::MAX;
+        let atomic = AtomicPlaybackControl::new(initial);
+        assert_eq!(atomic.snapshot(), initial);
+        assert_eq!(atomic.bump_output_epoch(), 0);
+        assert_eq!(atomic.output_epoch(), 0);
+
+        let playback =
+            PlaybackShared::new(test_track(480), PlaybackControl::new(false, 100.0), 0.0);
+        playback.set_paused(true);
+        playback.set_volume(62.5);
+        playback.set_muted(true);
+        playback.set_speed(1.25);
+        assert_eq!(playback.request_output_rebuild(), 1);
+        playback.request_stop();
+        let snap = playback.control();
+        assert!(snap.paused);
+        assert_eq!(snap.volume.to_bits(), 62.5_f64.to_bits());
+        assert!(snap.muted);
+        assert!(snap.stop);
+        assert_eq!(snap.speed.to_bits(), 1.25_f64.to_bits());
+        assert_eq!(snap.output_epoch, 1);
+        assert_eq!(playback.output_epoch(), 1);
+
+        let shared = Arc::new(AtomicPlaybackControl::new(PlaybackControl::new(
+            false, 10.0,
+        )));
+        let reader_ctrl = Arc::clone(&shared);
+        let reader_started = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&reader_started);
+        let stop_reader = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_reader);
+        let reader = thread::spawn(move || {
+            let mut reads = 0_usize;
+            while reads == 0 || !stop_flag.load(Ordering::Acquire) {
+                let c = reader_ctrl.snapshot();
+                assert!(
+                    c.volume == 10.0 || c.volume == 55.5 || c.volume == 88.25,
+                    "unexpected volume: {}",
+                    c.volume
+                );
+                assert!(
+                    c.speed == 1.0 || c.speed == 0.75 || c.speed == 1.5,
+                    "unexpected speed: {}",
+                    c.speed
+                );
+                if reads == 0 {
+                    started_flag.store(true, Ordering::Release);
+                }
+                reads += 1;
+            }
+            reads
+        });
+        while !reader_started.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        for i in 0..2000_u64 {
+            shared.set_paused(i % 2 == 0);
+            shared.set_volume(if i % 2 == 0 { 55.5 } else { 88.25 });
+            shared.set_muted(i % 3 == 0);
+            shared.set_speed(if i % 2 == 0 { 0.75 } else { 1.5 });
+            let _ = shared.bump_output_epoch();
+        }
+        stop_reader.store(true, Ordering::Release);
+        let reads = reader.join().unwrap();
+        assert!(reads >= 1);
+        assert_eq!(shared.output_epoch(), 2000);
+    }
+
+    /// PLAYER-NEW-03: ContiguousScratch が pop_frames_into と連動し、
+    /// 容量を維持したままカーソル進行・先頭圧縮・全消費 O(1) リセットできることを検証する。
+    #[test]
+    fn aud_rt_02_contiguous_scratch_compacts_without_reallocation() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let buffer = StreamingPcmBuffer::new(spec, 1.0);
+        let src: Vec<f32> = (0..20).map(|i| i as f32 * 0.1).collect();
+        buffer.push_samples(&src, || false).unwrap();
+
+        let mut scratch = ContiguousScratch::with_capacity(16);
+        let initial_cap = scratch.capacity();
+        assert!(initial_cap >= 16);
+        assert_eq!(scratch.extend_from_stream(&buffer, 0, 2), 0);
+        assert_eq!(scratch.extend_from_stream(&buffer, 6, 2), 6);
+        assert_eq!(scratch.len(), 12);
+        assert_eq!(scratch.as_slice(), &src[..12]);
+        assert_eq!(scratch.read_pos(), 0);
+
+        // 末尾空き容量が足りる間は前方シフトせず read_pos を進めるだけ。
+        scratch.consume(8);
+        assert_eq!(scratch.read_pos(), 8);
+        assert_eq!(scratch.len(), 4);
+        assert_eq!(scratch.as_slice(), &src[8..12]);
+
+        // ちょうど末尾空き容量に収まる追加要求（4 サンプル）では圧縮せず末尾へ追記する。
+        assert_eq!(scratch.extend_from_stream(&buffer, 2, 2), 2);
+        assert_eq!(scratch.read_pos(), 8);
+        assert_eq!(scratch.capacity(), initial_cap);
+        assert_eq!(scratch.as_slice(), &src[8..16]);
+
+        // 末尾空き容量が不足する追加要求（4 サンプル > 空き 0）で先頭圧縮し、容量は再確保せず維持する。
+        assert_eq!(scratch.extend_from_stream(&buffer, 2, 2), 2);
+        assert_eq!(scratch.read_pos(), 0);
+        assert_eq!(scratch.capacity(), initial_cap);
+        assert_eq!(scratch.as_slice(), &src[8..20]);
+
+        // 全消費で O(1) リセット、容量維持。
+        scratch.consume(scratch.len());
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.read_pos(), 0);
+        assert_eq!(scratch.capacity(), initial_cap);
+    }
+
+    /// PLAYER-NEW-03: 連続複数コールバックの streaming 倍速再生で scratch 再確保が起きず、
+    /// scratch_non_empty 同期と EOF 全フレーム消費を保つことを検証する。
+    #[test]
+    fn aud_rt_03_streaming_speed_steady_state_no_realloc_and_exact_drain() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let total_frames = SPEED_SCRATCH_PREALLOC_FRAMES * 3;
+        let buffer = Arc::new(StreamingPcmBuffer::new(spec, 4.0));
+        let mut samples = Vec::with_capacity(total_frames * 2);
+        for frame in 0..total_frames {
+            let v = frame as f32 / total_frames as f32;
+            samples.push(v);
+            samples.push(v);
+        }
+        buffer.push_samples(&samples, || false).unwrap();
+        buffer.set_eof();
+        let track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: total_frames as f64 / 48_000.0,
+            title: "contiguous-scratch".to_string(),
+        };
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            Arc::clone(&buffer),
+        );
+        playback.set_speed(1.5);
+        playback.mark_ready();
+        let initial_cap = crate::sync::lock_or_recover(&playback.speed_state)
+            .scratch
+            .capacity();
+
+        let mut saw_scratch_non_empty = false;
+        let mut saw_eof = false;
+        let mut prev = -1.0_f32;
+        for _ in 0..256 {
+            let mut chunk = [0.0_f32; 256];
+            let eof = fill_output(&mut chunk, &playback, 2, 48_000);
+            if playback.scratch_non_empty.load(Ordering::Acquire) {
+                saw_scratch_non_empty = true;
+            }
+            for frame in chunk.as_chunks::<2>().0 {
+                assert_eq!(frame[0], frame[1]);
+                if !eof && frame[0] > 0.0 {
+                    assert!(frame[0] >= prev - 1e-6);
+                    prev = frame[0];
+                }
+            }
+            if eof {
+                saw_eof = true;
+                break;
+            }
+        }
+        assert!(saw_scratch_non_empty);
+        assert!(saw_eof);
+        assert!(!playback.scratch_non_empty.load(Ordering::Acquire));
+        assert_eq!(playback.clock.consumed_frames(), total_frames as u64);
+        assert_eq!(
+            crate::sync::lock_or_recover(&playback.speed_state)
+                .scratch
+                .capacity(),
+            initial_cap
+        );
+    }
+
+    /// PLAYER-NEW-03: RT 経路の speed_state が競合時はブロックせず無音かつ誤 EOF なしで返り、
+    /// 汚染時は try_lock_or_recover で回収して再生を継続できることを検証する。
+    #[test]
+    fn aud_rt_04_speed_state_try_lock_handles_contention_and_poison() {
+        // (1) メモリ経路での競合（終端直前相当でも誤 EOF にしない）。
+        let mem_playback =
+            PlaybackShared::new(test_track(480), PlaybackControl::new(false, 100.0), 0.0);
+        mem_playback.set_speed(1.5);
+        mem_playback.mark_ready();
+        {
+            let _held = mem_playback.speed_state.lock().unwrap();
+            let mut buf = [0.75_f32; 16];
+            let eof = fill_output(&mut buf, &mem_playback, 2, 48_000);
+            assert!(!eof);
+            assert!(buf.iter().all(|&s| s == 0.0));
+            assert_eq!(mem_playback.clock.consumed_frames(), 0);
+        }
+
+        // (2) streaming 経路での競合（stream EOF かつバッファ空でも誤 EOF にしない）。
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let empty_stream = Arc::new(StreamingPcmBuffer::new(spec, 1.0));
+        empty_stream.set_eof();
+        let stream_track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: 1.0,
+            title: "contention-stream".to_string(),
+        };
+        let stream_playback = PlaybackShared::new_streaming(
+            stream_track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            empty_stream,
+        );
+        stream_playback.set_speed(1.5);
+        stream_playback.mark_ready();
+        {
+            let _held = stream_playback.speed_state.lock().unwrap();
+            let mut buf = [0.5_f32; 16];
+            let eof = fill_output(&mut buf, &stream_playback, 2, 48_000);
+            assert!(!eof);
+            assert!(buf.iter().all(|&s| s == 0.0));
+            assert_eq!(stream_playback.clock.consumed_frames(), 0);
+        }
+
+        // (3) 汚染された speed_state でも回収して出力とクロック進行を継続できる。
+        let poison_target = Arc::clone(&mem_playback);
+        let handle = thread::spawn(move || {
+            let _guard = poison_target
+                .speed_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            panic!("intentional speed_state poison");
+        });
+        assert!(handle.join().is_err());
+        assert!(mem_playback.speed_state.is_poisoned());
+        let mut recovered_buf = [0.0_f32; 16];
+        let _ = fill_output(&mut recovered_buf, &mem_playback, 2, 48_000);
+        assert!(mem_playback.clock.consumed_frames() > 0);
+        assert!(recovered_buf.iter().any(|&s| s > 0.0));
     }
 }
