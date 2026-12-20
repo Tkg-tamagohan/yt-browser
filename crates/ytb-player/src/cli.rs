@@ -391,6 +391,25 @@ mod tests {
     }
 
     #[test]
+    fn d3d12va_02_startup_hwdec_args_are_parsed() {
+        for (arg, expected) in [
+            ("--hwdec=d3d12va", HwDecodeMode::D3d12va),
+            ("--hwdec=d3d12va-copy", HwDecodeMode::D3d12vaCopy),
+        ] {
+            let mode = parse_args(&[
+                "ytb-player".to_string(),
+                "--input-ipc-server=pipe".to_string(),
+                arg.to_string(),
+            ])
+            .unwrap();
+            let CliMode::Player(options) = mode else {
+                panic!("player mode");
+            };
+            assert_eq!(options.hwdec, expected);
+        }
+    }
+
+    #[test]
     fn p7_hdr_001_startup_hdr_args_are_parsed() {
         let mode = parse_args(&[
             "ytb-player".to_string(),

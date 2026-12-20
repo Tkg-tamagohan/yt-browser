@@ -93,12 +93,14 @@ pub const TONE_MAPPINGS: &[&str; 10] = &[
 pub const COMPUTE_PEAK_OPTIONS: &[&str; 3] = &["auto", "yes", "no"];
 
 /// `mpv --hwdec` の選択肢（`ytb-core::mpv::is_valid_hwdec` と一致）。
-pub const HWDEC_MODES: &[&str; 11] = &[
+pub const HWDEC_MODES: &[&str; 13] = &[
     "auto-safe",
     "auto",
     "auto-copy",
     "d3d11va",
     "d3d11va-copy",
+    "d3d12va",
+    "d3d12va-copy",
     "dxva2",
     "dxva2-copy",
     "nvdec",

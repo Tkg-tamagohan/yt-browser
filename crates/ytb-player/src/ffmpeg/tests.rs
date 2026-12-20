@@ -267,6 +267,7 @@ fn p8_hw_007_av1_decoder_search_finds_hw_configured_implementation() {
     ffmpeg::init().expect("ffmpeg を初期化できること");
     let implementations = [
         HardwareCopyBackend::D3d11va,
+        HardwareCopyBackend::D3d12va,
         HardwareCopyBackend::Nvdec,
         HardwareCopyBackend::Vulkan,
     ]
@@ -280,6 +281,95 @@ fn p8_hw_007_av1_decoder_search_finds_hw_configured_implementation() {
         !implementations.is_empty(),
         "AV1 decoder 列挙から hwaccel 対応実装を見つけられること"
     );
+}
+
+#[test]
+fn d3d12va_03_candidates_and_device_type() {
+    use crate::model::HwDecodeMode;
+
+    ffmpeg::init().expect("ffmpeg を初期化できること");
+    assert_eq!(
+        HardwareCopyBackend::D3d12va.device_type(),
+        ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA
+    );
+    assert_eq!(HardwareCopyBackend::D3d12va.name(), "d3d12va-copy");
+    assert_eq!(
+        hardware_candidates(HwDecodeMode::D3d12va),
+        vec![HardwareCopyBackend::D3d12va]
+    );
+    assert_eq!(
+        hardware_candidates(HwDecodeMode::D3d12vaCopy),
+        vec![HardwareCopyBackend::D3d12va]
+    );
+    for mode in [
+        HwDecodeMode::Auto,
+        HwDecodeMode::AutoCopy,
+        HwDecodeMode::AutoSafe,
+    ] {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            hardware_candidates(mode),
+            vec![
+                HardwareCopyBackend::Vaapi,
+                HardwareCopyBackend::Vulkan,
+                HardwareCopyBackend::Nvdec,
+            ]
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            hardware_candidates(mode),
+            vec![
+                HardwareCopyBackend::D3d11va,
+                HardwareCopyBackend::D3d12va,
+                HardwareCopyBackend::Nvdec,
+                HardwareCopyBackend::Vulkan,
+            ]
+        );
+    }
+    #[cfg(windows)]
+    {
+        let found = find_hardware_decoder(
+            ffmpeg::codec::Id::AV1,
+            HardwareCopyBackend::D3d12va.device_type(),
+        );
+        assert!(
+            found.is_some(),
+            "Windows 同梱 FFmpeg の AV1 decoder が AV_HWDEVICE_TYPE_D3D12VA に対応していること"
+        );
+    }
+}
+
+#[test]
+fn d3d12va_04_is_hardware_video_frame_detects_raw_d3d12_format() {
+    let mut frame = Video::new(Pixel::YUV420P, 4, 2);
+    assert!(!is_hardware_video_frame(&frame));
+    let nv12 = Video::new(Pixel::NV12, 4, 2);
+    assert!(!is_hardware_video_frame(&nv12));
+
+    // SAFETY: テスト専用の `AVFrame` のスカラー `format` フィールドを一時的に差し替えて判定を検証し、
+    // 破棄前に元のフォーマットへ戻す（`buf[]` は変更しない）。
+    unsafe {
+        let ptr = frame.as_mut_ptr();
+        let original = (*ptr).format;
+        for hw_fmt in [
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_CUDA,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VULKAN,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11VA_VLD,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI,
+            ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_QSV,
+        ] {
+            (*ptr).format = hw_fmt as i32;
+            assert!(
+                is_hardware_video_frame(&frame),
+                "{hw_fmt:?} は HW フレームとして判定されるべき"
+            );
+        }
+        (*ptr).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NONE as i32;
+        assert!(!is_hardware_video_frame(&frame));
+        (*ptr).format = original;
+    }
 }
 
 #[test]

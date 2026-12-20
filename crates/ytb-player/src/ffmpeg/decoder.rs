@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 
 use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
@@ -917,7 +917,7 @@ fn convert_decoded_video_frame(
         let _ = (shared, force_cpu);
     }
     {
-        let decoded_ref: &Video = if is_hardware_frame_format(decoded.format()) {
+        let decoded_ref: &Video = if is_hardware_video_frame(decoded) {
             transfer_hardware_frame_reused(decoded, hw_transfer_frame)?;
             hw_transfer_frame
         } else {
@@ -1024,11 +1024,47 @@ struct VideoDecodeTimeline {
     live_resync: Option<LivePtsResyncTracker>,
 }
 
-fn is_hardware_frame_format(format: Pixel) -> bool {
-    matches!(
-        format,
-        Pixel::D3D11 | Pixel::CUDA | Pixel::VULKAN | Pixel::D3D11VA_VLD | Pixel::VAAPI
-    )
+/// `ffmpeg-next::format::Pixel` に未ラップの HW フォーマット（`AV_PIX_FMT_D3D12` 等）も
+/// 取りこぼさないよう、生 `AVPixelFormat` 値と `AV_PIX_FMT_FLAG_HWACCEL` で判定する。
+fn is_hardware_raw_pixel_format(raw_format: i32) -> bool {
+    if raw_format < 0 {
+        return false;
+    }
+    if raw_format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11 as i32
+        || raw_format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12 as i32
+        || raw_format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_CUDA as i32
+        || raw_format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as i32
+        || raw_format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11VA_VLD as i32
+        || raw_format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as i32
+    {
+        return true;
+    }
+    static HWACCEL_FORMATS: OnceLock<Vec<i32>> = OnceLock::new();
+    let hwaccel_formats = HWACCEL_FORMATS.get_or_init(|| {
+        let mut ids = Vec::new();
+        // SAFETY: `av_pix_fmt_desc_next` は NULL 開始で FFmpeg の静的ピクセルフォーマット記述子表を
+        // 終端 NULL まで走査し、`av_pix_fmt_desc_get_id` は非 null の静的記述子から列挙値を返す。
+        unsafe {
+            let mut desc = std::ptr::null();
+            loop {
+                desc = ffmpeg::ffi::av_pix_fmt_desc_next(desc);
+                if desc.is_null() {
+                    break;
+                }
+                if ((*desc).flags & ffmpeg::ffi::AV_PIX_FMT_FLAG_HWACCEL as u64) != 0 {
+                    ids.push(ffmpeg::ffi::av_pix_fmt_desc_get_id(desc) as i32);
+                }
+            }
+        }
+        ids
+    });
+    hwaccel_formats.contains(&raw_format)
+}
+
+pub(super) fn is_hardware_video_frame(frame: &Video) -> bool {
+    // SAFETY: `frame.as_ptr()` は借用中の有効な `AVFrame*` を返し、`format` はスカラーフィールド。
+    let raw_format = unsafe { (*frame.as_ptr()).format };
+    is_hardware_raw_pixel_format(raw_format)
 }
 
 /// HW デコードフレームを既存の転記先 `Video` バッファへ再利用転送する。
@@ -1182,7 +1218,7 @@ fn drain_video_frames(
                 } else {
                     normalized_pts_seconds(raw_pts, timeline.time_base, timeline.pts_origin_seconds)
                 };
-                if *hardware_output_started || !is_hardware_frame_format(decoded.format()) {
+                if *hardware_output_started || !is_hardware_video_frame(decoded) {
                     produced_frame = true;
                 }
                 if reconnect_discard_before_seconds

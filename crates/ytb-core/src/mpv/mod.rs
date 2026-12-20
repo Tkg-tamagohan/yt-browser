@@ -216,6 +216,8 @@ pub(crate) fn is_valid_hwdec(s: &str) -> bool {
             | "auto-copy"
             | "d3d11va"
             | "d3d11va-copy"
+            | "d3d12va"
+            | "d3d12va-copy"
             | "dxva2"
             | "dxva2-copy"
             | "nvdec"
@@ -656,6 +658,8 @@ mod tests {
             "auto-copy",
             "d3d11va",
             "d3d11va-copy",
+            "d3d12va",
+            "d3d12va-copy",
             "dxva2",
             "dxva2-copy",
             "nvdec",
@@ -671,6 +675,10 @@ mod tests {
         assert_eq!(hwdec_mode(None), DEFAULT_HWDEC);
         assert_eq!(hwdec_mode(Some("no".to_string())), "no");
         assert_eq!(hwdec_mode(Some("  dxva2  ".to_string())), "dxva2");
+        assert_eq!(
+            hwdec_mode(Some("  d3d12va-copy  ".to_string())),
+            "d3d12va-copy"
+        );
         for bad in ["", "  ", "AUTO-SAFE", "bogus"] {
             assert_eq!(
                 hwdec_mode(Some(bad.to_string())),

@@ -24,6 +24,7 @@ use super::hdr::effective_frame_sample_aspect_ratio;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HardwareCopyBackend {
     D3d11va,
+    D3d12va,
     Nvdec,
     Vulkan,
     Vaapi,
@@ -33,6 +34,7 @@ impl HardwareCopyBackend {
     pub(super) fn device_type(self) -> ffmpeg::ffi::AVHWDeviceType {
         match self {
             Self::D3d11va => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            Self::D3d12va => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA,
             Self::Nvdec => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
             Self::Vulkan => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
             Self::Vaapi => ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
@@ -42,6 +44,7 @@ impl HardwareCopyBackend {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::D3d11va => "d3d11va-copy",
+            Self::D3d12va => "d3d12va-copy",
             Self::Nvdec => "nvdec-copy",
             Self::Vulkan => "vulkan-copy",
             Self::Vaapi => "vaapi-copy",
@@ -64,12 +67,14 @@ pub(super) fn hardware_candidates(mode: HwDecodeMode) -> Vec<HardwareCopyBackend
             {
                 vec![
                     HardwareCopyBackend::D3d11va,
+                    HardwareCopyBackend::D3d12va,
                     HardwareCopyBackend::Nvdec,
                     HardwareCopyBackend::Vulkan,
                 ]
             }
         }
         HwDecodeMode::D3d11va | HwDecodeMode::D3d11vaCopy => vec![HardwareCopyBackend::D3d11va],
+        HwDecodeMode::D3d12va | HwDecodeMode::D3d12vaCopy => vec![HardwareCopyBackend::D3d12va],
         HwDecodeMode::NvdecCopy => vec![HardwareCopyBackend::Nvdec],
         HwDecodeMode::VulkanCopy => vec![HardwareCopyBackend::Vulkan],
         HwDecodeMode::VaapiCopy => vec![HardwareCopyBackend::Vaapi],

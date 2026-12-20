@@ -6827,3 +6827,39 @@ fn pr19_configure_cache_options_falls_back_to_default_on_non_finite_wheel_delta(
     session.configure_cache_options(None, None, 7.5);
     assert_eq!(session.cache_options().2, 7.5);
 }
+
+#[test]
+fn d3d12va_05_session_set_and_get_hwdec_property() {
+    let session = session();
+    for mode in ["d3d12va", "d3d12va-copy"] {
+        let outcome = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![
+                    Value::from("set_property"),
+                    Value::from("hwdec"),
+                    Value::from(mode),
+                ],
+                request_id: Some(10),
+            },
+        );
+        assert_eq!(outcome.response.error, "success");
+        assert_eq!(session.property_value("hwdec"), Some(Value::from(mode)));
+    }
+    let invalid = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("hwdec"),
+                Value::from("d3d12va-invalid"),
+            ],
+            request_id: Some(11),
+        },
+    );
+    assert_ne!(invalid.response.error, "success");
+    assert_eq!(
+        session.property_value("hwdec"),
+        Some(Value::from("d3d12va-copy"))
+    );
+}
