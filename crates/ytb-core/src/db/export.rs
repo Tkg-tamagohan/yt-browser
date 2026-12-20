@@ -6,6 +6,7 @@
 //! 対象 4 テーブルをダンプ内容で置き換える（暫定解釈）。
 //! 置き換えは 1 トランザクションで行い、途中失敗では何も変えない。
 
+use super::library::MAX_PLAYLIST_ITEM_POSITION;
 use super::*;
 use crate::model::{
     is_channel_id, is_playlist_source_id, is_video_id, Category, ExportChannel, ExportDump,
@@ -140,7 +141,7 @@ impl Db {
                         "SELECT i.playlist_id, i.video_id, i.position, v.title,
                                     NULLIF(v.channel_id, ''), v.channel_title, v.thumbnail_url
                              FROM playlist_items i LEFT JOIN videos v ON v.video_id = i.video_id
-                             ORDER BY i.playlist_id, i.position",
+                             ORDER BY i.playlist_id, i.position, i.rowid",
                     )?;
                     let mut item_rows = item_stmt.query([])?;
                     while let Some(row) = item_rows.next()? {
@@ -160,11 +161,22 @@ impl Db {
                 };
                 let mut playlists = Vec::with_capacity(out.len());
                 for (id, name, sort_order, source_list_id, synced_at) in out {
+                    let mut items = items_by_playlist.remove(&id).unwrap_or_default();
+                    // 旧版 DB 由来の範囲外 position を含むプレイリストのみ、
+                    // ORDER BY i.position, i.rowid の並びを保って 0.. へ正規化して出力する。
+                    if items
+                        .iter()
+                        .any(|it| !(0..=MAX_PLAYLIST_ITEM_POSITION).contains(&it.position))
+                    {
+                        for (idx, it) in items.iter_mut().enumerate() {
+                            it.position = idx as i64;
+                        }
+                    }
                     playlists.push(ExportPlaylist {
                         id,
                         name,
                         sort_order,
-                        items: items_by_playlist.remove(&id).unwrap_or_default(),
+                        items,
                         source_list_id,
                         synced_at,
                     });
@@ -298,18 +310,36 @@ impl Db {
                         p.source_list_id,
                         p.synced_at
                     ])?;
-                    for it in &p.items {
-                        // 表示メタの補完登録（台帳の既存メタは非空の値だけで補強する）。
-                        // channel_id の非 UC 値のみ None へ正規化する（FR-94、仕様決定 DX）。
-                        Self::video_upsert_borrowed(
-                            &tx,
-                            &it.video_id,
-                            it.title.as_deref().unwrap_or(""),
-                            normalize_playlist_item_channel_id(it.channel_id.as_deref()),
-                            it.channel_title.as_deref(),
-                            it.thumbnail_url.as_deref(),
-                        )?;
-                        item_stmt.execute(rusqlite::params![p.id, it.video_id, it.position])?;
+                    let mut insert_item =
+                        |it: &ExportPlaylistItem, pos: i64| -> Result<(), DbError> {
+                            // 表示メタの補完登録（台帳の既存メタは非空の値だけで補強する）。
+                            // channel_id の非 UC 値のみ None へ正規化する（FR-94、仕様決定 DX）。
+                            Self::video_upsert_borrowed(
+                                &tx,
+                                &it.video_id,
+                                it.title.as_deref().unwrap_or(""),
+                                normalize_playlist_item_channel_id(it.channel_id.as_deref()),
+                                it.channel_title.as_deref(),
+                                it.thumbnail_url.as_deref(),
+                            )?;
+                            item_stmt.execute(rusqlite::params![p.id, it.video_id, pos])?;
+                            Ok(())
+                        };
+                    // 上限値に達したプレイリストのみ position 昇順（同値は元の並び維持）で
+                    // 0.. へ正規化して保存し、通常の非連番（1, 3, 5 等）はそのまま保持する。
+                    if p.items
+                        .iter()
+                        .any(|it| it.position >= MAX_PLAYLIST_ITEM_POSITION)
+                    {
+                        let mut sorted: Vec<&ExportPlaylistItem> = p.items.iter().collect();
+                        sorted.sort_by_key(|it| it.position);
+                        for (idx, it) in sorted.into_iter().enumerate() {
+                            insert_item(it, idx as i64)?;
+                        }
+                    } else {
+                        for it in &p.items {
+                            insert_item(it, it.position)?;
+                        }
                     }
                 }
             }
@@ -493,8 +523,11 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
                     p.id, it.video_id
                 )));
             }
-            if it.position < 0 {
-                return Err(import_error("position が負のプレイリスト項目があります"));
+            if !(0..=MAX_PLAYLIST_ITEM_POSITION).contains(&it.position) {
+                return Err(import_error(format!(
+                    "プレイリスト {} の項目 position が許容範囲外です（0..={MAX_PLAYLIST_ITEM_POSITION}）",
+                    p.id
+                )));
             }
             if !item_ids.insert(it.video_id.as_str()) {
                 return Err(import_error(format!(

@@ -13,6 +13,7 @@ import {
   classifyKind,
   formatPositionPreview,
   hasUsablePosition,
+  resolveTimedOpenUrl,
   withTimeParam,
 } from "./shared.js";
 
@@ -183,13 +184,24 @@ openTimeBtn.addEventListener("click", () => {
     return;
   }
   // 開口後も動画が進んでいるため、クリック時にも最新位置を再取得し、
-  // 失敗または無効値なら開口時の取得値へフォールバックする
+  // 応答後にアクティブタブの ID・URL が一致するときだけ最新位置を反映する。
+  // 失敗・無効値・タブ切替・遷移発生時は開口時の取得値へフォールバックする
   chrome.tabs.sendMessage(activeTabId, { type: "video_position" }, (pos) => {
-    const freshUrl =
-      !chrome.runtime.lastError && pos && hasUsablePosition(pos.position)
-        ? withTimeParam(activeUrl, pos.position)
-        : timedUrl;
-    invoke("open", { url: freshUrl });
+    if (chrome.runtime.lastError || !pos || !hasUsablePosition(pos.position)) {
+      invoke("open", { url: timedUrl });
+      return;
+    }
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const freshUrl = resolveTimedOpenUrl({
+        activeTabId,
+        activeUrl,
+        fallbackUrl: timedUrl,
+        latestTab: tabs?.[0],
+        positionResponse: pos,
+        hasError: Boolean(chrome.runtime.lastError),
+      });
+      invoke("open", { url: freshUrl });
+    });
   });
 });
 queueBtn.addEventListener("click", () => invoke("queue"));

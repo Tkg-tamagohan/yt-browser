@@ -19,6 +19,7 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use super::manifest_cache::MANIFEST_CACHE_MAX_TTL;
 pub(crate) use super::manifest_cache::{
     is_vod_cacheable_manifest, IpcManifestPayload, IpcManifestStreamSource,
     IpcManifestSubtitleSource, ManifestCache, PrefetchKey, PrefetchedManifest,
@@ -567,25 +568,33 @@ impl PrefetchController {
             if let Some(res) = rx.borrow().clone() {
                 // 合流完了したスロットを消費して Empty へ戻す
                 guard.active = false;
-                let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-                let same_key = matches!(
-                    &*slot,
-                    PrefetchSlot::Ready { key, .. } | PrefetchSlot::InFlight { key, .. }
-                        if key == target_key
-                );
-                if same_key {
-                    self.gen.fetch_add(1, Ordering::SeqCst);
-                    *slot = PrefetchSlot::Empty;
-                    let _ = self.status_tx.send(PrefetchStatus::Idle);
-                }
+                self.clear_slot_if_key(target_key);
                 return match res {
                     Ok(entry) if entry.is_usable_at(Instant::now()) => Some(entry),
                     _ => None,
                 };
             }
             if rx.changed().await.is_err() {
+                // 送信側が未送出のままドロップされた場合も同一キーの待機スロットを解放する
+                guard.active = false;
+                self.clear_slot_if_key(target_key);
                 return None;
             }
+        }
+    }
+
+    /// スロットが `target_key` と一致する場合のみ世代を進めて `Empty` / `Idle` へ戻す。
+    fn clear_slot_if_key(&self, target_key: &PrefetchKey) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let same_key = matches!(
+            &*slot,
+            PrefetchSlot::Ready { key, .. } | PrefetchSlot::InFlight { key, .. }
+                if key == target_key
+        );
+        if same_key {
+            self.gen.fetch_add(1, Ordering::SeqCst);
+            *slot = PrefetchSlot::Empty;
+            let _ = self.status_tx.send(PrefetchStatus::Idle);
         }
     }
 
@@ -954,7 +963,8 @@ pub(crate) fn extract_expire_unix(url: &str) -> Option<u64> {
 }
 
 /// 映像・音声 URL の `expire` クエリと現在 UNIX 時刻から先読みキャッシュの TTL を算出する。
-/// `expire` 含有時は `expire - 300s`、非含有時は固定 15 分 TTL を返す。
+/// `expire` 含有時は `expire - 300s`、非含有時は固定 15 分 TTL とし、いずれも
+/// `MANIFEST_CACHE_MAX_TTL`（45 分）でクランプする。
 pub(crate) fn compute_prefetch_ttl(
     video_url: &str,
     audio_url: Option<&str>,
@@ -965,13 +975,14 @@ pub(crate) fn compute_prefetch_ttl(
         .flatten()
         .filter_map(extract_expire_unix)
         .min();
-    match min_expire {
+    let ttl = match min_expire {
         Some(expire_unix) => {
             let safe_deadline = expire_unix.saturating_sub(EXPIRE_SAFETY_MARGIN_SECS);
             Duration::from_secs(safe_deadline.saturating_sub(now_unix_secs))
         }
         None => Duration::from_secs(FALLBACK_TTL_SECS),
-    }
+    };
+    ttl.min(MANIFEST_CACHE_MAX_TTL)
 }
 
 /// `yt-dlp --dump-single-json` の標準出力バイト列を型付き最小スキーマで解析し、
@@ -1072,7 +1083,9 @@ pub(crate) fn parse_ytdlp_manifest_bytes(
         audio.as_ref().map(|a| a.url.as_str()),
         now_unix_secs,
     );
-    let expires_at = now_instant + ttl;
+    let expires_at = now_instant.checked_add(ttl).ok_or_else(|| {
+        PrefetchError::Malformed("先読み URL の有効期限計算が上限を超過しました".to_string())
+    })?;
     let vod_cacheable = is_vod_cacheable_manifest(
         raw.is_live,
         raw.live_status.as_deref(),
@@ -2606,5 +2619,159 @@ mod tests {
                 "rr2---sn-b.googlevideo.com".to_string(),
             ]
         );
+    }
+
+    /// CR-02: 極端に大きい `expire` でも TTL を `MANIFEST_CACHE_MAX_TTL`（45 分）でクランプし、
+    /// `parse_ytdlp_manifest_bytes` でパニックせず上限 TTL のマニフェストを返す。
+    #[test]
+    fn cr02_compute_prefetch_ttl_clamps_extreme_expire() {
+        let now_unix = 1_700_000_000;
+        let max_ttl = MANIFEST_CACHE_MAX_TTL;
+        let video_max = format!("https://rr1---sn-a.googlevideo.com/v?expire={}", u64::MAX);
+        assert_eq!(compute_prefetch_ttl(&video_max, None, now_unix), max_ttl);
+
+        let video_day = format!(
+            "https://rr1---sn-a.googlevideo.com/v?expire={}",
+            now_unix + 86_400
+        );
+        assert_eq!(compute_prefetch_ttl(&video_day, None, now_unix), max_ttl);
+
+        // 片方が極端値でももう片方が短ければ短い方を採用する
+        assert_eq!(
+            compute_prefetch_ttl(
+                &video_max,
+                Some("https://rr2---sn-b.googlevideo.com/a?expire=1700001000"),
+                now_unix,
+            ),
+            Duration::from_secs(700)
+        );
+
+        let now_instant = Instant::now();
+        let bytes = sample_ytdlp_json(&video_max, None);
+        let parsed = parse_ytdlp_manifest_bytes(&bytes, now_unix, now_instant, false)
+            .expect("極端 expire でもオーバーフローせずクランプされること");
+        assert_eq!(parsed.expires_at, now_instant + max_ttl);
+    }
+
+    /// CR-02: `take_or_await_for_load` の待機中に送信側が未送出のままドロップされても、
+    /// 同一キーの場合のみスロットを `Empty` / `Idle` へ戻し、別キーへ置換済みのスロットは保護する。
+    #[tokio::test]
+    async fn cr02_take_or_await_for_load_clears_same_key_on_sender_drop() {
+        let ctrl = PrefetchController::new(
+            PlayerBackend::YtbPlayer,
+            None,
+            DEFAULT_YTDL_FORMAT.to_string(),
+            None,
+            30_000,
+            Some("yt-dlp".to_string()),
+            None,
+            None,
+            Arc::new(ManifestCache::default()),
+        );
+        let mut status_rx = ctrl.subscribe_status().unwrap();
+        let key = PrefetchKey {
+            video_id: "VID_CR02_SAME".to_string(),
+            ytdl_format: DEFAULT_YTDL_FORMAT.to_string(),
+            po_token: None,
+            ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
+        };
+
+        let (tx, rx) = watch::channel::<PrefetchWatchValue>(None);
+        {
+            let mut slot = ctrl.slot.lock().unwrap();
+            *slot = PrefetchSlot::InFlight {
+                key: key.clone(),
+                abort_guard: PrefetchAbortGuard(None),
+                rx,
+                coalescing: false,
+            };
+            let _ = ctrl
+                .status_tx
+                .send(PrefetchStatus::InFlight(key.video_id.clone()));
+        }
+
+        let waiter = {
+            let ctrl = Arc::clone(&ctrl);
+            let key = key.clone();
+            tokio::spawn(async move { ctrl.take_or_await_for_load(&key).await })
+        };
+        for _ in 0..64 {
+            let is_coalescing = matches!(
+                &*ctrl.slot.lock().unwrap(),
+                PrefetchSlot::InFlight {
+                    coalescing: true,
+                    ..
+                }
+            );
+            if is_coalescing {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            &*ctrl.slot.lock().unwrap(),
+            PrefetchSlot::InFlight {
+                coalescing: true,
+                ..
+            }
+        ));
+
+        let gen_before = ctrl.gen.load(Ordering::SeqCst);
+        drop(tx);
+        assert!(waiter.await.unwrap().is_none());
+        assert!(matches!(*ctrl.slot.lock().unwrap(), PrefetchSlot::Empty));
+        assert!(ctrl.gen.load(Ordering::SeqCst) > gen_before);
+        assert_eq!(*status_rx.borrow_and_update(), PrefetchStatus::Idle);
+
+        // 別キーへ差し替わった後の旧送信側ドロップでは新キーのスロットを消さない
+        let other_key = PrefetchKey {
+            video_id: "VID_CR02_OTHER".to_string(),
+            ..key.clone()
+        };
+        let (stale_tx, stale_rx) = watch::channel::<PrefetchWatchValue>(None);
+        let (_other_tx, other_rx) = watch::channel::<PrefetchWatchValue>(None);
+        {
+            let mut slot = ctrl.slot.lock().unwrap();
+            *slot = PrefetchSlot::InFlight {
+                key: key.clone(),
+                abort_guard: PrefetchAbortGuard(None),
+                rx: stale_rx,
+                coalescing: false,
+            };
+        }
+        let stale_waiter = {
+            let ctrl = Arc::clone(&ctrl);
+            let key = key.clone();
+            tokio::spawn(async move { ctrl.take_or_await_for_load(&key).await })
+        };
+        for _ in 0..64 {
+            let is_coalescing = matches!(
+                &*ctrl.slot.lock().unwrap(),
+                PrefetchSlot::InFlight {
+                    coalescing: true,
+                    ..
+                }
+            );
+            if is_coalescing {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        {
+            let mut slot = ctrl.slot.lock().unwrap();
+            *slot = PrefetchSlot::InFlight {
+                key: other_key.clone(),
+                abort_guard: PrefetchAbortGuard(None),
+                rx: other_rx,
+                coalescing: false,
+            };
+        }
+        drop(stale_tx);
+        assert!(stale_waiter.await.unwrap().is_none());
+        assert!(matches!(
+            &*ctrl.slot.lock().unwrap(),
+            PrefetchSlot::InFlight { key, .. } if key == &other_key
+        ));
     }
 }

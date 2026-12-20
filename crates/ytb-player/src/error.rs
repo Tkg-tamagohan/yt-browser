@@ -223,6 +223,10 @@ fn redact_key_values(text: &str) -> String {
         "login_info",
         "__secure-1psid",
         "__secure-3psid",
+        "api_key",
+        "api-key",
+        "apikey",
+        "x-api-key",
     ];
     const SENSITIVE_HEADER_KEYS: &[&str] = &[
         "cookie",
@@ -409,5 +413,21 @@ mod tests {
         assert!(redacted.contains("https://rr1.googlevideo.com/videoplayback?<redacted>"));
         assert!(!redacted.contains(&fake_sig));
         assert!(!redacted.contains("secret_"));
+    }
+
+    #[test]
+    fn pm07_redact_key_values_masks_api_key_equals_variants() {
+        let fake_key = ["AIza", "TEST_", "FAKE_", "001"].concat();
+        let raw = format!(
+            "api_key={fake_key} API-KEY={fake_key} apikey={fake_key} x-api-key={fake_key} hotkey=Ctrl+K monkey=banana"
+        );
+        let redacted = redact_key_values(&raw);
+        assert!(!redacted.contains(&fake_key));
+        assert!(redacted.contains("api_key=<redacted>"));
+        assert!(redacted.contains("API-KEY=<redacted>"));
+        assert!(redacted.contains("apikey=<redacted>"));
+        assert!(redacted.contains("x-api-key=<redacted>"));
+        assert!(redacted.contains("hotkey=Ctrl+K"));
+        assert!(redacted.contains("monkey=banana"));
     }
 }

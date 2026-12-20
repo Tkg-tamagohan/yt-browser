@@ -39,8 +39,8 @@ use crate::logic::feed::{
     broadcast_display_of, build_feed_display_rows, can_load_more_feed,
     channel_matches_category_filter, feed_filter_key, fmt_published_date_time, mark_feed_item_read,
     merge_feed_load_more, merge_feed_reload, should_show_empty_load_more, BroadcastBadge,
-    BroadcastTimeKind, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams, FeedReloadParams,
-    PrefetchGuard,
+    BroadcastTimeKind, ChannelCategoryQueue, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams,
+    FeedReloadParams, PrefetchGuard,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::{Density, DensityMetrics, Theme};
@@ -397,6 +397,7 @@ pub struct FeedPageState {
     pub mark_all_read_busy: bool,
     pub unsubscribe_in_flight: HashSet<String>,
     pub mark_read_in_flight: HashSet<String>,
+    pub channel_category_queue: ChannelCategoryQueue,
     pub feed_cursor: Option<FeedCursor>,
     pub feed_has_more: bool,
     pub gap_boundary: Option<FeedCursor>,
@@ -477,6 +478,7 @@ impl FeedPageState {
             mark_all_read_busy: false,
             unsubscribe_in_flight: HashSet::new(),
             mark_read_in_flight: HashSet::new(),
+            channel_category_queue: ChannelCategoryQueue::new(),
             feed_cursor: None,
             feed_has_more: false,
             gap_boundary: None,
@@ -958,6 +960,7 @@ pub struct FeedRowRenderCtx<'a> {
     pub image_cache: &'a ImageCache,
     pub thumbs: &'a ThumbnailTracker,
     pub waiting_ids: &'a HashSet<String>,
+    pub block_in_flight: &'a HashSet<String>,
     pub active_menu_trigger_key: Option<&'a str>,
     pub selected_video_id: Option<&'a str>,
     pub tz_offset_minutes: i32,
@@ -965,6 +968,11 @@ pub struct FeedRowRenderCtx<'a> {
     pub metrics: DensityMetrics,
     pub theme: Theme,
     pub lang: Language,
+}
+
+/// 指定チャンネルのブロック処理が飛行中か（`feed-block` チップを無効化すべきか）を判定する。
+fn feed_block_disabled(block_in_flight: &HashSet<String>, channel_id: &str) -> bool {
+    block_in_flight.contains(channel_id)
 }
 
 /// 現在時刻（UTC epoch ms）を返す。
@@ -1200,11 +1208,12 @@ pub fn render_feed_row(
     let on_block = Rc::clone(&callbacks.on_block);
     let block_ch_id = display.channel_id.clone();
     let block_ch_title = display.channel_name.clone();
+    let block_disabled = feed_block_disabled(ctx.block_in_flight, &display.channel_id);
     actions_row = actions_row.child(feed_action_chip(
         ("feed-block", row_uid),
         t(lang, "search.block"),
         true,
-        false,
+        block_disabled,
         theme,
         move |_, win, cx| on_block(block_ch_id.to_string(), block_ch_title.to_string(), win, cx),
     ));
@@ -2467,5 +2476,17 @@ mod tests {
                 .collect();
             assert_eq!(actual_ids, expected_ids, "filter={filter:?}");
         }
+    }
+
+    /// GU-14: `feed-block` チップの無効化判定が飛行中ブロック集合と一致することを確認する。
+    #[test]
+    fn feed_block_disabled_helper_matches_in_flight_set() {
+        let mut in_flight = HashSet::new();
+        assert!(!feed_block_disabled(&in_flight, "UC1"));
+        in_flight.insert("UC1".to_string());
+        assert!(feed_block_disabled(&in_flight, "UC1"));
+        assert!(!feed_block_disabled(&in_flight, "UC2"));
+        in_flight.remove("UC1");
+        assert!(!feed_block_disabled(&in_flight, "UC1"));
     }
 }

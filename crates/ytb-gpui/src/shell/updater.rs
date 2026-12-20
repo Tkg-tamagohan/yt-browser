@@ -14,6 +14,18 @@ use crate::platform;
 
 use super::ShellView;
 
+/// `this.update` が失敗（ウィンドウ破棄等）した場合に検証済み一時インストーラーを削除する。
+fn cleanup_temp_installer_if_update_dropped(
+    update_failed: bool,
+    installer_path: Option<&std::path::Path>,
+) {
+    if update_failed {
+        if let Some(path) = installer_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl ShellView {
     /// 起動時の自動更新確認（1 セッション 1 回）。
     ///
@@ -127,7 +139,12 @@ impl ShellView {
                     ytb_core::updater::download_and_verify_installer(&http, &update).await
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| match res {
+            let installer_to_cleanup = res
+                .as_ref()
+                .ok()
+                .and_then(|inner| inner.as_ref().ok())
+                .cloned();
+            let update_res = this.update(cx, |view, cx| match res {
                 Ok(Ok(installer_path)) => {
                     if let Err(err) =
                         platform::schedule_pending_installer_and_quit(installer_path.clone(), cx)
@@ -149,6 +166,10 @@ impl ShellView {
                     cx.notify();
                 }
             });
+            cleanup_temp_installer_if_update_dropped(
+                update_res.is_err(),
+                installer_to_cleanup.as_deref(),
+            );
         })
         .detach();
     }
@@ -221,5 +242,35 @@ impl ShellView {
                 e_apply.update(cx, |this, cx| this.updater_apply(cx));
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// GU-04: `this.update` が失敗した場合のみ一時インストーラーを削除し、成功時は保持する。
+    #[test]
+    fn cleanup_temp_installer_if_update_dropped() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytb-gpui-updater-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("setup.exe");
+        std::fs::write(&file, b"installer").unwrap();
+
+        super::cleanup_temp_installer_if_update_dropped(false, Some(&file));
+        assert!(file.exists());
+
+        super::cleanup_temp_installer_if_update_dropped(true, None);
+        assert!(file.exists());
+
+        super::cleanup_temp_installer_if_update_dropped(true, Some(&file));
+        assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

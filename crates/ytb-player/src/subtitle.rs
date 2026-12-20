@@ -536,7 +536,11 @@ fn parse_timestamp(input: &str) -> Option<f64> {
     if minutes >= 60 || seconds >= 60 {
         return None;
     }
-    Some((hours * 3600 + minutes * 60 + seconds) as f64 + millis as f64 / 1000.0)
+    let whole_seconds = hours
+        .checked_mul(3600)?
+        .checked_add(minutes * 60)?
+        .checked_add(seconds)?;
+    Some(whole_seconds as f64 + millis as f64 / 1000.0)
 }
 
 fn parse_ascii_digits(input: &str) -> Option<u64> {
@@ -1784,5 +1788,17 @@ mod tests {
             wake_clone2.fetch_add(1, Ordering::SeqCst);
         })));
         assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pm02_parse_timestamp_returns_none_on_hours_overflow() {
+        assert_eq!(parse_timestamp(&format!("{}:00:00.000", u64::MAX)), None);
+        let boundary_hours = u64::MAX / 3600;
+        assert_eq!(
+            parse_timestamp(&format!("{boundary_hours}:59:59.000")),
+            None
+        );
+        assert!(parse_timestamp(&format!("{boundary_hours}:00:00.000")).is_some());
+        assert_eq!(parse_timestamp("01:02:03.456"), Some(3723.456));
     }
 }

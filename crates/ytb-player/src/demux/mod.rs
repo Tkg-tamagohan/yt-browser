@@ -53,6 +53,18 @@ pub(crate) fn is_remote_http_location(location: &str) -> bool {
     open::is_remote_http_location(location)
 }
 
+pub(super) fn valid_stream_duration(duration: i64, time_base: ffmpeg::Rational) -> f64 {
+    if duration <= 0 || duration == ffmpeg::ffi::AV_NOPTS_VALUE {
+        return 0.0;
+    }
+    let seconds = duration as f64 * f64::from(time_base);
+    if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn ffmpeg_executable_for_test() -> PathBuf {
     tests::ffmpeg_executable()
@@ -90,6 +102,8 @@ pub(super) struct DemuxThreadState {
     pub(super) reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
     #[cfg(test)]
     pub(super) after_reopen_for_reconnect_hook: Option<AfterReopenForReconnectHook>,
+    #[cfg(test)]
+    pub(super) after_reopen_for_seek_hook: Option<AfterReopenForReconnectHook>,
 }
 
 /// 単一 Input 接続を維持し、映像・音声 packet queue へ振り分ける常駐 demuxer。
@@ -200,11 +214,11 @@ impl SharedPacketDemuxer {
         } else {
             let video_duration = video
                 .as_ref()
-                .map(|stream| stream.duration as f64 * f64::from(stream.time_base))
+                .map(|stream| valid_stream_duration(stream.duration, stream.time_base))
                 .unwrap_or(0.0);
             let audio_duration = audio
                 .as_ref()
-                .map(|stream| stream.duration as f64 * f64::from(stream.time_base))
+                .map(|stream| valid_stream_duration(stream.duration, stream.time_base))
                 .unwrap_or(0.0);
             video_duration.max(audio_duration)
         };
@@ -271,6 +285,8 @@ impl SharedPacketDemuxer {
             reconnect_signal: live.reconnect_signal,
             #[cfg(test)]
             after_reopen_for_reconnect_hook: None,
+            #[cfg(test)]
+            after_reopen_for_seek_hook: None,
         };
         let join = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
         let demuxer = Arc::new(Self {

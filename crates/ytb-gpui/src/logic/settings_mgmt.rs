@@ -310,6 +310,35 @@ pub fn should_continue_settings_save(
     current_import_gen.is_current(captured_import_gen)
 }
 
+/// `filter_add` 応答反映時に実行すべき UI 更新範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterAddUiActions {
+    /// 成功した追加行を `upsert_filter_sorted` で即時反映し一覧を再取得するか。
+    pub upsert_and_reload: bool,
+    /// 入力欄（`filter_pattern` / `filter_pattern_input`）をクリアするか。
+    pub clear_input: bool,
+    /// 成功または失敗トーストを表示するか。
+    pub show_toast: bool,
+}
+
+/// `filter_add` 完了時の UI 更新範囲を判定する。
+///
+/// `data_import` は `filters` テーブルを変更しないため、追加成功時はインポート世代が
+/// 変わっていても即時反映と一覧再取得を実行し、入力欄クリアとトースト通知のみ世代一致時
+/// に限定する。
+pub fn filter_add_ui_actions(
+    succeeded: bool,
+    captured_import_gen: GenerationToken,
+    current_import_gen: RequestGeneration,
+) -> FilterAddUiActions {
+    let same_gen = should_continue_settings_save(captured_import_gen, current_import_gen);
+    FilterAddUiActions {
+        upsert_and_reload: succeeded,
+        clear_input: succeeded && same_gen,
+        show_toast: same_gen,
+    }
+}
+
 /// `filter_add` 成功時に新規行を `id` 昇順で即時反映する（削除飛行中の ID は挿入しない）。
 pub fn upsert_filter_sorted(
     filters: &mut Vec<Filter>,
@@ -616,5 +645,131 @@ mod tests {
         assert!(!can_cancel_settings_ops_confirm(true, false));
         assert!(!can_cancel_settings_ops_confirm(false, true));
         assert!(!can_cancel_settings_ops_confirm(true, true));
+    }
+
+    /// GU-06: 管理操作の実行可否ガード（`ops_busy` / `ops_dialog_open` / `settings_saving`）と
+    /// フィルタ追加時のインポート世代照合契約を検証する。
+    #[test]
+    fn sm_10_mgmt_ops_guard_and_filter_import_gen() {
+        assert!(can_start_settings_ops(false, false, false));
+        assert!(!can_start_settings_ops(true, false, false));
+        assert!(!can_start_settings_ops(false, true, false));
+        assert!(!can_start_settings_ops(false, false, true));
+        assert!(!can_start_settings_ops(true, true, true));
+
+        let mut import_gen = RequestGeneration::new();
+        let captured = import_gen.current();
+        assert!(should_continue_settings_save(captured, import_gen));
+
+        // インポート開始・完了による世代無効化後は入力欄クリア・トースト抑止の判定に用いる
+        import_gen.invalidate();
+        assert!(!should_continue_settings_save(captured, import_gen));
+
+        // 無効化後の新規操作は新しい世代で継続可能
+        let next = import_gen.current();
+        assert!(should_continue_settings_save(next, import_gen));
+    }
+
+    /// SM-11: `filter_add` 完了前にインポート開始（世代更新）および失敗が起きても、
+    /// 成功行の即時反映（削除飛行中除外）と再取得は実行し、入力欄クリアとトーストは抑止する。
+    #[test]
+    fn sm_11_filter_add_ui_actions_on_import_gen_mismatch() {
+        let mut import_gen = RequestGeneration::new();
+        let captured_before_import = import_gen.current();
+
+        // 世代一致時の成功・失敗
+        assert_eq!(
+            filter_add_ui_actions(true, captured_before_import, import_gen),
+            FilterAddUiActions {
+                upsert_and_reload: true,
+                clear_input: true,
+                show_toast: true,
+            }
+        );
+        assert_eq!(
+            filter_add_ui_actions(false, captured_before_import, import_gen),
+            FilterAddUiActions {
+                upsert_and_reload: false,
+                clear_input: false,
+                show_toast: true,
+            }
+        );
+
+        // インポート開始による世代無効化（その後の失敗時も世代は戻らない）
+        import_gen.invalidate();
+
+        let actions_on_stale_success =
+            filter_add_ui_actions(true, captured_before_import, import_gen);
+        assert_eq!(
+            actions_on_stale_success,
+            FilterAddUiActions {
+                upsert_and_reload: true,
+                clear_input: false,
+                show_toast: false,
+            }
+        );
+
+        // 世代不一致時の成功でも削除飛行中除外を守りつつ一覧へ昇順反映される
+        let mut filters = vec![
+            mk_filter(1, "chat_text", "literal", "first"),
+            mk_filter(5, "chat_text", "literal", "last"),
+        ];
+        let mut removing: InFlightTracker<i64> = InFlightTracker::new();
+        let _rm3 = removing.try_acquire(3).expect("acquire 3");
+        let mut reloaded = false;
+        let mut cleared = false;
+        let mut toasted = false;
+
+        if actions_on_stale_success.clear_input {
+            cleared = true;
+        }
+        if actions_on_stale_success.upsert_and_reload {
+            upsert_filter_sorted(
+                &mut filters,
+                mk_filter(2, "chat_text", "literal", "spam"),
+                &removing,
+            );
+            upsert_filter_sorted(
+                &mut filters,
+                mk_filter(3, "chat_text", "literal", "removing"),
+                &removing,
+            );
+            reloaded = true;
+        }
+        if actions_on_stale_success.show_toast {
+            toasted = true;
+        }
+
+        assert_eq!(
+            filters
+                .iter()
+                .map(|f| (f.id, f.pattern.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "first"), (2, "spam"), (5, "last")]
+        );
+        assert!(reloaded);
+        assert!(!cleared);
+        assert!(!toasted);
+
+        // 世代不一致時の失敗は反映・クリア・トーストのいずれも抑止
+        assert_eq!(
+            filter_add_ui_actions(false, captured_before_import, import_gen),
+            FilterAddUiActions {
+                upsert_and_reload: false,
+                clear_input: false,
+                show_toast: false,
+            }
+        );
+
+        // 世代更新後の新規追加は通常通り全 UI 更新を実行
+        let next_gen = import_gen.current();
+        assert_eq!(
+            filter_add_ui_actions(true, next_gen, import_gen),
+            FilterAddUiActions {
+                upsert_and_reload: true,
+                clear_input: true,
+                show_toast: true,
+            }
+        );
     }
 }

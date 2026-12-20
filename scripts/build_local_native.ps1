@@ -57,12 +57,36 @@ function Find-LlvmProfdata {
     throw "llvm-profdata が見つかりません。rustup component add llvm-tools または LLVM のインストールが必要です。"
 }
 
+# 相対パス指定は呼び出し元の作業ディレクトリ基準で検証・絶対パス化する
+if ($FfmpegDir) {
+    if (-not (Test-Path -LiteralPath $FfmpegDir -PathType Container)) {
+        throw "指定された -FfmpegDir が存在しないかディレクトリではありません: $FfmpegDir"
+    }
+    $FfmpegDir = (Resolve-Path -LiteralPath $FfmpegDir).ProviderPath
+}
+if ($LibclangPath) {
+    # clang-sys はディレクトリと共有ライブラリ（.dll）の直接指定の双方を受け付ける
+    $isDir = Test-Path -LiteralPath $LibclangPath -PathType Container
+    $isFile = Test-Path -LiteralPath $LibclangPath -PathType Leaf
+    if (-not $isDir -and -not $isFile) {
+        throw "指定された -LibclangPath が存在しません: $LibclangPath"
+    }
+    $resolvedLibclang = (Resolve-Path -LiteralPath $LibclangPath).ProviderPath
+    if (
+        $isFile -and
+        -not ([System.IO.Path]::GetExtension($resolvedLibclang).Equals(".dll", [System.StringComparison]::OrdinalIgnoreCase))
+    ) {
+        throw "指定された -LibclangPath はディレクトリまたは .dll ファイルである必要があります: $LibclangPath"
+    }
+    $LibclangPath = $resolvedLibclang
+}
+
 Push-Location $RepoRoot
 try {
     if (-not $FfmpegDir) {
         $defaultFfmpeg = Join-Path $RepoRoot ".ffmpeg-cache\windows\ffmpeg"
-        if (Test-Path $defaultFfmpeg) {
-            $FfmpegDir = (Resolve-Path $defaultFfmpeg).Path
+        if (Test-Path -LiteralPath $defaultFfmpeg -PathType Container) {
+            $FfmpegDir = (Resolve-Path -LiteralPath $defaultFfmpeg).ProviderPath
         }
     }
     if ($FfmpegDir) {

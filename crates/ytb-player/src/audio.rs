@@ -387,13 +387,13 @@ impl PlaybackShared {
 
     pub fn finish_seek(&self, seconds: f64) {
         self.clock.seek_to(seconds, self.total_frames());
-        self.eof_notified.store(false, Ordering::Release);
-        self.seek_in_progress.store(false, Ordering::Release);
         {
             let mut state = crate::sync::lock_or_recover(&self.speed_state);
             state.reset();
             self.scratch_non_empty.store(false, Ordering::Release);
         }
+        self.eof_notified.store(false, Ordering::Release);
+        self.seek_in_progress.store(false, Ordering::Release);
         self.notify_state_changed();
     }
 
@@ -3353,5 +3353,72 @@ mod tests {
         let mut nan_buf = [1.0_f32; 8];
         fill_output(&mut nan_buf, &nan, 1, 48_000);
         assert!(nan_buf.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn pm01_finish_seek_resets_speed_state_and_scratch_before_clearing_seeking_flag() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let buffer = Arc::new(StreamingPcmBuffer::new(spec, 1.0));
+        let samples = vec![0.5_f32; 64 * 2];
+        buffer.push_samples(&samples, || false).unwrap();
+        let track = AudioTrack {
+            spec,
+            samples: Vec::new(),
+            duration: 2.0,
+            title: "pm01".to_string(),
+        };
+        let playback = PlaybackShared::new_streaming(
+            track,
+            PlaybackControl::new(false, 100.0),
+            0.0,
+            Arc::clone(&buffer),
+        );
+        playback.set_speed(1.5);
+        playback.mark_ready();
+        let mut chunk = [0.0_f32; 8];
+        fill_output(&mut chunk, &playback, 2, 48_000);
+        assert!(playback.scratch_non_empty.load(Ordering::Acquire));
+
+        playback.begin_seek();
+        playback.eof_notified.store(true, Ordering::Release);
+
+        // speed_state ロック保持中は eof_notified / seek_in_progress が先行解除されないことを検証する。
+        let held = playback.speed_state.lock().expect("speed_state poisoned");
+        let worker_playback = Arc::clone(&playback);
+        let finish_thread = thread::spawn(move || {
+            worker_playback.finish_seek(1.0);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while playback.clock.position_seconds(2.0) < 1.0 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(playback.clock.position_seconds(2.0) >= 1.0);
+        for _ in 0..256 {
+            thread::yield_now();
+            assert!(
+                playback.is_seeking(),
+                "speed_state リセット完了前に seek_in_progress が解除されないこと"
+            );
+            assert!(
+                playback.eof_notified.load(Ordering::Acquire),
+                "speed_state リセット完了前に eof_notified が解除されないこと"
+            );
+            assert!(playback.scratch_non_empty.load(Ordering::Acquire));
+        }
+        drop(held);
+        finish_thread.join().expect("finish_seek thread");
+
+        assert!(!playback.is_seeking());
+        assert!(!playback.eof_notified.load(Ordering::Acquire));
+        assert!(!playback.scratch_non_empty.load(Ordering::Acquire));
+        assert!(playback
+            .speed_state
+            .lock()
+            .expect("speed_state poisoned")
+            .scratch
+            .is_empty());
     }
 }

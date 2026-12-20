@@ -15,8 +15,8 @@ use crate::i18n::{t, t_fmt};
 use crate::logic::async_guard::InFlightPermit;
 use crate::logic::settings_mgmt::{
     apply_blocked_list_excluding_unblocking, apply_filter_list_excluding_removing,
-    can_cancel_settings_ops_confirm, can_start_settings_ops, diag_file_name, fmt_bytes,
-    move_category_adjacent, now_epoch_ms, upsert_filter_sorted, CategoryReorderNext,
+    can_cancel_settings_ops_confirm, can_start_settings_ops, diag_file_name, filter_add_ui_actions,
+    fmt_bytes, move_category_adjacent, now_epoch_ms, upsert_filter_sorted, CategoryReorderNext,
     OpsConfirmAction, DEFAULT_BACKUP_FILE_NAME,
 };
 use crate::pages::settings_mgmt::{render_ops_confirm_modal, SettingsMgmtCallbacks};
@@ -91,6 +91,13 @@ impl ShellView {
         delta: isize,
         cx: &mut Context<Self>,
     ) {
+        if !can_start_settings_ops(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.mgmt.ops_dialog_open,
+            self.settings.saving,
+        ) {
+            return;
+        }
         if !move_category_adjacent(&mut self.settings.mgmt.categories, index, delta) {
             return;
         }
@@ -192,6 +199,13 @@ impl ShellView {
         title: String,
         cx: &mut Context<Self>,
     ) {
+        if !can_start_settings_ops(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.mgmt.ops_dialog_open,
+            self.settings.saving,
+        ) {
+            return;
+        }
         let Some(permit) = self
             .settings
             .mgmt
@@ -283,6 +297,13 @@ impl ShellView {
 
     /// `filters` 節から NG フィルタを追加する（登録後 `filters` / `ngusers` を同期再取得）。
     pub(super) fn settings_add_filter(&mut self, cx: &mut Context<Self>) {
+        if !can_start_settings_ops(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.mgmt.ops_dialog_open,
+            self.settings.saving,
+        ) {
+            return;
+        }
         let pattern = self.settings.mgmt.filter_pattern.trim().to_string();
         if pattern.is_empty() {
             return;
@@ -292,6 +313,7 @@ impl ShellView {
         };
         let target = self.settings.mgmt.filter_target.clone();
         let kind = self.settings.mgmt.filter_kind.clone();
+        let captured_import_gen = self.settings.mgmt.import_gen.current();
         cx.notify();
 
         let db = self.db.clone();
@@ -305,48 +327,63 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 permit.release();
+                let actions = filter_add_ui_actions(
+                    matches!(&res, Ok(Ok(_))),
+                    captured_import_gen,
+                    view.settings.mgmt.import_gen,
+                );
                 match res {
                     Ok(Ok(added)) => {
-                        view.settings.mgmt.filter_pattern.clear();
-                        view.settings
-                            .mgmt
-                            .filter_pattern_input
-                            .update(cx, |i, cx| i.set_text("", cx));
-                        upsert_filter_sorted(
-                            &mut view.settings.mgmt.filters,
-                            added,
-                            &view.settings.mgmt.filter_removing_ids,
-                        );
-                        view.settings_load_filters(cx);
-                        view.push_toast(
-                            t(view.lang, "settings.filters.added").to_string(),
-                            ToastKind::Info,
-                            cx,
-                        );
+                        if actions.clear_input {
+                            view.settings.mgmt.filter_pattern.clear();
+                            view.settings
+                                .mgmt
+                                .filter_pattern_input
+                                .update(cx, |i, cx| i.set_text("", cx));
+                        }
+                        if actions.upsert_and_reload {
+                            upsert_filter_sorted(
+                                &mut view.settings.mgmt.filters,
+                                added,
+                                &view.settings.mgmt.filter_removing_ids,
+                            );
+                            view.settings_load_filters(cx);
+                        }
+                        if actions.show_toast {
+                            view.push_toast(
+                                t(view.lang, "settings.filters.added").to_string(),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
                     }
                     Ok(Err(e)) => {
-                        let msg = e.to_string();
-                        view.push_toast(
-                            t_fmt(
-                                view.lang,
-                                "settings.filters.addFailed",
-                                &[("message", &msg)],
-                            ),
-                            ToastKind::Danger,
-                            cx,
-                        );
+                        if actions.show_toast {
+                            let msg = e.to_string();
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.filters.addFailed",
+                                    &[("message", &msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
                     }
                     Err(join_err) => {
-                        let msg = join_err.to_string();
-                        view.push_toast(
-                            t_fmt(
-                                view.lang,
-                                "settings.filters.addFailed",
-                                &[("message", &msg)],
-                            ),
-                            ToastKind::Danger,
-                            cx,
-                        );
+                        if actions.show_toast {
+                            let msg = join_err.to_string();
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.filters.addFailed",
+                                    &[("message", &msg)],
+                                ),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        }
                     }
                 }
                 cx.notify();
@@ -357,6 +394,13 @@ impl ShellView {
 
     /// `ngusers` 節から `chat_author` / `literal` 固定で NG ユーザーを追加する。
     pub(super) fn settings_add_nguser(&mut self, cx: &mut Context<Self>) {
+        if !can_start_settings_ops(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.mgmt.ops_dialog_open,
+            self.settings.saving,
+        ) {
+            return;
+        }
         let pattern = self.settings.mgmt.nguser_pattern.trim().to_string();
         if pattern.is_empty() {
             return;
@@ -434,6 +478,13 @@ impl ShellView {
         from_ngusers: bool,
         cx: &mut Context<Self>,
     ) {
+        if !can_start_settings_ops(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.mgmt.ops_dialog_open,
+            self.settings.saving,
+        ) {
+            return;
+        }
         let Some(permit) = self.settings.mgmt.filter_removing_ids.try_acquire(id) else {
             return;
         };
@@ -552,12 +603,21 @@ impl ShellView {
 
     /// 運用操作／ダイアログの実行中状態に応じて一括保存フォーム入力の有効/無効を同期する。
     fn sync_form_inputs_for_ops(&self, cx: &mut Context<Self>) {
-        let should_disable = !self.settings.initialized
-            || self.settings.loading
-            || self.settings.saving
-            || self.settings.mgmt.ops_busy.is_active()
-            || self.settings.mgmt.ops_dialog_open;
+        let mgmt_busy = !can_start_settings_ops(
+            self.settings.mgmt.ops_busy.is_active(),
+            self.settings.mgmt.ops_dialog_open,
+            self.settings.saving,
+        );
+        let should_disable = !self.settings.initialized || self.settings.loading || mgmt_busy;
         self.settings.set_form_inputs_disabled(should_disable, cx);
+        self.settings
+            .mgmt
+            .filter_pattern_input
+            .update(cx, |i, cx| i.set_disabled(mgmt_busy, cx));
+        self.settings
+            .mgmt
+            .nguser_pattern_input
+            .update(cx, |i, cx| i.set_disabled(mgmt_busy, cx));
     }
 
     fn try_enter_ops_busy(&mut self, cx: &mut Context<Self>) -> Option<InFlightPermit<()>> {

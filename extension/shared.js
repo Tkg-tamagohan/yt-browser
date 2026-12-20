@@ -155,3 +155,50 @@ export function isTrustedExtensionSender(sender, runtimeId) {
     !sender.tab
   );
 }
+
+/**
+ * タブのアクション状態更新候補 seq が既適用 appliedSeq より新しいかを判定する。
+ * 古い tabs.query スナップショットが新しい onUpdated / onActivated を
+ * 上書きすることを防ぐ
+ */
+export function shouldApplyActionState(appliedSeq, candidateSeq) {
+  if (typeof candidateSeq !== "number" || !Number.isFinite(candidateSeq)) {
+    return false;
+  }
+  if (typeof appliedSeq !== "number" || !Number.isFinite(appliedSeq)) {
+    return true;
+  }
+  return candidateSeq > appliedSeq;
+}
+
+/**
+ * クリック時再取得の再生位置と最新アクティブタブから開く URL を決定する。
+ * 通信失敗・無効値・タブ ID または URL の不一致時は開口時の fallbackUrl を返す
+ */
+export function resolveTimedOpenUrl({
+  activeTabId,
+  activeUrl,
+  fallbackUrl,
+  latestTab,
+  positionResponse,
+  hasError = false,
+}) {
+  if (
+    activeTabId === undefined ||
+    typeof activeUrl !== "string" ||
+    hasError ||
+    !positionResponse ||
+    !hasUsablePosition(positionResponse.position)
+  ) {
+    return fallbackUrl;
+  }
+  if (
+    !latestTab ||
+    latestTab.id !== activeTabId ||
+    typeof latestTab.url !== "string" ||
+    latestTab.url !== activeUrl
+  ) {
+    return fallbackUrl;
+  }
+  return withTimeParam(activeUrl, positionResponse.position);
+}

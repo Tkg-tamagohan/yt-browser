@@ -1025,6 +1025,21 @@ fn rasterize_status_badge_above_bar(
 }
 
 /// 動的レイヤ（VOD のシークバー・つまみ・ホバー時刻ピル・経過/総尺テキスト）のみを描画する。
+fn seek_hover_pill_geometry_for_key(
+    key: &ControlBarVisualKey,
+    badge_headroom_px: u32,
+    ty_in_bar: f32,
+    th: f32,
+) -> SeekPillGeometry {
+    compute_seek_hover_pill_geometry(
+        key.scale_milli,
+        key.surface_height.saturating_sub(badge_headroom_px),
+        key.bar_height_px,
+        ty_in_bar,
+        th,
+    )
+}
+
 fn rasterize_control_bar_dynamic(
     buf: &mut [u8],
     key: &ControlBarVisualKey,
@@ -1109,13 +1124,7 @@ fn rasterize_control_bar_dynamic(
         if let (Some(preview_sec), Some(hover_x_px), Some(font)) =
             (key.hover_preview_sec, key.hover_x_px, font)
         {
-            let geom = compute_seek_hover_pill_geometry(
-                key.scale_milli,
-                key.surface_height,
-                key.bar_height_px,
-                ty_in_bar,
-                th,
-            );
+            let geom = seek_hover_pill_geometry_for_key(key, badge_headroom_px, ty_in_bar, th);
             let label = format_timestamp_seconds(preview_sec);
             let font_size = (10.5 * s).clamp(9.0, 24.0);
             let label_w = measure_text_width(font, &label, font_size);
@@ -1173,6 +1182,84 @@ fn rasterize_control_bar_dynamic(
             (time_rect.height * scale) as f32,
             TextAlign::Right,
             [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0, 0.94],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PR-13: 低高さ・狭幅で `AboveBar` 状態バッジが表示される場合、ホバー時刻ピルのヘッドルーム算出で
+    /// `badge_headroom_px` を差し引き、つまみとの縦重なりを防ぐことを検証する。
+    #[test]
+    fn pr13_seek_hover_pill_does_not_overlap_thumb_with_above_bar_badge_at_low_height() {
+        let key = ControlBarVisualKey {
+            surface_width: 300,
+            surface_height: 100,
+            bar_height_px: 64,
+            scale_milli: 1000,
+            position_sec: 10,
+            duration_sec: Some(120),
+            seek_fill_px: 20,
+            hover_preview_sec: Some(30),
+            hover_x_px: Some(80),
+            is_live: false,
+            paused: false,
+            muted: false,
+            volume_percent: 100,
+            speed_centi: 100,
+            fullscreen: false,
+            status_badge: PlaybackStatusBadge::Buffering,
+            hovered_widget: Some(ControlWidget::SeekTrack),
+            pressed_widget: None,
+            seeking: false,
+            open_popover: None,
+            subtitle_active: false,
+        };
+        let scale = f64::from(key.scale_milli) / 1000.0;
+        let logical_w = f64::from(key.surface_width) / scale;
+        let logical_h = f64::from(key.surface_height) / scale;
+        let layout = compute_control_bar_layout((logical_w, logical_h), false, false)
+            .expect("control bar layout should exist");
+        let track_rect = layout.seek_track_rect.expect("seek track should exist");
+        let ty_in_bar = ((track_rect.y - layout.bar_rect.y) * scale) as f32;
+        let th = (track_rect.height * scale) as f32;
+
+        let (badge_headroom_px, seek_headroom_px) = effective_control_bar_headroom_breakdown(&key);
+        let unconstrained_seek_headroom =
+            control_bar_headroom_px(scale, key.surface_height, key.bar_height_px);
+        assert!(badge_headroom_px > 0, "AboveBar badge headroom expected");
+        assert!(
+            seek_headroom_px < unconstrained_seek_headroom,
+            "low height should constrain seek headroom below {unconstrained_seek_headroom}, got {seek_headroom_px}"
+        );
+
+        let geom = seek_hover_pill_geometry_for_key(&key, badge_headroom_px, ty_in_bar, th);
+        assert_eq!(geom.headroom_px, seek_headroom_px);
+
+        let s = scale as f32;
+        let thumb_r_active = (5.5 * s).max(4.0);
+        let actual_thumb_top_active =
+            (badge_headroom_px + seek_headroom_px) as f32 + ty_in_bar + th * 0.5 - thumb_r_active;
+        let fixed_pill_bottom = badge_headroom_px as f32 + geom.pill_y + geom.pill_h;
+        assert!(
+            fixed_pill_bottom <= actual_thumb_top_active,
+            "pill bottom {fixed_pill_bottom} overlaps thumb top {actual_thumb_top_active}"
+        );
+
+        // 修正前の第 2 引数（`badge_headroom_px` 未減算）では同じ条件で重なることを確認する。
+        let unfixed = compute_seek_hover_pill_geometry(
+            key.scale_milli,
+            key.surface_height,
+            key.bar_height_px,
+            ty_in_bar,
+            th,
+        );
+        let unfixed_pill_bottom = badge_headroom_px as f32 + unfixed.pill_y + unfixed.pill_h;
+        assert!(
+            unfixed_pill_bottom > actual_thumb_top_active,
+            "expected pre-fix geometry ({unfixed_pill_bottom}) to overlap thumb top ({actual_thumb_top_active})"
         );
     }
 }

@@ -23,6 +23,28 @@ use crate::logic::smtc::SmtcMetaSnapshot;
 
 use super::ShellView;
 
+/// プレイリストキュー復元で個別 `playlist_items` 取得に失敗したエラー一覧を通知文面へ要約する。
+pub(super) fn format_playlist_restore_failures(failures: &[(i64, String)]) -> Option<String> {
+    if failures.is_empty() {
+        return None;
+    }
+    const MAX_SHOWN: usize = 3;
+    let shown: Vec<String> = failures
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|(playlist_id, err)| format!("#{playlist_id}: {err}"))
+        .collect();
+    if failures.len() > MAX_SHOWN {
+        Some(format!(
+            "{} (+{})",
+            shown.join(", "),
+            failures.len() - MAX_SHOWN
+        ))
+    } else {
+        Some(shown.join(", "))
+    }
+}
+
 /// キュー連続再生開始時のレジューム設定（Issue #426: 常に先頭 0.0 秒から開始する）。
 pub(super) const QUEUE_START_RESUME: bool = false;
 
@@ -46,16 +68,26 @@ impl ShellView {
                     let temp = workflow::queue::queue_load(&db).await;
                     let pl_states = workflow::queue::queue_playlist_load(&db).await;
                     let mut restored_pls = Vec::new();
+                    let mut failed_pls = Vec::new();
                     let pl_err = match pl_states {
                         Ok(states) => {
                             for state in states {
-                                if let Ok(entries) =
-                                    workflow::playlist::playlist_items(state.playlist_id, &db).await
+                                match workflow::playlist::playlist_items(state.playlist_id, &db)
+                                    .await
                                 {
-                                    restored_pls.push((state, entries));
+                                    Ok(entries) => restored_pls.push((state, entries)),
+                                    Err(e) => {
+                                        let err_msg = e.to_string();
+                                        tracing::warn!(
+                                            playlist_id = state.playlist_id,
+                                            error = %err_msg,
+                                            "プレイリストキューの復元項目取得に失敗"
+                                        );
+                                        failed_pls.push((state.playlist_id, err_msg));
+                                    }
                                 }
                             }
-                            None
+                            format_playlist_restore_failures(&failed_pls)
                         }
                         Err(e) => Some(e.to_string()),
                     };
@@ -853,5 +885,29 @@ mod tests {
                 ..Default::default()
             },
         ));
+    }
+
+    /// GU-13: プレイリスト復元失敗の要約文面が空・単一・複数・上限超過を正しく扱うことを確認する。
+    #[test]
+    fn format_playlist_restore_failures_summarizes_errors() {
+        assert_eq!(super::format_playlist_restore_failures(&[]), None);
+
+        let single = vec![(10, "io error".to_string())];
+        assert_eq!(
+            super::format_playlist_restore_failures(&single),
+            Some("#10: io error".to_string())
+        );
+
+        let many = vec![
+            (1, "e1".to_string()),
+            (2, "e2".to_string()),
+            (3, "e3".to_string()),
+            (4, "e4".to_string()),
+            (5, "e5".to_string()),
+        ];
+        assert_eq!(
+            super::format_playlist_restore_failures(&many),
+            Some("#1: e1, #2: e2, #3: e3 (+2)".to_string())
+        );
     }
 }

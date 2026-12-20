@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 import sys
@@ -107,16 +108,28 @@ def _create_temp_version_repo(root: Path, versions: dict[str, str]) -> None:
     )
 
 
+def _make_minisign_sig(filename: str) -> str:
+    sig_line = base64.b64encode(b"sig-body").decode("ascii")
+    global_sig_line = base64.b64encode(b"global-sig").decode("ascii")
+    sig_text = (
+        "untrusted comment: signature from minisign secret key\n"
+        f"{sig_line}\n"
+        f"trusted comment: timestamp:1700000000\tfile:{filename}\tprehashed\n"
+        f"{global_sig_line}\n"
+    )
+    return base64.b64encode(sig_text.encode("utf-8")).decode("ascii")
+
+
 def _create_valid_dist(
     dist: Path,
-    repo: str = "owner/yt-browser",
+    repo: str = "Tkg-tamagohan/yt-browser",
     tag: str = "v1.2.3",
     exe_name: str = "yt-browser_1.2.3_x64-setup.exe",
     extra_ext_files: dict[str, str] | None = None,
 ) -> None:
     dist.mkdir(parents=True, exist_ok=True)
     (dist / exe_name).write_bytes(b"exe")
-    _write_text(dist / f"{exe_name}.sig", "sig-win\n")
+    _write_text(dist / f"{exe_name}.sig", _make_minisign_sig(exe_name) + "\n")
     manifest = make_latest_json.build_manifest(
         repo, tag, dist, pub_date="2026-01-01T00:00:00Z"
     )

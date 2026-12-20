@@ -139,11 +139,10 @@ struct PlayerWindowApp {
     link: Arc<WindowPlaybackLink>,
     title: String,
     last_window_title: String,
-    window: Option<Arc<Window>>,
+    // Drop 順を明示するため `surface` → `renderer`（非 Windows の `instance` 含む）→ `window`
+    // の順に宣言し、HWND / ネイティブウィンドウより先に swapchain と device を解放する。
     #[cfg(windows)]
     surface: Option<D3d11WindowSurface>,
-    #[cfg(not(windows))]
-    instance: Option<wgpu::Instance>,
     #[cfg(not(windows))]
     surface: Option<wgpu::Surface<'static>>,
     #[cfg(not(windows))]
@@ -153,6 +152,9 @@ struct PlayerWindowApp {
     #[cfg(not(windows))]
     sdr_surface_format: Option<wgpu::TextureFormat>,
     renderer: Option<Arc<GpuYuvRenderer>>,
+    #[cfg(not(windows))]
+    instance: Option<wgpu::Instance>,
+    window: Option<Arc<Window>>,
     current_frame: Option<TimedYuv420Frame>,
     current_frame_presented: bool,
     current_generation: Option<u64>,
@@ -210,6 +212,12 @@ struct PlayerWindowApp {
     cached_seek_track_width: Option<CachedSeekTrackWidth>,
     #[cfg(test)]
     overlay_key_build_count: u64,
+    #[cfg(test)]
+    test_reconfigure_result: Option<bool>,
+    #[cfg(test)]
+    test_window_hidden_override: Option<bool>,
+    #[cfg(test)]
+    test_redraw_request_count: u64,
     last_seen_overlay_snapshot_revision: u64,
     right_click_tracker: RightClickPauseTracker,
     reference_area_px: f64,
@@ -240,11 +248,8 @@ impl PlayerWindowApp {
             link,
             last_window_title: title.clone(),
             title,
-            window: None,
             #[cfg(windows)]
             surface: None,
-            #[cfg(not(windows))]
-            instance: None,
             #[cfg(not(windows))]
             surface: None,
             #[cfg(not(windows))]
@@ -254,6 +259,9 @@ impl PlayerWindowApp {
             #[cfg(not(windows))]
             sdr_surface_format: None,
             renderer: None,
+            #[cfg(not(windows))]
+            instance: None,
+            window: None,
             current_frame: None,
             current_frame_presented: false,
             current_generation: None,
@@ -306,6 +314,12 @@ impl PlayerWindowApp {
             cached_seek_track_width: None,
             #[cfg(test)]
             overlay_key_build_count: 0,
+            #[cfg(test)]
+            test_reconfigure_result: None,
+            #[cfg(test)]
+            test_window_hidden_override: None,
+            #[cfg(test)]
+            test_redraw_request_count: 0,
             last_seen_overlay_snapshot_revision: 0,
             right_click_tracker: RightClickPauseTracker::default(),
             reference_area_px: 480.0 * 270.0,
@@ -1485,6 +1499,13 @@ impl Drop for PlayerWindowApp {
         self.shutdown_smtc();
         self.execution_state.set_active(false);
         self.restore_cursor_and_release_interaction();
+        // `window`（HWND / ネイティブウィンドウ）より先に `surface` → `renderer` を明示解放する。
+        self.surface = None;
+        self.renderer = None;
+        #[cfg(not(windows))]
+        {
+            self.instance = None;
+        }
     }
 }
 

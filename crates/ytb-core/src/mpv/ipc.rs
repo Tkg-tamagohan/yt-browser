@@ -780,7 +780,7 @@ fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mute
         }
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
-        tracing::debug!(line, "mpv IPC: 解釈不能な行をスキップ");
+        tracing::debug!(line_len = line.len(), "mpv IPC: 解釈不能な行をスキップ");
         return;
     };
     let Value::Object(mut map) = v else {
@@ -1699,5 +1699,77 @@ mod bounded_read_tests {
                 "unexpected error for {invalid:?}: {err:?}"
             );
         }
+    }
+
+    /// CR-06: 解釈不能な IPC 行をスキップするログには `line_len` のみを記録し、
+    /// 生の行本文を一切出力しない。
+    #[test]
+    fn cr06_unparseable_ipc_line_logs_length_only() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureSubscriber {
+            events: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        }
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct MapVisitor(BTreeMap<String, String>);
+                impl tracing::field::Visit for MapVisitor {
+                    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                        self.0.insert(field.name().to_string(), value.to_string());
+                    }
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        self.0.insert(field.name().to_string(), value.to_string());
+                    }
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0
+                            .insert(field.name().to_string(), format!("{value:?}"));
+                    }
+                }
+                let mut visitor = MapVisitor(BTreeMap::new());
+                event.record(&mut visitor);
+                self.events.lock().unwrap().push(visitor.0);
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let synthetic_secret = format!("{}{}", "tok_test_", "runtime_secret_98765");
+        let line = format!("{{not-json {synthetic_secret}");
+        let (tx, _rx) = mpsc::channel(4);
+        let pending = Arc::new(Mutex::new(PendingMap::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            events: Arc::clone(&events),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            dispatch_line(&line, &tx, &pending);
+        });
+
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let fields = &captured[0];
+        assert_eq!(
+            fields.get("line_len").map(String::as_str),
+            Some(line.len().to_string().as_str())
+        );
+        assert!(!fields.contains_key("line"), "生行フィールドを出さないこと");
+        assert!(
+            fields.values().all(|v| !v.contains(&synthetic_secret)),
+            "ログ値に生本文が含まれないこと: {fields:?}"
+        );
     }
 }

@@ -2245,6 +2245,7 @@ fn build_i512_reconnect_test_state(
         stream_positions: Mutex::new((None, None)),
         reconnect_signal: None,
         after_reopen_for_reconnect_hook: None,
+        after_reopen_for_seek_hook: None,
     };
     (state, video_stream)
 }
@@ -2754,6 +2755,7 @@ fn demux_lock_03_local_positions_reset_on_seek_jump_and_reconnect() {
         stream_positions: Mutex::new((None, None)),
         reconnect_signal: None,
         after_reopen_for_reconnect_hook: None,
+        after_reopen_for_seek_hook: None,
     };
 
     // note_packet_position は state.stream_positions を触らず local_positions のみ更新する
@@ -3193,4 +3195,156 @@ fn demux_recon_badge_02_attempt_reconnect_episode_all_outcomes_and_prechecks() {
         assert!(!signal.is_active());
         assert_eq!(*edges.lock().expect("edges lock"), vec![true, false]);
     }
+}
+
+#[test]
+fn pm04_stream_duration_excludes_nopts_and_non_positive() {
+    assert_eq!(
+        valid_stream_duration(
+            ffmpeg::ffi::AV_NOPTS_VALUE,
+            ffmpeg::Rational::new(1, 90_000)
+        ),
+        0.0
+    );
+    assert_eq!(
+        valid_stream_duration(0, ffmpeg::Rational::new(1, 90_000)),
+        0.0
+    );
+    assert_eq!(
+        valid_stream_duration(-100, ffmpeg::Rational::new(1, 90_000)),
+        0.0
+    );
+    assert_eq!(
+        valid_stream_duration(90_000, ffmpeg::Rational::new(1, 0)),
+        0.0
+    );
+    assert_eq!(
+        valid_stream_duration(90_000, ffmpeg::Rational::new(-1, 1000)),
+        0.0
+    );
+    assert_eq!(
+        valid_stream_duration(90_000, ffmpeg::Rational::new(0, 1)),
+        0.0
+    );
+    assert_eq!(
+        valid_stream_duration(90_000, ffmpeg::Rational::new(1, 90_000)),
+        1.0
+    );
+}
+
+#[test]
+fn pm05_seek_interrupted_after_reopen_skips_eof_and_stale_error_event() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let clip = TempTestFile::new("flv");
+    let status = Command::new(ffmpeg_executable())
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=64x64:r=10:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=3.0",
+            "-c:v",
+            "flv1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(clip.path())
+        .status()
+        .expect("ffmpeg を実行できること");
+    assert!(status.success(), "テスト用 flv クリップ生成に失敗");
+    let clip_bytes = std::fs::read(clip.path()).expect("read clip");
+
+    // 途中切断なしの seekable=0 の HTTP 入力で初回 perform_seek を失敗させ、
+    // ローカル clip への reopen_input 成功後にフックで pending_controls=1 を立てる。
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_server_thread = Arc::clone(&stop_server);
+    let server = thread::spawn(move || {
+        while !stop_server_thread.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            if stop_server_thread.load(Ordering::Acquire) {
+                break;
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: none\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                clip_bytes.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&clip_bytes);
+            let _ = stream.flush();
+        }
+    });
+
+    let mut lavf = BTreeMap::new();
+    lavf.insert("reconnect".to_string(), "0".to_string());
+    lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+    lavf.insert("seekable".to_string(), "0".to_string());
+    let remote_input = MediaInput::remote(
+        format!("http://{addr}/nonseekable.flv"),
+        BTreeMap::new(),
+        lavf,
+    );
+    let mut ictx = open_media_input_with_interrupts(
+        &remote_input,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("open non-seekable http input");
+
+    let (mut state, video_stream) = build_i512_reconnect_test_state(MediaInput::local(clip.path()));
+    state.duration_seconds = 3.0;
+    let hook_called = Arc::new(AtomicBool::new(false));
+    let hook_called_cb = Arc::clone(&hook_called);
+    state.after_reopen_for_seek_hook = Some(Arc::new(move |st| {
+        hook_called_cb.store(true, Ordering::Release);
+        st.pending_controls.store(1, Ordering::SeqCst);
+    }));
+    state.pending_controls.store(1, Ordering::SeqCst);
+
+    let mut eof = false;
+    let mut local_positions = (None, None);
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let succeeded = process_control(
+        &mut ictx,
+        &state,
+        DemuxControl::Seek {
+            target_seconds: 2.5,
+            generation: 1,
+            cache_leading_frames: false,
+            ack: ack_tx,
+        },
+        &mut eof,
+        &mut local_positions,
+    );
+
+    stop_server.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = server.join();
+
+    let ack_result = ack_rx.recv().expect("seek ack");
+    assert!(
+        hook_called.load(Ordering::Acquire),
+        "reopen 後のフックが呼ばれること (succeeded={succeeded}, ack={ack_result:?})"
+    );
+    assert!(!succeeded);
+    assert!(ack_result.is_err());
+    assert!(!eof, "reopen 後の中断では eof=true にしないこと");
+    assert!(
+        video_stream.is_empty(),
+        "reopen 後の中断では旧 DemuxEvent::Error を送出しないこと"
+    );
 }

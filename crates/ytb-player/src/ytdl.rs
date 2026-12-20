@@ -1,10 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -19,6 +24,31 @@ use crate::subtitle::{
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const DEFAULT_YTDL_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_YTDL_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_YTDL_STDERR_BYTES: usize = 1024 * 1024;
+const DEFAULT_PIPE_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PIPE_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct YtdlExecLimits {
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    pipe_join_timeout: Duration,
+}
+
+impl Default for YtdlExecLimits {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_YTDL_TIMEOUT,
+            max_stdout_bytes: DEFAULT_MAX_YTDL_STDOUT_BYTES,
+            max_stderr_bytes: DEFAULT_MAX_YTDL_STDERR_BYTES,
+            pipe_join_timeout: DEFAULT_PIPE_JOIN_TIMEOUT,
+        }
+    }
+}
 
 /// yt-dlp 呼び出し設定。`raw_options` は mpv `--ytdl-raw-options` の値を保持する。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +225,7 @@ impl Drop for PipeCloseGuard {
 pub struct YtdlResolver {
     options: YtdlOptions,
     cancel: Option<CancelToken>,
+    limits: YtdlExecLimits,
     diagnostics: Mutex<Vec<YtdlDiagnostic>>,
 }
 
@@ -203,6 +234,7 @@ impl YtdlResolver {
         Self {
             options,
             cancel: None,
+            limits: YtdlExecLimits::default(),
             diagnostics: Mutex::new(Vec::new()),
         }
     }
@@ -215,6 +247,17 @@ impl YtdlResolver {
         Self {
             options,
             cancel: Some(cancel),
+            limits: YtdlExecLimits::default(),
+            diagnostics: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits_for_test(options: YtdlOptions, limits: YtdlExecLimits) -> Self {
+        Self {
+            options,
+            cancel: None,
+            limits,
             diagnostics: Mutex::new(Vec::new()),
         }
     }
@@ -253,58 +296,63 @@ impl StreamResolver for YtdlResolver {
         let mut command = Command::new(&self.options.executable);
         command
             .args(&args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
+        configure_child_command(&mut command);
+        let mut tree_guard = ChildProcessTreeGuard::prepare();
         let mut child = command.spawn().map_err(|error| {
             YtbError::StreamResolution(format!(
                 "yt-dlp を起動できません（{}）: {error}",
                 self.options.executable
             ))
         })?;
-        let mut stdout = child.stdout.take().ok_or_else(|| {
-            YtbError::StreamResolution("yt-dlp stdout pipe を取得できません".to_string())
-        })?;
-        let mut stderr = child.stderr.take().ok_or_else(|| {
-            YtbError::StreamResolution("yt-dlp stderr pipe を取得できません".to_string())
-        })?;
+        tree_guard.attach(&child);
+        let Some(stdout) = child.stdout.take() else {
+            tree_guard.terminate(&mut child);
+            return Err(YtbError::StreamResolution(
+                "yt-dlp stdout pipe を取得できません".to_string(),
+            ));
+        };
+        let Some(stderr) = child.stderr.take() else {
+            tree_guard.terminate(&mut child);
+            return Err(YtbError::StreamResolution(
+                "yt-dlp stderr pipe を取得できません".to_string(),
+            ));
+        };
+        let wake = self.cancel.clone().unwrap_or_default();
         let open_pipes = Arc::new(AtomicUsize::new(2));
-        let stdout_guard = PipeCloseGuard {
-            open_pipes: Arc::clone(&open_pipes),
-            cancel: self.cancel.clone(),
-        };
-        let stderr_guard = PipeCloseGuard {
-            open_pipes: Arc::clone(&open_pipes),
-            cancel: self.cancel.clone(),
-        };
-        let stdout_reader = std::thread::spawn(move || {
-            let _guard = stdout_guard;
-            let mut output = Vec::new();
-            stdout.read_to_end(&mut output).map(|_| output)
-        });
-        let stderr_reader = std::thread::spawn(move || {
-            let _guard = stderr_guard;
-            let mut output = Vec::new();
-            stderr.read_to_end(&mut output).map(|_| output)
-        });
-        let status = wait_for_child_exit(&mut child, &open_pipes, self.cancel.as_ref())?;
-        let stdout = stdout_reader
-            .join()
-            .map_err(|_| {
-                YtbError::StreamResolution("yt-dlp stdout 読み取りに失敗しました".to_string())
-            })?
-            .map_err(|error| {
-                YtbError::StreamResolution(format!("yt-dlp stdout を読めません: {error}"))
-            })?;
-        let stderr = stderr_reader
-            .join()
-            .map_err(|_| {
-                YtbError::StreamResolution("yt-dlp stderr 読み取りに失敗しました".to_string())
-            })?
-            .map_err(|error| {
-                YtbError::StreamResolution(format!("yt-dlp stderr を読めません: {error}"))
-            })?;
+        let stdout_exceeded = Arc::new(AtomicBool::new(false));
+        let stdout_rx = spawn_pipe_reader(
+            stdout,
+            self.limits.max_stdout_bytes,
+            true,
+            Some(Arc::clone(&stdout_exceeded)),
+            Arc::clone(&open_pipes),
+            wake.clone(),
+        );
+        let stderr_rx = spawn_pipe_reader(
+            stderr,
+            self.limits.max_stderr_bytes,
+            false,
+            None,
+            Arc::clone(&open_pipes),
+            wake.clone(),
+        );
+        let status = wait_for_child_exit_with_limits(
+            &mut child,
+            &tree_guard,
+            &open_pipes,
+            &wake,
+            self.cancel.as_ref(),
+            &stdout_exceeded,
+            self.limits.timeout,
+        )?;
+        let pipe_deadline = Instant::now() + self.limits.pipe_join_timeout;
+        let stdout =
+            collect_pipe_output(&stdout_rx, pipe_deadline, "stdout", &mut child, &tree_guard)?;
+        let stderr =
+            collect_pipe_output(&stderr_rx, pipe_deadline, "stderr", &mut child, &tree_guard)?;
         let output = std::process::Output {
             status,
             stdout,
@@ -330,42 +378,349 @@ impl StreamResolver for YtdlResolver {
     }
 }
 
+enum PipeReadResult {
+    Ok(Vec<u8>),
+    LimitExceeded,
+    IoError(std::io::Error),
+}
+
+fn spawn_pipe_reader(
+    mut reader: impl Read + Send + 'static,
+    limit: usize,
+    abort_on_limit: bool,
+    exceeded_flag: Option<Arc<AtomicBool>>,
+    open_pipes: Arc<AtomicUsize>,
+    wake: CancelToken,
+) -> mpsc::Receiver<PipeReadResult> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _guard = PipeCloseGuard {
+            open_pipes,
+            cancel: Some(wake.clone()),
+        };
+        let mut output = Vec::new();
+        let mut buf = vec![0u8; PIPE_READ_CHUNK_BYTES];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(PipeReadResult::Ok(output));
+                    break;
+                }
+                Ok(n) => {
+                    if output.len().saturating_add(n) <= limit {
+                        output.extend_from_slice(&buf[..n]);
+                    } else if abort_on_limit {
+                        if let Some(flag) = &exceeded_flag {
+                            flag.store(true, Ordering::Release);
+                        }
+                        wake.notify_state_change();
+                        let _ = tx.send(PipeReadResult::LimitExceeded);
+                        break;
+                    } else {
+                        // stderr は上限までのみ保持し、超過分はパイプ詰まり防止のため読み捨てる。
+                        let remain = limit.saturating_sub(output.len());
+                        if remain > 0 {
+                            output.extend_from_slice(&buf[..remain]);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = tx.send(PipeReadResult::IoError(error));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn collect_pipe_output(
+    rx: &mpsc::Receiver<PipeReadResult>,
+    deadline: Instant,
+    label: &str,
+    child: &mut Child,
+    tree_guard: &ChildProcessTreeGuard,
+) -> Result<Vec<u8>, YtbError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(PipeReadResult::Ok(bytes)) => Ok(bytes),
+        Ok(PipeReadResult::LimitExceeded) => {
+            tree_guard.terminate(child);
+            Err(YtbError::StreamResolution(format!(
+                "yt-dlp {label} が上限サイズを超えました"
+            )))
+        }
+        Ok(PipeReadResult::IoError(error)) => Err(YtbError::StreamResolution(format!(
+            "yt-dlp {label} を読めません: {error}"
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(YtbError::StreamResolution(format!(
+            "yt-dlp {label} 読み取りに失敗しました"
+        ))),
+        Err(RecvTimeoutError::Timeout) => {
+            tree_guard.terminate(child);
+            Err(YtbError::StreamResolution(format!(
+                "yt-dlp {label} の読み取りがタイムアウトしました"
+            )))
+        }
+    }
+}
+
+fn configure_child_command(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+}
+
+/// 子プロセスおよびその子孫プロセスツリーを終了させるためのガード。
+/// Windows では子プロセス専用 Job Object（`KILL_ON_JOB_CLOSE`、親プロセス非登録、
+/// `BREAKAWAY_OK` 非付与）、Unix では独立プロセスグループへの `SIGKILL` を使用する。
+struct ChildProcessTreeGuard {
+    #[cfg(windows)]
+    job: Option<windows_sys::Win32::Foundation::HANDLE>,
+    #[cfg(unix)]
+    pgid: Option<u32>,
+}
+
+impl ChildProcessTreeGuard {
+    /// `command.spawn()` 前に終了管理リソースを準備する。
+    /// Windows では `CreateJobObjectW` + `SetInformationJobObject` を前倒しし、
+    /// `spawn()` から `AssignProcessToJobObject` までの未登録窓を最小化する
+    /// （`spawn()` 失敗時は `Drop` で `CloseHandle` される）。
+    #[cfg(windows)]
+    fn prepare() -> Self {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: NULL セキュリティ属性（既定 DACL・非継承）および無名 Job の生成。
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            // SAFETY: 直前の Win32 API エラーコード取得のみで副作用はない。
+            let err = unsafe { GetLastError() };
+            tracing::warn!(
+                win32_error = err,
+                "yt-dlp 終了管理用 Win32 Job Object の生成に失敗しました（child.kill で継続）"
+            );
+            return Self { job: None };
+        }
+        // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` はゼロ初期化可能な C 構造体。
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `handle` は直前の `CreateJobObjectW` が返した有効なローカル所有ハンドルで、
+        // `info` の正確なバイト長を渡している。所有権移転は発生しない。
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set_ok == 0 {
+            // SAFETY: 直前の Win32 API エラーコード取得のみで副作用はない。
+            let err = unsafe { GetLastError() };
+            // SAFETY: `handle` は直前の `CreateJobObjectW` で取得したローカル所有の有効な
+            // Job Object ハンドルであり、失敗経路で 1 回だけ閉じて解放する。
+            unsafe {
+                CloseHandle(handle);
+            }
+            tracing::warn!(
+                win32_error = err,
+                "yt-dlp 用 Win32 Job Object への KILL_ON_JOB_CLOSE 設定に失敗しました（child.kill で継続）"
+            );
+            return Self { job: None };
+        }
+        Self { job: Some(handle) }
+    }
+
+    #[cfg(windows)]
+    fn attach(&mut self, child: &Child) {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let Some(handle) = self.job else {
+            return;
+        };
+        let process_handle = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        // SAFETY: `handle` は有効な Job Object、`process_handle` は生存中 `child` が所有するプロセスハンドル。
+        // 親プロセス自身（`GetCurrentProcess()`）は登録しない。
+        let assign_ok = unsafe { AssignProcessToJobObject(handle, process_handle) };
+        if assign_ok == 0 {
+            // SAFETY: 直前の Win32 API エラーコード取得のみで副作用はない。
+            let err = unsafe { GetLastError() };
+            if let Some(owned_handle) = self.job.take() {
+                // SAFETY: `owned_handle` は `prepare` で取得したローカル所有の有効な
+                // Job Object ハンドルであり、`take()` により失敗経路で 1 回だけ閉じて解放する。
+                unsafe {
+                    CloseHandle(owned_handle);
+                }
+            }
+            tracing::debug!(
+                win32_error = err,
+                "yt-dlp の Win32 Job Object 登録に失敗しました（短命終了または制約環境、child.kill で継続）"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn prepare() -> Self {
+        Self { pgid: None }
+    }
+
+    #[cfg(unix)]
+    fn attach(&mut self, child: &Child) {
+        self.pgid = Some(child.id());
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn prepare() -> Self {
+        Self {}
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn attach(&mut self, _child: &Child) {}
+
+    #[cfg(test)]
+    fn none() -> Self {
+        #[cfg(windows)]
+        {
+            Self { job: None }
+        }
+        #[cfg(unix)]
+        {
+            Self { pgid: None }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Self {}
+        }
+    }
+
+    fn terminate(&self, child: &mut Child) {
+        #[cfg(windows)]
+        {
+            let mut killed_tree = false;
+            if let Some(handle) = self.job {
+                // SAFETY: `handle` は本ガードが所有する有効な Job Object ハンドルであり、
+                // 配下の yt-dlp と子孫プロセスを一括終了する。
+                killed_tree = unsafe {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(handle, 1)
+                } != 0;
+            }
+            if !killed_tree {
+                let _ = child.kill();
+            }
+        }
+        #[cfg(unix)]
+        {
+            let killed_group = self.pgid.is_some_and(|pgid| {
+                Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pgid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            });
+            if !killed_group {
+                let _ = child.kill();
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+}
+
+impl Drop for ChildProcessTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(handle) = self.job.take() {
+            // SAFETY: 本ガードが所有する Job Object ハンドルをドロップ時に 1 回だけ閉じる。
+            // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` により残留子孫プロセスも回収される。
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn wait_for_child_exit(
     child: &mut Child,
     open_pipes: &AtomicUsize,
     cancel: Option<&CancelToken>,
 ) -> Result<ExitStatus, YtbError> {
-    let Some(token) = cancel else {
-        return child.wait().map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            YtbError::StreamResolution(format!("yt-dlp の終了状態を取得できません: {error}"))
-        });
-    };
+    let wake = cancel.cloned().unwrap_or_else(CancelToken::new);
+    let stdout_exceeded = AtomicBool::new(false);
+    let tree_guard = ChildProcessTreeGuard::none();
+    wait_for_child_exit_with_limits(
+        child,
+        &tree_guard,
+        open_pipes,
+        &wake,
+        cancel,
+        &stdout_exceeded,
+        DEFAULT_YTDL_TIMEOUT,
+    )
+}
+
+fn wait_for_child_exit_with_limits(
+    child: &mut Child,
+    tree_guard: &ChildProcessTreeGuard,
+    open_pipes: &AtomicUsize,
+    wake: &CancelToken,
+    cancel: Option<&CancelToken>,
+    stdout_exceeded: &AtomicBool,
+    timeout: Duration,
+) -> Result<ExitStatus, YtbError> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let observed_epoch = token.epoch();
-        if token.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let observed_epoch = wake.epoch();
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            tree_guard.terminate(child);
             return Err(YtbError::StreamResolution(
                 "yt-dlp 解決がキャンセルされました".to_string(),
+            ));
+        }
+        if stdout_exceeded.load(Ordering::Acquire) {
+            tree_guard.terminate(child);
+            return Err(YtbError::StreamResolution(
+                "yt-dlp stdout が上限サイズを超えました".to_string(),
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            tree_guard.terminate(child);
+            return Err(YtbError::StreamResolution(
+                "yt-dlp 解決がタイムアウトしました".to_string(),
             ));
         }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
-                // パイプ EOF 到達後はカーネル側の終了反映まで極短待機し、通常時はパイプ EOF または
-                // CancelToken::cancel() で即起床する。外部 AtomicBool 互換のため上限 20ms で再点検する。
-                let wait_slice = if open_pipes.load(Ordering::Acquire) == 0 {
+                // パイプ EOF 到達後はカーネル側の終了反映まで極短待機し、通常時はパイプ EOF・
+                // 上限超過・CancelToken::cancel() で即起床する。外部 AtomicBool 互換のため上限 20ms で再点検する。
+                let base_slice = if open_pipes.load(Ordering::Acquire) == 0 {
                     Duration::from_millis(2)
                 } else {
                     Duration::from_millis(20)
                 };
-                token.wait_for_change_or_timeout(observed_epoch, wait_slice);
+                let wait_slice = base_slice.min(deadline.saturating_duration_since(now));
+                wake.wait_for_change_or_timeout(observed_epoch, wait_slice);
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                tree_guard.terminate(child);
                 return Err(YtbError::StreamResolution(format!(
                     "yt-dlp の終了状態を取得できません: {error}"
                 )));
@@ -424,7 +779,7 @@ pub fn expand_ytdl_raw_options(input: &str) -> Vec<String> {
     args
 }
 
-fn split_mpv_list(input: &str) -> Vec<String> {
+pub(crate) fn split_mpv_list(input: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -1406,6 +1761,360 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "CancelToken で長時間プロセスが即座に打ち切られること"
+        );
+    }
+
+    #[cfg(windows)]
+    fn write_test_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        std::fs::write(&path, format!("@echo off\r\n{body}\r\n")).expect("write cmd script");
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_test_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(format!("{name}.sh"));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write sh script");
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        path
+    }
+
+    #[test]
+    fn pm06_resolve_times_out_and_terminates_hanging_child() {
+        assert_eq!(DEFAULT_YTDL_TIMEOUT, Duration::from_secs(30));
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(windows)]
+        let script = write_test_script(dir.path(), "hang", "ping -n 30 127.0.0.1 >nul");
+        #[cfg(unix)]
+        let script = write_test_script(dir.path(), "hang", "sleep 30");
+
+        let resolver = YtdlResolver::with_limits_for_test(
+            YtdlOptions {
+                enabled: true,
+                executable: script.to_string_lossy().into_owned(),
+                ..YtdlOptions::default()
+            },
+            YtdlExecLimits {
+                timeout: Duration::from_millis(300),
+                ..YtdlExecLimits::default()
+            },
+        );
+        let started = Instant::now();
+        let err = resolver
+            .resolve("https://www.youtube.com/watch?v=timeout", "best")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("タイムアウト"),
+            "タイムアウト時は専用エラーを返すこと: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "タイムアウト後に長時間プロセスを終了させること: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pm06_resolve_rejects_oversized_stdout_without_unbounded_alloc() {
+        assert_eq!(DEFAULT_MAX_YTDL_STDOUT_BYTES, 16 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_YTDL_STDERR_BYTES, 1024 * 1024);
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(windows)]
+        let script = write_test_script(
+            dir.path(),
+            "oversize",
+            "for /L %%i in (1,1,2000) do echo 0123456789012345678901234567890123456789012345678901234567890123456789",
+        );
+        #[cfg(unix)]
+        let script = write_test_script(
+            dir.path(),
+            "oversize",
+            "i=0; while [ $i -lt 2000 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123456789; i=$((i+1)); done",
+        );
+
+        let resolver = YtdlResolver::with_limits_for_test(
+            YtdlOptions {
+                enabled: true,
+                executable: script.to_string_lossy().into_owned(),
+                ..YtdlOptions::default()
+            },
+            YtdlExecLimits {
+                timeout: Duration::from_secs(10),
+                max_stdout_bytes: 32 * 1024,
+                ..YtdlExecLimits::default()
+            },
+        );
+        let err = resolver
+            .resolve("https://www.youtube.com/watch?v=oversize", "best")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("上限サイズ"),
+            "stdout 上限超過時は上限エラーで拒否すること: {err}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn is_windows_pid_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: 対象 PID の終了確認のみを最小権限で問い合わせる。
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // SAFETY: 直前の Win32 API エラーコード取得のみで副作用はない。
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INVALID_PARAMETER {
+                return false;
+            }
+            panic!("OpenProcess(pid={pid}) が想定外エラーで失敗しました: win32_error={err}");
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` は有効なプロセスハンドル、`&mut exit_code` は有効な書き込み先。
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        // SAFETY: `handle` は直前の `OpenProcess` で取得したローカル所有ハンドルで 1 回だけ閉じる。
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+
+    #[cfg(windows)]
+    struct WindowsKillProcessOnDrop(u32);
+
+    #[cfg(windows)]
+    impl Drop for WindowsKillProcessOnDrop {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
+
+            if !is_windows_pid_alive(self.0) {
+                return;
+            }
+            // SAFETY: テスト失敗時に残留したテスト用孫プロセスのみを終了させる後片付け。
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, self.0) };
+            if !handle.is_null() {
+                // SAFETY: `handle` は直前の `OpenProcess` で取得した有効なローカル所有ハンドル。
+                unsafe {
+                    let _ = TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct UnixKillGroupOnDrop(u32);
+
+    #[cfg(unix)]
+    impl Drop for UnixKillGroupOnDrop {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", self.0)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_unix_pid_alive(pid: u32) -> bool {
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !alive {
+            return false;
+        }
+        // Linux/macOS で回収待ちゾンビ（Z）を生存と誤判定しないように状態を確認する。
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                let trimmed = stat.trim();
+                !trimmed.is_empty() && !trimmed.starts_with('Z')
+            }
+            _ => true,
+        }
+    }
+
+    #[test]
+    fn pm06_resolve_does_not_hang_when_grandchild_holds_stdout_pipe() {
+        #[cfg(windows)]
+        if let Some(pid_file) = std::env::var_os("YTB_PM06_GRANDCHILD_PID_FILE") {
+            // 親側 Job Object による孫プロセス終了を検証するため、ここでは意図的に wait せず
+            // stdout パイプを保持させたまま即座に終了する。
+            #[allow(clippy::zombie_processes)]
+            let grandchild = Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn grandchild ping");
+            let pid_path = std::path::PathBuf::from(pid_file);
+            let tmp_path = pid_path.with_extension("pid.tmp");
+            std::fs::write(&tmp_path, grandchild.id().to_string()).expect("write tmp pid");
+            std::fs::rename(&tmp_path, &pid_path).expect("rename pid");
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(windows)]
+        let pid_path = dir.path().join("grandchild.pid");
+        #[cfg(windows)]
+        let script = {
+            let exe = std::env::current_exe().expect("current_exe");
+            // PowerShell 起動遅延や CI 負荷でタイムアウト判定がぶれないよう、テスト実行体経由で
+            // stdout パイプを継承した孫プロセスを起動し、PID 書き出し完了後に親を終了させる。
+            let exe_cmd = exe.to_string_lossy().replace('%', "%%");
+            let pid_cmd = pid_path.to_string_lossy().replace('%', "%%");
+            write_test_script(
+                dir.path(),
+                "grandchild",
+                &format!(
+                    "set \"YTB_PM06_GRANDCHILD_PID_FILE={pid_cmd}\"\r\n\
+                     \"{exe_cmd}\" --exact ytdl::tests::pm06_resolve_does_not_hang_when_grandchild_holds_stdout_pipe --nocapture\r\n\
+                     exit /b 0"
+                ),
+            )
+        };
+        #[cfg(unix)]
+        let script = write_test_script(dir.path(), "grandchild", "sleep 30 &\nexit 0");
+
+        let resolver = YtdlResolver::with_limits_for_test(
+            YtdlOptions {
+                enabled: true,
+                executable: script.to_string_lossy().into_owned(),
+                ..YtdlOptions::default()
+            },
+            YtdlExecLimits {
+                timeout: Duration::from_secs(10),
+                pipe_join_timeout: Duration::from_millis(300),
+                ..YtdlExecLimits::default()
+            },
+        );
+        let started = Instant::now();
+        let err = resolver
+            .resolve("https://www.youtube.com/watch?v=grandchild", "best")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("タイムアウト"),
+            "孫プロセスが stdout を保持しても有界タイムアウトで打ち切ること: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "孫プロセスによるハングを起こさないこと: {:?}",
+            started.elapsed()
+        );
+        #[cfg(windows)]
+        {
+            let grandchild_pid: u32 = std::fs::read_to_string(&pid_path)
+                .expect("孫プロセス PID ファイルが作成されていること")
+                .trim()
+                .parse()
+                .expect("孫プロセス PID を数値解析できること");
+            let _cleanup = WindowsKillProcessOnDrop(grandchild_pid);
+            let exit_deadline = Instant::now() + Duration::from_secs(5);
+            while is_windows_pid_alive(grandchild_pid) {
+                assert!(
+                    Instant::now() < exit_deadline,
+                    "タイムアウト終了後に孫プロセスが生存したままです: pid={grandchild_pid}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pm06_unix_terminate_kills_process_group_and_keeps_caller_alive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_path = dir.path().join("grandchild.pid");
+        let script = write_test_script(
+            dir.path(),
+            "pg_grandchild",
+            "sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\nsleep 30",
+        );
+
+        let mut command = Command::new(&script);
+        command
+            .arg(&pid_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child_command(&mut command);
+
+        let mut tree_guard = ChildProcessTreeGuard::prepare();
+        let mut child = command.spawn().expect("spawn pg_grandchild");
+        let _cleanup = UnixKillGroupOnDrop(child.id());
+        tree_guard.attach(&child);
+
+        let read_deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: u32 = loop {
+            if let Ok(content) = std::fs::read_to_string(&pid_path) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    break trimmed.parse().expect("parse grandchild pid");
+                }
+            }
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                panic!("子プロセスが孫 PID 書き出し前に終了しました: {status}");
+            }
+            assert!(
+                Instant::now() < read_deadline,
+                "孫プロセスの PID ファイルが 5 秒以内に作成されませんでした"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        assert!(
+            is_unix_pid_alive(grandchild_pid),
+            "terminate 前に孫プロセスが生存していること: pid={grandchild_pid}"
+        );
+
+        // `kill -KILL -- -<pgid>` により対象プロセスグループのみ終了し、呼び出し元プロセスは生存すること。
+        tree_guard.terminate(&mut child);
+
+        let exit_status = child
+            .try_wait()
+            .expect("try_wait after terminate")
+            .expect("terminate 後に子プロセスが回収済みであること");
+        assert!(
+            !exit_status.success(),
+            "SIGKILL で終了した子プロセスが成功扱いにならないこと: {exit_status}"
+        );
+
+        let kill_deadline = Instant::now() + Duration::from_secs(5);
+        while is_unix_pid_alive(grandchild_pid) {
+            assert!(
+                Instant::now() < kill_deadline,
+                "terminate 後に孫プロセスが生存したままです: pid={grandchild_pid}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 呼び出し元（本テストプロセス）が生存してここまで到達していることを確認する。
+        assert!(
+            is_unix_pid_alive(std::process::id()),
+            "呼び出し元プロセスが生存していること"
         );
     }
 }

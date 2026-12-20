@@ -307,11 +307,16 @@ pub(super) fn process_control(
                 target_seconds
             };
             let mut result = perform_seek(ictx, state.origin_seconds, seek_target_seconds);
+            let mut interrupted_after_reopen = false;
             if result.is_err()
                 && clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls)
             {
                 match reopen_input(state) {
                     Ok(mut reopened) => {
+                        #[cfg(test)]
+                        if let Some(hook) = state.after_reopen_for_seek_hook.as_ref() {
+                            hook(state);
+                        }
                         if clear_interrupt_if_no_pending(&state.interrupt, &state.pending_controls)
                         {
                             result = perform_seek(
@@ -322,6 +327,8 @@ pub(super) fn process_control(
                             .map(|()| {
                                 *ictx = reopened;
                             });
+                        } else {
+                            interrupted_after_reopen = true;
                         }
                     }
                     Err(error) => {
@@ -334,15 +341,17 @@ pub(super) fn process_control(
                 *eof = false;
                 reset_positions_for_seek(state, local_positions, target_seconds);
                 clear_and_broadcast_seek(state, target_seconds, generation, cache_leading_frames);
-            } else if let Err(error) = &result {
-                // Seek 失敗時は DemuxEvent::Error を確定送出するため eof=true へ遷移させ、
-                // 直前のバックオフ中断で残った needs_reopen による旧位置再接続と二重エラーを防ぐ。
-                *eof = true;
-                for (_, queue) in [&state.video_stream, &state.audio_stream]
-                    .into_iter()
-                    .flatten()
-                {
-                    queue.push_control(DemuxEvent::Error(error.clone()));
+            } else if !interrupted_after_reopen {
+                if let Err(error) = &result {
+                    // Seek 失敗時は DemuxEvent::Error を確定送出するため eof=true へ遷移させ、
+                    // 直前のバックオフ中断で残った needs_reopen による旧位置再接続と二重エラーを防ぐ。
+                    *eof = true;
+                    for (_, queue) in [&state.video_stream, &state.audio_stream]
+                        .into_iter()
+                        .flatten()
+                    {
+                        queue.push_control(DemuxEvent::Error(error.clone()));
+                    }
                 }
             }
             let _ = ack.send(result);

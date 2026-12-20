@@ -18,6 +18,7 @@ use crate::logic::format::fmt_broadcast_datetime;
 use crate::logic::settings::{
     live_wait_action_label_key, should_show_ytapi_test_result, SettingsSectionId, LIVE_WAIT_ACTIONS,
 };
+use crate::logic::settings_mgmt::can_start_settings_ops;
 use crate::pages::settings_mgmt::render_categories_section;
 use crate::theme::Theme;
 
@@ -161,8 +162,14 @@ pub(super) fn push_feed_sections(ctx: &SettingsSectionRenderCtx<'_>, cards: &mut
 
     // ---- 9. categories（カテゴリ並べ替え: 即時保存） ----
     if visible.contains(&SettingsSectionId::Categories) {
+        let mgmt_busy = !can_start_settings_ops(
+            state.mgmt.ops_busy.is_active(),
+            state.mgmt.ops_dialog_open,
+            state.saving,
+        );
         cards.push(render_categories_section(
             &state.mgmt,
+            mgmt_busy,
             theme,
             pad,
             lang,

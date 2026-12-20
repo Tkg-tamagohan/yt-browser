@@ -4277,3 +4277,324 @@ async fn set_smtc_meta_sends_for_ytb_player_updates_state_and_is_noop_for_mpv() 
     drop(mpv_push_tx);
     mpv_srv.abort();
 }
+
+struct Cr04TestTracingCollector {
+    messages: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl tracing::Subscriber for Cr04TestTracingCollector {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct MsgVisitor(String);
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut visitor = MsgVisitor(String::new());
+        event.record(&mut visitor);
+        if !visitor.0.is_empty() {
+            self.messages.lock().unwrap().push(visitor.0);
+        }
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+async fn spawn_post_prop_error_ipc_worker(
+    reject_manifest: bool,
+    disconnect_after_loadfile: bool,
+) -> (
+    super::IpcClient,
+    tokio::sync::mpsc::Receiver<super::IpcEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(32);
+
+    #[cfg(windows)]
+    let (client, server_handle) = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let pipe = std::path::PathBuf::from(format!(
+            r"\\.\pipe\ytb-player-cr04-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let server = ServerOptions::new().create(&pipe).unwrap();
+        let handle = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            let (r, mut w) = tokio::io::split(server);
+            if reject_manifest {
+                let _ = w.write_all(b"{\"event\":\"file-loaded\"}\n").await;
+            }
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let req_id = v["request_id"].as_u64().unwrap();
+                let cmd = &v["command"];
+                let cmd_name = cmd[0].as_str().unwrap_or("");
+                let reply = if cmd_name == "load-manifest" && reject_manifest {
+                    json!({"request_id": req_id, "error": "invalid parameter"})
+                } else if cmd_name == "set_property"
+                    && matches!(
+                        cmd[1].as_str(),
+                        Some("pause" | "fullscreen" | "ab-loop-a" | "ab-loop-b" | "sid")
+                    )
+                {
+                    json!({"request_id": req_id, "error": "property error"})
+                } else {
+                    json!({"request_id": req_id, "error": "success"})
+                };
+                if w.write_all((reply.to_string() + "\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if cmd_name == "loadfile" && disconnect_after_loadfile {
+                    break;
+                }
+            }
+        });
+        let client = ClientOptions::new().open(&pipe).unwrap();
+        (super::IpcClient::from_stream(client, ev_tx), handle)
+    };
+
+    #[cfg(unix)]
+    let (client, server_handle) = {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("cr04.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let handle = tokio::spawn(async move {
+            let _keep_dir = dir;
+            if let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                if reject_manifest {
+                    let _ = w.write_all(b"{\"event\":\"file-loaded\"}\n").await;
+                }
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let req_id = v["request_id"].as_u64().unwrap();
+                    let cmd = &v["command"];
+                    let cmd_name = cmd[0].as_str().unwrap_or("");
+                    let reply = if cmd_name == "load-manifest" && reject_manifest {
+                        json!({"request_id": req_id, "error": "invalid parameter"})
+                    } else if cmd_name == "set_property"
+                        && matches!(
+                            cmd[1].as_str(),
+                            Some("pause" | "fullscreen" | "ab-loop-a" | "ab-loop-b" | "sid")
+                        )
+                    {
+                        json!({"request_id": req_id, "error": "property error"})
+                    } else {
+                        json!({"request_id": req_id, "error": "success"})
+                    };
+                    if w.write_all((reply.to_string() + "\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if cmd_name == "loadfile" && disconnect_after_loadfile {
+                        break;
+                    }
+                }
+            }
+        });
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        (super::IpcClient::from_stream(stream, ev_tx), handle)
+    };
+
+    (client, ev_rx, server_handle)
+}
+
+/// CR-04: `load-manifest` 拒否委譲時は後続 `pause` / `ab-loop-*` エラーへ進まず
+/// 即座に `Ok(())` を返す。
+#[tokio::test]
+async fn cr04_manifest_rejection_returns_before_post_load_errors() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let hook: super::PrefetchResolverHook = Arc::new(move |key, _timeout| {
+        Box::pin(async move {
+            Ok(super::super::prefetch::PrefetchedManifest {
+                manifest: super::super::prefetch::IpcManifestPayload {
+                    video: super::super::prefetch::IpcManifestStreamSource {
+                        url: format!("https://rr1---sn-test.googlevideo.com/{}", key.video_id),
+                        headers: BTreeMap::new(),
+                        ext: "mp4".to_string(),
+                        protocol: "https".to_string(),
+                        codec: "av01".to_string(),
+                        width: Some(1920),
+                        height: Some(1080),
+                        fps: Some(60.0),
+                    },
+                    audio: None,
+                    duration_seconds: Some(60.0),
+                    is_live: None,
+                    subtitles: Vec::new(),
+                    title: "Rejected".to_string(),
+                    source_url: None,
+                },
+                expires_at: Instant::now() + Duration::from_secs(600),
+                vod_cacheable: true,
+                evicted: Arc::default(),
+            })
+        })
+    });
+
+    let (ipc, ev_rx, server_handle) = spawn_post_prop_error_ipc_worker(true, false).await;
+    let player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        None,
+        Some(hook),
+    )
+    .await;
+    let mut loaded_rx = player.subscribe_file_loaded();
+    let mut prefetch_rx = player.subscribe_prefetch_settled().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *loaded_rx.borrow() < 1 {
+            loaded_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(player.set_queue(vec![arm(1, "VID_CR04_REJ")], false, None));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *prefetch_rx.borrow() != super::PrefetchStatus::Ready("VID_CR04_REJ".to_string()) {
+            prefetch_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    let msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let subscriber = Cr04TestTracingCollector {
+        messages: Arc::clone(&msgs),
+    };
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let res = player.switch_video("VID_CR04_REJ", 0.0).await;
+    drop(_guard);
+
+    assert!(res.is_ok(), "拒否委譲時は Ok(()) を返すこと: {res:?}");
+    let captured = msgs.lock().unwrap().clone();
+    assert!(
+        captured
+            .iter()
+            .any(|m| m.contains("loadfile フォールバックへ委譲")),
+        "拒否委譲の警告ログが記録されること: {captured:?}"
+    );
+    assert!(
+        !captured
+            .iter()
+            .any(|m| m.contains("pause 解除に失敗") || m.contains("A-B リピート解除に失敗")),
+        "拒否委譲時は後処理プロパティ警告へ進まないこと: {captured:?}"
+    );
+
+    player.abort_pump().await;
+    server_handle.abort();
+}
+
+/// CR-04: `ytb-player`・外部 `mpv` のロード後プロパティ設定エラー（および後処理バッチ送信失敗）は
+/// 警告ログのみに留めて `Ok(())` を返し、`video_id` 等の状態更新を完了させる。
+#[tokio::test]
+async fn cr04_post_load_property_errors_warn_and_update_video_state() {
+    use std::sync::{Arc, Mutex};
+
+    // ytb-player 経路
+    let (ytb_ipc, ytb_rx, ytb_srv) = spawn_post_prop_error_ipc_worker(false, false).await;
+    let ytb_player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ytb_ipc,
+        ytb_rx,
+        None,
+        None,
+    )
+    .await;
+    let ytb_msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let _guard = tracing::subscriber::set_default(Cr04TestTracingCollector {
+        messages: Arc::clone(&ytb_msgs),
+    });
+    ytb_player.switch_video("VID_CR04_YTB", 0.0).await.unwrap();
+    drop(_guard);
+    assert_eq!(ytb_player.video_id(), "VID_CR04_YTB");
+    let captured = ytb_msgs.lock().unwrap().clone();
+    assert!(captured.iter().any(|m| m.contains("pause 解除に失敗")));
+    assert!(captured
+        .iter()
+        .any(|m| m.contains("A-B リピート解除に失敗")));
+    ytb_player.abort_pump().await;
+    ytb_srv.abort();
+
+    // 外部 mpv 経路（個別プロパティエラー）
+    let (mpv_ipc, mpv_rx, mpv_srv) = spawn_post_prop_error_ipc_worker(false, false).await;
+    let mpv_player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, mpv_ipc, mpv_rx, None, None)
+            .await;
+    let mpv_msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let _guard = tracing::subscriber::set_default(Cr04TestTracingCollector {
+        messages: Arc::clone(&mpv_msgs),
+    });
+    mpv_player.switch_video("VID_CR04_MPV", 0.0).await.unwrap();
+    drop(_guard);
+    assert_eq!(mpv_player.video_id(), "VID_CR04_MPV");
+    assert!(mpv_msgs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.contains("後処理プロパティ設定に失敗")));
+    mpv_player.abort_pump().await;
+    mpv_srv.abort();
+
+    // 外部 mpv 経路（loadfile 成功後に後処理 command_batch 自体が失敗）
+    let (disc_ipc, disc_rx, disc_srv) = spawn_post_prop_error_ipc_worker(false, true).await;
+    let disc_player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::Mpv,
+        disc_ipc,
+        disc_rx,
+        None,
+        None,
+    )
+    .await;
+    let disc_msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let _guard = tracing::subscriber::set_default(Cr04TestTracingCollector {
+        messages: Arc::clone(&disc_msgs),
+    });
+    disc_player
+        .switch_video("VID_CR04_MPV_DISC", 0.0)
+        .await
+        .unwrap();
+    drop(_guard);
+    assert_eq!(disc_player.video_id(), "VID_CR04_MPV_DISC");
+    assert!(disc_msgs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.contains("後処理コマンド送信に失敗")));
+    disc_player.abort_pump().await;
+    disc_srv.abort();
+}

@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::{NoExpand, Regex, RegexBuilder};
 use thiserror::Error;
 
 use crate::db::Db;
@@ -244,8 +244,8 @@ fn mask_regexes() -> &'static MaskRegexes {
                 .expect("re_bearer"),
             // Google API キー形式（AIza + 35 文字）
             re_api_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("re_api_key"),
-            // Windows ユーザーディレクトリのユーザー名
-            re_home_win: Regex::new(r#"(?i)([a-z]:[\\/]users[\\/])[^\\/:*?"<>|\s]+"#)
+            // Windows ユーザーディレクトリのユーザー名（空白含有を許可し改行や不正文字で区切る）
+            re_home_win: Regex::new(r#"(?i)([a-z]:[\\/]users[\\/])[^\\/:*?"<>|\r\n]+"#)
                 .expect("re_home_win"),
             // Linux の /home/<user>
             re_home_unix: Regex::new(r#"(/home/)[^/\s"':]+"#).expect("re_home_unix"),
@@ -255,22 +255,56 @@ fn mask_regexes() -> &'static MaskRegexes {
     })
 }
 
+enum KnownPathMatcher {
+    /// Windows 絶対パス（大文字小文字非区別で事前コンパイル）。
+    CaseInsensitive(Regex),
+    /// Unix 等のパス（大文字小文字を区別して単純置換）。
+    Exact(String),
+}
+
+fn is_windows_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    is_drive || path.starts_with(r"\\")
+}
+
+fn compile_known_path_matcher(pattern: &str, is_windows: bool) -> KnownPathMatcher {
+    if is_windows {
+        if let Ok(re) = RegexBuilder::new(&regex::escape(pattern))
+            .case_insensitive(true)
+            .build()
+        {
+            return KnownPathMatcher::CaseInsensitive(re);
+        }
+    }
+    KnownPathMatcher::Exact(pattern.to_string())
+}
+
 pub struct Masker {
-    /// (検索文字列, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
-    known_paths: Vec<(String, String)>,
+    /// (マッチャ, 置換後)。長い順に適用し、短い前方一致で先に潰れないようにする
+    known_paths: Vec<(KnownPathMatcher, String)>,
 }
 
 impl Masker {
     /// `known` は `(ディレクトリ, プレースホルダ)` の並び。
     /// パスの区切りは `\` `/` 双方の表記を登録する（ログ内の表記ゆれに備える）。
+    /// Windows 絶対パスは大文字小文字を区別せず、Unix パスは大文字小文字を区別して置換する。
     pub fn new(known: &[(PathBuf, &str)]) -> Self {
-        let mut known_paths: Vec<(String, String)> = Vec::new();
+        let mut entries: Vec<(usize, KnownPathMatcher, String)> = Vec::new();
         for (dir, placeholder) in known {
             let disp = dir.display().to_string();
             if disp.is_empty() {
                 continue;
             }
-            known_paths.push((disp.clone(), (*placeholder).to_string()));
+            let is_win = is_windows_absolute_path(&disp);
+            entries.push((
+                disp.len(),
+                compile_known_path_matcher(&disp, is_win),
+                (*placeholder).to_string(),
+            ));
             // ログや設定値では区切りが正反対に書かれうるため両方登録する
             let swapped: String = disp
                 .chars()
@@ -281,10 +315,18 @@ impl Masker {
                 })
                 .collect();
             if swapped != disp {
-                known_paths.push((swapped, (*placeholder).to_string()));
+                entries.push((
+                    swapped.len(),
+                    compile_known_path_matcher(&swapped, is_win),
+                    (*placeholder).to_string(),
+                ));
             }
         }
-        known_paths.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let known_paths = entries
+            .into_iter()
+            .map(|(_, matcher, placeholder)| (matcher, placeholder))
+            .collect();
         Self { known_paths }
     }
 
@@ -311,15 +353,30 @@ impl Masker {
         self.mask(&String::from_utf8_lossy(bytes))
     }
 
-    /// マスク規則をテキストへ適用する。
-    pub fn mask(&self, text: &str) -> String {
-        let mut out: Cow<'_, str> = Cow::Borrowed(text);
+    /// 既知ディレクトリ（`<LOG_DIR>` 等）を優先して置換する。
+    fn mask_known_paths<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Cow<'a, str> = Cow::Borrowed(text);
         // 1. 既知ディレクトリ（先に潰すと汎用ユーザーディレクトリ規則より優先される）
-        for (from, to) in &self.known_paths {
-            if out.contains(from.as_str()) {
-                out = Cow::Owned(out.replace(from.as_str(), to));
+        for (matcher, to) in &self.known_paths {
+            match matcher {
+                KnownPathMatcher::CaseInsensitive(re) => {
+                    if let Cow::Owned(next) = re.replace_all(&out, NoExpand(to.as_str())) {
+                        out = Cow::Owned(next);
+                    }
+                }
+                KnownPathMatcher::Exact(from) => {
+                    if out.contains(from.as_str()) {
+                        out = Cow::Owned(out.replace(from.as_str(), to));
+                    }
+                }
             }
         }
+        out
+    }
+
+    /// URL クエリ・JSON・認証/Cookie/API キーヘッダ・単独 Bearer/API キーを伏せ字化する。
+    fn mask_secrets<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Cow<'a, str> = Cow::Borrowed(text);
         let re = mask_regexes();
         // 2. URL クエリの秘匿名
         if let Cow::Owned(next) = re.re_query.replace_all(&out, "${1}***") {
@@ -349,6 +406,13 @@ impl Masker {
         if let Cow::Owned(next) = re.re_api_key.replace_all(&out, "***") {
             out = Cow::Owned(next);
         }
+        out
+    }
+
+    /// 汎用ユーザーディレクトリ（Windows / Linux / macOS）を伏せ字化する。
+    fn mask_home_dirs<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut out: Cow<'a, str> = Cow::Borrowed(text);
+        let re = mask_regexes();
         // 6. 汎用ユーザーディレクトリ
         if let Cow::Owned(next) = re.re_home_win.replace_all(&out, "${1}***") {
             out = Cow::Owned(next);
@@ -359,7 +423,15 @@ impl Masker {
         if let Cow::Owned(next) = re.re_home_mac.replace_all(&out, "${1}***") {
             out = Cow::Owned(next);
         }
-        out.into_owned()
+        out
+    }
+
+    /// マスク規則をテキストへ適用する。
+    pub fn mask(&self, text: &str) -> String {
+        let step1 = self.mask_known_paths(text);
+        let step2 = self.mask_secrets(&step1);
+        let step3 = self.mask_home_dirs(&step2);
+        step3.into_owned()
     }
 }
 
@@ -369,8 +441,57 @@ fn is_secret_setting(key: &str) -> bool {
     SECRET_SETTING_FRAGMENTS.iter().any(|f| k.contains(f))
 }
 
+/// `mpv.extra_args` 設定値に対し、まず文字列全体へ既知パス置換・秘匿情報マスクを適用し
+/// （引用符なし `Authorization: Bearer <token>` や `Cookie:` 等の空白跨ぎ秘匿値を確実に伏せ字化）、
+/// 続いて `split_extra_args` と同一の引用規則で各引数トークン範囲ごとに汎用ユーザーディレクトリ
+/// マスクのみを適用する（元の引用符と空白区切り構造を保持）。
+fn mask_extra_args_setting(value: &str, masker: &Masker) -> String {
+    let step1 = masker.mask_known_paths(value);
+    let masked = masker.mask_secrets(&step1);
+    let mut out = String::with_capacity(masked.len());
+    let mut token_start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut prev_unquoted_eq = false;
+
+    for (idx, ch) in masked.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                    prev_unquoted_eq = false;
+                }
+            }
+            None => {
+                if (ch == '"' || ch == '\'') && (token_start.is_none() || prev_unquoted_eq) {
+                    quote = Some(ch);
+                    if token_start.is_none() {
+                        token_start = Some(idx);
+                    }
+                    prev_unquoted_eq = false;
+                } else if ch.is_whitespace() {
+                    if let Some(start) = token_start.take() {
+                        out.push_str(&masker.mask_home_dirs(&masked[start..idx]));
+                    }
+                    out.push(ch);
+                    prev_unquoted_eq = false;
+                } else {
+                    if token_start.is_none() {
+                        token_start = Some(idx);
+                    }
+                    prev_unquoted_eq = ch == '=';
+                }
+            }
+        }
+    }
+    if let Some(start) = token_start {
+        out.push_str(&masker.mask_home_dirs(&masked[start..]));
+    }
+    out
+}
+
 /// `settings.json` の中身。`{キー: 値}` の JSON オブジェクトで、
-/// 秘匿系キーおよび `DPAPI_PREFIX` 付き暗号文の値は `"***"`、それ以外はテキストマスクを通した値。
+/// 秘匿系キーおよび `DPAPI_PREFIX` 付き暗号文の値は `"***"`、`mpv.extra_args` は
+/// 引数トークン単位マスク、それ以外はテキストマスクを通した値。
 fn settings_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<String, DiagError> {
     let settings = ctx.db.settings_list()?;
     let map: serde_json::Map<String, serde_json::Value> = settings
@@ -379,6 +500,8 @@ fn settings_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<String, DiagE
             let v =
                 if is_secret_setting(&key) || value.starts_with(crate::util::dpapi::DPAPI_PREFIX) {
                     "***".to_string()
+                } else if key == "mpv.extra_args" {
+                    mask_extra_args_setting(&value, masker)
                 } else {
                     masker.mask(&value)
                 };
@@ -1031,5 +1154,77 @@ mod tests {
         assert!(masked.contains("<DATA_DIR>/db"), "{masked}");
         assert!(!masked.contains(&fake_key), "{masked}");
         assert!(!masked.contains("abc123"), "{masked}");
+    }
+
+    /// CR-07: 空白を含む Windows ユーザー名を丸ごとマスクし、Windows 絶対パスの
+    /// `known_paths` のみ大文字小文字を区別せず置換する（Unix パスは区別を維持）。
+    #[test]
+    fn cr07_mask_windows_username_with_spaces_and_case_insensitive_known_paths() {
+        let m = masker_with(&[
+            (r"C:\Users\Alice Smith\AppData\Local\ytb", "<DATA_DIR>"),
+            ("/home/Alice", "<HOME>"),
+        ]);
+
+        let win_known = m.mask("db=c:/users/alice smith/appdata/local/ytb/data.db");
+        assert_eq!(win_known, "db=<DATA_DIR>/data.db");
+
+        let win_space = m.mask(r"p=D:\Users\Bob Jones\Downloads\video.mp4");
+        assert_eq!(win_space, r"p=D:\Users\***\Downloads\video.mp4");
+
+        let win_crlf = m.mask("p=C:\\Users\\Carol White\r\nnext line");
+        assert_eq!(win_crlf, "p=C:\\Users\\***\r\nnext line");
+
+        let unix_exact = m.mask("cfg=/home/Alice/.config/ytb");
+        assert_eq!(unix_exact, "cfg=<HOME>/.config/ytb");
+
+        let unix_diff_case = m.mask("cfg=/home/alice/.config/ytb");
+        assert!(!unix_diff_case.contains("<HOME>"), "{unix_diff_case}");
+        assert_eq!(unix_diff_case, "cfg=/home/***/.config/ytb");
+    }
+
+    /// `mpv.extra_args` の診断マスクで、まず全体へ秘匿情報マスク（空白跨ぎの未引用
+    /// `Authorization: Bearer` 等を含む）を適用したうえで、`split_extra_args` 準拠の
+    /// 引数境界・引用符・空白区切りを保持して後続オプションを残し、空白を含む引用済みパスを
+    /// 伏せ字化することを検証する。
+    #[test]
+    fn settings_json_masks_mpv_extra_args_per_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect(&dir.path().join("diag_extra_args.db")).unwrap();
+        let auth_hdr = format!("{}{}", "Author", "ization");
+        let bearer_word = format!("{}{}", "Bea", "rer");
+        let fake_token = format!("{}_{}", "extra_tok", "0123456789abcdef");
+        let raw_extra_args = format!(
+            "{} {} {} {}",
+            format_args!("--http-header-fields={auth_hdr}: {bearer_word} {fake_token}"),
+            r"--screenshot-directory=C:\Users\Public  --volume=60",
+            r#"--icc-profile="C:\Users\Jane Doe\foo.icc""#,
+            r"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe",
+        );
+        db.setting_set("mpv.extra_args", &raw_extra_args).unwrap();
+
+        let resolver = YtDlpResolver::new(None);
+        let ctx = DiagContext {
+            db: &db,
+            ytdlp: &resolver,
+            log_dir: None,
+            data_dir: None,
+            config_dir: None,
+            home_dir: None,
+            windowing: "other",
+            runtime_version: "test",
+        };
+        let m = Masker::from_context(&ctx);
+        let json = settings_json(&ctx, &m).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let actual = v["mpv.extra_args"].as_str().unwrap();
+        assert!(!actual.contains(&fake_token), "token leaked: {actual}");
+        let expected = format!(
+            "{} {} {} {}",
+            format_args!("--http-header-fields={auth_hdr}: {bearer_word} ***"),
+            r"--screenshot-directory=C:\Users\***  --volume=60",
+            r#"--icc-profile="C:\Users\***\foo.icc""#,
+            r"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe",
+        );
+        assert_eq!(actual, expected);
     }
 }
