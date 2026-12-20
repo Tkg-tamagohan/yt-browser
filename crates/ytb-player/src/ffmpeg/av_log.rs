@@ -400,6 +400,9 @@ where
     FEvent: FnMut(i32, bool, String) + Send + 'static,
     FSummary: FnMut(u64, u64) + Send + 'static,
 {
+    if level.av_level == ffmpeg::ffi::AV_LOG_QUIET {
+        return suppress_av_log_fail_closed(join_timeout, None);
+    }
     let _ = MONOTONIC_ORIGIN.get_or_init(Instant::now);
     let (tx, rx) = mpsc::sync_channel(AV_LOG_CHANNEL_CAPACITY);
     let (done_tx, done_rx) = mpsc::channel();
@@ -407,6 +410,49 @@ where
         .name("ytb-av-log".to_string())
         .spawn(move || run_worker_loop(rx, done_tx, on_event, on_summary));
     finalize_install(level, join_timeout, tx, done_rx, spawn_result)
+}
+
+fn suppress_av_log_fail_closed(
+    join_timeout: Duration,
+    spawn_err: Option<&std::io::Error>,
+) -> AvLogGuard {
+    // ワーカ起動に失敗した場合や AV_LOG_QUIET 指定時も FFmpeg 既定コールバックを使わず、
+    // 署名付き URL 等の平文 stderr 漏えいを防ぐためフェイルクローズで抑止する。
+    AV_LOG_ENABLED.store(false, Ordering::SeqCst);
+    AV_LOG_THRESHOLD.store(ffmpeg::ffi::AV_LOG_QUIET, Ordering::Release);
+    {
+        let mut sender = ACTIVE_SENDER
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = sender.take();
+    }
+    // SAFETY: `AV_LOG_ENABLED` を false にしてから C shim トランポリンを先に登録し、
+    // 既定コールバック（stderr 出力）を AV_LOG_QUIET や負値を含む全レベルで即座に遮断する。
+    unsafe {
+        ytb_av_log_install_callback();
+    }
+    // SAFETY: `av_log_get_level` / `av_log_set_level` はスカラー整数を読み書きする FFmpeg API。
+    let prev_level = unsafe {
+        let prev = ffmpeg::ffi::av_log_get_level();
+        ffmpeg::ffi::av_log_set_level(ffmpeg::ffi::AV_LOG_QUIET);
+        prev
+    };
+    if let Some(err) = spawn_err {
+        // `ytb_player::ffmpeg::av_log` は `YTB_FFMPEG_LOG_LEVEL=error/quiet` で抑止されるため、
+        // 基盤側の起動失敗通知は親ターゲット `ytb_player::ffmpeg` へ出す。
+        tracing::warn!(
+            target: "ytb_player::ffmpeg",
+            error = %err,
+            "ffmpeg av_log 転送ワーカの起動に失敗したため、平文漏えい防止のため av_log 出力を抑止します"
+        );
+    }
+    AvLogGuard {
+        active: true,
+        prev_level,
+        join_timeout,
+        done_rx: None,
+        worker: None,
+    }
 }
 
 fn finalize_install(
@@ -419,43 +465,9 @@ fn finalize_install(
     let worker = match spawn_result {
         Ok(handle) => handle,
         Err(err) => {
-            // ワーカ起動に失敗しても FFmpeg 既定コールバックへ戻さず、
-            // 署名付き URL 等の平文 stderr 漏えいを防ぐためフェイルクローズで抑止する。
             drop(tx);
             drop(done_rx);
-            AV_LOG_ENABLED.store(false, Ordering::SeqCst);
-            AV_LOG_THRESHOLD.store(ffmpeg::ffi::AV_LOG_QUIET, Ordering::Release);
-            {
-                let mut sender = ACTIVE_SENDER
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = sender.take();
-            }
-            // SAFETY: `AV_LOG_ENABLED` を false にしてから C shim トランポリンを先に登録し、
-            // 既定コールバック（stderr 出力）を AV_LOG_QUIET や負値を含む全レベルで即座に遮断する。
-            unsafe {
-                ytb_av_log_install_callback();
-            }
-            // SAFETY: `av_log_get_level` / `av_log_set_level` はスカラー整数を読み書きする FFmpeg API。
-            let prev_level = unsafe {
-                let prev = ffmpeg::ffi::av_log_get_level();
-                ffmpeg::ffi::av_log_set_level(ffmpeg::ffi::AV_LOG_QUIET);
-                prev
-            };
-            // `ytb_player::ffmpeg::av_log` は `YTB_FFMPEG_LOG_LEVEL=error/quiet` で抑止されるため、
-            // 基盤側の起動失敗通知は親ターゲット `ytb_player::ffmpeg` へ出す。
-            tracing::warn!(
-                target: "ytb_player::ffmpeg",
-                error = %err,
-                "ffmpeg av_log 転送ワーカの起動に失敗したため、平文漏えい防止のため av_log 出力を抑止します"
-            );
-            return AvLogGuard {
-                active: true,
-                prev_level,
-                join_timeout,
-                done_rx: None,
-                worker: None,
-            };
+            return suppress_av_log_fail_closed(join_timeout, Some(&err));
         }
     };
 
@@ -778,8 +790,9 @@ mod tests {
             },
         );
 
+        let total_sent = AV_LOG_RATE_LIMIT_PER_WINDOW * 2 + 10;
         let fmt = CString::new("burst %d").unwrap();
-        for i in 0..35 {
+        for i in 0..total_sent {
             // SAFETY: `fmt` は NUL 終端済みで `%d` に `c_int` を渡している。
             unsafe {
                 ytb_av_log_test_format_va(ffmpeg::ffi::AV_LOG_WARNING, fmt.as_ptr(), i as c_int);
@@ -794,12 +807,15 @@ mod tests {
             .iter()
             .map(|(s, d)| s + d)
             .sum();
-        assert_eq!(emitted_count as u64 + total_suppressed, 35);
-        assert!(
-            emitted_count <= AV_LOG_RATE_LIMIT_PER_WINDOW as usize + 1,
-            "1 秒窓上限で抑制されること: emitted={emitted_count}"
+        assert_eq!(
+            emitted_count as u64 + total_suppressed,
+            u64::from(total_sent)
         );
-        assert!(total_suppressed > 0);
+        assert!(
+            emitted_count <= AV_LOG_RATE_LIMIT_PER_WINDOW as usize * 2,
+            "1 秒窓上限（境界 1 回またぎ含む最大 2 倍）で抑制されること: emitted={emitted_count}"
+        );
+        assert!(total_suppressed >= 10);
     }
 
     #[test]
@@ -1176,6 +1192,64 @@ mod tests {
         assert!(
             logged.contains("simulated spawn failure"),
             "OS の spawn 失敗理由が記録されること: {logged}"
+        );
+    }
+
+    // AVLOG-SF-04: YTB_FFMPEG_LOG_LEVEL=off/quiet ではワーカを起動せず、
+    // 破棄（復元）まで stderr 漏えいを抑止する。
+    #[test]
+    fn quiet_level_skips_worker_and_suppresses_stderr_until_drop() {
+        let sig_quiet = fake_sig_token("QUIET_OFF_SIG_");
+        let sig_raised = fake_sig_token("QUIET_RAISED_SIG_");
+        let restored_marker = "QUIET_RESTORED_AFTER_DROP_MARKER";
+
+        if std::env::var_os(SPAWN_FAIL_CHILD_ENV).is_some() {
+            let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            set_av_log_level(ffmpeg::ffi::AV_LOG_WARNING);
+            {
+                let guard = install_with_handlers(
+                    parse_ffmpeg_log_level("off"),
+                    Duration::from_secs(2),
+                    |_level, _truncated, _msg| {},
+                    |_suppressed, _dropped| {},
+                );
+                assert!(guard.active);
+                assert!(
+                    guard.worker.is_none(),
+                    "AV_LOG_QUIET 指定時はワーカースレッドを起動しないこと"
+                );
+                assert_eq!(current_av_log_level(), ffmpeg::ffi::AV_LOG_QUIET);
+                emit_raw_av_log(
+                    ffmpeg::ffi::AV_LOG_ERROR,
+                    "https://example.com/hls?sig=%s\n",
+                    &sig_quiet,
+                );
+                set_av_log_level(ffmpeg::ffi::AV_LOG_ERROR);
+                emit_raw_av_log(
+                    ffmpeg::ffi::AV_LOG_ERROR,
+                    "https://example.com/hls?sig=%s\n",
+                    &sig_raised,
+                );
+            }
+            assert_eq!(current_av_log_level(), ffmpeg::ffi::AV_LOG_WARNING);
+            emit_raw_av_log_line(ffmpeg::ffi::AV_LOG_ERROR, restored_marker);
+            return;
+        }
+
+        let stderr = run_spawn_failure_child(
+            "ffmpeg::av_log::tests::quiet_level_skips_worker_and_suppresses_stderr_until_drop",
+        );
+        assert!(
+            !stderr.contains(&sig_quiet),
+            "off 指定中に AV_LOG_ERROR の署名が stderr に漏れた: {stderr}"
+        );
+        assert!(
+            !stderr.contains(&sig_raised),
+            "off 指定中のレベル引き上げ後に署名が stderr に漏れた: {stderr}"
+        );
+        assert!(
+            stderr.contains(restored_marker),
+            "Drop 後に既定コールバックとログレベルが復元されていない: {stderr}"
         );
     }
 }

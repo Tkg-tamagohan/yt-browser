@@ -180,7 +180,7 @@ fn redact_url_path(rest: &str) -> String {
                 let keep_end = after_kind + next_off + next_len;
                 return format!("{authority}{}<redacted>", &path[..keep_end]);
             }
-            return rest.to_string();
+            break;
         }
         manifest_search_from = delim_pos;
     }
@@ -209,14 +209,29 @@ fn redact_url_path(rest: &str) -> String {
         }
         let seg = segments[index];
         output.push_str(seg);
-        if index + 1 < segments.len()
-            && !segments[index + 1].is_empty()
-            && SENSITIVE_PATH_KEYS.contains(&seg.to_ascii_lowercase().as_str())
-        {
-            output.push('/');
-            output.push_str("<redacted>");
-            index += 2;
-            continue;
+        if SENSITIVE_PATH_KEYS.contains(&seg.to_ascii_lowercase().as_str()) {
+            // 空セグメント（連続スラッシュ）を飛ばした先の非空セグメントを検査する。
+            let mut next_idx = index + 1;
+            while next_idx < segments.len() && segments[next_idx].is_empty() {
+                next_idx += 1;
+            }
+            if next_idx < segments.len() {
+                // 後続の非空セグメント自体も機微キーで、さらに後ろに非空セグメントがあるときは
+                // 次のキーを値として消費せず、次反復でそのキーの値側を伏せ字化する。
+                let next_is_key =
+                    SENSITIVE_PATH_KEYS.contains(&segments[next_idx].to_ascii_lowercase().as_str());
+                let has_value_after_next =
+                    next_is_key && segments[next_idx + 1..].iter().any(|s| !s.is_empty());
+                if !has_value_after_next {
+                    for _ in (index + 1)..next_idx {
+                        output.push('/');
+                    }
+                    output.push('/');
+                    output.push_str("<redacted>");
+                    index = next_idx + 1;
+                    continue;
+                }
+            }
         }
         index += 1;
     }
@@ -671,5 +686,38 @@ mod tests {
         assert!(redacted.contains(normal));
         assert!(!redacted.contains('\u{2028}'));
         assert!(!redacted.contains('\u{2029}'));
+    }
+
+    #[test]
+    fn i599_redact_url_path_handles_consecutive_keys_empty_segments_and_manifest_tail() {
+        let jwt = ["SEC", "RET_", "JWT_1"].concat();
+        let sig = ["SEC", "RET_", "SIG_2"].concat();
+        let dbl = ["SEC", "RET_", "DBL_3"].concat();
+        let tail = ["SEC", "RET_", "TAIL_4"].concat();
+        let pre_manifest = ["SEC", "RET_", "PRE_5"].concat();
+        let raw = format!(
+            "https://cdn.example.com/auth/token/{jwt}/index.m3u8 \
+             https://cdn.example.com/session/signature/{sig}/playlist.m3u8 \
+             https://cdn.example.com/token//{dbl} \
+             https://cdn.example.com/auth/{tail} \
+             https://cdn.example.com/auth/token \
+             https://cdn.example.com/token/{pre_manifest}/api/manifest/hls_playlist"
+        );
+        let redacted = redact_manifest_error_text(&raw);
+        for secret in [&jwt, &sig, &dbl, &tail, &pre_manifest] {
+            assert!(
+                !redacted.contains(secret),
+                "秘匿値が残存しています ({secret}): {redacted}"
+            );
+        }
+        assert!(redacted.contains("https://cdn.example.com/auth/token/<redacted>/index.m3u8"));
+        assert!(
+            redacted.contains("https://cdn.example.com/session/signature/<redacted>/playlist.m3u8")
+        );
+        assert!(redacted.contains("https://cdn.example.com/token//<redacted>"));
+        assert!(redacted.contains("https://cdn.example.com/auth/<redacted>"));
+        assert!(
+            redacted.contains("https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist")
+        );
     }
 }
