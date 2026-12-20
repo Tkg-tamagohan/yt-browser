@@ -297,6 +297,8 @@ impl PlayerSession {
             if let Some(playback) = &playback {
                 playback.set_paused(effective_paused);
                 playback.set_muted(core.mute);
+                playback.set_volume(core.volume);
+                playback.set_speed(core.speed);
             }
             core.eof_reached = false;
             if let Some(device) = effective_audio_device {
@@ -636,6 +638,8 @@ impl PlayerSession {
                         .stop_current_playback_matching_with_events(
                             true,
                             Some(generation),
+                            Some(seek_seq),
+                            true,
                             None,
                             false,
                             |_had_media| vec![SessionEvent::Broadcast(end_file_event("eof"))],
@@ -787,7 +791,7 @@ impl PlayerSession {
     ) -> (bool, u64) {
         let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let (had_media, generation) = self
-            .stop_current_playback_locked(true, None, Some(url), true, clear_subtitles)
+            .stop_current_playback_locked(true, None, None, false, Some(url), true, clear_subtitles)
             .unwrap_or_else(|| (false, crate::sync::lock_or_recover(&self.core).generation));
         let mut events = Vec::new();
         if had_media {
@@ -808,16 +812,21 @@ impl PlayerSession {
         self.stop_current_playback_matching_with_events(
             advance_generation,
             expected_generation,
+            None,
+            false,
             new_source_url,
             overlap_teardown,
             |_| Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stop_current_playback_matching_with_events(
         &self,
         advance_generation: bool,
         expected_generation: Option<u64>,
+        expected_seek_seq: Option<u64>,
+        require_eof_reached: bool,
         new_source_url: Option<&str>,
         overlap_teardown: bool,
         build_events: impl FnOnce(bool) -> Vec<SessionEvent>,
@@ -826,6 +835,8 @@ impl PlayerSession {
         let result = self.stop_current_playback_locked(
             advance_generation,
             expected_generation,
+            expected_seek_seq,
+            require_eof_reached,
             new_source_url,
             overlap_teardown,
             false,
@@ -837,10 +848,13 @@ impl PlayerSession {
         Some(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stop_current_playback_locked(
         &self,
         advance_generation: bool,
         expected_generation: Option<u64>,
+        expected_seek_seq: Option<u64>,
+        require_eof_reached: bool,
         new_source_url: Option<&str>,
         overlap_teardown: bool,
         clear_subtitles: bool,
@@ -856,7 +870,10 @@ impl PlayerSession {
             cancelled_active_load,
         ) = {
             let mut core = crate::sync::lock_or_recover(&self.core);
-            if expected_generation.is_some_and(|expected| core.generation != expected) {
+            if expected_generation.is_some_and(|expected| core.generation != expected)
+                || expected_seek_seq.is_some_and(|expected| core.seek_seq != expected)
+                || (require_eof_reached && !core.eof_reached)
+            {
                 return None;
             }
             let cancelled_active_load = if let Some(cancel) = core.active_load_cancel.take() {
@@ -1059,9 +1076,15 @@ impl PlayerSession {
                 core.stream_retry_count,
             )
         };
-        let Some((_, next_generation)) =
-            self.stop_current_playback_locked(true, Some(generation), None, true, false)
-        else {
+        let Some((_, next_generation)) = self.stop_current_playback_locked(
+            true,
+            Some(generation),
+            None,
+            false,
+            None,
+            true,
+            false,
+        ) else {
             return;
         };
         // `stop_current_playback_locked` は他経路での残留を防ぐため常に `retry_origin_failure` を
@@ -1092,9 +1115,16 @@ impl PlayerSession {
         self.fail_active_stream_locked(generation, failure);
     }
 
-    fn fail_active_stream_locked(&self, generation: u64, failure: ActiveStreamFailure) {
-        let Some(_) = self.stop_current_playback_locked(true, Some(generation), None, false, false)
-        else {
+    pub(super) fn fail_active_stream_locked(&self, generation: u64, failure: ActiveStreamFailure) {
+        let Some(_) = self.stop_current_playback_locked(
+            true,
+            Some(generation),
+            None,
+            false,
+            None,
+            false,
+            false,
+        ) else {
             return;
         };
         self.window_link.set_session_reconnecting(false);
