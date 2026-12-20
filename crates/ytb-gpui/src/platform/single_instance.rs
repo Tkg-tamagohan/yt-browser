@@ -14,6 +14,23 @@ pub const DEFAULT_MUTEX_NAME: &str =
 pub const DEFAULT_PIPE_NAME: &str =
     r"\\.\pipe\io.github.tkg-tamagohan.yt-browser.gpui.single-instance";
 
+/// 既定 Named Pipe 名プレフィックスとユーザー SID からユーザー別パイプ名を構築する。
+pub fn pipe_name_for_sid(base_pipe_name: &str, sid: &str) -> String {
+    format!("{base_pipe_name}.{sid}")
+}
+
+/// 現ユーザーの SID で分離された既定の単一インスタンス Named Pipe 名を解決する。
+#[cfg(windows)]
+pub fn resolve_default_pipe_name() -> Result<String, String> {
+    let sid = current_user_sid()?;
+    Ok(pipe_name_for_sid(DEFAULT_PIPE_NAME, &sid))
+}
+
+#[cfg(not(windows))]
+pub fn resolve_default_pipe_name() -> Result<String, String> {
+    Ok(DEFAULT_PIPE_NAME.to_string())
+}
+
 /// 単一インスタンス Named Pipe の 1 接続あたり最大受信サイズ（64 KiB）。
 pub const MAX_ARGV_BYTES: usize = 64 * 1024;
 /// 単一インスタンス Named Pipe の 1 接続あたり読み取りタイムアウト。
@@ -301,9 +318,9 @@ fn token_user_buffer_layout(needed: u32) -> Result<(usize, u32), String> {
     Ok((word_len, buf_byte_len))
 }
 
-/// 現プロセストークンのユーザー SID のみにフルアクセスを許可する SDDL 文字列を構築する。
+/// 現プロセストークンのユーザー SID 文字列を取得する。
 #[cfg(windows)]
-fn current_user_sddl() -> Result<String, String> {
+fn current_user_sid() -> Result<String, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -389,6 +406,13 @@ fn current_user_sddl() -> Result<String, String> {
         s
     };
 
+    Ok(sid)
+}
+
+/// 現プロセストークンのユーザー SID のみにフルアクセスを許可する SDDL 文字列を構築する。
+#[cfg(windows)]
+fn current_user_sddl() -> Result<String, String> {
+    let sid = current_user_sid()?;
     // D:(A;;GA;;;{SID}) : 現ユーザー SID のみに Generic All を許可し他ユーザーを拒否する
     Ok(format!("D:(A;;GA;;;{sid})"))
 }
@@ -671,6 +695,36 @@ mod tests {
 
         // u32::MAX は word_size 切り上げで u32 上限を超過するため拒否される
         assert!(token_user_buffer_layout(u32::MAX).is_err());
+    }
+
+    /// GU-03: ユーザー SID ごとに異なる単一インスタンス Named Pipe 名が生成されることを確認する。
+    #[test]
+    fn pipe_name_for_sid_isolates_users() {
+        let sid_a = "S-1-5-21-1000-2000-3000-1001";
+        let sid_b = "S-1-5-21-1000-2000-3000-1002";
+        let pipe_a = pipe_name_for_sid(DEFAULT_PIPE_NAME, sid_a);
+        let pipe_b = pipe_name_for_sid(DEFAULT_PIPE_NAME, sid_b);
+        let expected_prefix = format!("{DEFAULT_PIPE_NAME}.");
+
+        assert_ne!(pipe_a, pipe_b);
+        assert!(pipe_a.starts_with(&expected_prefix));
+        assert!(pipe_b.starts_with(&expected_prefix));
+        assert!(pipe_a.ends_with(sid_a));
+        assert!(pipe_b.ends_with(sid_b));
+        assert_eq!(pipe_a, pipe_name_for_sid(DEFAULT_PIPE_NAME, sid_a));
+    }
+
+    /// GU-03: Windows 実トークンのユーザー SID が既定パイプ名に付与されることを確認する。
+    #[cfg(windows)]
+    #[test]
+    fn resolve_default_pipe_name_includes_current_user_sid() {
+        let sid = current_user_sid().unwrap();
+        let pipe_name = resolve_default_pipe_name().unwrap();
+
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+        assert_eq!(pipe_name, pipe_name_for_sid(DEFAULT_PIPE_NAME, &sid));
+        assert!(pipe_name.starts_with(&format!("{DEFAULT_PIPE_NAME}.")));
+        assert!(pipe_name.ends_with(&sid));
     }
 
     /// SI-02: 実トークンから現ユーザー SID 限定の SDDL を生成できることを確認する。
