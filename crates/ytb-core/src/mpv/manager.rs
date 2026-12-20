@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -372,20 +372,38 @@ impl PlayerManager {
         // アクティブプレイヤー存在中はサスペンド除外の不変条件と SponsorBlock 区間配信のため
         // emitter / sponsor 取得開始前にホストの復帰を行う（Phase 3C / Issue #243）
         self.events.wake_host();
-        let emitter = self.spawn_emitter(player.clone(), ended_rx);
+        self.register_player_and_start(player, ended_rx, video_id);
+        Ok(id)
+    }
 
-        Self::spawn_sponsor_fetch(&self.db, &self.http, player.clone(), video_id.to_string());
-
-        lock(&self.players).insert(
-            id,
-            PlayerEntry {
-                player: player.clone(),
-                emitter,
-            },
-        );
+    /// プレイヤー登録と `emitter` 起動を同一ロック下で原子化し、開始ゲートで
+    /// `on_video_start` 完了後に `emitter` 側の `on_video_end` 実行を許可する。
+    /// ロック解放後に残存している場合のみ SponsorBlock 取得を開始する。
+    fn register_player_and_start(
+        &self,
+        player: Arc<MpvPlayer>,
+        ended_rx: broadcast::Receiver<EndedSignal>,
+        video_id: &str,
+    ) {
+        let id = player.instance_id();
+        let (start_tx, start_rx) = oneshot::channel();
+        {
+            let mut g = lock(&self.players);
+            let emitter = self.spawn_emitter(player.clone(), ended_rx, start_rx);
+            g.insert(
+                id,
+                PlayerEntry {
+                    player: player.clone(),
+                    emitter,
+                },
+            );
+        }
         self.players_changed.notify_waiters();
         (self.on_video_start)(video_id);
-        Ok(id)
+        let _ = start_tx.send(());
+        if lock(&self.players).contains_key(&id) {
+            Self::spawn_sponsor_fetch(&self.db, &self.http, player, video_id.to_string());
+        }
     }
 
     /// SponsorBlock の区間取得をバックグラウンドで行い、判定用にプレイヤーへ差し込む。
@@ -757,6 +775,7 @@ impl PlayerManager {
         self.players_changed.notify_waiters();
         let video_id = player.video_id();
         emitter.abort();
+        let _ = emitter.await;
         player.abort_pump().await;
         // 終端理由が eof なら completed を維持して保存する（途中保存で上書きしない）
         self.persist_history(&player, player.terminal_completed())
@@ -782,6 +801,7 @@ impl PlayerManager {
             let db = self.db.clone();
             closing.spawn(async move {
                 emitter.abort();
+                let _ = emitter.await;
                 player.abort_pump().await;
                 persist_now(&db, &player, player.terminal_completed()).await;
                 player.shutdown().await;
@@ -803,6 +823,7 @@ impl PlayerManager {
         &self,
         player: Arc<MpvPlayer>,
         mut ended_rx: broadcast::Receiver<EndedSignal>,
+        start_rx: oneshot::Receiver<()>,
     ) -> JoinHandle<()> {
         let events = Arc::clone(&self.events);
         let db = self.db.clone();
@@ -813,6 +834,7 @@ impl PlayerManager {
         let on_video_start = Arc::clone(&self.on_video_start);
         let state_dirty = player.state_dirty();
         tokio::spawn(async move {
+            let mut start_rx = Some(start_rx);
             let mut ticker = tokio::time::interval(EMIT_INTERVAL);
             let mut watchdog_paused = false;
             let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
@@ -1018,6 +1040,9 @@ impl PlayerManager {
                                             })
                                             .await;
                                         }
+                                        if let Some(rx) = start_rx.take() {
+                                            let _ = rx.await;
+                                        }
                                         (on_video_start)(&next_id);
                                         Self::spawn_sponsor_fetch(
                                             &db,
@@ -1068,6 +1093,9 @@ impl PlayerManager {
                             if !continued {
                                 player.rearm_after_eof();
                             } else if continued_video_id.as_deref() != Some(ended_video.as_str()) {
+                                if let Some(rx) = start_rx.take() {
+                                    let _ = rx.await;
+                                }
                                 let has_other = has_other_player_for_video(
                                     &lock(&players),
                                     &ended_video,
@@ -1089,6 +1117,9 @@ impl PlayerManager {
                         };
                         if removed {
                             players_changed.notify_waiters();
+                        }
+                        if let Some(rx) = start_rx.take() {
+                            let _ = rx.await;
                         }
                         (on_video_end)(&ended_video, true, false, has_other);
                         player.abort_pump().await;
@@ -1620,5 +1651,304 @@ mod tests {
         assert_eq!(WATCHDOG_PAUSED_INTERVAL, Duration::from_secs(60));
         assert_eq!(watchdog_interval_for(false), Duration::from_secs(15));
         assert_eq!(watchdog_interval_for(true), Duration::from_secs(60));
+    }
+
+    fn build_test_manager(
+        on_video_end: super::VideoEndHook,
+        on_video_start: super::VideoStartHook,
+    ) -> super::PlayerManager {
+        use crate::db::Db;
+        use crate::ports::{NoopEventSink, NoopMonitorProvider};
+        use std::path::PathBuf;
+
+        let db = Db::connect_in_memory().unwrap();
+        // テスト中に SponsorBlock へ外部通信させない
+        db.setting_set(crate::sponsor::SETTING_CATEGORIES, "{}")
+            .unwrap();
+        let http = crate::util::http::HttpClients::new().unwrap().standard;
+        super::PlayerManager::new(
+            Arc::new(NoopEventSink),
+            Arc::new(NoopMonitorProvider),
+            db,
+            PathBuf::from("."),
+            crate::yt::YtDlpResolver::new(None),
+            None,
+            None,
+            http,
+            on_video_end,
+            on_video_start,
+        )
+    }
+
+    /// CR-01: 登録直前に終端通知が積まれていても、`spawn_emitter` と `insert` の原子化により
+    /// 管理表に死んだエントリが残留しない。
+    #[tokio::test]
+    async fn cr01_early_end_before_insert_does_not_leak_dead_entry() {
+        use super::super::player::MpvPlayer;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let end_seen = Arc::new(AtomicBool::new(false));
+        let end_notify = Arc::new(Notify::new());
+        let mgr = build_test_manager(
+            {
+                let end_seen = Arc::clone(&end_seen);
+                let end_notify = Arc::clone(&end_notify);
+                Arc::new(move |_vid, closed, _changed, _has_other| {
+                    assert!(closed);
+                    end_seen.store(true, Ordering::SeqCst);
+                    end_notify.notify_one();
+                })
+            },
+            Arc::new(|_| {}),
+        );
+
+        let player = MpvPlayer::new_for_replay_test(1, "vid_cr01_early", 0.0, false).await;
+        let ended_rx = player.subscribe_ended();
+        player.end_terminal_only("error");
+
+        mgr.register_player_and_start(player, ended_rx, "vid_cr01_early");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = end_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if end_seen.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("即時終端の on_video_end が完了すること");
+
+        assert!(!mgr.has_active_players());
+        assert!(mgr.list().is_empty());
+    }
+
+    /// CR-01: 即時終端が `on_video_start` 実行中に到着しても、開始ゲートにより
+    /// `on_video_start` の完了後にのみ `on_video_end` が呼ばれる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn cr01_on_video_start_completes_before_on_video_end_on_immediate_end() {
+        use super::super::player::MpvPlayer;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use tokio::sync::{oneshot, Notify};
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (start_entered_tx, start_entered_rx) = oneshot::channel::<()>();
+        let start_entered_tx = Arc::new(Mutex::new(Some(start_entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let end_seen = Arc::new(AtomicBool::new(false));
+        let end_notify = Arc::new(Notify::new());
+
+        let mgr = Arc::new(build_test_manager(
+            {
+                let order = Arc::clone(&order);
+                let end_seen = Arc::clone(&end_seen);
+                let end_notify = Arc::clone(&end_notify);
+                Arc::new(move |_vid, closed, _changed, _has_other| {
+                    assert!(closed);
+                    order.lock().unwrap().push("end");
+                    end_seen.store(true, Ordering::SeqCst);
+                    end_notify.notify_one();
+                })
+            },
+            {
+                let order = Arc::clone(&order);
+                let start_entered_tx = Arc::clone(&start_entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                Arc::new(move |_vid| {
+                    order.lock().unwrap().push("start_begin");
+                    if let Some(tx) = start_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_rx.lock().unwrap().take().unwrap();
+                    rx.recv().unwrap();
+                    order.lock().unwrap().push("start_end");
+                })
+            },
+        ));
+
+        let player = MpvPlayer::new_for_replay_test(2, "vid_cr01_order", 0.0, false).await;
+        let ended_rx = player.subscribe_ended();
+        player.end_terminal_only("error");
+
+        // 同期フック `on_video_start` 内で意図的に待機するため、Tokio ワーカースレッドの
+        // LIFO スロットに `emitter` を滞留させないよう `spawn_blocking` 上から登録する。
+        let handle = tokio::runtime::Handle::current();
+        let reg_task = tokio::task::spawn_blocking({
+            let mgr = Arc::clone(&mgr);
+            let player = Arc::clone(&player);
+            move || {
+                let _guard = handle.enter();
+                mgr.register_player_and_start(player, ended_rx, "vid_cr01_order");
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), start_entered_rx)
+            .await
+            .expect("on_video_start への進入待機がタイムアウト")
+            .unwrap();
+
+        // emitter が即時終端を処理して管理表から外し、開始ゲートで待機していることを保証する
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let changed = mgr.players_changed();
+            loop {
+                let notified = changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !mgr.has_active_players() {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("emitter がエントリを除去すること");
+
+        assert_eq!(*order.lock().unwrap(), vec!["start_begin"]);
+        assert!(!end_seen.load(Ordering::SeqCst));
+
+        release_tx.send(()).unwrap();
+        reg_task.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = end_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if end_seen.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("開始ゲート解放後に on_video_end が完了すること");
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["start_begin", "start_end", "end"]
+        );
+        assert!(!mgr.has_active_players());
+    }
+
+    /// CR-03: `close` および `close_all` は `emitter.abort()` 後に `emitter.await` を完了してから
+    /// `abort_pump`・永続化・`shutdown`・`on_video_end` へ進む。
+    #[tokio::test]
+    async fn cr03_close_and_close_all_await_emitter_before_shutdown() {
+        use super::super::player::MpvPlayer;
+        use super::PlayerEntry;
+        use crate::util::lock;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct DropObserver {
+            player: Arc<MpvPlayer>,
+            initial_load_gen: u64,
+            dropped: Arc<AtomicBool>,
+            dropped_before_abort_pump: Arc<AtomicBool>,
+        }
+        impl Drop for DropObserver {
+            fn drop(&mut self) {
+                let unchanged = self.player.load_gen_for_test() == self.initial_load_gen;
+                self.dropped_before_abort_pump
+                    .store(unchanged, Ordering::SeqCst);
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let close_dropped = Arc::new(AtomicBool::new(false));
+        let close_before_abort_pump = Arc::new(AtomicBool::new(false));
+        let end_saw_dropped = Arc::new(AtomicBool::new(false));
+        let mgr = build_test_manager(
+            {
+                let close_dropped = Arc::clone(&close_dropped);
+                let end_saw_dropped = Arc::clone(&end_saw_dropped);
+                Arc::new(move |_vid, closed, _changed, _has_other| {
+                    assert!(closed);
+                    end_saw_dropped.store(close_dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+                })
+            },
+            Arc::new(|_| {}),
+        );
+
+        let p1 = MpvPlayer::new_for_replay_test(11, "vid_cr03_close", 12.0, false).await;
+        let started1 = Arc::new(Notify::new());
+        let emitter1 = {
+            let observer = DropObserver {
+                player: Arc::clone(&p1),
+                initial_load_gen: p1.load_gen_for_test(),
+                dropped: Arc::clone(&close_dropped),
+                dropped_before_abort_pump: Arc::clone(&close_before_abort_pump),
+            };
+            let started = Arc::clone(&started1);
+            tokio::spawn(async move {
+                let _observer = observer;
+                started.notify_one();
+                std::future::pending::<()>().await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started1.notified())
+            .await
+            .expect("close 用 emitter が開始すること");
+        lock(&mgr.players).insert(
+            p1.instance_id(),
+            PlayerEntry {
+                player: Arc::clone(&p1),
+                emitter: emitter1,
+            },
+        );
+
+        mgr.close(p1.instance_id()).await.unwrap();
+        assert!(close_dropped.load(Ordering::SeqCst));
+        assert!(
+            close_before_abort_pump.load(Ordering::SeqCst),
+            "close は abort_pump 前に emitter 終了を待機すること"
+        );
+        assert!(end_saw_dropped.load(Ordering::SeqCst));
+
+        let close_all_dropped = Arc::new(AtomicBool::new(false));
+        let close_all_before_abort_pump = Arc::new(AtomicBool::new(false));
+        let p2 = MpvPlayer::new_for_replay_test(12, "vid_cr03_close_all", 34.0, false).await;
+        let started2 = Arc::new(Notify::new());
+        let emitter2 = {
+            let observer = DropObserver {
+                player: Arc::clone(&p2),
+                initial_load_gen: p2.load_gen_for_test(),
+                dropped: Arc::clone(&close_all_dropped),
+                dropped_before_abort_pump: Arc::clone(&close_all_before_abort_pump),
+            };
+            let started = Arc::clone(&started2);
+            tokio::spawn(async move {
+                let _observer = observer;
+                started.notify_one();
+                std::future::pending::<()>().await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started2.notified())
+            .await
+            .expect("close_all 用 emitter が開始すること");
+        lock(&mgr.players).insert(
+            p2.instance_id(),
+            PlayerEntry {
+                player: Arc::clone(&p2),
+                emitter: emitter2,
+            },
+        );
+
+        mgr.close_all().await;
+        assert!(close_all_dropped.load(Ordering::SeqCst));
+        assert!(
+            close_all_before_abort_pump.load(Ordering::SeqCst),
+            "close_all は abort_pump 前に emitter 終了を待機すること"
+        );
+        assert!(!mgr.has_active_players());
     }
 }
