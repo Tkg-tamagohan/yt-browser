@@ -230,7 +230,7 @@ impl D3d11WindowSurface {
                     let set_cs_result = if cs_supported {
                         self.swap_chain.SetColorSpace1(dxgi_cs)
                     } else {
-                        Err(windows::core::Error::from_win32())
+                        Err(windows::core::Error::from_thread())
                     };
                     match set_cs_result {
                         Err(err) if is_hdr_target => Some(format!(
