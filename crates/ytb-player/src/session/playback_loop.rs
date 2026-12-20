@@ -59,6 +59,9 @@ impl PlayerSession {
                         session.emit_window_notifications();
                         if session.position_notifier_active() {
                             pending_action = session.step_position_notifier();
+                        } else {
+                            // 一時停止中でもアクティブストリーム障害（描画/デコード/音声失敗）のみ検知する。
+                            pending_action = session.step_active_stream_failure_check();
                         }
                     }
                     changed = shutdown.changed() => {
@@ -266,24 +269,22 @@ impl PlayerSession {
                 cache_was_paused,
             } => {
                 let mut events = Vec::new();
-                if resumed_from_pause {
-                    self.window_link.set_paused(false);
-                    self.sync_window_overlay_snapshot();
-                    events.extend(
-                        self.observer_events(ObservableProperty::Pause, Value::Bool(false)),
-                    );
-                }
-                if cache_was_paused {
-                    events.extend(
-                        self.observer_events(
-                            ObservableProperty::PausedForCache,
-                            Value::Bool(false),
-                        ),
-                    );
-                }
                 if let Some((_, next_generation)) =
                     self.stop_current_playback_matching(true, Some(generation), None, true)
                 {
+                    if resumed_from_pause {
+                        self.window_link.set_paused(false);
+                        self.sync_window_overlay_snapshot();
+                        events.extend(
+                            self.observer_events(ObservableProperty::Pause, Value::Bool(false)),
+                        );
+                    }
+                    if cache_was_paused {
+                        events.extend(self.observer_events(
+                            ObservableProperty::PausedForCache,
+                            Value::Bool(false),
+                        ));
+                    }
                     self.spawn_load(next_generation, url, 0.0, false);
                 }
                 CommandOutcome {
@@ -1005,9 +1006,98 @@ impl PlayerSession {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn trigger_fallback_reload_for_test(
+        self: &Arc<Self>,
+        url: String,
+        generation: u64,
+        resumed_from_pause: bool,
+        cache_was_paused: bool,
+    ) -> CommandOutcome {
+        self.finish_jump_to_live_action(
+            Some(99),
+            JumpToLiveAction::FallbackReload {
+                url,
+                generation,
+                resumed_from_pause,
+                cache_was_paused,
+            },
+        )
+    }
+
     /// 定常の再生位置・observer 通知を非ブロッキングに処理し、スレッド合流や再解決を伴う
     /// 稀なブロッキング操作（エラー終了・403 リトライ・A-B ループシーク・映像のみ EOF）のみ
     /// 呼び出し元へ返して `spawn_blocking` へ委譲する。
+    pub(super) fn step_active_stream_failure_check(&self) -> Option<PositionNotifierAction> {
+        let mut core = crate::sync::lock_or_recover(&self.core);
+        self.step_active_stream_failure_check_locked(&mut core)
+    }
+
+    fn step_active_stream_failure_check_locked(
+        &self,
+        core: &mut super::SessionCore,
+    ) -> Option<PositionNotifierAction> {
+        if core.seek_in_progress {
+            return None;
+        }
+        let audio_failure = core
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.stream_failure());
+        let video_failure = core
+            .video
+            .as_ref()
+            .and_then(|video| video.shared().failure());
+        let current_position = core
+            .playback
+            .as_ref()
+            .map(|playback| playback.position_seconds())
+            .unwrap_or_else(|| fallback_position(core));
+        let has_active_stream = core.playback.is_some() || core.video.is_some();
+        let render_failure = has_active_stream
+            .then(|| self.window_link.render_failure())
+            .flatten()
+            .map(|failure| ActiveStreamFailure {
+                source: "render",
+                stage: failure.stage,
+                position: current_position,
+                message: failure.message,
+            });
+        if let Some(failure) =
+            combine_active_stream_failure(audio_failure, video_failure, current_position)
+                .or(render_failure)
+        {
+            if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                progress.pause_tracking();
+            }
+            if failure.stage == StreamErrorStage::Demux
+                && !core.stream_retry_used
+                && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
+            {
+                if let Some(url) = core
+                    .source_url
+                    .as_ref()
+                    .filter(|url| should_resolve_with_ytdl(url, self.ytdl_options.enabled))
+                {
+                    let url = url.clone();
+                    let resume_position = if core.is_live { 0.0 } else { current_position };
+                    return Some(PositionNotifierAction::RetryFailedStream {
+                        url,
+                        position: resume_position,
+                        generation: core.generation,
+                        resume_paused: core.pause,
+                        failure,
+                    });
+                }
+            }
+            return Some(PositionNotifierAction::FailActiveStream {
+                generation: core.generation,
+                failure,
+            });
+        }
+        None
+    }
+
     pub(super) fn step_position_notifier(self: &Arc<Self>) -> Option<PositionNotifierAction> {
         let mut video_eof_generation = None;
         let mut cache_event = None;
@@ -1018,61 +1108,14 @@ impl PlayerSession {
             if core.seek_in_progress {
                 return None;
             }
-            let audio_failure = core
-                .playback
-                .as_ref()
-                .and_then(|playback| playback.stream_failure());
-            let video_failure = core
-                .video
-                .as_ref()
-                .and_then(|video| video.shared().failure());
+            if let Some(action) = self.step_active_stream_failure_check_locked(&mut core) {
+                return Some(action);
+            }
             let current_position = core
                 .playback
                 .as_ref()
                 .map(|playback| playback.position_seconds())
                 .unwrap_or_else(|| fallback_position(&core));
-            let has_active_stream = core.playback.is_some() || core.video.is_some();
-            let render_failure = has_active_stream
-                .then(|| self.window_link.render_failure())
-                .flatten()
-                .map(|failure| ActiveStreamFailure {
-                    source: "render",
-                    stage: failure.stage,
-                    position: current_position,
-                    message: failure.message,
-                });
-            if let Some(failure) =
-                combine_active_stream_failure(audio_failure, video_failure, current_position)
-                    .or(render_failure)
-            {
-                if let Some(progress) = core.stream_retry_recovery.as_mut() {
-                    progress.pause_tracking();
-                }
-                if failure.stage == StreamErrorStage::Demux
-                    && !core.stream_retry_used
-                    && core.stream_retry_count < MAX_STREAM_RETRIES_PER_MEDIA
-                {
-                    if let Some(url) = core
-                        .source_url
-                        .as_ref()
-                        .filter(|url| should_resolve_with_ytdl(url, self.ytdl_options.enabled))
-                    {
-                        let url = url.clone();
-                        let resume_position = if core.is_live { 0.0 } else { current_position };
-                        return Some(PositionNotifierAction::RetryFailedStream {
-                            url,
-                            position: resume_position,
-                            generation: core.generation,
-                            resume_paused: core.pause,
-                            failure,
-                        });
-                    }
-                }
-                return Some(PositionNotifierAction::FailActiveStream {
-                    generation: core.generation,
-                    failure,
-                });
-            }
             let active_healthy_playback = (core.playback.is_some() || core.video.is_some())
                 && !core.pause
                 && !core.eof_reached

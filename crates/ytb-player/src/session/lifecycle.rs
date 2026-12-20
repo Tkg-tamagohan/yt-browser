@@ -35,10 +35,6 @@ impl PlayerSession {
         (options, core.ytdl_format.clone())
     }
 
-    pub(super) fn current_hdr_compute_peak(&self) -> bool {
-        crate::sync::lock_or_recover(&self.core).hdr_compute_peak
-    }
-
     pub(super) fn make_demux_reconnect_signal(&self, generation: u64) -> Arc<DemuxReconnectSignal> {
         let weak_link = Arc::downgrade(&self.window_link);
         Arc::new(DemuxReconnectSignal::new(Some(Arc::new(move |_| {
@@ -111,11 +107,30 @@ impl PlayerSession {
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(load_task);
-        } else if let Err(error) = std::thread::Builder::new()
-            .name("ytb-media-load".to_string())
-            .spawn(load_task)
-        {
+        } else {
+            self.spawn_load_thread_with(generation, load_task, |task| {
+                std::thread::Builder::new()
+                    .name("ytb-media-load".to_string())
+                    .spawn(task)
+                    .map(|_| ())
+            });
+        }
+    }
+
+    pub(super) fn spawn_load_thread_with(
+        &self,
+        generation: u64,
+        load_task: impl FnOnce() + Send + 'static,
+        spawner: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) {
+        if let Err(error) = spawner(Box::new(load_task)) {
             tracing::warn!(%error, "メディア読み込みスレッドの起動に失敗");
+            // 呼び出し元が playback_operation を保持しているため fail_load_locked でデッドロックを避ける。
+            self.fail_load_locked(
+                generation,
+                format!("メディア読み込みスレッドの起動に失敗しました: {error}"),
+                &[],
+            );
         }
     }
 
@@ -150,7 +165,7 @@ impl PlayerSession {
             core.active_load_cancel = Some(Arc::clone(&cancel));
         }
         let reconnect_signal = self.make_demux_reconnect_signal(generation);
-        tokio::task::spawn_blocking(move || {
+        let load_task = move || {
             let cached_device: OnceLock<SharedZeroCopyDevice> = OnceLock::new();
             let acquire_shared_device = || {
                 cached_device
@@ -182,7 +197,20 @@ impl PlayerSession {
                     session.fail_load(generation, error_text, diagnostics);
                 }
             }
-        });
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(load_task);
+        } else if let Err(error) = std::thread::Builder::new()
+            .name("ytb-manifest-load".to_string())
+            .spawn(load_task)
+        {
+            tracing::warn!(%error, "マニフェスト読み込みスレッドの起動に失敗");
+            self.fail_load_locked(
+                generation,
+                format!("マニフェスト読み込みスレッドの起動に失敗しました: {error}"),
+                &[],
+            );
+        }
     }
 
     #[cfg(test)]
@@ -270,8 +298,7 @@ impl PlayerSession {
         }
         let video = media.video;
         let video_shared = video.as_ref().map(|handle| handle.shared());
-        let effective_paused;
-        {
+        let reconnect_edge_changed = {
             let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation {
                 let release_idle = core.sink_handle.is_none() && core.active_load_cancel.is_none();
@@ -293,7 +320,7 @@ impl PlayerSession {
                 }
                 return;
             }
-            effective_paused = core.pause;
+            let effective_paused = core.pause;
             if let Some(playback) = &playback {
                 playback.set_paused(effective_paused);
                 playback.set_muted(core.mute);
@@ -317,9 +344,33 @@ impl PlayerSession {
             }
             core.video = video;
             core.paused_for_cache = paused_for_cache(&core);
+            let demux_reconnect = media.demux_reconnect.clone();
+            let media_title = media.title.clone();
+            let media_is_live = media.is_live;
+            let media_duration = media.duration;
+            let _ = self.window_link.set_playback_no_wake(
+                video_shared.clone(),
+                playback.clone(),
+                effective_start,
+                media_duration,
+                generation,
+            );
+            let reconnect_edge_changed = self
+                .window_link
+                .set_demux_reconnect_signal_no_wake(generation, demux_reconnect);
+            let _ = self.window_link.set_media_title_no_wake(Some(media_title));
+            let _ = self.window_link.set_is_live_no_wake(media_is_live);
+            let _ = self.window_link.set_paused_no_wake(effective_paused);
+            let _ = self.window_link.set_speed_no_wake(core.speed);
             self.window_link
-                .set_session_paused_for_cache(core.paused_for_cache);
-            self.window_link.set_session_eof_reached(false);
+                .set_hdr_options_no_wake(core.tone_mapping, core.hdr_compute_peak);
+            if let Some(video) = video_shared.as_ref() {
+                video.set_hdr_compute_peak(core.hdr_compute_peak);
+            }
+            let _ = self
+                .window_link
+                .set_session_paused_for_cache_no_wake(core.paused_for_cache);
+            let _ = self.window_link.set_session_eof_reached_no_wake(false);
             let previous_sid = core.sid;
             let previous_subtitles =
                 std::mem::replace(&mut core.subtitles, media.subtitles.clone());
@@ -347,27 +398,13 @@ impl PlayerSession {
             } else {
                 None
             };
+            self.sync_window_overlay_snapshot_locked(&core);
+            reconnect_edge_changed
+        };
+        if reconnect_edge_changed {
+            self.window_link.notify_window_state_change();
         }
-        self.window_link.set_playback(
-            video_shared.clone(),
-            playback.clone(),
-            effective_start,
-            media.duration,
-            generation,
-        );
-        self.window_link
-            .set_demux_reconnect_signal(generation, media.demux_reconnect);
-        self.window_link.set_media_title(Some(media.title));
-        self.window_link.set_is_live(media.is_live);
-        self.window_link.set_paused(effective_paused);
-        self.sync_window_overlay_snapshot();
-        let initial_speed = self.current_speed();
-        if (initial_speed - 1.0).abs() > f64::EPSILON {
-            self.window_link.set_speed(initial_speed);
-        }
-        if let Some(video) = video_shared.as_ref() {
-            video.set_hdr_compute_peak(self.current_hdr_compute_peak());
-        }
+        self.window_link.wake();
         self.notify_state_change();
         let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
         for property in [
@@ -520,20 +557,41 @@ impl PlayerSession {
         // リアルタイムの音声コールバックをデコーダ join で塞がないよう別スレッドへ委譲し、
         // 委譲先でループ条件が失効していた場合は EOF 確定処理へ直接フォールバックする。
         if let Some((a, b, seek_seq)) = loop_delegation {
-            let session = Arc::clone(self);
-            std::thread::spawn(move || {
-                if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
-                    // ループ解除や手動シークと競合した場合でも EOF は確定させる。
-                    // eof_notified はワンショットで消費済みのため、
-                    // ここでフォールバックしないと EOF が永久に失われる。
-                    // finalize_eof は終端到達を再検証するため、手動シークで
-                    // 終端を離れていれば自然に無害化される。
-                    session.finalize_eof(generation, audio_epoch);
-                }
+            self.spawn_loop_seek_with(generation, audio_epoch, a, b, seek_seq, |task| {
+                std::thread::Builder::new()
+                    .name("ytb-loop-seek".to_string())
+                    .spawn(task)
+                    .map(|_| ())
             });
             return;
         }
         self.finalize_eof(generation, audio_epoch);
+    }
+
+    pub(super) fn spawn_loop_seek_with(
+        self: &Arc<Self>,
+        generation: u64,
+        audio_epoch: Option<u64>,
+        a: f64,
+        b: f64,
+        seek_seq: u64,
+        spawner: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) {
+        let session = Arc::clone(self);
+        let task = move || {
+            if !session.loop_seek_if_still_valid(a, b, generation, seek_seq) {
+                // ループ解除や手動シークと競合した場合でも EOF は確定させる。
+                // eof_notified はワンショットで消費済みのため、
+                // ここでフォールバックしないと EOF が永久に失われる。
+                // finalize_eof は終端到達を再検証するため、手動シークで
+                // 終端を離れていれば自然に無害化される。
+                session.finalize_eof(generation, audio_epoch);
+            }
+        };
+        if let Err(error) = spawner(Box::new(task)) {
+            tracing::warn!(%error, "A-B ループシークスレッド起動失敗のため EOF 確定へ退避");
+            self.finalize_eof(generation, audio_epoch);
+        }
     }
 
     /// 終端到達を世代・シーク系列・音声 epoch 付きで再検証し、
@@ -568,6 +626,9 @@ impl PlayerSession {
         };
         let mut events = Vec::new();
         let mut cache_event = None;
+        let eof_edge_changed;
+        let cache_edge_changed;
+        let mut window_paused_changed = false;
         {
             let mut core = crate::sync::lock_or_recover(&self.core);
             if core.generation != generation
@@ -593,6 +654,10 @@ impl PlayerSession {
                 core.pause = true;
                 core.fallback_base = position;
                 core.fallback_started = Instant::now();
+                if let Some(playback) = &playback {
+                    playback.set_paused(true);
+                }
+                window_paused_changed = self.window_link.set_paused_no_wake(true);
             }
             core.last_time_pos = Some(position);
             core.last_time_pos_emitted_at = None;
@@ -601,18 +666,22 @@ impl PlayerSession {
                 core.paused_for_cache = cache_paused;
                 cache_event = Some(Value::Bool(cache_paused));
             }
-            self.window_link.set_session_paused_for_cache(cache_paused);
-            self.window_link.set_session_eof_reached(true);
+            cache_edge_changed = self
+                .window_link
+                .set_session_paused_for_cache_no_wake(cache_paused);
+            eof_edge_changed = self.window_link.set_session_eof_reached_no_wake(true);
+            if self.keep_open {
+                self.sync_window_overlay_snapshot_locked(&core);
+            }
+        }
+        if cache_edge_changed || eof_edge_changed {
+            self.window_link.notify_window_state_change();
+        }
+        if window_paused_changed {
+            self.window_link.wake();
         }
         if let Some(value) = cache_event {
             events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
-        }
-        if self.keep_open {
-            if let Some(playback) = &playback {
-                playback.set_paused(true);
-            }
-            self.window_link.set_paused(true);
-            self.sync_window_overlay_snapshot();
         }
         if let Some(value) = ObservableProperty::EofReached.read_value(self) {
             events.extend(self.observer_events(ObservableProperty::EofReached, value));

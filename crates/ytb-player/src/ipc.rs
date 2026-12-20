@@ -6,12 +6,14 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWrite
 use tokio::sync::Semaphore;
 
 use crate::error::YtbError;
-use crate::protocol::CommandRequest;
+use crate::protocol::{CommandRequest, CommandResponse};
 use crate::session::{PlayerSession, SessionEvent};
 
 pub const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 /// IPC サーバーの同時接続クライアント上限（CWE-400 対策）。
 pub const MAX_IPC_CONCURRENT_CLIENTS: usize = 16;
+/// サーバー全体での `screenshot-to-file` 同時実行上限（過大なタスク積上防止）。
+pub const MAX_CONCURRENT_SCREENSHOTS: usize = 2;
 
 /// OS ごとの mpv 互換 IPC エンドポイントを返す。
 /// Unix はソケットファイル、Windows は名前付きパイプ名を使う。
@@ -50,6 +52,7 @@ async fn run_unix_server(endpoint: &Path, session: Arc<PlayerSession>) -> Result
         std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
     }
     let permits = Arc::new(Semaphore::new(MAX_IPC_CONCURRENT_CLIENTS));
+    let screenshot_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOTS));
     let mut shutdown = session.shutdown_receiver();
     loop {
         tokio::select! {
@@ -66,9 +69,16 @@ async fn run_unix_server(endpoint: &Path, session: Arc<PlayerSession>) -> Result
                         };
                         let client_id = session.register_client();
                         let session_clone = Arc::clone(&session);
+                        let screenshot_permits_clone = Arc::clone(&screenshot_permits);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_client(stream, session_clone, client_id).await;
+                            handle_client(
+                                stream,
+                                session_clone,
+                                client_id,
+                                screenshot_permits_clone,
+                            )
+                            .await;
                         });
                     }
                     Err(error) => return Err(error.into()),
@@ -267,6 +277,7 @@ async fn run_windows_pipe_server(
     let sddl = current_user_sddl()?;
     let mut server = create_restricted_pipe_server(&pipe_name, &sddl, true)?;
     let permits = Arc::new(Semaphore::new(MAX_IPC_CONCURRENT_CLIENTS));
+    let screenshot_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOTS));
     let mut shutdown = session.shutdown_receiver();
     loop {
         tokio::select! {
@@ -285,9 +296,16 @@ async fn run_windows_pipe_server(
                         };
                         let client_id = session.register_client();
                         let session_clone = Arc::clone(&session);
+                        let screenshot_permits_clone = Arc::clone(&screenshot_permits);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_client(connected_server, session_clone, client_id).await;
+                            handle_client(
+                                connected_server,
+                                session_clone,
+                                client_id,
+                                screenshot_permits_clone,
+                            )
+                            .await;
                         });
                     }
                     // wait_for_socket のプローブが CreateFileW -> 即 CloseHandle を ConnectNamedPipe より先に
@@ -324,8 +342,12 @@ enum IpcOutbound {
     Shutdown,
 }
 
-async fn handle_client<S>(stream: S, session: Arc<PlayerSession>, client_id: u64)
-where
+async fn handle_client<S>(
+    stream: S,
+    session: Arc<PlayerSession>,
+    client_id: u64,
+    screenshot_permits: Arc<Semaphore>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (reader, writer) = tokio::io::split(stream);
@@ -346,9 +368,19 @@ where
                     .and_then(Value::as_str)
                     == Some("screenshot-to-file");
                 if is_screenshot {
+                    let Ok(permit) = Arc::clone(&screenshot_permits).try_acquire_owned() else {
+                        let request_id = request.as_ref().ok().and_then(|req| req.request_id);
+                        if let Ok(value) =
+                            serde_json::to_value(CommandResponse::operation_error(request_id))
+                        {
+                            let _ = worker_outbound.send(IpcOutbound::Message(value)).await;
+                        }
+                        continue;
+                    };
                     let session = Arc::clone(&worker_session);
                     let outbound = worker_outbound.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let blocking_session = Arc::clone(&session);
                         let outcome = tokio::task::spawn_blocking(move || {
                             compute_client_command(blocking_session, client_id, request)
@@ -1025,5 +1057,88 @@ mod tests {
             *shutdown_rx2.borrow(),
             "書き出し失敗時でもキュー内の Shutdown で request_shutdown() が実行されること"
         );
+    }
+
+    #[tokio::test]
+    async fn pr20_screenshot_to_file_is_bounded_by_semaphore() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let session = crate::session::PlayerSession::new(
+            std::sync::Arc::new(crate::audio::NullAudioSink::new()),
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            super::MAX_CONCURRENT_SCREENSHOTS,
+        ));
+        let held1 = std::sync::Arc::clone(&permits)
+            .try_acquire_owned()
+            .expect("permit 1");
+        let held2 = std::sync::Arc::clone(&permits)
+            .try_acquire_owned()
+            .expect("permit 2");
+        assert!(std::sync::Arc::clone(&permits).try_acquire_owned().is_err());
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let client_task = tokio::spawn(super::handle_client(
+            server,
+            std::sync::Arc::clone(&session),
+            1,
+            std::sync::Arc::clone(&permits),
+        ));
+
+        let payload = serde_json::json!({
+            "command": ["screenshot-to-file", "unused.png"],
+            "request_id": 77
+        })
+        .to_string()
+            + "\n";
+        client.write_all(payload.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.read_line(&mut line),
+        )
+        .await
+        .expect("上限超過時は即座にエラー応答が返ること")
+        .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["request_id"], 77);
+        assert_eq!(resp["error"], "error");
+        assert_eq!(permits.available_permits(), 0);
+
+        drop(held1);
+        drop(held2);
+        assert_eq!(
+            permits.available_permits(),
+            super::MAX_CONCURRENT_SCREENSHOTS
+        );
+
+        // 1 枠解放後はセマフォに阻害されず処理経路まで到達できる（映像なしのため即応答）。
+        let mut client = reader.into_inner();
+        let payload2 = serde_json::json!({
+            "command": ["get_property", "volume"],
+            "request_id": 78
+        })
+        .to_string()
+            + "\n";
+        client.write_all(payload2.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(client);
+        line.clear();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let resp2: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp2["request_id"], 78);
+        assert_eq!(resp2["error"], "success");
+        drop(reader);
+        client_task.await.unwrap();
     }
 }

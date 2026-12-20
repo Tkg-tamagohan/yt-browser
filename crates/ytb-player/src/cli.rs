@@ -97,7 +97,7 @@ pub fn parse_args(args: &[String]) -> Result<CliMode, String> {
         } else if let Some(value) = arg.strip_prefix("--keep-open=") {
             keep_open = parse_yes(value);
         } else if let Some(value) = arg.strip_prefix("--volume=") {
-            volume = parse_finite(value, "--volume")?;
+            volume = parse_finite(value, "--volume")?.clamp(0.0, crate::model::MAX_VOLUME_PERCENT);
         } else if let Some(value) = arg.strip_prefix("--speed=") {
             speed = parse_finite(value, "--speed")?;
         } else if let Some(value) = arg.strip_prefix("--audio-device=") {
@@ -587,6 +587,41 @@ mod tests {
                 ])
                 .is_err(),
                 "{invalid} はエラーになること"
+            );
+        }
+    }
+
+    #[test]
+    fn pr10_cli_volume_clamps_to_max_volume_percent_and_rejects_non_finite() {
+        let CliMode::Player(high) = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--volume=250".to_string(),
+        ])
+        .expect("high volume should clamp") else {
+            panic!("player mode になること");
+        };
+        assert_eq!(high.volume, crate::model::MAX_VOLUME_PERCENT);
+
+        let CliMode::Player(low) = parse_args(&[
+            "ytb-player".to_string(),
+            "--input-ipc-server=x".to_string(),
+            "--volume=-20".to_string(),
+        ])
+        .expect("negative volume should clamp") else {
+            panic!("player mode になること");
+        };
+        assert_eq!(low.volume, 0.0);
+
+        for invalid in ["--volume=NaN", "--volume=inf", "--volume=-inf"] {
+            assert!(
+                parse_args(&[
+                    "ytb-player".to_string(),
+                    "--input-ipc-server=x".to_string(),
+                    invalid.to_string(),
+                ])
+                .is_err(),
+                "{invalid} は拒否されること"
             );
         }
     }

@@ -528,10 +528,18 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_hdr_options(&self, tone_mapping: ToneMapping, hdr_compute_peak: bool) {
+        self.set_hdr_options_no_wake(tone_mapping, hdr_compute_peak);
+        self.notify_wake();
+    }
+
+    pub(crate) fn set_hdr_options_no_wake(
+        &self,
+        tone_mapping: ToneMapping,
+        hdr_compute_peak: bool,
+    ) {
         *crate::sync::lock_or_recover(&self.tone_mapping) = tone_mapping;
         self.hdr_compute_peak
             .store(hdr_compute_peak, Ordering::Release);
-        self.notify_wake();
     }
 
     pub fn hdr_options(&self) -> (ToneMapping, bool) {
@@ -565,7 +573,7 @@ impl WindowPlaybackLink {
         *crate::sync::lock_or_recover(&self.session_notify) = callback;
     }
 
-    fn notify_window_state_change(&self) {
+    pub(crate) fn notify_window_state_change(&self) {
         if let Some(callback) = crate::sync::lock_or_recover(&self.state_wake_notify).clone() {
             callback();
         }
@@ -574,13 +582,15 @@ impl WindowPlaybackLink {
     /// セッション側の `paused-for-cache` 状態を共有し、キャッシュ復帰フレーム到着時にのみ
     /// セッションを即時起床できるようにする。値変化時は窓イベントループへ再描画なし起床を送る。
     pub fn set_session_paused_for_cache(&self, paused_for_cache: bool) {
-        if self
-            .session_paused_for_cache
-            .swap(paused_for_cache, Ordering::AcqRel)
-            != paused_for_cache
-        {
+        if self.set_session_paused_for_cache_no_wake(paused_for_cache) {
             self.notify_window_state_change();
         }
+    }
+
+    pub(crate) fn set_session_paused_for_cache_no_wake(&self, paused_for_cache: bool) -> bool {
+        self.session_paused_for_cache
+            .swap(paused_for_cache, Ordering::AcqRel)
+            != paused_for_cache
     }
 
     pub fn session_paused_for_cache(&self) -> bool {
@@ -609,18 +619,23 @@ impl WindowPlaybackLink {
         generation: u64,
         signal: Option<Arc<DemuxReconnectSignal>>,
     ) {
-        let changed = {
-            let mut state = crate::sync::lock_or_recover(&self.state);
-            if state.generation != generation {
-                return;
-            }
-            let active = signal.as_ref().is_some_and(|s| s.is_active());
-            state.demux_reconnect = signal;
-            self.demux_reconnecting.swap(active, Ordering::AcqRel) != active
-        };
-        if changed {
+        if self.set_demux_reconnect_signal_no_wake(generation, signal) {
             self.notify_window_state_change();
         }
+    }
+
+    pub(crate) fn set_demux_reconnect_signal_no_wake(
+        &self,
+        generation: u64,
+        signal: Option<Arc<DemuxReconnectSignal>>,
+    ) -> bool {
+        let mut state = crate::sync::lock_or_recover(&self.state);
+        if state.generation != generation {
+            return false;
+        }
+        let active = signal.as_ref().is_some_and(|s| s.is_active());
+        state.demux_reconnect = signal;
+        self.demux_reconnecting.swap(active, Ordering::AcqRel) != active
     }
 
     /// 指定世代の `demux` 再接続シグナルから現在値を再評価し、キャッシュを同期する。
@@ -664,9 +679,13 @@ impl WindowPlaybackLink {
 
     /// セッション側の `eof-reached` 状態を共有し、値変化時は窓イベントループへ再描画なし起床を送る。
     pub fn set_session_eof_reached(&self, eof_reached: bool) {
-        if self.session_eof_reached.swap(eof_reached, Ordering::AcqRel) != eof_reached {
+        if self.set_session_eof_reached_no_wake(eof_reached) {
             self.notify_window_state_change();
         }
+    }
+
+    pub(crate) fn set_session_eof_reached_no_wake(&self, eof_reached: bool) -> bool {
+        self.session_eof_reached.swap(eof_reached, Ordering::AcqRel) != eof_reached
     }
 
     pub fn session_eof_reached(&self) -> bool {
@@ -779,11 +798,25 @@ impl WindowPlaybackLink {
         duration_seconds: f64,
         generation: u64,
     ) {
+        if self.set_playback_no_wake(video, audio, start_seconds, duration_seconds, generation) {
+            self.notify_wake();
+        }
+    }
+
+    pub(crate) fn set_playback_no_wake(
+        self: &Arc<Self>,
+        video: Option<Arc<VideoPlaybackShared>>,
+        audio: Option<Arc<PlaybackShared>>,
+        start_seconds: f64,
+        duration_seconds: f64,
+        generation: u64,
+    ) -> bool {
         let has_video = video.is_some();
         let has_audio = audio.is_some();
+        let video_for_notify = video.clone();
         let mut state = crate::sync::lock_or_recover(&self.state);
         if generation < state.generation {
-            return;
+            return false;
         }
         state.generation = generation;
         state.video = video;
@@ -800,7 +833,7 @@ impl WindowPlaybackLink {
         self.session_playback_error.store(false, Ordering::Release);
         self.clear_render_failure();
         self.seek_revision.fetch_add(1, Ordering::AcqRel);
-        if let Some(video) = self.playback().0 {
+        if let Some(video) = video_for_notify {
             let weak = Arc::downgrade(self);
             video.set_frame_arrival_notify(Some(Arc::new(move || {
                 if let Some(link) = weak.upgrade() {
@@ -814,7 +847,7 @@ impl WindowPlaybackLink {
                 }
             })));
         }
-        self.notify_wake();
+        true
     }
 
     pub fn notify_seek(&self, seconds: f64, generation: u64) {
@@ -842,6 +875,11 @@ impl WindowPlaybackLink {
 
     /// 倍速をフォールバッククロックへ反映する。位置の連続性を保つため基準を畳み込む。
     pub fn set_speed(&self, speed: f64) {
+        self.set_speed_no_wake(speed);
+        self.notify_wake();
+    }
+
+    pub(crate) fn set_speed_no_wake(&self, speed: f64) -> bool {
         if let Some((instant, base, paused, duration, current)) =
             crate::sync::lock_or_recover(&self.state)
                 .fallback_clock
@@ -855,11 +893,18 @@ impl WindowPlaybackLink {
                 *instant = Instant::now();
             }
             *current = speed;
+            return true;
         }
-        self.notify_wake();
+        false
     }
 
     pub fn set_paused(&self, paused: bool) {
+        if self.set_paused_no_wake(paused) {
+            self.notify_wake();
+        }
+    }
+
+    pub(crate) fn set_paused_no_wake(&self, paused: bool) -> bool {
         let mut fallback_changed = false;
         if let Some((instant, base, current, duration, speed)) =
             crate::sync::lock_or_recover(&self.state)
@@ -890,9 +935,7 @@ impl WindowPlaybackLink {
                 false
             }
         };
-        if fallback_changed || snapshot_changed {
-            self.notify_wake();
-        }
+        fallback_changed || snapshot_changed
     }
 
     pub fn fallback_seconds(&self) -> f64 {
@@ -1050,12 +1093,19 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_media_title(&self, title: Option<String>) {
+        if self.set_media_title_no_wake(title) {
+            self.notify_wake();
+        }
+    }
+
+    pub(crate) fn set_media_title_no_wake(&self, title: Option<String>) -> bool {
         let mut current = crate::sync::lock_or_recover(&self.media_title);
         if *current != title {
             *current = title;
             self.media_title_revision.fetch_add(1, Ordering::AcqRel);
-            drop(current);
-            self.notify_wake();
+            true
+        } else {
+            false
         }
     }
 
@@ -1119,6 +1169,12 @@ impl WindowPlaybackLink {
     }
 
     pub fn set_is_live(&self, is_live: bool) {
+        if self.set_is_live_no_wake(is_live) {
+            self.notify_wake();
+        }
+    }
+
+    pub(crate) fn set_is_live_no_wake(&self, is_live: bool) -> bool {
         let changed = self.is_live.swap(is_live, Ordering::AcqRel) != is_live;
         let snapshot_changed = {
             let mut snap = crate::sync::lock_or_recover(&self.overlay_snapshot);
@@ -1131,9 +1187,7 @@ impl WindowPlaybackLink {
                 false
             }
         };
-        if changed || snapshot_changed {
-            self.notify_wake();
-        }
+        changed || snapshot_changed
     }
 
     pub fn is_live(&self) -> bool {
