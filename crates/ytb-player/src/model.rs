@@ -261,6 +261,18 @@ impl StreamingPcmBuffer {
         self.ring.pop_frames(max_frames, write)
     }
 
+    /// 最大 `max_frames` フレームを連続バッファ `dst` の末尾へインターリーブ順で追記する。
+    /// 事前確保と先頭圧縮で定常時のヒープ再確保を避け、返り値で追記フレーム数を返す。
+    pub fn pop_frames_into(&self, max_frames: usize, dst: &mut Vec<f32>) -> usize {
+        let channels = usize::from(self.spec.channels);
+        if channels == 0 || max_frames == 0 {
+            return 0;
+        }
+        self.ring.pop_frames(max_frames, |_, sample| {
+            dst.push(sample);
+        })
+    }
+
     pub fn discard_frames(&self, max_frames: u64) -> u64 {
         let channels = usize::from(self.spec.channels);
         if channels == 0 {
