@@ -300,13 +300,14 @@ impl StreamResolver for YtdlResolver {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_child_command(&mut command);
+        let mut tree_guard = ChildProcessTreeGuard::prepare();
         let mut child = command.spawn().map_err(|error| {
             YtbError::StreamResolution(format!(
                 "yt-dlp を起動できません（{}）: {error}",
                 self.options.executable
             ))
         })?;
-        let tree_guard = ChildProcessTreeGuard::new(&child);
+        tree_guard.attach(&child);
         let Some(stdout) = child.stdout.take() else {
             tree_guard.terminate(&mut child);
             return Err(YtbError::StreamResolution(
@@ -487,13 +488,16 @@ struct ChildProcessTreeGuard {
 }
 
 impl ChildProcessTreeGuard {
+    /// `command.spawn()` 前に終了管理リソースを準備する。
+    /// Windows では `CreateJobObjectW` + `SetInformationJobObject` を前倒しし、
+    /// `spawn()` から `AssignProcessToJobObject` までの未登録窓を最小化する
+    /// （`spawn()` 失敗時は `Drop` で `CloseHandle` される）。
     #[cfg(windows)]
-    fn new(child: &Child) -> Self {
+    fn prepare() -> Self {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
 
         // SAFETY: NULL セキュリティ属性（既定 DACL・非継承）および無名 Job の生成。
@@ -534,6 +538,17 @@ impl ChildProcessTreeGuard {
             );
             return Self { job: None };
         }
+        Self { job: Some(handle) }
+    }
+
+    #[cfg(windows)]
+    fn attach(&mut self, child: &Child) {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let Some(handle) = self.job else {
+            return;
+        };
         let process_handle = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
         // SAFETY: `handle` は有効な Job Object、`process_handle` は生存中 `child` が所有するプロセスハンドル。
         // 親プロセス自身（`GetCurrentProcess()`）は登録しない。
@@ -541,31 +556,37 @@ impl ChildProcessTreeGuard {
         if assign_ok == 0 {
             // SAFETY: 直前の Win32 API エラーコード取得のみで副作用はない。
             let err = unsafe { GetLastError() };
-            // SAFETY: `handle` は直前の `CreateJobObjectW` で取得したローカル所有の有効な
-            // Job Object ハンドルであり、登録失敗経路で 1 回だけ閉じて解放する。
-            unsafe {
-                CloseHandle(handle);
+            if let Some(owned_handle) = self.job.take() {
+                // SAFETY: `owned_handle` は `prepare` で取得したローカル所有の有効な
+                // Job Object ハンドルであり、`take()` により失敗経路で 1 回だけ閉じて解放する。
+                unsafe {
+                    CloseHandle(owned_handle);
+                }
             }
             tracing::debug!(
                 win32_error = err,
                 "yt-dlp の Win32 Job Object 登録に失敗しました（短命終了または制約環境、child.kill で継続）"
             );
-            return Self { job: None };
         }
-        Self { job: Some(handle) }
     }
 
     #[cfg(unix)]
-    fn new(child: &Child) -> Self {
-        Self {
-            pgid: Some(child.id()),
-        }
+    fn prepare() -> Self {
+        Self { pgid: None }
+    }
+
+    #[cfg(unix)]
+    fn attach(&mut self, child: &Child) {
+        self.pgid = Some(child.id());
     }
 
     #[cfg(not(any(windows, unix)))]
-    fn new(_child: &Child) -> Self {
+    fn prepare() -> Self {
         Self {}
     }
+
+    #[cfg(not(any(windows, unix)))]
+    fn attach(&mut self, _child: &Child) {}
 
     #[cfg(test)]
     fn none() -> Self {
@@ -602,7 +623,7 @@ impl ChildProcessTreeGuard {
         {
             let killed_group = self.pgid.is_some_and(|pgid| {
                 Command::new("kill")
-                    .args(["-KILL", &format!("-{pgid}")])
+                    .args(["-KILL", "--", &format!("-{pgid}")])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -1835,15 +1856,146 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    fn is_windows_pid_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: 対象 PID の終了確認のみを最小権限で問い合わせる。
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // SAFETY: 直前の Win32 API エラーコード取得のみで副作用はない。
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INVALID_PARAMETER {
+                return false;
+            }
+            panic!("OpenProcess(pid={pid}) が想定外エラーで失敗しました: win32_error={err}");
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` は有効なプロセスハンドル、`&mut exit_code` は有効な書き込み先。
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        // SAFETY: `handle` は直前の `OpenProcess` で取得したローカル所有ハンドルで 1 回だけ閉じる。
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+
+    #[cfg(windows)]
+    struct WindowsKillProcessOnDrop(u32);
+
+    #[cfg(windows)]
+    impl Drop for WindowsKillProcessOnDrop {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
+
+            if !is_windows_pid_alive(self.0) {
+                return;
+            }
+            // SAFETY: テスト失敗時に残留したテスト用孫プロセスのみを終了させる後片付け。
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, self.0) };
+            if !handle.is_null() {
+                // SAFETY: `handle` は直前の `OpenProcess` で取得した有効なローカル所有ハンドル。
+                unsafe {
+                    let _ = TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct UnixKillGroupOnDrop(u32);
+
+    #[cfg(unix)]
+    impl Drop for UnixKillGroupOnDrop {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", self.0)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_unix_pid_alive(pid: u32) -> bool {
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !alive {
+            return false;
+        }
+        // Linux/macOS で回収待ちゾンビ（Z）を生存と誤判定しないように状態を確認する。
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                let trimmed = stat.trim();
+                !trimmed.is_empty() && !trimmed.starts_with('Z')
+            }
+            _ => true,
+        }
+    }
+
     #[test]
     fn pm06_resolve_does_not_hang_when_grandchild_holds_stdout_pipe() {
+        #[cfg(windows)]
+        if let Some(pid_file) = std::env::var_os("YTB_PM06_GRANDCHILD_PID_FILE") {
+            // 親側 Job Object による孫プロセス終了を検証するため、ここでは意図的に wait せず
+            // stdout パイプを保持させたまま即座に終了する。
+            #[allow(clippy::zombie_processes)]
+            let grandchild = Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn grandchild ping");
+            let pid_path = std::path::PathBuf::from(pid_file);
+            let tmp_path = pid_path.with_extension("pid.tmp");
+            std::fs::write(&tmp_path, grandchild.id().to_string()).expect("write tmp pid");
+            std::fs::rename(&tmp_path, &pid_path).expect("rename pid");
+            return;
+        }
+
         let dir = tempfile::tempdir().expect("tempdir");
         #[cfg(windows)]
-        let script = write_test_script(
-            dir.path(),
-            "grandchild",
-            "start /B ping -n 30 127.0.0.1\r\nexit /b 0",
-        );
+        let pid_path = dir.path().join("grandchild.pid");
+        #[cfg(windows)]
+        let script = {
+            let exe = std::env::current_exe().expect("current_exe");
+            // PowerShell 起動遅延や CI 負荷でタイムアウト判定がぶれないよう、テスト実行体経由で
+            // stdout パイプを継承した孫プロセスを起動し、PID 書き出し完了後に親を終了させる。
+            let exe_cmd = exe.to_string_lossy().replace('%', "%%");
+            let pid_cmd = pid_path.to_string_lossy().replace('%', "%%");
+            write_test_script(
+                dir.path(),
+                "grandchild",
+                &format!(
+                    "set \"YTB_PM06_GRANDCHILD_PID_FILE={pid_cmd}\"\r\n\
+                     \"{exe_cmd}\" --exact ytdl::tests::pm06_resolve_does_not_hang_when_grandchild_holds_stdout_pipe --nocapture\r\n\
+                     exit /b 0"
+                ),
+            )
+        };
         #[cfg(unix)]
         let script = write_test_script(dir.path(), "grandchild", "sleep 30 &\nexit 0");
 
@@ -1871,6 +2023,98 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "孫プロセスによるハングを起こさないこと: {:?}",
             started.elapsed()
+        );
+        #[cfg(windows)]
+        {
+            let grandchild_pid: u32 = std::fs::read_to_string(&pid_path)
+                .expect("孫プロセス PID ファイルが作成されていること")
+                .trim()
+                .parse()
+                .expect("孫プロセス PID を数値解析できること");
+            let _cleanup = WindowsKillProcessOnDrop(grandchild_pid);
+            let exit_deadline = Instant::now() + Duration::from_secs(5);
+            while is_windows_pid_alive(grandchild_pid) {
+                assert!(
+                    Instant::now() < exit_deadline,
+                    "タイムアウト終了後に孫プロセスが生存したままです: pid={grandchild_pid}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pm06_unix_terminate_kills_process_group_and_keeps_caller_alive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_path = dir.path().join("grandchild.pid");
+        let script = write_test_script(
+            dir.path(),
+            "pg_grandchild",
+            "sleep 30 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"$1.tmp\"\nmv \"$1.tmp\" \"$1\"\nsleep 30",
+        );
+
+        let mut command = Command::new(&script);
+        command
+            .arg(&pid_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child_command(&mut command);
+
+        let mut tree_guard = ChildProcessTreeGuard::prepare();
+        let mut child = command.spawn().expect("spawn pg_grandchild");
+        let _cleanup = UnixKillGroupOnDrop(child.id());
+        tree_guard.attach(&child);
+
+        let read_deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: u32 = loop {
+            if let Ok(content) = std::fs::read_to_string(&pid_path) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    break trimmed.parse().expect("parse grandchild pid");
+                }
+            }
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                panic!("子プロセスが孫 PID 書き出し前に終了しました: {status}");
+            }
+            assert!(
+                Instant::now() < read_deadline,
+                "孫プロセスの PID ファイルが 5 秒以内に作成されませんでした"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        assert!(
+            is_unix_pid_alive(grandchild_pid),
+            "terminate 前に孫プロセスが生存していること: pid={grandchild_pid}"
+        );
+
+        // `kill -KILL -- -<pgid>` により対象プロセスグループのみ終了し、呼び出し元プロセスは生存すること。
+        tree_guard.terminate(&mut child);
+
+        let exit_status = child
+            .try_wait()
+            .expect("try_wait after terminate")
+            .expect("terminate 後に子プロセスが回収済みであること");
+        assert!(
+            !exit_status.success(),
+            "SIGKILL で終了した子プロセスが成功扱いにならないこと: {exit_status}"
+        );
+
+        let kill_deadline = Instant::now() + Duration::from_secs(5);
+        while is_unix_pid_alive(grandchild_pid) {
+            assert!(
+                Instant::now() < kill_deadline,
+                "terminate 後に孫プロセスが生存したままです: pid={grandchild_pid}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 呼び出し元（本テストプロセス）が生存してここまで到達していることを確認する。
+        assert!(
+            is_unix_pid_alive(std::process::id()),
+            "呼び出し元プロセスが生存していること"
         );
     }
 }
