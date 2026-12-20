@@ -767,28 +767,38 @@ impl ShellView {
                         }
                     }
                     let coalesced = super::coalesce_core_event_batch(batch);
-                    let _ = this.update(cx, |view, cx| {
-                        let mut needs_notify = false;
-                        for ev in coalesced {
-                            needs_notify |= view.handle_core_event(&ev, cx);
-                        }
-                        if let Some(skipped) = lagged_skipped {
-                            view.resync_after_event_bus_lag(skipped, cx);
-                            needs_notify = true;
-                        }
-                        if needs_notify {
-                            cx.notify();
-                        }
-                    });
+                    if this
+                        .update(cx, |view, cx| {
+                            let mut needs_notify = false;
+                            for ev in coalesced {
+                                needs_notify |= view.handle_core_event(&ev, cx);
+                            }
+                            if let Some(skipped) = lagged_skipped {
+                                view.resync_after_event_bus_lag(skipped, cx);
+                                needs_notify = true;
+                            }
+                            if needs_notify {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                     if closed {
                         break;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    let _ = this.update(cx, |view, cx| {
-                        view.resync_after_event_bus_lag(skipped, cx);
-                        cx.notify();
-                    });
+                    if this
+                        .update(cx, |view, cx| {
+                            view.resync_after_event_bus_lag(skipped, cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }

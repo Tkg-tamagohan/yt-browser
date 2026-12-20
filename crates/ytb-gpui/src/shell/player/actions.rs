@@ -16,6 +16,11 @@ use super::super::{
     CachedDescLine, CachedDescSegment, ShellView, NORMAL_TOAST_DURATION, SETTING_WINDOW_SCREEN,
 };
 
+/// 品質オーバーライドを記録すべきか（対象プレイヤーカードが生存中か）を判定する。
+fn should_record_format_override(card_exists: bool) -> bool {
+    card_exists
+}
+
 impl ShellView {
     pub(in crate::shell) fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
         self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
@@ -97,7 +102,9 @@ impl ShellView {
             match res {
                 Ok(Ok(())) if is_quality_override => {
                     let _ = this.update(cx, |view, _| {
-                        view.format_overrides.insert(instance_id);
+                        if should_record_format_override(view.cards.contains_key(&instance_id)) {
+                            view.format_overrides.insert(instance_id);
+                        }
                     });
                 }
                 Ok(Err(e)) => {
@@ -519,4 +526,14 @@ fn parse_description_lines(text: &str) -> Vec<CachedDescLine> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// GU-08: 閉鎖済みカードへの品質オーバーライド応答を `format_overrides` へ再登録しない。
+    #[test]
+    fn should_record_format_override_only_for_live_card() {
+        assert!(super::should_record_format_override(true));
+        assert!(!super::should_record_format_override(false));
+    }
 }

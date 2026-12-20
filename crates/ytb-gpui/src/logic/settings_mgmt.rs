@@ -617,4 +617,27 @@ mod tests {
         assert!(!can_cancel_settings_ops_confirm(false, true));
         assert!(!can_cancel_settings_ops_confirm(true, true));
     }
+
+    /// GU-06: 管理操作の実行可否ガード（`ops_busy` / `ops_dialog_open` / `settings_saving`）と
+    /// フィルタ追加時のインポート世代照合契約を検証する。
+    #[test]
+    fn sm_10_mgmt_ops_guard_and_filter_import_gen() {
+        assert!(can_start_settings_ops(false, false, false));
+        assert!(!can_start_settings_ops(true, false, false));
+        assert!(!can_start_settings_ops(false, true, false));
+        assert!(!can_start_settings_ops(false, false, true));
+        assert!(!can_start_settings_ops(true, true, true));
+
+        let mut import_gen = RequestGeneration::new();
+        let captured = import_gen.current();
+        assert!(should_continue_settings_save(captured, import_gen));
+
+        // インポート開始・完了による世代無効化後はフィルタ追加応答を破棄する
+        import_gen.invalidate();
+        assert!(!should_continue_settings_save(captured, import_gen));
+
+        // 無効化後の新規操作は新しい世代で継続可能
+        let next = import_gen.current();
+        assert!(should_continue_settings_save(next, import_gen));
+    }
 }

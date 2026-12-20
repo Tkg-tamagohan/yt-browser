@@ -216,6 +216,7 @@ fn mgmt_chip_select(
 /// `categories` 節（カテゴリ並べ替え: 上下ボタン即時保存）。
 pub fn render_categories_section(
     state: &SettingsMgmtState,
+    mgmt_busy: bool,
     theme: Theme,
     pad: f32,
     lang: Language,
@@ -263,7 +264,7 @@ pub fn render_categories_section(
                         ("set-cat-up", idx),
                         t(lang, "settings.categories.moveUp"),
                         ButtonVariant::Default,
-                        idx == 0,
+                        mgmt_busy || idx == 0,
                         theme,
                         move |_, win, cx| on_up(idx, -1, win, cx),
                     ))
@@ -271,7 +272,7 @@ pub fn render_categories_section(
                         ("set-cat-down", idx),
                         t(lang, "settings.categories.moveDown"),
                         ButtonVariant::Default,
-                        idx + 1 >= len,
+                        mgmt_busy || idx + 1 >= len,
                         theme,
                         move |_, win, cx| on_down(idx, 1, win, cx),
                     )),
@@ -286,6 +287,7 @@ pub fn render_categories_section(
 /// `blocked` 節（ブロック中チャンネル一覧と解除）。
 pub fn render_blocked_section(
     state: &SettingsMgmtState,
+    mgmt_busy: bool,
     theme: Theme,
     pad: f32,
     lang: Language,
@@ -339,7 +341,7 @@ pub fn render_blocked_section(
                         ("set-blocked-unblock", idx),
                         t(lang, "blocked.unblock"),
                         ButtonVariant::Default,
-                        in_flight,
+                        mgmt_busy || in_flight,
                         theme,
                         move |_, win, cx| cb(cid.clone(), title.clone(), win, cx),
                     )),
@@ -355,6 +357,7 @@ pub fn render_blocked_section(
 #[allow(clippy::too_many_arguments)]
 pub fn render_filters_section(
     state: &SettingsMgmtState,
+    mgmt_busy: bool,
     theme: Theme,
     pad: f32,
     lang: Language,
@@ -373,7 +376,8 @@ pub fn render_filters_section(
         .collect();
 
     let filter_adding = state.filter_adding.is_active();
-    let add_disabled = filter_adding || state.filter_pattern.trim().is_empty();
+    let controls_disabled = filter_adding || mgmt_busy;
+    let add_disabled = controls_disabled || state.filter_pattern.trim().is_empty();
     let on_add_btn = on_add;
 
     let mut card = mgmt_card(
@@ -397,7 +401,7 @@ pub fn render_filters_section(
                 "set-filter-target",
                 &target_opts,
                 &state.filter_target,
-                filter_adding,
+                controls_disabled,
                 theme,
                 on_select_target,
             )),
@@ -417,7 +421,7 @@ pub fn render_filters_section(
                 "set-filter-kind",
                 &kind_opts,
                 &state.filter_kind,
-                filter_adding,
+                controls_disabled,
                 theme,
                 on_select_kind,
             )),
@@ -502,7 +506,7 @@ pub fn render_filters_section(
                         ("set-filter-rm", idx),
                         t(lang, "settings.filters.remove"),
                         ButtonVariant::Default,
-                        removing,
+                        mgmt_busy || removing,
                         theme,
                         move |_, win, cx| cb(fid, false, win, cx),
                     )),
@@ -517,6 +521,7 @@ pub fn render_filters_section(
 /// `ngusers` 節（`chat_author` の `literal` / `regex` 専用管理、`highlight` 除外）。
 pub fn render_ngusers_section(
     state: &SettingsMgmtState,
+    mgmt_busy: bool,
     theme: Theme,
     pad: f32,
     lang: Language,
@@ -524,7 +529,8 @@ pub fn render_ngusers_section(
     on_remove: MgmtFilterRemoveCb,
 ) -> AnyElement {
     let rows = ng_author_rows(&state.filters);
-    let add_disabled = state.nguser_adding.is_active() || state.nguser_pattern.trim().is_empty();
+    let add_disabled =
+        mgmt_busy || state.nguser_adding.is_active() || state.nguser_pattern.trim().is_empty();
 
     let mut card = mgmt_card(
         t(lang, "settings.ngusers.title"),
@@ -600,7 +606,7 @@ pub fn render_ngusers_section(
                         ("set-nguser-rm", idx),
                         t(lang, "settings.ngusers.remove"),
                         ButtonVariant::Default,
-                        removing,
+                        mgmt_busy || removing,
                         theme,
                         move |_, win, cx| cb(fid, true, win, cx),
                     )),

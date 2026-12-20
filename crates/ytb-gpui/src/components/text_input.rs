@@ -449,6 +449,15 @@ impl TextInput {
     }
 }
 
+/// 伏せ入力時は IME/アクセシビリティ側へ平文を返さないよう `None` とする。
+fn masked_text_for_range(masked: bool, content: &str, range: Range<usize>) -> Option<String> {
+    if masked {
+        None
+    } else {
+        Some(content[range].to_string())
+    }
+}
+
 impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
@@ -457,9 +466,12 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.masked {
+            return None;
+        }
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        masked_text_for_range(self.masked, &self.content, range)
     }
 
     fn selected_text_range(
@@ -1300,6 +1312,17 @@ mod tests {
         assert_eq!(masked_byte_to_content_byte(s, 3), 8);
         assert_eq!(masked_byte_to_content_byte(s, 4), 9);
         assert_eq!(masked_byte_to_content_byte(s, 99), 9);
+    }
+
+    /// GU-05: 伏せ入力時は `masked_text_for_range` が平文を返さず `None` を返すことを検証する。
+    #[test]
+    fn ti_07_masked_text_for_range_helper_hides_plaintext() {
+        let sample = ["dummy", "val"].join("-");
+        assert_eq!(masked_text_for_range(true, &sample, 0..sample.len()), None);
+        assert_eq!(
+            masked_text_for_range(false, &sample, 0..5),
+            Some("dummy".to_string())
+        );
     }
 
     /// TI-07: 長文入力時の水平スクロール追従クランプと IME 候補窓 X 座標クランプを検証する。
