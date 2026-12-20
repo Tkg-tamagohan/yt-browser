@@ -159,16 +159,32 @@ pub enum DemuxEvent {
     Error(String),
 }
 
+struct SharedPacketMemoryState {
+    used: usize,
+    capacity: usize,
+    #[cfg(test)]
+    acquire_waiters: usize,
+}
+
 pub(crate) struct SharedPacketMemory {
-    state: Mutex<(usize, usize)>,
+    state: Mutex<SharedPacketMemoryState>,
     available: Condvar,
+    #[cfg(test)]
+    acquire_wait_entered: Condvar,
 }
 
 impl SharedPacketMemory {
     pub(crate) fn new(capacity_bytes: usize) -> Self {
         Self {
-            state: Mutex::new((0, capacity_bytes.max(1))),
+            state: Mutex::new(SharedPacketMemoryState {
+                used: 0,
+                capacity: capacity_bytes.max(1),
+                #[cfg(test)]
+                acquire_waiters: 0,
+            }),
             available: Condvar::new(),
+            #[cfg(test)]
+            acquire_wait_entered: Condvar::new(),
         }
     }
 
@@ -179,23 +195,76 @@ impl SharedPacketMemory {
         interrupt: &AtomicBool,
         overflow_capacity: Option<usize>,
         allow_if_stream_empty: bool,
+        peer_overflow: Option<(&DemuxPacketStream, usize)>,
     ) -> bool {
         let mut guard = crate::sync::lock_or_recover(&self.state);
-        loop {
+        #[cfg(test)]
+        let mut counted_waiter = false;
+        let acquired = loop {
             if cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
-                return false;
+                break false;
             }
-            let (used, capacity) = *guard;
+            let used = guard.used;
+            let capacity = guard.capacity;
             let effective_capacity = overflow_capacity.unwrap_or(capacity).max(capacity);
             if used + bytes <= effective_capacity
                 || (used == 0 && bytes > effective_capacity)
                 || allow_if_stream_empty
             {
-                *guard = (used + bytes, capacity);
-                return true;
+                guard.used = used + bytes;
+                break true;
+            }
+            // 高速経路のロックレス空き判定が相手側の pop 途中に非空を読んだ場合でも、
+            // 待機再評価時に相手キューの空遷移を確認して追加枠へ切り替える。
+            if overflow_capacity.is_none() {
+                if let Some((peer, extra_cap)) = peer_overflow {
+                    if peer.is_empty_atomic() {
+                        let peer_effective = extra_cap.max(capacity);
+                        if used + bytes <= peer_effective || (used == 0 && bytes > peer_effective) {
+                            guard.used = used + bytes;
+                            break true;
+                        }
+                    }
+                }
+            }
+            #[cfg(test)]
+            if !counted_waiter {
+                guard.acquire_waiters += 1;
+                counted_waiter = true;
+                self.acquire_wait_entered.notify_all();
             }
             guard = crate::sync::wait_or_recover(&self.available, guard);
+        };
+        #[cfg(test)]
+        if counted_waiter {
+            guard.acquire_waiters = guard.acquire_waiters.saturating_sub(1);
+            self.acquire_wait_entered.notify_all();
         }
+        acquired
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_until_acquire_blocked(
+        &self,
+        expected: usize,
+        aborted: &AtomicBool,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = crate::sync::lock_or_recover(&self.state);
+        while guard.acquire_waiters < expected {
+            if aborted.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let wait_for = remaining.min(Duration::from_millis(50));
+            let (next_guard, _) =
+                crate::sync::wait_timeout_or_recover(&self.acquire_wait_entered, guard, wait_for);
+            guard = next_guard;
+        }
+        true
     }
 
     fn release(&self, bytes: usize) {
@@ -204,7 +273,7 @@ impl SharedPacketMemory {
         }
         {
             let mut guard = crate::sync::lock_or_recover(&self.state);
-            guard.0 = guard.0.saturating_sub(bytes);
+            guard.used = guard.used.saturating_sub(bytes);
         }
         self.available.notify_all();
     }
@@ -332,12 +401,15 @@ impl DemuxPacketStream {
         self.budget_wait_entered.notify_all();
     }
 
+    /// `peer_overflow` を渡すと、`memory.acquire` 待機中に相手キューが空へ遷移した際も
+    /// 共有上限の再評価で追加枠へ切り替えられる。
     pub(super) fn push_packet(
         &self,
         packet: Packet,
         cancel: &AtomicBool,
         interrupt: &AtomicBool,
         overflow_capacity: Option<usize>,
+        peer_overflow: Option<(&DemuxPacketStream, usize)>,
     ) -> bool {
         let bytes = packet.size().saturating_add(PACKET_ACCOUNTING_OVERHEAD);
         let Some(stream_empty) = self.wait_stream_budget_and_check_empty(
@@ -348,10 +420,14 @@ impl DemuxPacketStream {
         ) else {
             return false;
         };
-        if !self
-            .memory
-            .acquire(bytes, cancel, interrupt, overflow_capacity, stream_empty)
-        {
+        if !self.memory.acquire(
+            bytes,
+            cancel,
+            interrupt,
+            overflow_capacity,
+            stream_empty,
+            peer_overflow,
+        ) {
             return false;
         }
         let mut inner = crate::sync::lock_or_recover(&self.inner);
@@ -381,8 +457,10 @@ impl DemuxPacketStream {
 
     pub(super) fn clear(&self) {
         let mut released = 0;
+        let became_empty;
         {
             let mut inner = crate::sync::lock_or_recover(&self.inner);
+            became_empty = !inner.events.is_empty();
             for (_, bytes) in inner.events.drain(..) {
                 released += bytes;
             }
@@ -392,7 +470,12 @@ impl DemuxPacketStream {
                 inner.events.shrink_to(64);
             }
         }
-        self.memory.release(released);
+        if released > 0 {
+            self.memory.release(released);
+        } else if became_empty {
+            // 制御イベントのみで bytes == 0 の空遷移でも待機側の peer_overflow 再評価を起こす。
+            self.memory.wake();
+        }
         self.space_available.notify_all();
     }
 
@@ -411,13 +494,16 @@ impl DemuxPacketStream {
         loop {
             if let Some((event, bytes)) = inner.events.pop_front() {
                 inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
-                if inner.events.is_empty() {
+                let became_empty = inner.events.is_empty();
+                if became_empty {
                     self.empty.store(true, Ordering::Release);
                 }
                 drop(inner);
-                self.memory.release(bytes);
                 if bytes > 0 {
+                    self.memory.release(bytes);
                     self.space_available.notify_all();
+                } else if became_empty {
+                    self.memory.wake();
                 }
                 return Some(event);
             }
@@ -444,13 +530,16 @@ impl DemuxPacketStream {
             {
                 if let Some((event, bytes)) = inner.events.pop_front() {
                     inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
-                    if inner.events.is_empty() {
+                    let became_empty = inner.events.is_empty();
+                    if became_empty {
                         self.empty.store(true, Ordering::Release);
                     }
                     drop(inner);
-                    self.memory.release(bytes);
                     if bytes > 0 {
+                        self.memory.release(bytes);
                         self.space_available.notify_all();
+                    } else if became_empty {
+                        self.memory.wake();
                     }
                     return Some(event);
                 }
@@ -463,10 +552,11 @@ impl DemuxPacketStream {
     }
 
     pub(crate) fn close(&self) {
-        let released = {
+        let (released, became_empty) = {
             let mut inner = crate::sync::lock_or_recover(&self.inner);
             inner.closed = true;
             inner.used_bytes = 0;
+            let was_non_empty = !inner.events.is_empty();
             let total = inner
                 .events
                 .drain(..)
@@ -474,9 +564,13 @@ impl DemuxPacketStream {
                 .sum::<usize>();
             self.empty.store(true, Ordering::Release);
             inner.events.shrink_to(0);
-            total
+            (total, was_non_empty)
         };
-        self.memory.release(released);
+        if released > 0 {
+            self.memory.release(released);
+        } else if became_empty {
+            self.memory.wake();
+        }
         self.woke.notify_all();
         self.space_available.notify_all();
         #[cfg(test)]
@@ -504,7 +598,7 @@ impl DemuxPacketStream {
         let cancel = AtomicBool::new(false);
         let interrupt = AtomicBool::new(false);
         assert!(
-            self.push_packet(packet, &cancel, &interrupt, None),
+            self.push_packet(packet, &cancel, &interrupt, None, None),
             "test packet push must succeed"
         );
     }

@@ -112,13 +112,13 @@ fn v42_zc_009_dash_shared_packet_memory_reserves_audio_budget_when_video_fills_f
     while video_stream.inner.lock().unwrap().used_bytes + 2048 + PACKET_ACCOUNTING_OVERHEAD
         <= video_cap
     {
-        assert!(video_stream.push_packet(Packet::new(2048), &cancel, &interrupt, None));
+        assert!(video_stream.push_packet(Packet::new(2048), &cancel, &interrupt, None, None));
         video_pushed += 1;
     }
     assert!(video_pushed > 0);
 
     // 音声側は予約枠（および空キュー時の最低 1 パケット保証）で確実に先読みできること
-    assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+    assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None, None));
     assert!(audio_stream.inner.lock().unwrap().used_bytes >= 1024);
 }
 
@@ -322,7 +322,7 @@ fn dash_cap_03_open_with_selection_and_memory_shared_budget_reserves_audio_when_
     while video_stream.inner.lock().unwrap().used_bytes + 2048 + PACKET_ACCOUNTING_OVERHEAD
         <= video_cap
     {
-        assert!(video_stream.push_packet(Packet::new(2048), &cancel, &interrupt, None));
+        assert!(video_stream.push_packet(Packet::new(2048), &cancel, &interrupt, None, None));
         video_pushed += 1;
     }
     assert!(video_pushed > 0);
@@ -343,6 +343,7 @@ fn dash_cap_03_open_with_selection_and_memory_shared_budget_reserves_audio_when_
             &thread_cancel,
             &thread_interrupt,
             None,
+            None,
         );
         push_finished_for_thread.store(true, Ordering::Release);
         video_stream_for_thread.notify_budget_wait_observer();
@@ -354,8 +355,8 @@ fn dash_cap_03_open_with_selection_and_memory_shared_budget_reserves_audio_when_
     );
 
     // 映像先読み満杯のまま、音声側へ予約枠内で複数パケット（非空時の 2 パケット目を含む）を投入できること
-    assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
-    assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+    assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None, None));
+    assert!(audio_stream.push_packet(Packet::new(1024), &cancel, &interrupt, None, None));
     assert!(audio_stream.inner.lock().unwrap().used_bytes >= 2 * 1024);
 
     // 映像側を消費するまでは映像サブ上限を超過しないこと
@@ -1314,8 +1315,8 @@ fn i474_r1_01_pop_control_or_wait_retains_packet_budget_and_wakes_on_seek_or_clo
     let cancel = Arc::new(AtomicBool::new(false));
     let interrupt = AtomicBool::new(false);
 
-    assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
-    assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None));
+    assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None, None));
+    assert!(stream.push_packet(Packet::new(1024), &cancel, &interrupt, None, None));
     let used_before = stream.inner.lock().unwrap().used_bytes;
     assert!(used_before >= 2048);
 
@@ -1357,7 +1358,7 @@ fn i474_r1_01_pop_control_or_wait_retains_packet_budget_and_wakes_on_seek_or_clo
     let _ = waiter.join();
 
     // close() で即 None を返す
-    assert!(stream.push_packet(Packet::new(512), &cancel, &interrupt, None));
+    assert!(stream.push_packet(Packet::new(512), &cancel, &interrupt, None, None));
     let stream_close = Arc::clone(&stream);
     let cancel_close = Arc::clone(&cancel);
     let closer = thread::spawn(move || stream_close.pop_control_or_wait(&cancel_close));
@@ -2126,14 +2127,14 @@ fn player_opt_01_seek_stop_pause_resume_close_1000_stress_no_hang() {
         let stream = Arc::new(DemuxPacketStream::new(Arc::clone(&mem), Some(2048)));
         let cancel = Arc::new(AtomicBool::new(false));
         let interrupt = Arc::new(AtomicBool::new(false));
-        assert!(stream.push_packet(Packet::new(1500), &cancel, &interrupt, None));
+        assert!(stream.push_packet(Packet::new(1500), &cancel, &interrupt, None, None));
 
         let p_stream = Arc::clone(&stream);
         let p_cancel = Arc::clone(&cancel);
         let p_interrupt = Arc::clone(&interrupt);
         let (prod_tx, prod_rx) = mpsc::channel();
         let producer = thread::spawn(move || {
-            let _ = p_stream.push_packet(Packet::new(1500), &p_cancel, &p_interrupt, None);
+            let _ = p_stream.push_packet(Packet::new(1500), &p_cancel, &p_interrupt, None, None);
             let _ = prod_tx.send(());
         });
 
@@ -2617,7 +2618,7 @@ fn demux_lock_01_is_empty_atomic_tracks_all_queue_transitions() {
     assert!(stream.is_empty());
 
     // push_packet -> non-empty
-    assert!(stream.push_packet(Packet::new(128), &cancel, &interrupt, None));
+    assert!(stream.push_packet(Packet::new(128), &cancel, &interrupt, None, None));
     assert!(!stream.is_empty_atomic());
     assert!(!stream.is_empty());
 
@@ -2644,7 +2645,7 @@ fn demux_lock_01_is_empty_atomic_tracks_all_queue_transitions() {
     assert!(stream.is_empty());
 
     // push_packet -> pop (最後の 1 件) -> empty
-    assert!(stream.push_packet(Packet::new(64), &cancel, &interrupt, None));
+    assert!(stream.push_packet(Packet::new(64), &cancel, &interrupt, None, None));
     assert!(!stream.is_empty_atomic());
     assert!(matches!(stream.pop(), Some(DemuxEvent::Packet(_))));
     assert!(stream.is_empty_atomic());
@@ -2656,7 +2657,7 @@ fn demux_lock_01_is_empty_atomic_tracks_all_queue_transitions() {
     stream.close();
     assert!(stream.is_empty_atomic());
     assert!(stream.is_empty());
-    assert!(!stream.push_packet(Packet::new(64), &cancel, &interrupt, None));
+    assert!(!stream.push_packet(Packet::new(64), &cancel, &interrupt, None, None));
     assert!(stream.is_empty_atomic());
     assert!(stream.is_empty());
 }
@@ -2675,7 +2676,7 @@ fn demux_lock_02_wait_stream_budget_and_check_empty_preserves_budget_and_allow_e
         unlimited.wait_stream_budget_and_check_empty(512, &cancel, &interrupt, false),
         Some(true)
     );
-    assert!(unlimited.push_packet(Packet::new(128), &cancel, &interrupt, None));
+    assert!(unlimited.push_packet(Packet::new(128), &cancel, &interrupt, None, None));
     assert_eq!(
         unlimited.wait_stream_budget_and_check_empty(512, &cancel, &interrupt, false),
         Some(false)
@@ -2692,7 +2693,7 @@ fn demux_lock_02_wait_stream_budget_and_check_empty_preserves_budget_and_allow_e
     );
 
     // 非空で上限超過時は ignore_stream_limit=true のみバイパスし Some(false) を返す
-    assert!(limited.push_packet(Packet::new(200), &cancel, &interrupt, None));
+    assert!(limited.push_packet(Packet::new(200), &cancel, &interrupt, None, None));
     assert_eq!(
         limited.wait_stream_budget_and_check_empty(1024, &cancel, &interrupt, true),
         Some(false)
@@ -2883,4 +2884,105 @@ fn demux_lock_03_local_positions_reset_on_seek_jump_and_reconnect() {
         *crate::sync::lock_or_recover(&state.stream_positions),
         (None, None)
     );
+}
+
+#[test]
+fn demux_lock_04_peer_empty_reevaluation_resumes_overflow_push_on_packet_and_control_drain() {
+    let base_capacity = 2048;
+    let overflow_capacity = base_capacity + 4096;
+
+    // 映像→音声・音声→映像の双方向で、通常上限に収まらない追加パケットが
+    // 相手キュー最後のパケット消費をきっかけに追加枠で再開すること。
+    for reverse in [false, true] {
+        let shared = Arc::new(SharedPacketMemory::new(base_capacity));
+        let producer = Arc::new(DemuxPacketStream::new(Arc::clone(&shared), None));
+        let peer = Arc::new(DemuxPacketStream::new(Arc::clone(&shared), None));
+        let (video_q, audio_q) = if reverse {
+            (&peer, &producer)
+        } else {
+            (&producer, &peer)
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(AtomicBool::new(false));
+
+        // 1000+256=1256 と 400+256=656 で計 1912 <= 2048。
+        // 次の 800+256=1056 は相手解放後でも 1256+1056=2312 > 2048 のため追加枠が必須。
+        assert!(producer.push_packet(Packet::new(1000), &cancel, &interrupt, None, None));
+        assert!(peer.push_packet(Packet::new(400), &cancel, &interrupt, None, None));
+        assert!(!video_q.is_empty_atomic());
+        assert!(!audio_q.is_empty_atomic());
+
+        let p = Arc::clone(&producer);
+        let other = Arc::clone(&peer);
+        let c = Arc::clone(&cancel);
+        let i = Arc::clone(&interrupt);
+        let handle = std::thread::spawn(move || {
+            p.push_packet(
+                Packet::new(800),
+                &c,
+                &i,
+                None,
+                Some((other.as_ref(), overflow_capacity)),
+            )
+        });
+        assert!(
+            shared.wait_until_acquire_blocked(1, &cancel, Duration::from_secs(2)),
+            "reverse={reverse}: 相手キュー非空時は共有上限で待機すること"
+        );
+        assert!(matches!(peer.pop(), Some(DemuxEvent::Packet(_))));
+        assert!(peer.is_empty_atomic());
+        assert!(
+            handle.join().expect("pusher join"),
+            "reverse={reverse}: 相手キュー空遷移後に追加枠で再開すること"
+        );
+    }
+
+    // 最後の相手イベントが容量ゼロの制御イベントでも全 4 空遷移経路で起床・再開すること。
+    for mode in ["pop", "pop_control_or_wait", "clear", "close"] {
+        let shared = Arc::new(SharedPacketMemory::new(base_capacity));
+        let producer = Arc::new(DemuxPacketStream::new(Arc::clone(&shared), None));
+        let peer = Arc::new(DemuxPacketStream::new(Arc::clone(&shared), None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(AtomicBool::new(false));
+
+        // 1500+256=1756、次の 500+256=756 で 2512 > 2048（追加枠 6144 以内）。
+        assert!(producer.push_packet(Packet::new(1500), &cancel, &interrupt, None, None));
+        peer.push_control(DemuxEvent::Eof);
+        assert!(!peer.is_empty_atomic());
+
+        let p = Arc::clone(&producer);
+        let other = Arc::clone(&peer);
+        let c = Arc::clone(&cancel);
+        let i = Arc::clone(&interrupt);
+        let handle = std::thread::spawn(move || {
+            p.push_packet(
+                Packet::new(500),
+                &c,
+                &i,
+                None,
+                Some((other.as_ref(), overflow_capacity)),
+            )
+        });
+        assert!(
+            shared.wait_until_acquire_blocked(1, &cancel, Duration::from_secs(2)),
+            "mode={mode}: 制御イベント滞留中は待機すること"
+        );
+        match mode {
+            "pop" => assert!(matches!(peer.pop(), Some(DemuxEvent::Eof))),
+            "pop_control_or_wait" => {
+                assert!(matches!(
+                    peer.pop_control_or_wait(&cancel),
+                    Some(DemuxEvent::Eof)
+                ));
+            }
+            "clear" => peer.clear(),
+            "close" => peer.close(),
+            _ => unreachable!(),
+        }
+        assert!(peer.is_empty_atomic());
+        assert!(
+            handle.join().expect("control drain pusher join"),
+            "mode={mode}: 容量ゼロ制御イベントの空遷移で通知取りこぼしなく再開すること"
+        );
+    }
 }

@@ -658,31 +658,28 @@ fn run_demux_thread(
                     // 片側キューのバックプレッシャで他方ストリームを読めなくなる
                     // 循環待ちを避ける。相手キューが空の間だけ通常上限の 4 倍まで
                     // 読み進め、音声 clock が進めば映像キュー側の解放へ繋げる。
-                    let other_starving = if state.video_stream.as_ref().is_some_and(
+                    let other_queue = if state.video_stream.as_ref().is_some_and(
                         |(stream_index, target_queue)| {
                             *stream_index == index && Arc::ptr_eq(target_queue, queue)
                         },
                     ) {
-                        state
-                            .audio_stream
-                            .as_ref()
-                            .is_some_and(|(_, audio_queue)| audio_queue.is_empty_atomic())
+                        state.audio_stream.as_ref().map(|(_, queue)| queue.as_ref())
                     } else {
-                        state
-                            .video_stream
-                            .as_ref()
-                            .is_some_and(|(_, video_queue)| video_queue.is_empty_atomic())
+                        state.video_stream.as_ref().map(|(_, queue)| queue.as_ref())
                     };
-                    let overflow_capacity = other_starving.then(|| {
-                        state
-                            .forward_capacity_bytes
-                            .saturating_add(OVERFLOW_EXTRA_BYTES)
-                    });
+                    let overflow_bytes = state
+                        .forward_capacity_bytes
+                        .saturating_add(OVERFLOW_EXTRA_BYTES);
+                    let other_starving =
+                        other_queue.is_some_and(DemuxPacketStream::is_empty_atomic);
+                    let overflow_capacity = other_starving.then_some(overflow_bytes);
+                    let peer_overflow = other_queue.map(|peer| (peer, overflow_bytes));
                     if !queue.push_packet(
                         packet,
                         &state.cancel,
                         &state.interrupt,
                         overflow_capacity,
+                        peer_overflow,
                     ) && state.cancel.load(Ordering::Acquire)
                     {
                         return;
