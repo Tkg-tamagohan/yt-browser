@@ -198,6 +198,8 @@ pub struct LiveWaitPoller {
     #[cfg(test)]
     test_fail_wait_get: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    test_fail_wait_remove: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     test_wake_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     test_poll_count: std::sync::atomic::AtomicUsize,
@@ -224,6 +226,8 @@ impl LiveWaitPoller {
             #[cfg(test)]
             test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -242,6 +246,7 @@ impl LiveWaitPoller {
             wake: Notify::new(),
             test_skip_network: false,
             test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
+            test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -263,6 +268,7 @@ impl LiveWaitPoller {
             wake: Notify::new(),
             test_skip_network: true,
             test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
+            test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -518,6 +524,10 @@ impl LiveWaitPoller {
         match self.innertube.meta_snapshot(&wait.video_id).await {
             Err(e) => self.after_failure(wait, e.to_string()),
             Ok(snap) => {
+                // `meta_snapshot` 待機中に解除された可能性があるため、状態更新・通知前に再確認する
+                if !self.ensure_wait_exists(&wait.video_id) {
+                    return;
+                }
                 self.after_success(wait);
                 if sync_feed_from_snapshot(&self.db, &wait.video_id, &snap, now_ms) {
                     self.emit_kind_updated_opt(1);
@@ -560,7 +570,9 @@ impl LiveWaitPoller {
     /// 開始検出（仕様決定 BT(3)）。待機を解除してから動作へ移る。
     /// `play` は新規インスタンスの自動再生、`notify` はトースト通知のみ。
     async fn on_live(&self, wait: &LiveWait) {
-        self.remove_entry(&wait.video_id);
+        if !matches!(self.remove_entry(&wait.video_id), Ok(true)) {
+            return;
+        }
         let action = wait_action_of(self.db.setting_get(SETTING_LIVE_WAIT_ACTION).ok().flatten());
         match action {
             WaitAction::Play => match self.auto_play(wait).await {
@@ -613,24 +625,51 @@ impl LiveWaitPoller {
             .map(|_| ())
     }
 
-    /// 待機解除＋一覧変更通知。戻り値は削除できたか。
-    fn remove_entry(&self, video_id: &str) -> bool {
-        let removed = match self.db.live_wait_remove(video_id) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, "待機項目の削除に失敗");
-                false
+    /// 待機解除＋一覧変更通知。
+    /// `Err` 時は `sched` を消さず `DB_RETRY_WAIT` へ先送りし、通知しない。
+    /// `Ok(true)`（実際に DB から削除できた場合）のみ一覧変更通知を送出する。
+    fn remove_entry(&self, video_id: &str) -> Result<bool, crate::db::DbError> {
+        let res = {
+            #[cfg(test)]
+            if self
+                .test_fail_wait_remove
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                Err(crate::db::DbError::Poisoned)
+            } else {
+                self.db.live_wait_remove(video_id)
             }
+            #[cfg(not(test))]
+            self.db.live_wait_remove(video_id)
         };
-        lock(&self.sched).remove(video_id);
-        self.emit_changed_opt(Some(video_id));
-        removed
+        match res {
+            Ok(removed) => {
+                lock(&self.sched).remove(video_id);
+                if removed {
+                    self.emit_changed_opt(Some(video_id));
+                }
+                Ok(removed)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    video_id = %video_id,
+                    error = %e,
+                    "待機項目の削除に失敗したため再試行へ先送りします"
+                );
+                lock(&self.sched)
+                    .entry(video_id.to_string())
+                    .or_default()
+                    .next_at = Some(Instant::now() + DB_RETRY_WAIT);
+                Err(e)
+            }
+        }
     }
 
     /// 解除＋一覧変更通知＋状態通知のまとめ（終了・自動解除の出口）。
     fn remove_wait(&self, wait: &LiveWait, level: &str, message: String) {
-        self.remove_entry(&wait.video_id);
-        self.emit_status_opt(Some(&wait.video_id), level, message);
+        if matches!(self.remove_entry(&wait.video_id), Ok(true)) {
+            self.emit_status_opt(Some(&wait.video_id), level, message);
+        }
     }
 
     /// 次回予定の設定。

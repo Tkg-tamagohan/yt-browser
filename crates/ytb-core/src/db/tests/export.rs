@@ -893,3 +893,32 @@ fn export_dump_batches_playlist_items_preserving_order() {
     }
     assert!(empty_db.export_dump().unwrap().playlists.is_empty());
 }
+
+/// CD-03: `validate_dump` がプレイリスト項目の `position` 範囲外（負値・`u32::MAX` 超過）を拒否し、
+/// `u32::MAX` 上限値は受理することを検証する。
+#[test]
+fn cd03_validate_dump_rejects_playlist_item_position_over_u32_max() {
+    let db = Db::connect_in_memory().unwrap();
+    let (_cat, _pl) = seed(&db);
+    let base = db.export_dump().unwrap();
+
+    for (pos, label) in [
+        (-1, "-1"),
+        (i64::from(u32::MAX) + 1, "u32::MAX+1"),
+        (i64::MAX, "i64::MAX"),
+    ] {
+        let mut bad = base.clone();
+        bad.playlists[0].items[0].position = pos;
+        assert!(
+            matches!(db.import_dump(&bad), Err(DbError::Import(_))),
+            "expected out-of-range playlist item position={label} to be rejected"
+        );
+    }
+
+    let mut at_max = base;
+    at_max.playlists[0].items[0].position = i64::from(u32::MAX);
+    Db::connect_in_memory()
+        .unwrap()
+        .import_dump(&at_max)
+        .expect("u32::MAX playlist item position should be accepted");
+}

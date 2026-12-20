@@ -507,7 +507,13 @@ impl ChatPoller {
                                 PremiereCorrection::None => 0,
                             };
                         }
-                        append_replay_events(&mut items, events, correction_ms);
+                        append_replay_events(
+                            &mut items,
+                            emit_idx,
+                            &mut dropped_upto,
+                            events,
+                            correction_ms,
+                        );
                         // リプレイ経路では `liveChatReplayContinuationData` のみを
                         // 辿る。併存する `playerSeekContinuationData`（シーク用）は
                         // バッファ方式では使わない（仕様決定 AQ）
@@ -608,7 +614,9 @@ impl ChatPoller {
             // 後方シークではその区間のチャットは再送されない）
             if emit_idx > REPLAY_REWIND_KEEP {
                 let drop_n = emit_idx - REPLAY_REWIND_KEEP;
-                dropped_upto = items.get(drop_n - 1).map(|(o, _)| *o);
+                if let Some((o, _)) = items.get(drop_n - 1) {
+                    dropped_upto = Some(dropped_upto.map_or(*o, |prev| prev.max(*o)));
+                }
                 items.drain(..drop_n);
                 emit_idx -= drop_n;
             }
@@ -700,7 +708,12 @@ pub(crate) fn premiere_correction_ms(w: &crate::innertube::BroadcastWindow) -> P
     let (Some(start), Some(end), Some(len_secs)) = (w.start_ms, w.end_ms, w.length_secs) else {
         return PremiereCorrection::Unestimable;
     };
-    let diff = end - start - len_secs * 1000;
+    let Some(diff) = len_secs
+        .checked_mul(1000)
+        .and_then(|len_ms| end.checked_sub(start).and_then(|d| d.checked_sub(len_ms)))
+    else {
+        return PremiereCorrection::Unestimable;
+    };
     if diff > 30_000 && diff <= 6 * 3_600_000 {
         PremiereCorrection::Apply(diff)
     } else if diff > 6 * 3_600_000 {
@@ -743,17 +756,33 @@ pub(crate) fn premiere_correction_decide(
     }
 }
 
-/// リプレイバッファへイベント列を追記し、既存末尾より前または到着順が逆転した場合のみソートする。
+/// リプレイバッファへイベント列を追記する。
+/// 既送出区間（`items[..fixed_len]`）は固定不変とし、その末尾オフセットより前に
+/// 遅着したイベントは破棄して `dropped_upto` を単調非減少（`max`）で更新する。
+/// 未送出区間（`items[fixed_len..]`）で既存末尾より前または到着順が逆転した場合のみ
+/// `fixed_len..` をソートする。
 fn append_replay_events(
     items: &mut VecDeque<(i64, ChatEvent)>,
+    emit_idx: usize,
+    dropped_upto: &mut Option<i64>,
     events: Vec<ChatEvent>,
     correction_ms: i64,
 ) {
+    let fixed_len = emit_idx.min(items.len());
+    let fixed_tail = if fixed_len > 0 {
+        items.get(fixed_len - 1).map(|(o, _)| *o)
+    } else {
+        None
+    };
     let mut prev_off = items.back().map(|(o, _)| *o).unwrap_or(i64::MIN);
     let mut needs_sort = false;
     for e in events {
         // 補正後の動画内時刻。オフセットを持たない項目は 0 扱い
-        let off = e.video_offset_ms.unwrap_or(0) - correction_ms;
+        let off = e.video_offset_ms.unwrap_or(0).saturating_sub(correction_ms);
+        if fixed_tail.is_some_and(|ft| off < ft) {
+            *dropped_upto = Some(dropped_upto.map_or(off, |prev| prev.max(off)));
+            continue;
+        }
         if off < prev_off {
             needs_sort = true;
         }
@@ -761,7 +790,8 @@ fn append_replay_events(
         items.push_back((off, e));
     }
     if needs_sort {
-        items.make_contiguous().sort_unstable_by_key(|(o, _)| *o);
+        let contiguous = items.make_contiguous();
+        contiguous[fixed_len..].sort_unstable_by_key(|(o, _)| *o);
     }
 }
 
@@ -896,7 +926,14 @@ mod tests {
         };
 
         let mut items = std::collections::VecDeque::new();
-        super::append_replay_events(&mut items, vec![mk("a", 1000), mk("b", 2000)], 500);
+        let mut dropped_upto = None;
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("a", 1000), mk("b", 2000)],
+            500,
+        );
         assert_eq!(
             items
                 .iter()
@@ -906,7 +943,13 @@ mod tests {
         );
 
         // 順序逆転あり（既存末尾 1500 より前の 1000 を含む）
-        super::append_replay_events(&mut items, vec![mk("d", 3000), mk("c", 1500)], 500);
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("d", 3000), mk("c", 1500)],
+            500,
+        );
         assert_eq!(
             items
                 .iter()
@@ -914,6 +957,141 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(500, "a"), (1000, "c"), (1500, "b"), (2500, "d")]
         );
+        assert_eq!(dropped_upto, None);
+    }
+
+    /// CD-02: 既送出区間 `items[0..fixed_len]` を不変に保ち、境界前の遅着は破棄して
+    /// `dropped_upto` を `max` 更新、境界後（および同値境界）の逆転は未送出区間のみ整列する。
+    #[test]
+    fn cd02_append_replay_events_preserves_emitted_prefix_and_tracks_dropped() {
+        use crate::model::{ChatEvent, ChatKind};
+        let mk = |id: &str, offset_ms: i64| ChatEvent {
+            video_id: "v".to_string(),
+            item_id: id.to_string(),
+            kind: ChatKind::Text,
+            author_name: None,
+            author_channel_id: None,
+            message: id.to_string(),
+            amount_display: None,
+            posted_at_usec: 0,
+            video_offset_ms: Some(offset_ms),
+            ng: false,
+            hl: false,
+        };
+
+        let mut items = std::collections::VecDeque::from([
+            (500, mk("a", 500)),
+            (1000, mk("b", 1000)),
+            (2000, mk("c", 2000)),
+        ]);
+        let mut dropped_upto = Some(300);
+
+        super::append_replay_events(
+            &mut items,
+            2,
+            &mut dropped_upto,
+            vec![
+                mk("too_old", 200),
+                mk("late", 800),
+                mk("at_boundary", 1000),
+                mk("after_boundary", 1500),
+            ],
+            0,
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|(o, e)| (*o, e.item_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (500, "a"),
+                (1000, "b"),
+                (1000, "at_boundary"),
+                (1500, "after_boundary"),
+                (2000, "c"),
+            ]
+        );
+        assert_eq!(dropped_upto, Some(800));
+
+        // より古い遅着が来ても `dropped_upto` は後退しない
+        super::append_replay_events(&mut items, 2, &mut dropped_upto, vec![mk("older", 600)], 0);
+        assert_eq!(dropped_upto, Some(800));
+    }
+
+    /// CD-02: 極端なオフセット補正・プレミアずれ推定でオーバーフローせず飽和／`Unestimable` になる。
+    #[test]
+    fn cd02_append_replay_events_and_premiere_correction_no_overflow() {
+        use crate::innertube::BroadcastWindow;
+        use crate::model::{ChatEvent, ChatKind};
+        let mk = |id: &str, offset_ms: i64| ChatEvent {
+            video_id: "v".to_string(),
+            item_id: id.to_string(),
+            kind: ChatKind::Text,
+            author_name: None,
+            author_channel_id: None,
+            message: id.to_string(),
+            amount_display: None,
+            posted_at_usec: 0,
+            video_offset_ms: Some(offset_ms),
+            ng: false,
+            hl: false,
+        };
+
+        let mut items = std::collections::VecDeque::new();
+        let mut dropped_upto = None;
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("min", i64::MIN)],
+            1000,
+        );
+        super::append_replay_events(
+            &mut items,
+            0,
+            &mut dropped_upto,
+            vec![mk("max", i64::MAX)],
+            -1000,
+        );
+        assert_eq!(items[0].0, i64::MIN);
+        assert_eq!(items[1].0, i64::MAX);
+
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(0),
+                end_ms: Some(1_000),
+                length_secs: Some(i64::MAX),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Unestimable
+        ));
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(i64::MIN),
+                end_ms: Some(1_000),
+                length_secs: Some(10),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Unestimable
+        ));
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(0),
+                end_ms: Some(i64::MIN),
+                length_secs: Some(10_000),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Unestimable
+        ));
+        assert!(matches!(
+            super::premiere_correction_ms(&BroadcastWindow {
+                start_ms: Some(1_000_000),
+                end_ms: Some(1_120_000),
+                length_secs: Some(60),
+                is_live_now: None,
+            }),
+            super::PremiereCorrection::Apply(60_000)
+        ));
     }
 
     /// CORE-OPT-12: `VecDeque` がリング折り返し（2 スライス分割）状態でも

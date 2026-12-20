@@ -493,8 +493,12 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
                     p.id, it.video_id
                 )));
             }
-            if it.position < 0 {
-                return Err(import_error("position が負のプレイリスト項目があります"));
+            let max_pos = i64::from(u32::MAX);
+            if !(0..=max_pos).contains(&it.position) {
+                return Err(import_error(format!(
+                    "プレイリスト {} の項目 position が許容範囲外です（0..={max_pos}）",
+                    p.id
+                )));
             }
             if !item_ids.insert(it.video_id.as_str()) {
                 return Err(import_error(format!(

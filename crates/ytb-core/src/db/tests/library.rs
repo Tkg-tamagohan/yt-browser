@@ -975,3 +975,62 @@ fn playlist_create_with_items_sets_sync_meta_and_dedupes() {
     assert_eq!(stored[0].video_id, "vid00000001");
     assert_eq!(stored[1].video_id, "vid00000002");
 }
+
+/// CD-03: 既存項目の `position` が `i64::MAX` に達している場合、`playlist_add` /
+/// `playlist_add_many` / `playlist_item_restore`（元位置占有時）がラップアラウンドせず
+/// `DbError::Io(InvalidData)` で拒否し、DB 状態を維持することを検証する。
+#[test]
+fn cd03_playlist_add_and_restore_reject_i64_max_position_overflow() {
+    let db = Db::connect_in_memory().unwrap();
+    let pl = db.playlist_create("上限テスト").unwrap();
+    let v0 = vref("cd03vid0001", "先頭");
+    let v1 = vref("cd03vid0002", "追加1");
+    let v2 = vref("cd03vid0003", "追加2");
+    db.playlist_add(pl.id, &v0).unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl.id, v0.video_id, i64::MAX],
+        )
+        .unwrap();
+    }
+
+    assert!(matches!(
+        db.playlist_add(pl.id, &v1),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert!(matches!(
+        db.playlist_add_many(pl.id, std::slice::from_ref(&v1)),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert!(matches!(
+        db.playlist_item_restore(pl.id, &v1, i64::MAX),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].position, i64::MAX);
+
+    // ループ境界: `i64::MAX - 1` からは新規 2 件追加が失敗してロールバックされ、
+    // 新規 1 件＋既存重複であれば `i64::MAX` への追記が成功する
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE playlist_items SET position = ?3 WHERE playlist_id = ?1 AND video_id = ?2",
+            rusqlite::params![pl.id, v0.video_id, i64::MAX - 1],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        db.playlist_add_many(pl.id, &[v1.clone(), v2]),
+        Err(DbError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert_eq!(db.playlist_items(pl.id).unwrap().len(), 1);
+
+    db.playlist_add_many(pl.id, &[v1, v0]).unwrap();
+    let stored = db.playlist_items(pl.id).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].position, i64::MAX - 1);
+    assert_eq!(stored[1].position, i64::MAX);
+}
