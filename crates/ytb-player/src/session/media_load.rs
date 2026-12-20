@@ -118,6 +118,7 @@ pub(super) fn load_media_file_with_device(
         forward_capacity_bytes,
         &|| shared_device.clone(),
         &|| {},
+        None,
     )
 }
 
@@ -132,9 +133,27 @@ fn load_media_file_lazy(
     forward_capacity_bytes: usize,
     acquire_shared_device: &dyn Fn() -> SharedZeroCopyDevice,
     before_decoder_init: &dyn Fn(),
+    reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
 ) -> Result<LoadedMedia, crate::error::YtbError> {
     let input = crate::model::MediaInput::local(path);
-    let opened = SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?;
+    // 非 yt-dlp 経路でも HTTP(S) URL が直接渡されるため、demux 側と同一判定でシグナルを接続する。
+    let active_reconnect_signal = crate::demux::is_remote_http_location(&input.location)
+        .then_some(reconnect_signal)
+        .flatten();
+    let opened = match active_reconnect_signal.as_ref() {
+        Some(signal) => SharedPacketDemuxer::open_with_selection_and_live(
+            input,
+            cancel,
+            forward_capacity_bytes,
+            true,
+            true,
+            DemuxLiveConfig {
+                reconnect_signal: Some(Arc::clone(signal)),
+                ..DemuxLiveConfig::default()
+            },
+        )?,
+        None => SharedPacketDemuxer::open(input, cancel, forward_capacity_bytes)?,
+    };
     let has_audio = opened.audio.is_some();
     let has_video = opened.video.is_some();
     if !has_audio && !has_video {
@@ -206,7 +225,7 @@ fn load_media_file_lazy(
         duration: audio_duration.max(video_duration),
         is_live: false,
         live_pts_anchor: None,
-        demux_reconnect: None,
+        demux_reconnect: active_reconnect_signal,
         title,
         subtitles: Vec::new(),
     })
@@ -242,6 +261,7 @@ pub(super) fn load_media_target_with_diagnostics(
                 forward_capacity_bytes,
                 acquire_shared_device,
                 before_decoder_init,
+                reconnect_signal,
             ),
             Vec::new(),
         );

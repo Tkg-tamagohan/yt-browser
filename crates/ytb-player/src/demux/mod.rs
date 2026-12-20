@@ -37,7 +37,7 @@ pub use open::{
     probe_stream_types, probe_stream_types_input, probe_stream_types_input_with_cancel,
     DemuxStreamInfo,
 };
-use open::{is_premature_remote_eof, is_remote_http_location, open_media_input_with_interrupts};
+use open::{is_premature_remote_eof, open_media_input_with_interrupts};
 pub use queue::{DemuxEvent, DemuxPacketStream, LivePtsAnchor};
 pub(crate) use queue::{DemuxLiveConfig, SharedPacketMemory, StreamCapacityLimits};
 use reconnect::{attempt_reconnect_episode, ReconnectEpisodeOutcome, ReconnectTracker};
@@ -48,6 +48,10 @@ const OVERFLOW_EXTRA_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 pub(super) const RECONNECT_BACKOFF_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(super) const LIVE_JUMP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn is_remote_http_location(location: &str) -> bool {
+    open::is_remote_http_location(location)
+}
 
 #[cfg(test)]
 pub(crate) fn ffmpeg_executable_for_test() -> PathBuf {

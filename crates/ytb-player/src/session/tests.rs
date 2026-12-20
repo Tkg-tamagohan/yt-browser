@@ -5324,3 +5324,71 @@ fn demux_recon_badge_03_session_wiring_shares_signal_across_dash_and_window_link
     assert!(!session.window_link.demux_reconnecting());
     drop(stale_scope);
 }
+
+#[test]
+fn demux_recon_badge_04_direct_http_loadfile_wires_signal_and_local_keeps_none() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let clip = temp.path().join("direct_http_reconnect_signal.mkv");
+    generate_live_test_av_clip(&clip);
+    let bytes = std::fs::read(&clip).expect("read clip");
+    let server = ToggleableClipHttpServer::start(bytes);
+
+    let session = session();
+    let ytdl_options = YtdlOptions {
+        enabled: false,
+        ..YtdlOptions::default()
+    };
+
+    // 非 yt-dlp 経路でも HTTP(S) URL は demux と LoadedMedia の両方へ同一シグナルを配線する。
+    let http_signal = session.make_demux_reconnect_signal(0);
+    let (http_result, http_diags) = super::media_load::load_media_target_with_diagnostics(
+        &server.url,
+        &|| crate::model::AudioSpec::null_default(),
+        0.0,
+        &ytdl_options,
+        "",
+        None,
+        crate::model::HwDecodeMode::No,
+        256 * 1024,
+        256 * 1024,
+        &SharedZeroCopyDevice::default,
+        &|| {},
+        Some(Arc::clone(&http_signal)),
+    );
+    assert!(http_diags.is_empty());
+    let http_media = http_result.expect("direct HTTP load should succeed");
+    let returned_signal = http_media
+        .demux_reconnect
+        .as_ref()
+        .expect("direct HTTP LoadedMedia.demux_reconnect must be populated");
+    assert!(Arc::ptr_eq(returned_signal, &http_signal));
+    // 呼び出し元 + LoadedMedia + 単一 demux スレッドで同一 Arc を共有する。
+    assert_eq!(Arc::strong_count(&http_signal), 3);
+    drop(http_media);
+    // LoadedMedia 破棄時に SharedPacketDemuxer::drop がスレッドを join し、参照を解放する。
+    assert_eq!(Arc::strong_count(&http_signal), 1);
+
+    // ローカルファイルは Some(signal) を渡しても None を維持し、参照を保持しない。
+    let local_signal = session.make_demux_reconnect_signal(1);
+    let local_path = clip.to_string_lossy();
+    let (local_result, local_diags) = super::media_load::load_media_target_with_diagnostics(
+        &local_path,
+        &|| crate::model::AudioSpec::null_default(),
+        0.0,
+        &ytdl_options,
+        "",
+        None,
+        crate::model::HwDecodeMode::No,
+        256 * 1024,
+        256 * 1024,
+        &SharedZeroCopyDevice::default,
+        &|| {},
+        Some(Arc::clone(&local_signal)),
+    );
+    assert!(local_diags.is_empty());
+    let local_media = local_result.expect("local file load should succeed");
+    assert!(local_media.demux_reconnect.is_none());
+    assert_eq!(Arc::strong_count(&local_signal), 1);
+    drop(local_media);
+    assert_eq!(Arc::strong_count(&local_signal), 1);
+}
