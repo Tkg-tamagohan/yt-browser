@@ -19,9 +19,9 @@ use crate::ytapi::YtApi;
 
 use super::{run_db, WorkflowError};
 
-/// `settings://changed` イベント送出時に秘匿キー（`youtube.api_key`・`ytdlp.po_token`）を空文字へ伏せる。
+/// `settings://changed` イベント送出時に暗号化対象のローカル機微設定キーを空文字へ伏せる。
 fn mask_setting_event_value(key: &str, value: String) -> String {
-    if key == crate::ytapi::SETTING_YOUTUBE_API_KEY || key == crate::yt::SETTING_PO_TOKEN {
+    if crate::db::export::is_encrypted_local_setting(key) {
         String::new()
     } else {
         value
@@ -170,7 +170,7 @@ pub async fn data_export(path: &str, db: &Db) -> Result<(), WorkflowError> {
 }
 
 /// `data_import`（FR-62・FR-94、仕様決定 CM・DX）。`data_export` が書き出した JSON を
-/// 読み込み、対象テーブルをダンプ内容で置き換える（ローカル保護 5 キーは保持）。
+/// 読み込み、対象テーブルをダンプ内容で置き換える（ローカル保護 6 キーは保持）。
 /// インポート成功後は、`ytapi.on_key_changed`、稼働中プレイヤーの先読み再評価、
 /// 変化した非保護設定の `settings://changed` 差分送出（秘匿キーは万一含まれても `""` 伏せ字化）、
 /// `FeedPoller::sync_after_import()`、`MetaResolver::wake_now()` を実行する。
@@ -627,16 +627,25 @@ mod tests {
         ));
     }
 
-    /// SYS-11: `mask_setting_event_value` フェイルセーフが秘匿キーを必ず空文字へ伏せ字化し、非秘匿キーは通す。
+    /// SYS-11: `mask_setting_event_value` フェイルセーフが `ENCRYPTED_LOCAL_SETTINGS` 全要素を
+    /// 必ず空文字へ伏せ字化し、`player.smtc` や一般の非秘匿キーは通す。
     #[test]
     fn sys_11_mask_setting_event_value_redacts_secrets() {
+        assert!(!crate::db::export::ENCRYPTED_LOCAL_SETTINGS.is_empty());
+        for &key in crate::db::export::ENCRYPTED_LOCAL_SETTINGS {
+            assert_eq!(
+                mask_setting_event_value(key, "secret-value".to_string()),
+                "",
+                "暗号化対象キー {key} が伏せ字化されていません"
+            );
+        }
         assert_eq!(
-            mask_setting_event_value(crate::ytapi::SETTING_YOUTUBE_API_KEY, "secret".to_string()),
-            ""
+            mask_setting_event_value(crate::mpv::SETTING_PLAYER_SMTC, "on".to_string()),
+            "on"
         );
         assert_eq!(
-            mask_setting_event_value(crate::yt::SETTING_PO_TOKEN, "secret-token".to_string()),
-            ""
+            mask_setting_event_value(crate::mpv::SETTING_PLAYER_SMTC, "off".to_string()),
+            "off"
         );
         assert_eq!(
             mask_setting_event_value("ui.theme", "dark".to_string()),

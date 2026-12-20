@@ -203,6 +203,10 @@ pub struct SettingsPageState {
     pub ytapi_test_result: Option<(String, YtApiTestOutcome)>,
     pub show_po_token: bool,
     pub show_api_key: bool,
+    /// 復号不能（`Unreadable`）な機微設定キー名のみを保持する（値や暗号文断片は保持しない）。
+    pub unreadable_secrets: BTreeSet<String>,
+    /// 破棄処理中の機微設定キー名のみを保持する（値や暗号文断片は保持しない）。
+    pub discarding_secret_keys: BTreeSet<String>,
     pub filter_query: String,
     pub active_category: Option<SettingsCategory>,
     pub diff_expanded: bool,
@@ -314,6 +318,8 @@ impl SettingsPageState {
             ytapi_test_result: None,
             show_po_token: false,
             show_api_key: false,
+            unreadable_secrets: BTreeSet::new(),
+            discarding_secret_keys: BTreeSet::new(),
             filter_query: String::new(),
             active_category: None,
             diff_expanded: false,
@@ -556,6 +562,7 @@ pub struct SettingsCallbacks {
     pub on_clear_po_token: UnitCb,
     pub on_toggle_show_api_key: UnitCb,
     pub on_clear_api_key: UnitCb,
+    pub on_discard_unreadable_secret: StrCb,
     pub on_test_ytapi: UnitCb,
     pub on_refresh_deps: UnitCb,
     pub on_install_managed_tool: ManagedToolCb,

@@ -2,7 +2,6 @@
 //!
 //! 兄弟モジュールへの直接参照を避け、`shell/mod.rs` の共通型および `self.*` 経由で連携する。
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{Context, Focusable, IntoElement, Window};
@@ -13,10 +12,11 @@ use crate::components::scrollbar::ScrollTargetKey;
 use crate::components::toast::ToastKind;
 use crate::i18n::{t, t_fmt};
 use crate::logic::settings::{
-    apply_committed_field, build_save_plan, can_edit_or_save_settings, decide_tab_switch,
-    effective_quality_format, parse_settings_form_state, reconcile_settings_diff_expanded,
-    resolve_quality_to_apply, select_quality_apply_targets, CommittedField, TabSwitchDecision,
-    TabSwitchGuardInput, TabSwitchOrigin, SETTING_KEYS,
+    apply_committed_field, build_save_plan, can_discard_unreadable_secret,
+    can_edit_or_save_settings, decide_tab_switch, effective_quality_format,
+    parse_settings_form_state, partition_loaded_secret_states, reconcile_settings_diff_expanded,
+    resolve_quality_to_apply, select_quality_apply_targets, CommittedField, DiscardSecretGuard,
+    TabSwitchDecision, TabSwitchGuardInput, TabSwitchOrigin, SETTING_KEYS,
 };
 use crate::logic::settings_mgmt::should_continue_settings_save;
 use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
@@ -41,7 +41,10 @@ impl ShellView {
 
     /// DB から `/settings` 対象の全 37 設定を非同期読込する。
     pub(super) fn settings_load_all(&mut self, cx: &mut Context<Self>) {
-        if self.settings.mgmt.ops_busy.is_active() || self.settings.mgmt.ops_dialog_open {
+        if self.settings.mgmt.ops_busy.is_active()
+            || self.settings.mgmt.ops_dialog_open
+            || !self.settings.discarding_secret_keys.is_empty()
+        {
             return;
         }
         let req = self.settings.load_req.issue();
@@ -58,19 +61,20 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let result = rt
                 .spawn_blocking(move || -> Result<_, String> {
-                    let mut values = HashMap::with_capacity(SETTING_KEYS.len());
+                    let mut raw_states = Vec::with_capacity(SETTING_KEYS.len());
                     for &key in SETTING_KEYS {
-                        let v = db.setting_get(key).map_err(|e| format!("{key}: {e}"))?;
-                        values.insert(key.to_string(), v);
+                        let state = db.setting_state(key).map_err(|e| format!("{key}: {e}"))?;
+                        raw_states.push((key, state));
                     }
+                    let (values, unreadable_secrets) = partition_loaded_secret_states(raw_states);
                     let monitors = monitor_provider.list_monitors();
                     let ytapi_status = workflow::system::ytapi_status(&ytapi);
-                    Ok((values, monitors, ytapi_status))
+                    Ok((values, unreadable_secrets, monitors, ytapi_status))
                 })
                 .await;
 
             match result {
-                Ok(Ok((values, monitors, ytapi_status))) => {
+                Ok(Ok((values, unreadable_secrets, monitors, ytapi_status))) => {
                     let parsed = parse_settings_form_state(&values);
                     let _ = this.update(cx, |view, cx| {
                         if !view.settings.load_req.is_current(req) {
@@ -81,11 +85,13 @@ impl ShellView {
                         view.settings.load_error = None;
                         view.settings.monitors = monitors;
                         view.settings.ytapi_status = Some(ytapi_status);
+                        view.settings.unreadable_secrets = unreadable_secrets;
                         view.settings.form = parsed.clone();
                         view.settings.saved_snapshot = parsed;
                         view.settings.diff_expanded = false;
                         view.settings.sync_inputs_from_form(cx);
                         if !view.settings.saving
+                            && view.settings.discarding_secret_keys.is_empty()
                             && !view.settings.mgmt.ops_busy.is_active()
                             && !view.settings.mgmt.ops_dialog_open
                         {
@@ -102,6 +108,7 @@ impl ShellView {
                             // 未初期化のままなら既定値フォームの誤編集・誤保存を防ぐため無効状態を維持する
                             if view.settings.initialized
                                 && !view.settings.saving
+                                && view.settings.discarding_secret_keys.is_empty()
                                 && !view.settings.mgmt.ops_busy.is_active()
                                 && !view.settings.mgmt.ops_dialog_open
                             {
@@ -124,6 +131,7 @@ impl ShellView {
                             view.settings.load_error = Some(err_msg.clone());
                             if view.settings.initialized
                                 && !view.settings.saving
+                                && view.settings.discarding_secret_keys.is_empty()
                                 && !view.settings.mgmt.ops_busy.is_active()
                                 && !view.settings.mgmt.ops_dialog_open
                             {
@@ -472,6 +480,20 @@ impl ShellView {
                             apply_committed_field(&mut view.settings.saved_snapshot, &committed);
                             // 正規化が発生し得る項目は表示フォームも保存済み正規化値へ揃える
                             apply_committed_field(&mut view.settings.form, &committed);
+                            // 復号不能キーへ新値または空文字を保存完了したら警告対象から外す
+                            match &committed {
+                                CommittedField::PoToken(_) => {
+                                    view.settings
+                                        .unreadable_secrets
+                                        .remove(ytb_core::yt::SETTING_PO_TOKEN);
+                                }
+                                CommittedField::YoutubeApiKey(_) => {
+                                    view.settings
+                                        .unreadable_secrets
+                                        .remove(ytb_core::ytapi::SETTING_YOUTUBE_API_KEY);
+                                }
+                                _ => {}
+                            }
                             if let Some(pq) = pending_q_on_commit {
                                 view.settings.pending_quality_apply = Some(pq);
                             }
@@ -584,6 +606,7 @@ impl ShellView {
                 view.sync_settings_diff_expanded();
                 if view.settings.initialized
                     && !view.settings.loading
+                    && view.settings.discarding_secret_keys.is_empty()
                     && !view.settings.mgmt.ops_busy.is_active()
                     && !view.settings.mgmt.ops_dialog_open
                 {
@@ -650,6 +673,145 @@ impl ShellView {
                     if !had_error && apply_failed_count == 0 && !view.settings_has_unsaved_changes()
                     {
                         view.switch_tab(target, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 復号不能（`Unreadable`）な機微設定キーの保存済み暗号文を空文字で上書き破棄する（Issue #534）。
+    ///
+    /// 値や暗号文断片は保持・表示せず、不変条件 #13 の排他・`import_gen` 世代検証を適用する。
+    pub(super) fn settings_discard_unreadable_secret(
+        &mut self,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.saving
+            || self.settings.mgmt.ops_busy.is_active()
+            || self.settings.mgmt.ops_dialog_open
+        {
+            return;
+        }
+        if !can_discard_unreadable_secret(
+            &key,
+            DiscardSecretGuard {
+                initialized: self.settings.initialized,
+                loading: self.settings.loading,
+                saving: self.settings.saving,
+                ops_busy: self.settings.mgmt.ops_busy.is_active(),
+                ops_dialog_open: self.settings.mgmt.ops_dialog_open,
+            },
+            &self.settings.unreadable_secrets,
+            &self.settings.discarding_secret_keys,
+        ) {
+            return;
+        }
+        let Some(static_key) = ytb_core::db::export::ENCRYPTED_LOCAL_SETTINGS
+            .iter()
+            .copied()
+            .find(|&k| k == key)
+        else {
+            return;
+        };
+
+        self.settings.saving = true;
+        self.settings
+            .discarding_secret_keys
+            .insert(static_key.to_string());
+        if static_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
+            self.settings.invalidate_ytapi_test();
+        }
+        self.settings.set_form_inputs_disabled(true, cx);
+        cx.notify();
+
+        let db = self.db.clone();
+        let players = self.players.clone();
+        let ytapi = self.ytapi.clone();
+        let sink = self.event_sink.clone();
+        let rt = self.rt_handle.clone();
+        let saved_import_gen = self.settings.mgmt.import_gen.current();
+
+        cx.spawn(async move |this, cx| {
+            let write_res = rt
+                .spawn(async move {
+                    workflow::system::settings_set(
+                        &db,
+                        &players,
+                        &ytapi,
+                        sink.as_ref(),
+                        static_key,
+                        "",
+                    )
+                    .await?;
+                    let next_ytapi_status =
+                        if static_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
+                            Some(workflow::system::ytapi_status(&ytapi))
+                        } else {
+                            None
+                        };
+                    Ok::<_, workflow::WorkflowError>(next_ytapi_status)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.settings.discarding_secret_keys.remove(static_key);
+                view.settings.saving = false;
+                if view.settings.initialized
+                    && !view.settings.loading
+                    && !view.settings.saving
+                    && view.settings.discarding_secret_keys.is_empty()
+                    && !view.settings.mgmt.ops_busy.is_active()
+                    && !view.settings.mgmt.ops_dialog_open
+                {
+                    view.settings.set_form_inputs_disabled(false, cx);
+                }
+                if !should_continue_settings_save(saved_import_gen, view.settings.mgmt.import_gen) {
+                    cx.notify();
+                    return;
+                }
+                match write_res {
+                    Ok(Ok(next_ytapi_status)) => {
+                        view.settings.unreadable_secrets.remove(static_key);
+                        if let Some(status) = next_ytapi_status {
+                            view.settings.ytapi_status = Some(status);
+                            view.settings.invalidate_ytapi_test();
+                        }
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.deps.secretDiscarded",
+                                &[("key", static_key)],
+                            ),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.deps.secretDiscardFailed",
+                                &[("key", static_key), ("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.deps.secretDiscardFailed",
+                                &[("key", static_key), ("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -918,6 +1080,9 @@ impl ShellView {
                     .youtube_api_key_input
                     .update(cx, |i, cx| i.set_text("", cx));
                 cx.notify();
+            }),
+            on_discard_unreadable_secret: mk_str(|this, key, cx| {
+                this.settings_discard_unreadable_secret(key, cx);
             }),
             on_test_ytapi: mk_unit(|this, _, cx| this.settings_test_ytapi(cx)),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),

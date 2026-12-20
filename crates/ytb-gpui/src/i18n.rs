@@ -897,6 +897,19 @@ const JA_MESSAGES: &[(&str, &str)] = &[
         "形式: mweb.gvs+<token> 等（yt-dlp PO Token Guide 準拠）。保存後の次回呼び出しから反映",
     ),
     ("settings.deps.clear", "クリア"),
+    (
+        "settings.deps.secretUnreadable.desc",
+        "保存された値をこの環境で復号できませんでした。他の設定を保存しても既存の暗号文は保持されます。新しい値を入力して保存するか、破棄してください。",
+    ),
+    ("settings.deps.secretUnreadable.discard", "保存済みを破棄"),
+    (
+        "settings.deps.secretDiscarded",
+        "{key} の保存済み値を破棄しました",
+    ),
+    (
+        "settings.deps.secretDiscardFailed",
+        "{key} の破棄に失敗: {message}",
+    ),
     ("settings.deps.youtubeApiKey", "YouTube Data API v3 キー"),
     ("settings.deps.youtubeApiKeyPlaceholder", "未設定（空欄で従来方式）"),
     (
@@ -1988,6 +2001,19 @@ const EN_MESSAGES: &[(&str, &str)] = &[
         "Format: e.g. mweb.gvs+<token> (per yt-dlp PO Token Guide). Takes effect on the next call after saving",
     ),
     ("settings.deps.clear", "Clear"),
+    (
+        "settings.deps.secretUnreadable.desc",
+        "The saved value could not be decrypted in this environment. Existing ciphertext is preserved when saving other settings. Enter a new value and save, or discard it.",
+    ),
+    ("settings.deps.secretUnreadable.discard", "Discard saved"),
+    (
+        "settings.deps.secretDiscarded",
+        "Discarded saved value for {key}",
+    ),
+    (
+        "settings.deps.secretDiscardFailed",
+        "Failed to discard {key}: {message}",
+    ),
     ("settings.deps.youtubeApiKey", "YouTube Data API v3 key"),
     (
         "settings.deps.youtubeApiKeyPlaceholder",
