@@ -2276,7 +2276,9 @@ fn devlost_06_decoder_invalidated_device_falls_back_to_software_and_decodes_next
         decoder: Some(open_single_thread_test_decoder(&parameters)),
         hardware_copy: true,
         hwdec_mode: crate::model::HwDecodeMode::D3d11va,
-        zero_copy: Some(super::hwdec::D3d11ZeroCopyState::new(old_ctx)),
+        zero_copy: Some(super::hwdec::ZeroCopyState::D3d11(
+            super::hwdec::D3d11ZeroCopyState::new(old_ctx),
+        )),
         device_provider: Some(provider),
         zero_copy_device_lock: Arc::clone(&device_lock_slot),
         parameters,
@@ -2376,7 +2378,9 @@ fn devlost_07_decoder_invalidated_device_reinitializes_with_newer_device_provide
         decoder: Some(open_single_thread_test_decoder(&parameters)),
         hardware_copy: true,
         hwdec_mode: crate::model::HwDecodeMode::D3d11va,
-        zero_copy: Some(super::hwdec::D3d11ZeroCopyState::new(old_ctx)),
+        zero_copy: Some(super::hwdec::ZeroCopyState::D3d11(
+            super::hwdec::D3d11ZeroCopyState::new(old_ctx),
+        )),
         device_provider: Some(provider),
         zero_copy_device_lock: Arc::clone(&device_lock_slot),
         parameters,
@@ -2683,4 +2687,117 @@ fn i601_convert_frame_handles_nv12_p010le_and_p012_p016_paths() {
         assert_eq!(out.bit_depth, 8);
         assert_eq!(out.plane_layout, crate::model::Yuv420PlaneLayout::Planar3);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12va_zero_copy_is_d3d12_video_frame_matches_only_raw_d3d12() {
+    let mut frame = Video::new(Pixel::YUV420P, 4, 2);
+    assert!(!super::hwdec::is_d3d12_video_frame(&frame));
+    // SAFETY: テスト用 `AVFrame` のスカラー `format` のみ一時的に差し替えて戻す。
+    unsafe {
+        let ptr = frame.as_mut_ptr();
+        let original = (*ptr).format;
+        (*ptr).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12 as i32;
+        assert!(super::hwdec::is_d3d12_video_frame(&frame));
+        (*ptr).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11 as i32;
+        assert!(!super::hwdec::is_d3d12_video_frame(&frame));
+        (*ptr).format = original;
+    }
+}
+
+#[test]
+fn d3d12va_zero_copy_frame_cache_exclusion_and_device_lost_eviction() {
+    #[derive(Debug)]
+    struct DummyD3d12Handle;
+    impl crate::model::GpuVideoFrameHandle for DummyD3d12Handle {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn is_10bit(&self) -> bool {
+            false
+        }
+    }
+
+    let gpu_frame = Yuv420Frame::new_gpu(16, 16, 8, 1, 1, false, Arc::new(DummyD3d12Handle));
+    assert!(gpu_frame.is_gpu_zero_copy());
+    let timed_gpu = TimedYuv420Frame::new(1.0, gpu_frame);
+    let cpu_frame = TimedYuv420Frame::new(
+        2.0,
+        Yuv420Frame::new_planar(
+            16,
+            16,
+            8,
+            1,
+            1,
+            false,
+            vec![16; 256],
+            vec![128; 64],
+            vec![128; 64],
+        ),
+    );
+
+    // FrameCache は GPU ゼロコピーフレーム（D3D12VA 共有スロット含む）を格納しないこと。
+    let mut cache = crate::model::FrameCache::new(1024 * 1024);
+    cache.push(timed_gpu.clone());
+    assert!(cache.is_empty());
+    cache.push(cpu_frame.clone());
+    assert_eq!(cache.len(), 1);
+
+    // evict_gpu_frames_on_device_lost() は queue / step_frame / last_presented から
+    // GPU フレームのみを退去させ、CPU フレーム・eof_reached・error を保持すること。
+    let params = crate::model::VideoParams {
+        width: 16,
+        height: 16,
+        fps: 60.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::with_frame_capacities(
+        params,
+        VideoColorMetadata::default(),
+        1024 * 1024,
+        4,
+    );
+    let gen = shared.decode_generation();
+    // まず last_presented に GPU フレームを確定させる。
+    shared.push_frame_for_generation(timed_gpu.clone(), gen);
+    let presented = shared.take_due_frame(1.0);
+    assert!(presented.is_some());
+    assert_eq!(shared.presented_pts_seconds(), Some(1.0));
+    // さらに queue と step_frame にも GPU フレームを入れ、queue に CPU フレームも混在させる。
+    shared.push_frame_for_generation(timed_gpu.clone(), gen);
+    shared.push_frame_for_generation(cpu_frame.clone(), gen);
+    shared.present_step_frame(timed_gpu);
+    assert!(shared.has_step_frame());
+    shared.set_eof_for_generation(gen);
+    shared.set_decode_error_for_generation("synthetic decode error".to_string(), gen);
+
+    shared.evict_gpu_frames_on_device_lost();
+
+    assert_eq!(
+        shared.queue_len(),
+        0,
+        "evict_gpu_frames_on_device_lost は queue 全体をクリアすること"
+    );
+    assert!(
+        !shared.has_step_frame(),
+        "step_frame の GPU フレームが退去されること"
+    );
+    assert_eq!(
+        shared.presented_pts_seconds(),
+        None,
+        "last_presented の GPU フレームが退去されること"
+    );
+    assert!(shared.is_eof());
+    assert_eq!(shared.error().as_deref(), Some("synthetic decode error"));
+
+    // 非 GPU (CPU) の step_frame / last_presented は保持されること。
+    shared.push_frame_for_generation(cpu_frame.clone(), gen);
+    let cpu_presented = shared.take_due_frame(2.0);
+    assert!(cpu_presented.is_some());
+    shared.present_step_frame(cpu_frame);
+    shared.evict_gpu_frames_on_device_lost();
+    assert!(shared.has_step_frame());
+    assert_eq!(shared.presented_pts_seconds(), Some(2.0));
 }

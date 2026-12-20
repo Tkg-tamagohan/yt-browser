@@ -20,6 +20,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
+use super::d3d12_share::{
+    D3d12CrossApiContext, D3d12CrossApiRingCore, D3d12RingPoolInner, D3d12RingSlotLease,
+};
 use crate::error::YtbError;
 use crate::model::GpuVideoFrameHandle;
 
@@ -43,6 +46,7 @@ pub struct ReentrantDeviceLock {
     state: Mutex<(Option<ThreadId>, usize)>,
     released: Condvar,
     ring_pools: Mutex<Vec<Weak<RingPoolInner>>>,
+    d3d12_ring_pools: Mutex<Vec<Weak<D3d12RingPoolInner>>>,
 }
 
 pub struct ReentrantLockGuard<'a> {
@@ -111,8 +115,14 @@ impl ReentrantDeviceLock {
         pools.push(Arc::downgrade(pool));
     }
 
-    /// 停止・キャンセル時に、このデバイスに紐づく全 B-1 ゼロコピーリングの待機スレッドを
-    /// Mutex バリア経由で起床させる。
+    fn register_d3d12_ring_pool(&self, pool: &Arc<D3d12RingPoolInner>) {
+        let mut pools = crate::sync::lock_or_recover(&self.d3d12_ring_pools);
+        pools.retain(|entry| entry.strong_count() > 0);
+        pools.push(Arc::downgrade(pool));
+    }
+
+    /// 停止・キャンセル時に、このデバイスに紐づく全ゼロコピーリング（D3D11 / D3D12 共有）の
+    /// 待機スレッドを Mutex バリア経由で起床させる。
     pub fn wake_ring_waiters(&self) {
         let live_pools: Vec<Arc<RingPoolInner>> = {
             let mut pools = crate::sync::lock_or_recover(&self.ring_pools);
@@ -124,16 +134,35 @@ impl ReentrantDeviceLock {
             drop(_free);
             pool.slot_available.notify_all();
         }
+        let live_d3d12_pools: Vec<Arc<D3d12RingPoolInner>> = {
+            let mut pools = crate::sync::lock_or_recover(&self.d3d12_ring_pools);
+            pools.retain(|entry| entry.strong_count() > 0);
+            pools.iter().filter_map(Weak::upgrade).collect()
+        };
+        for pool in live_d3d12_pools {
+            pool.wake_waiters();
+        }
     }
 
     #[cfg(test)]
     pub(super) fn ring_waiter_count(&self) -> usize {
-        let pools = crate::sync::lock_or_recover(&self.ring_pools);
-        pools
-            .iter()
-            .filter_map(Weak::upgrade)
-            .map(|pool| pool.waiters.load(Ordering::Acquire))
-            .sum()
+        let d3d11_waiters: usize = {
+            let pools = crate::sync::lock_or_recover(&self.ring_pools);
+            pools
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|pool| pool.waiters.load(Ordering::Acquire))
+                .sum()
+        };
+        let d3d12_waiters: usize = {
+            let pools = crate::sync::lock_or_recover(&self.d3d12_ring_pools);
+            pools
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|pool| pool.waiter_count())
+                .sum()
+        };
+        d3d11_waiters + d3d12_waiters
     }
 }
 
@@ -394,6 +423,100 @@ impl Drop for D3d11RingSlotLease {
     }
 }
 
+/// D3D12VA → D3D11 クロス API 共有リング（`K = 5`、Issue #598 案 A-2）。
+/// 同一アダプタ LUID 上の独立 `ID3D12Resource` 共有スロットと双方向共有フェンスで
+/// D3D12 COPY キューから D3D11 描画器へゼロコピー受け渡しを行う。
+pub struct D3d12ZeroCopyRing {
+    shared: D3d11SharedDeviceContext,
+    core: D3d12CrossApiRingCore,
+}
+
+impl D3d12ZeroCopyRing {
+    pub fn new(shared: D3d11SharedDeviceContext, d3d12_ctx: D3d12CrossApiContext) -> Self {
+        Self {
+            shared,
+            core: D3d12CrossApiRingCore::new(d3d12_ctx),
+        }
+    }
+
+    pub fn d3d12_device(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Device {
+        self.core.context().d3d12_device()
+    }
+
+    pub fn device_removed_reason(&self) -> Result<(), u32> {
+        self.core.context().device_removed_reason()
+    }
+
+    pub fn completed_copy_value(&self) -> Result<u64, YtbError> {
+        self.core.completed_copy_value()
+    }
+
+    pub fn has_wait_failed(&self) -> bool {
+        self.core.has_wait_failed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn completed_release_value(&self) -> Result<u64, YtbError> {
+        self.core.completed_release_value()
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_unsignaled_signal_failure_for_test(&mut self) -> u64 {
+        self.core.simulate_unsignaled_signal_failure_for_test()
+    }
+
+    pub fn wait_copy_value(&self, target_value: u64, timeout_ms: u32) -> Result<(), YtbError> {
+        self.core.wait_copy_value(target_value, timeout_ms)
+    }
+
+    /// `AVD3D12VAFrame` の `texture` / `subresource_index` / `sync_ctx` を
+    /// 共有リングスロットへ GPU コピーし、D3D11 描画用フレームとコピー完了フェンス値を返す。
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_from_d3d12_resource(
+        &mut self,
+        src_texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        array_slice: u32,
+        src_sync_fence: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Fence>,
+        src_sync_fence_value: u64,
+        visible_width: u32,
+        visible_height: u32,
+        is_10bit: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<(Arc<D3d11ZeroCopyFrame>, u64)>, YtbError> {
+        let device_lock = self.shared.device_lock();
+        let Some(submission) = self.core.submit_copy_from_d3d12_resource(
+            self.shared.device(),
+            src_texture,
+            array_slice,
+            src_sync_fence,
+            src_sync_fence_value,
+            visible_width,
+            visible_height,
+            is_10bit,
+            cancel,
+            &self.shared.device_invalidated,
+            |new_pool| device_lock.register_d3d12_ring_pool(new_pool),
+        )?
+        else {
+            return Ok(None);
+        };
+        let tex_width = submission.lease.pool.width;
+        let tex_height = submission.lease.pool.height;
+        let copy_fence_value = submission.copy_fence_value;
+        let frame = Arc::new(D3d11ZeroCopyFrame {
+            inner: D3d11ZeroCopyInner::SharedD3d12Slot {
+                lease: submission.lease,
+                copy_fence_value,
+            },
+            tex_width,
+            tex_height,
+            is_10bit,
+            device_generation: self.shared.device_generation,
+        });
+        Ok(Some((frame, copy_fence_value)))
+    }
+}
+
 pub(super) enum D3d11ZeroCopyInner {
     /// B-2 一次経路: デコーダ `Texture2DArray` スライスを GPU コピー 0 回で直接 SRV サンプルする。
     /// SRV は `FirstArraySlice = slice, ArraySize = 1` で生成しフレーム／デコーダの `Arc` 寿命に
@@ -404,6 +527,12 @@ pub(super) enum D3d11ZeroCopyInner {
     },
     /// B-1 自動退避経路: 同一デバイス内 `K = 5` 独立リングスロットをサンプルする。
     RingSlot { lease: Arc<D3d11RingSlotLease> },
+    /// D3D12VA → D3D11 クロス API 共有経路（Issue #598 案 A-2）:
+    /// 独立 `ID3D12Resource` 共有スロット（`K = 5`）と双方向共有フェンスで同期してサンプルする。
+    SharedD3d12Slot {
+        lease: Arc<D3d12RingSlotLease>,
+        copy_fence_value: u64,
+    },
 }
 
 /// D3D11VA ゼロコピーフレーム（`model::GpuVideoFrameHandle` の Windows 具象実装）。

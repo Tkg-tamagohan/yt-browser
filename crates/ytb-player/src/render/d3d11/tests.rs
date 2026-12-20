@@ -352,3 +352,762 @@ fn devlost_05_invalidate_device_unblocks_ring_waiter_without_cancel_and_blocks_s
     assert!(renderer.is_device_lost());
     assert!(shared_ctx.create_direct_array_srvs(&tex, 0, false).is_err());
 }
+
+#[test]
+fn d3d12_share_01_verify_luid_match_and_mismatch_fail_closed() {
+    let luid_a = LUID {
+        LowPart: 0x1234_5678,
+        HighPart: 0x0000_0001,
+    };
+    let luid_b = LUID {
+        LowPart: 0x1234_5679,
+        HighPart: 0x0000_0001,
+    };
+    let luid_c = LUID {
+        LowPart: 0x1234_5678,
+        HighPart: 0x0000_0002,
+    };
+    assert!(d3d12_share::verify_d3d12_adapter_luid(luid_a, luid_a).is_ok());
+    assert!(d3d12_share::verify_d3d12_adapter_luid(luid_a, luid_b).is_err());
+    assert!(d3d12_share::verify_d3d12_adapter_luid(luid_a, luid_c).is_err());
+}
+
+#[test]
+fn d3d12_share_02_rejects_warp_adapter_fail_closed() {
+    let renderer = GpuYuvRenderer::new_headless_warp().expect("warp renderer");
+    let shared_ctx = renderer.shared_device_context();
+    assert!(
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+            .is_err(),
+        "WARP アダプタでは D3D12 クロス API 共有を拒否してフェイルクローズすること"
+    );
+}
+
+#[cfg(windows)]
+fn create_test_d3d12_nv12_p010_source(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    width: u32,
+    height: u32,
+    array_size: u16,
+    is_10bit: bool,
+) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+    use windows::Win32::Graphics::Direct3D12::{
+        ID3D12Resource, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: array_size,
+        MipLevels: 1,
+        Format: if is_10bit {
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: テスト用 `device` は有効な `ID3D12Device` であり、生成リソースは `Option` が管理する。
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut resource,
+            )
+            .expect("D3D12 テスト用ソーステクスチャを作成できること");
+    }
+    resource.expect("D3D12 テスト用ソーステクスチャが非 null であること")
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn upload_nv12_solid_to_d3d12_slice(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    array_slice: u32,
+    array_size: u32,
+    width: u32,
+    height: u32,
+    y_val: u8,
+    u_val: u8,
+    v_val: u8,
+) -> (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64) {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Direct3D12::{
+        ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+        ID3D12GraphicsCommandList, ID3D12Resource, D3D12_COMMAND_LIST_TYPE_COPY,
+        D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_SUBRESOURCE_FOOTPRINT,
+        D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+        D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let y_pitch = width.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let y_size = u64::from(y_pitch) * u64::from(height);
+    let uv_offset = y_size.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+    let uv_pitch = width.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let uv_size = u64::from(uv_pitch) * u64::from(height / 2);
+    let total_size = uv_offset + uv_size;
+
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: total_size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut upload_buf: Option<ID3D12Resource> = None;
+    // SAFETY: テスト用 `device` 上に UPLOAD ヒープバッファを生成し、`Option` が所有権を管理する。
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload_buf,
+            )
+            .expect("upload buffer");
+    }
+    let upload_buf = upload_buf.unwrap();
+    // SAFETY: `upload_buf` は `total_size` バイトの UPLOAD ヒープバッファであり、Map 成功範囲内のみ書き込んで Unmap する。
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        upload_buf.Map(0, None, Some(&mut ptr)).expect("map upload");
+        let slice = std::slice::from_raw_parts_mut(ptr as *mut u8, total_size as usize);
+        for row in 0..height as usize {
+            let start = row * y_pitch as usize;
+            slice[start..start + width as usize].fill(y_val);
+        }
+        for row in 0..(height / 2) as usize {
+            let start = uv_offset as usize + row * uv_pitch as usize;
+            for x in 0..(width / 2) as usize {
+                slice[start + x * 2] = u_val;
+                slice[start + x * 2 + 1] = v_val;
+            }
+        }
+        upload_buf.Unmap(0, None);
+    }
+
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+        ..Default::default()
+    };
+    // SAFETY: テスト用 `device` 上で COPY キュー・アロケータ・コマンドリストを作成する。
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }.unwrap();
+    // SAFETY: 同上、`COPY` 用アロケータを作成する。
+    let alloc: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.unwrap();
+    // SAFETY: 同上、作成したアロケータで `COPY` 用コマンドリストを作成する。
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None) }.unwrap();
+
+    let mut dst_y = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: array_slice,
+        },
+    };
+    let mut src_y = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(upload_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8_UNORM,
+                    Width: width,
+                    Height: height,
+                    Depth: 1,
+                    RowPitch: y_pitch,
+                },
+            },
+        },
+    };
+    let mut dst_uv = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: array_slice + array_size,
+        },
+    };
+    let mut src_uv = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(upload_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: uv_offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8_UNORM,
+                    Width: width / 2,
+                    Height: height / 2,
+                    Depth: 1,
+                    RowPitch: uv_pitch,
+                },
+            },
+        },
+    };
+    // SAFETY: `upload_buf` と `dst` は同一テスト `device` 上の有効リソース。コピー後に `ManuallyDrop::drop` で参照を解放して Close/実行する。
+    unsafe {
+        list.CopyTextureRegion(&dst_y, 0, 0, 0, &src_y, None);
+        list.CopyTextureRegion(&dst_uv, 0, 0, 0, &src_uv, None);
+        std::mem::ManuallyDrop::drop(&mut dst_y.pResource);
+        std::mem::ManuallyDrop::drop(&mut src_y.pResource);
+        std::mem::ManuallyDrop::drop(&mut dst_uv.pResource);
+        std::mem::ManuallyDrop::drop(&mut src_uv.pResource);
+        list.Close().unwrap();
+        let base: ID3D12CommandList = list.cast().unwrap();
+        queue.ExecuteCommandLists(&[Some(base)]);
+    }
+    // SAFETY: テスト用 `device` 上に非共有フェンスを作成してアップロード完了を通知する。
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: `queue` と `fence` は同一テスト `device` 上の有効な COM 参照。
+    unsafe { queue.Signal(&fence, 1) }.unwrap();
+    // SAFETY: 匿名イベントを作成し、直後の待機完了後に `CloseHandle` で解放する。
+    let ev = unsafe { CreateEventW(None, false, false, windows::core::PCWSTR::null()) }.unwrap();
+    // SAFETY: `fence` と `ev` は有効であり、有界タイムアウト（2 秒）で完了待ちしてハンドルを閉じる。
+    unsafe {
+        fence.SetEventOnCompletion(1, ev).unwrap();
+        assert_eq!(WaitForSingleObject(ev, 2_000), WAIT_OBJECT_0);
+        let _ = CloseHandle(ev);
+    }
+    (fence, 1)
+}
+
+#[test]
+fn d3d12_share_03_nv12_round_trip_render_and_ring_wrap_around() {
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_03: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_03: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx.clone(), d3d12_ctx);
+    // Texture2DArray (ArraySize=2) の slice=1 から可視寸法 16x16 をコピーし、
+    // パディング付きテクスチャ配列の Y/UV プレーン両対応を検証する。
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 32, 32, 2, false);
+    let cancel = AtomicBool::new(false);
+
+    // K=5 を超える 8 フレームを連続コピー＆描画して双方向フェンス再利用を検証する。
+    for i in 0..8u8 {
+        let y_val = 20u8.saturating_add(i.saturating_mul(25));
+        let (sync_fence, sync_val) = upload_nv12_solid_to_d3d12_slice(
+            ring.d3d12_device(),
+            &src,
+            1,
+            2,
+            32,
+            32,
+            y_val,
+            128,
+            128,
+        );
+        let (gpu_frame, _copy_val) = ring
+            .copy_from_d3d12_resource(&src, 1, Some(&sync_fence), sync_val, 16, 16, false, &cancel)
+            .expect("D3D12 共有コピーが成功すること")
+            .expect("キャンセルされていないためフレームを返すこと");
+        let frame = Yuv420Frame::new_gpu(16, 16, 8, 1, 1, false, gpu_frame);
+        assert!(frame.is_gpu_zero_copy());
+        let rgba = renderer
+            .render_offscreen(&frame)
+            .expect("SharedD3d12Slot の D3D11 描画が成功すること");
+        let px = rgba.pixels.as_slice();
+        // BT.709 limited-range ニュートラルグレー (U=128, V=128) で R≈G≈B となり、輝度が単調増加すること。
+        assert!(
+            px[0].abs_diff(px[1]) <= 3 && px[1].abs_diff(px[2]) <= 3,
+            "frame {i}: U/V=128 ではグレースケールであること: {:?}",
+            &px[0..4]
+        );
+        if i == 0 {
+            assert!(px[0] < 40, "低輝度フレームは暗く描画されること: {}", px[0]);
+        } else if i == 7 {
+            assert!(
+                px[0] > 180,
+                "高輝度フレームは明るく描画されること: {}",
+                px[0]
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn upload_p010_solid_to_d3d12_slice(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    array_slice: u32,
+    array_size: u32,
+    width: u32,
+    height: u32,
+    y10: u16,
+    u10: u16,
+    v10: u16,
+) -> (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64) {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Direct3D12::{
+        ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+        ID3D12GraphicsCommandList, ID3D12Resource, D3D12_COMMAND_LIST_TYPE_COPY,
+        D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_SUBRESOURCE_FOOTPRINT,
+        D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+        D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    // P010 は 10bit 符号を 16bit 上位ビットへ詰める（下位 6bit は 0）。
+    let y16 = (y10 & 0x03ff) << 6;
+    let u16_val = (u10 & 0x03ff) << 6;
+    let v16_val = (v10 & 0x03ff) << 6;
+
+    let y_row_bytes = width * 2;
+    let y_pitch = y_row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let y_size = u64::from(y_pitch) * u64::from(height);
+    let uv_offset = y_size.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+    let uv_row_bytes = (width / 2) * 4;
+    let uv_pitch = uv_row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let uv_size = u64::from(uv_pitch) * u64::from(height / 2);
+    let total_size = uv_offset + uv_size;
+
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: total_size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut upload_buf: Option<ID3D12Resource> = None;
+    // SAFETY: テスト用 `device` 上に UPLOAD ヒープバッファを生成し、`Option` が所有権を管理する。
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload_buf,
+            )
+            .expect("upload buffer");
+    }
+    let upload_buf = upload_buf.unwrap();
+    // SAFETY: `upload_buf` は `total_size` バイトの UPLOAD ヒープバッファであり、Map 成功範囲内のみ書き込んで Unmap する。
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        upload_buf.Map(0, None, Some(&mut ptr)).expect("map upload");
+        let slice = std::slice::from_raw_parts_mut(ptr as *mut u8, total_size as usize);
+        let y_bytes = y16.to_le_bytes();
+        let u_bytes = u16_val.to_le_bytes();
+        let v_bytes = v16_val.to_le_bytes();
+        for row in 0..height as usize {
+            let start = row * y_pitch as usize;
+            for x in 0..width as usize {
+                slice[start + x * 2..start + x * 2 + 2].copy_from_slice(&y_bytes);
+            }
+        }
+        for row in 0..(height / 2) as usize {
+            let start = uv_offset as usize + row * uv_pitch as usize;
+            for x in 0..(width / 2) as usize {
+                slice[start + x * 4..start + x * 4 + 2].copy_from_slice(&u_bytes);
+                slice[start + x * 4 + 2..start + x * 4 + 4].copy_from_slice(&v_bytes);
+            }
+        }
+        upload_buf.Unmap(0, None);
+    }
+
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+        ..Default::default()
+    };
+    // SAFETY: テスト用 `device` 上で COPY キュー・アロケータ・コマンドリストを作成する。
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }.unwrap();
+    // SAFETY: 同上、`COPY` 用アロケータを作成する。
+    let alloc: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.unwrap();
+    // SAFETY: 同上、作成したアロケータで `COPY` 用コマンドリストを作成する。
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None) }.unwrap();
+
+    let mut dst_y = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: array_slice,
+        },
+    };
+    let mut src_y = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(upload_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R16_UNORM,
+                    Width: width,
+                    Height: height,
+                    Depth: 1,
+                    RowPitch: y_pitch,
+                },
+            },
+        },
+    };
+    let mut dst_uv = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: array_slice + array_size,
+        },
+    };
+    let mut src_uv = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(upload_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: uv_offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R16G16_UNORM,
+                    Width: width / 2,
+                    Height: height / 2,
+                    Depth: 1,
+                    RowPitch: uv_pitch,
+                },
+            },
+        },
+    };
+    // SAFETY: `upload_buf` と `dst` は同一テスト `device` 上の有効リソース。コピー後に `ManuallyDrop::drop` で参照を解放して Close/実行する。
+    unsafe {
+        list.CopyTextureRegion(&dst_y, 0, 0, 0, &src_y, None);
+        list.CopyTextureRegion(&dst_uv, 0, 0, 0, &src_uv, None);
+        std::mem::ManuallyDrop::drop(&mut dst_y.pResource);
+        std::mem::ManuallyDrop::drop(&mut src_y.pResource);
+        std::mem::ManuallyDrop::drop(&mut dst_uv.pResource);
+        std::mem::ManuallyDrop::drop(&mut src_uv.pResource);
+        list.Close().unwrap();
+        let base: ID3D12CommandList = list.cast().unwrap();
+        queue.ExecuteCommandLists(&[Some(base)]);
+    }
+    // SAFETY: テスト用 `device` 上に非共有フェンスを作成してアップロード完了を通知する。
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: `queue` と `fence` は同一テスト `device` 上の有効な COM 参照。
+    unsafe { queue.Signal(&fence, 1) }.unwrap();
+    // SAFETY: 匿名イベントを作成し、直後の待機完了後に `CloseHandle` で解放する。
+    let ev = unsafe { CreateEventW(None, false, false, windows::core::PCWSTR::null()) }.unwrap();
+    // SAFETY: `fence` と `ev` は有効であり、有界タイムアウト（2 秒）で完了待ちしてハンドルを閉じる。
+    unsafe {
+        fence.SetEventOnCompletion(1, ev).unwrap();
+        assert_eq!(WaitForSingleObject(ev, 2_000), WAIT_OBJECT_0);
+        let _ = CloseHandle(ev);
+    }
+    (fence, 1)
+}
+
+#[test]
+fn d3d12_share_04_p010_round_trip_and_peak_compute() {
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_04: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_04: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx.clone(), d3d12_ctx);
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, true);
+    let y10 = 768u16;
+    let u10 = 512u16;
+    let v10 = 512u16;
+    let (sync_fence, sync_val) =
+        upload_p010_solid_to_d3d12_slice(ring.d3d12_device(), &src, 0, 1, 16, 16, y10, u10, v10);
+    let cancel = AtomicBool::new(false);
+    let (gpu_frame, _copy_val) = ring
+        .copy_from_d3d12_resource(&src, 0, Some(&sync_fence), sync_val, 16, 16, true, &cancel)
+        .expect("D3D12 P010 共有コピーが成功すること")
+        .expect("フレームを返すこと");
+    let frame = Yuv420Frame::new_gpu(16, 16, 10, 1, 1, true, gpu_frame);
+    let rgba = renderer
+        .render_offscreen(&frame)
+        .expect("SharedD3d12Slot P010 描画が成功すること");
+    let px = rgba.pixels.as_slice();
+    // P010 limited-range ニュートラルグレー (U=512, V=512, Y=768) で R≈G≈B の高輝度グレーになること。
+    assert!(
+        px[0].abs_diff(px[1]) <= 3 && px[1].abs_diff(px[2]) <= 3,
+        "P010 U/V=512 ではグレースケールであること: {:?}",
+        &px[0..4]
+    );
+    assert!(
+        px[0] > 180,
+        "P010 Y=768 は高輝度で描画されること: {:?}",
+        &px[0..4]
+    );
+    let hdr_meta = crate::hdr::VideoColorMetadata {
+        transfer: HdrTransfer::Pq,
+        ..crate::hdr::VideoColorMetadata::default()
+    };
+    let peak = renderer
+        .measure_gpu_peak_nits(&frame, &hdr_meta)
+        .expect("SharedD3d12Slot P010 の GPU ピーク輝度が計測できること");
+    let y_norm = f64::from((y10 & 0x03ff) << 6) / 65535.0;
+    let expected_encoded = crate::hdr::normalized_luma(y_norm, hdr_meta.range, 10);
+    let expected_nits = crate::hdr::pq_eotf_nits(expected_encoded);
+    assert!(
+        peak.is_finite() && (peak - expected_nits).abs() / expected_nits < 0.02,
+        "P010 PQ ピーク輝度が期待値と一致すること: peak={peak:.2}, expected={expected_nits:.2}"
+    );
+}
+
+#[test]
+fn d3d12_share_05_invalidate_device_unblocks_ring_waiter() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let renderer = Arc::new(GpuYuvRenderer::new_headless().expect("headless renderer"));
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_05: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_05: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx.clone(), d3d12_ctx);
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, false);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let mut held = Vec::with_capacity(d3d12_share::D3D12_ZERO_COPY_RING_SLOTS);
+    for _ in 0..d3d12_share::D3D12_ZERO_COPY_RING_SLOTS {
+        let (frame, _) = ring
+            .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+            .expect("D3D12 スロット確保")
+            .expect("フレーム");
+        held.push(frame);
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let cancel_worker = Arc::clone(&cancel);
+    let src_worker = src.clone();
+    let worker = std::thread::spawn(move || {
+        let res =
+            ring.copy_from_d3d12_resource(&src_worker, 0, None, 0, 16, 16, false, &cancel_worker);
+        let _ = done_tx.send(res.map(|opt| opt.is_some()));
+    });
+
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while shared_ctx.device_lock().ring_waiter_count() == 0
+        && std::time::Instant::now() < wait_deadline
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(shared_ctx.device_lock().ring_waiter_count(), 1);
+    renderer.invalidate_device();
+
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("invalidate_device で D3D12 リング待機ワーカーが 2 秒以内に脱出すること");
+    assert!(
+        result.is_err(),
+        "cancel=false でのデバイス失効脱出は Err を返すこと: {result:?}"
+    );
+    worker.join().expect("worker join");
+    drop(held);
+}
+
+#[test]
+fn d3d12_share_06_release_fence_monotonic_across_resolution_and_depth_switch() {
+    use std::time::{Duration, Instant};
+
+    fn wait_release_at_least(ring: &D3d12ZeroCopyRing, expected: u64) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let v = ring
+                .completed_release_value()
+                .expect("d3d11_to_d3d12_fence 読み取り");
+            if v >= expected {
+                return v;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "d3d11_release_fence が期待値 {expected} に到達しません (現在値={v})"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_06: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_06: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx.clone(), d3d12_ctx);
+    let cancel = AtomicBool::new(false);
+
+    // 1. 16x16 NV12 で 2 フレーム描画し、リリースフェンスを >= 2 まで進める。
+    let src_16 = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, false);
+    for _ in 0..2 {
+        let (gpu_frame, _) = ring
+            .copy_from_d3d12_resource(&src_16, 0, None, 0, 16, 16, false, &cancel)
+            .expect("16x16 NV12 共有コピー")
+            .expect("フレーム");
+        let frame = Yuv420Frame::new_gpu(16, 16, 8, 1, 1, false, gpu_frame);
+        let _ = renderer
+            .render_offscreen(&frame)
+            .expect("16x16 NV12 描画成功");
+    }
+    let after_16 = wait_release_at_least(&ring, 2);
+
+    // 2. 解像度切替 (32x32 NV12) で新プールが作成されてもフェンス値が巻き戻らないこと。
+    let src_32 = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 32, 32, 1, false);
+    let (gpu_frame, _) = ring
+        .copy_from_d3d12_resource(&src_32, 0, None, 0, 32, 32, false, &cancel)
+        .expect("32x32 NV12 共有コピー")
+        .expect("フレーム");
+    let frame = Yuv420Frame::new_gpu(32, 32, 8, 1, 1, false, gpu_frame);
+    let _ = renderer
+        .render_offscreen(&frame)
+        .expect("32x32 NV12 描画成功");
+    let after_32 = wait_release_at_least(&ring, after_16 + 1);
+    assert!(after_32 > after_16);
+
+    // 3. ビット深度切替 (16x16 P010) でもさらに単調増加すること。
+    let src_p010 = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, true);
+    let (gpu_frame, _) = ring
+        .copy_from_d3d12_resource(&src_p010, 0, None, 0, 16, 16, true, &cancel)
+        .expect("16x16 P010 共有コピー")
+        .expect("フレーム");
+    let frame = Yuv420Frame::new_gpu(16, 16, 10, 1, 1, true, gpu_frame);
+    let _ = renderer
+        .render_offscreen(&frame)
+        .expect("16x16 P010 描画成功");
+    let after_p010 = wait_release_at_least(&ring, after_32 + 1);
+    assert!(after_p010 > after_32);
+}
+
+#[test]
+fn d3d12_share_07_wait_failed_aborts_copy_and_pool_switch_without_blocking() {
+    use std::time::{Duration, Instant};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_07: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_07: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let cancel = AtomicBool::new(false);
+
+    // 1. 正常フレームを 1 回コピーして既存プールとコピーフェンス値を作成する。
+    let src_16 = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, false);
+    let (gpu_frame, copy_val) = ring
+        .copy_from_d3d12_resource(&src_16, 0, None, 0, 16, 16, false, &cancel)
+        .expect("16x16 NV12 共有コピー成功")
+        .expect("フレーム");
+    ring.wait_copy_value(copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS)
+        .expect("初回コピー完了待機");
+    drop(gpu_frame);
+
+    // 2. ExecuteCommandLists 後の Signal 失敗と同じ状態（未シグナル値 + fence_wait_failed=true）を作る。
+    let unsignaled_val = ring.simulate_unsignaled_signal_failure_for_test();
+    assert!(ring.has_wait_failed());
+    assert!(
+        ring.completed_copy_value().expect("fence 読み取り") < unsignaled_val,
+        "シミュレートしたフェンス値は実際に未シグナルであること"
+    );
+
+    // 3. 同一解像度の後続コピーと解像度切替（プール再作成）がいずれも 2 秒待機せず即座に Err となること。
+    let started_same = Instant::now();
+    let res_same = ring.copy_from_d3d12_resource(&src_16, 0, None, 0, 16, 16, false, &cancel);
+    assert!(res_same.is_err());
+    assert!(
+        started_same.elapsed() < Duration::from_millis(500),
+        "fence_wait_failed 後の後続コピーは 2 秒待機せず即失敗すること: {:?}",
+        started_same.elapsed()
+    );
+
+    let src_32 = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 32, 32, 1, false);
+    let started_switch = Instant::now();
+    let res_switch = ring.copy_from_d3d12_resource(&src_32, 0, None, 0, 32, 32, false, &cancel);
+    assert!(res_switch.is_err());
+    assert!(
+        started_switch.elapsed() < Duration::from_millis(500),
+        "fence_wait_failed 後のプール切替は未シグナル値で 2 秒待機せず即失敗すること: {:?}",
+        started_switch.elapsed()
+    );
+}

@@ -210,14 +210,27 @@ impl GpuYuvRenderer {
         gpu: &D3d11ZeroCopyFrame,
         staging_buf: &ID3D11Buffer,
     ) -> Option<()> {
-        let (y_srv, is_array, array_slice) = match &gpu.inner {
-            D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => (srvs.0.clone(), true, 0),
+        let (y_srv, is_array, array_slice, shared_d3d12_sync) = match &gpu.inner {
+            D3d11ZeroCopyInner::DirectArraySlice { srvs, .. } => (srvs.0.clone(), true, 0, None),
             D3d11ZeroCopyInner::RingSlot { lease } => {
                 let slot = &lease.pool.slots[lease.slot_index];
-                (slot.y_srv.clone(), false, 0)
+                (slot.y_srv.clone(), false, 0, None)
+            }
+            D3d11ZeroCopyInner::SharedD3d12Slot {
+                lease,
+                copy_fence_value,
+            } => {
+                let slot = &lease.pool.slots[lease.slot_index];
+                (
+                    slot.y_srv.clone(),
+                    false,
+                    0,
+                    Some((lease, *copy_fence_value)),
+                )
             }
         };
         // `peak_sample_scale` を `array_cb` (b1) で渡すため `color_cb` (b0) の差分キャッシュを壊さない。
+        // Wait/Signal 対称性を保つため、D3D12 共有フェンスの `ctx4.Wait` より前に失敗可能な更新を完了する。
         self.update_array_cb_if_changed_locked(
             array_slice,
             frame.width,
@@ -225,6 +238,19 @@ impl GpuYuvRenderer {
             frame.sample_scale(),
         )
         .ok()?;
+        let ctx4_for_sync = if let Some((lease, copy_fence_value)) = shared_d3d12_sync {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext4;
+            let ctx4: ID3D11DeviceContext4 = self.context.cast().ok()?;
+            // SAFETY: 呼び出し元で `device_lock` 獲得済み。D3D12 側のコピー完了を GPU Wait する。
+            if unsafe { ctx4.Wait(&lease.pool.d3d11_wait_fence, copy_fence_value) }.is_err() {
+                self.invalidate_device();
+                return None;
+            }
+            Some((ctx4, lease))
+        } else {
+            None
+        };
         let groups_x = frame.width.div_ceil(4).div_ceil(16).max(1);
         let groups_y = frame.height.div_ceil(4).div_ceil(16).max(1);
         self.bind_cs_peak_if_changed_locked(is_array);
@@ -241,6 +267,23 @@ impl GpuYuvRenderer {
             self.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&None), None);
             self.context.CopyResource(staging_buf, &self.peak_uav_buf);
+        }
+        if let Some((ctx4, lease)) = ctx4_for_sync {
+            let slot = &lease.pool.slots[lease.slot_index];
+            let release_val = lease
+                .pool
+                .next_release_value
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            // SAFETY: 呼び出し元で `device_lock` 獲得済み。Compute 読み取り・SRV 解除後に
+            // D3D12 スロット再利用許可フェンスを GPU Signal し、Flush でクロス API デッドロックを防ぐ。
+            if unsafe { ctx4.Signal(&lease.pool.d3d11_release_fence, release_val) }.is_err() {
+                self.invalidate_device();
+                return None;
+            }
+            slot.last_release_value
+                .fetch_max(release_val, std::sync::atomic::Ordering::Release);
+            // SAFETY: `device_lock` 獲得済み。非同期ピーク計測直後の Flush で Signal を確定させる。
+            unsafe { self.context.Flush() };
         }
         Some(())
     }

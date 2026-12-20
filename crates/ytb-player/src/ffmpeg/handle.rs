@@ -20,7 +20,9 @@ use super::frame_cache::VideoPlaybackShared;
 use super::hdr::{color_metadata_from_decoder, yuv420_output_format};
 use super::hwdec::open_video_decoder;
 #[cfg(windows)]
-use super::hwdec::{open_d3d11_zero_copy_decoder, D3d11ZeroCopyState};
+use super::hwdec::{
+    open_d3d11_zero_copy_decoder, open_d3d12_zero_copy_decoder, D3d11ZeroCopyState, ZeroCopyState,
+};
 #[cfg(windows)]
 use super::VIDEO_QUEUE_CAPACITY_ZERO_COPY;
 use super::{cpu_video_queue_capacity, resolve_video_fps, FRAME_CACHE_CAPACITY_BYTES};
@@ -216,7 +218,8 @@ impl VideoPlaybackHandle {
                     Ok(decoder) => {
                         tracing::info!("d3d11va single-device zero-copy backend enabled");
                         initial_device_lock = Some(Arc::clone(d3d11.device_lock()));
-                        zero_copy_state = Some(D3d11ZeroCopyState::new(d3d11));
+                        zero_copy_state =
+                            Some(ZeroCopyState::D3d11(D3d11ZeroCopyState::new(d3d11)));
                         (decoder, true)
                     }
                     Err(error) => {
@@ -228,6 +231,29 @@ impl VideoPlaybackHandle {
                     }
                 }
             } else {
+                open_video_decoder(stream.parameters.clone(), hwdec)?
+            }
+        } else if hwdec.prefers_d3d12_zero_copy() {
+            if let Some(d3d11) = shared_d3d11.filter(|ctx| ctx.supports_zero_copy()) {
+                match open_d3d12_zero_copy_decoder(stream.parameters.clone(), &d3d11) {
+                    Ok((decoder, d3d12_state)) => {
+                        tracing::info!("d3d12va cross-api zero-copy backend enabled");
+                        initial_device_lock = Some(Arc::clone(d3d11.device_lock()));
+                        zero_copy_state = Some(ZeroCopyState::D3d12(d3d12_state));
+                        (decoder, true)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "d3d12va cross-api zero-copy init failed; falling back to d3d12va-copy/software"
+                        );
+                        open_video_decoder(stream.parameters.clone(), hwdec)?
+                    }
+                }
+            } else {
+                tracing::info!(
+                    "shared D3D11 zero-copy device unavailable; falling back from d3d12va to d3d12va-copy/software"
+                );
                 open_video_decoder(stream.parameters.clone(), hwdec)?
             }
         } else {

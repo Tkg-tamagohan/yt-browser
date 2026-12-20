@@ -183,6 +183,11 @@ impl HwDecodeMode {
     pub fn prefers_d3d11_zero_copy(self) -> bool {
         matches!(self, Self::Auto | Self::AutoSafe | Self::D3d11va)
     }
+
+    /// Windows 窓モードで D3D12VA → D3D11 クロス API ゼロコピー経路を試行するモードか。
+    pub fn prefers_d3d12_zero_copy(self) -> bool {
+        matches!(self, Self::D3d12va)
+    }
 }
 
 /// ストリーム再生中のエラー発生段階。
@@ -1858,6 +1863,9 @@ mod tests {
         assert_eq!(HwDecodeMode::D3d12vaCopy.as_mpv_name(), "d3d12va-copy");
         assert!(!HwDecodeMode::D3d12va.prefers_d3d11_zero_copy());
         assert!(!HwDecodeMode::D3d12vaCopy.prefers_d3d11_zero_copy());
+        assert!(HwDecodeMode::D3d12va.prefers_d3d12_zero_copy());
+        assert!(!HwDecodeMode::D3d12vaCopy.prefers_d3d12_zero_copy());
+        assert!(!HwDecodeMode::AutoSafe.prefers_d3d12_zero_copy());
         assert!(HwDecodeMode::AutoSafe.prefers_d3d11_zero_copy());
         assert!(HwDecodeMode::D3d11va.prefers_d3d11_zero_copy());
     }

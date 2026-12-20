@@ -1,4 +1,6 @@
 #[cfg(windows)]
+use std::collections::VecDeque;
+#[cfg(windows)]
 use std::sync::atomic::AtomicBool;
 #[cfg(windows)]
 use std::sync::Arc;
@@ -14,8 +16,8 @@ use crate::model::HwDecodeMode;
 use crate::model::Yuv420Frame;
 #[cfg(windows)]
 use crate::render::{
-    D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing, DirectArraySrvs,
-    ReentrantDeviceLock,
+    D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing, D3d12CrossApiContext,
+    D3d12ZeroCopyRing, DirectArraySrvs, ReentrantDeviceLock, D3D12_FENCE_WAIT_TIMEOUT_MS,
 };
 
 #[cfg(windows)]
@@ -551,6 +553,358 @@ impl D3d11ZeroCopyState {
         frame.validate()?;
         Ok(Some(frame))
     }
+}
+
+/// `AV_PIX_FMT_D3D12` は `ffmpeg-next::format::Pixel` に未ラップのため生 `AVPixelFormat` で判定する。
+#[cfg(windows)]
+pub(super) fn is_d3d12_video_frame(frame: &Video) -> bool {
+    // SAFETY: `frame.as_ptr()` は借用中の有効な `AVFrame*` であり、`format` はスカラーフィールド。
+    unsafe { (*frame.as_ptr()).format == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12 as i32 }
+}
+
+/// D3D12VA クロス API 共有コピーの GPU 完了待ちで一時保持する `AVFrame` の上限。
+/// コピー完了フェンスが通過した時点で即座に `drop` するため、通常定常時は 0〜1 枚のみとなる。
+#[cfg(windows)]
+const MAX_IN_FLIGHT_D3D12_SOURCES: usize = 2;
+
+#[cfg(windows)]
+pub(super) struct D3d12ZeroCopyState {
+    shared: D3d11SharedDeviceContext,
+    ring: D3d12ZeroCopyRing,
+    /// `CopyTextureRegion` が GPU 上で読み取り中のソース `AVD3D12VAFrame` を
+    /// コピー完了フェンス到達までだけ保持し、FFmpeg DPB の上書きレースを防ぐ。
+    in_flight_sources: VecDeque<(u64, OwnedVideoFrame)>,
+}
+
+#[cfg(windows)]
+impl Drop for D3d12ZeroCopyState {
+    fn drop(&mut self) {
+        if let Some((newest_copy_val, _)) = self.in_flight_sources.back() {
+            if !self.shared.is_invalidated()
+                && !self.ring.has_wait_failed()
+                && self.ring.device_removed_reason().is_ok()
+            {
+                let _ = self
+                    .ring
+                    .wait_copy_value(*newest_copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS);
+            }
+        }
+        self.in_flight_sources.clear();
+    }
+}
+
+#[cfg(windows)]
+impl D3d12ZeroCopyState {
+    pub(super) fn new(shared: D3d11SharedDeviceContext, d3d12_ctx: D3d12CrossApiContext) -> Self {
+        let ring = D3d12ZeroCopyRing::new(shared.clone(), d3d12_ctx);
+        Self {
+            shared,
+            ring,
+            in_flight_sources: VecDeque::with_capacity(MAX_IN_FLIGHT_D3D12_SOURCES + 1),
+        }
+    }
+
+    pub(super) fn device_generation(&self) -> u64 {
+        self.shared.device_generation()
+    }
+
+    pub(super) fn is_device_invalidated(&self) -> bool {
+        self.shared.is_invalidated()
+    }
+
+    pub(super) fn shared(&self) -> &D3d11SharedDeviceContext {
+        &self.shared
+    }
+
+    fn retire_completed_sources(&mut self) -> Result<(), YtbError> {
+        if self.in_flight_sources.is_empty() {
+            return Ok(());
+        }
+        let completed = self.ring.completed_copy_value()?;
+        while self
+            .in_flight_sources
+            .front()
+            .is_some_and(|(copy_val, _)| *copy_val <= completed)
+        {
+            self.in_flight_sources.pop_front();
+        }
+        while self.in_flight_sources.len() >= MAX_IN_FLIGHT_D3D12_SOURCES {
+            let Some((oldest_val, _)) = self.in_flight_sources.front() else {
+                break;
+            };
+            let target = *oldest_val;
+            self.ring
+                .wait_copy_value(target, D3D12_FENCE_WAIT_TIMEOUT_MS)?;
+            self.in_flight_sources.pop_front();
+        }
+        Ok(())
+    }
+
+    pub(super) fn build_gpu_frame(
+        &mut self,
+        decoded: Video,
+        fallback_sar: (u32, u32),
+        cancel: &AtomicBool,
+    ) -> Result<Option<Yuv420Frame>, YtbError> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
+
+        if self.shared.is_invalidated() {
+            return Err(YtbError::Render(
+                "D3D11 デバイスが失効済みのため D3D12VA ゼロコピーフレーム生成を中断しました"
+                    .into(),
+            ));
+        }
+
+        if let Err(err) = self.retire_completed_sources() {
+            if self.shared.device_removed_reason().is_err() {
+                self.shared.mark_invalidated();
+            }
+            return Err(err);
+        }
+
+        let width = decoded.width();
+        let height = decoded.height();
+        let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(&decoded, fallback_sar);
+
+        // SAFETY: `decoded` は有効な `AV_PIX_FMT_D3D12` `AVFrame`。
+        // FFmpeg `hwcontext_d3d12va.h` 規約に従い `data[0]` は `AVD3D12VAFrame*` を指す。
+        // `hw_frames_ctx` と各ポインタは非 null 確認のうえで参照する。
+        let (raw_tex, subresource_index, raw_fence, fence_value, is_10bit) = unsafe {
+            let ptr = decoded.as_ptr();
+            let raw_d3d12_frame = (*ptr).data[0] as *const ffmpeg::ffi::AVD3D12VAFrame;
+            if raw_d3d12_frame.is_null() {
+                return Err(YtbError::Ffmpeg(
+                    "D3D12VA フレームの AVD3D12VAFrame ポインタが null です".into(),
+                ));
+            }
+            let d3d12_frame = &*raw_d3d12_frame;
+            let raw_tex = d3d12_frame.texture as *mut std::ffi::c_void;
+            let subresource_index = d3d12_frame.subresource_index;
+            let raw_fence = d3d12_frame.sync_ctx.fence as *mut std::ffi::c_void;
+            let fence_value = d3d12_frame.sync_ctx.fence_value;
+            let is_10bit = if !(*ptr).hw_frames_ctx.is_null() {
+                let frames_ctx =
+                    (*(*ptr).hw_frames_ctx).data as *const ffmpeg::ffi::AVHWFramesContext;
+                !frames_ctx.is_null()
+                    && matches!(
+                        (*frames_ctx).sw_format,
+                        ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE
+                            | ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010BE
+                    )
+            } else {
+                false
+            };
+            (raw_tex, subresource_index, raw_fence, fence_value, is_10bit)
+        };
+        if raw_tex.is_null() {
+            return Err(YtbError::Ffmpeg(
+                "D3D12VA フレームの ID3D12Resource ポインタが null です".into(),
+            ));
+        }
+        let array_slice = u32::try_from(subresource_index).map_err(|_| {
+            YtbError::Ffmpeg(format!(
+                "D3D12VA フレームの subresource_index が負値です ({subresource_index})"
+            ))
+        })?;
+
+        // SAFETY: `raw_tex` は直前で非 null 確認済みの `AVD3D12VAFrame::texture`（`decoded` 生存中有効）。
+        // `from_raw_borrowed` 直後に `clone()` して独立した COM 参照カウントを得る。
+        let texture = unsafe {
+            ID3D12Resource::from_raw_borrowed(&raw_tex)
+                .ok_or_else(|| YtbError::Ffmpeg("ID3D12Resource の借用に失敗しました".into()))?
+                .clone()
+        };
+        let sync_fence = if !raw_fence.is_null() {
+            // SAFETY: `raw_fence` は非 null 確認済みの `AVD3D12VAFrame::sync_ctx.fence`。
+            unsafe { ID3D12Fence::from_raw_borrowed(&raw_fence).cloned() }
+        } else {
+            None
+        };
+
+        let copy_res = self.ring.copy_from_d3d12_resource(
+            &texture,
+            array_slice,
+            sync_fence.as_ref(),
+            fence_value,
+            width,
+            height,
+            is_10bit,
+            cancel,
+        );
+        let (gpu_frame, copy_fence_value) = match copy_res {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                if self.shared.device_removed_reason().is_err() {
+                    self.shared.mark_invalidated();
+                }
+                return Err(err);
+            }
+        };
+
+        // コピーが GPU 上で進行中の間だけ `decoded` を保持し、次回以降または上限到達時に即 drop する。
+        self.in_flight_sources
+            .push_back((copy_fence_value, OwnedVideoFrame(decoded)));
+        match self.ring.completed_copy_value() {
+            Ok(completed) => {
+                while self
+                    .in_flight_sources
+                    .front()
+                    .is_some_and(|(copy_val, _)| *copy_val <= completed)
+                {
+                    self.in_flight_sources.pop_front();
+                }
+            }
+            Err(err) => {
+                if self.shared.device_removed_reason().is_err() {
+                    self.shared.mark_invalidated();
+                }
+                return Err(err);
+            }
+        }
+
+        let bit_depth = if is_10bit { 10 } else { 8 };
+        let high_bit_upper_aligned = is_10bit;
+        let frame = Yuv420Frame::new_gpu(
+            width,
+            height,
+            bit_depth,
+            sar_num,
+            sar_den,
+            high_bit_upper_aligned,
+            gpu_frame,
+        );
+        frame.validate()?;
+        Ok(Some(frame))
+    }
+}
+
+#[cfg(windows)]
+pub(super) enum ZeroCopyState {
+    D3d11(D3d11ZeroCopyState),
+    D3d12(D3d12ZeroCopyState),
+}
+
+#[cfg(windows)]
+impl ZeroCopyState {
+    pub(super) fn device_generation(&self) -> u64 {
+        match self {
+            Self::D3d11(state) => state.device_generation(),
+            Self::D3d12(state) => state.device_generation(),
+        }
+    }
+
+    pub(super) fn is_device_invalidated(&self) -> bool {
+        match self {
+            Self::D3d11(state) => state.is_device_invalidated(),
+            Self::D3d12(state) => state.is_device_invalidated(),
+        }
+    }
+
+    pub(super) fn shared(&self) -> &D3d11SharedDeviceContext {
+        match self {
+            Self::D3d11(state) => state.shared(),
+            Self::D3d12(state) => state.shared(),
+        }
+    }
+
+    pub(super) fn backend_name(&self) -> &'static str {
+        match self {
+            Self::D3d11(_) => "d3d11va-zero-copy",
+            Self::D3d12(_) => "d3d12va-zero-copy",
+        }
+    }
+
+    pub(super) fn is_d3d12(&self) -> bool {
+        matches!(self, Self::D3d12(_))
+    }
+
+    pub(super) fn matches_frame(&self, frame: &Video) -> bool {
+        match self {
+            Self::D3d11(_) => frame.format() == ffmpeg::format::Pixel::D3D11,
+            Self::D3d12(_) => is_d3d12_video_frame(frame),
+        }
+    }
+
+    pub(super) fn build_gpu_frame(
+        &mut self,
+        decoded: Video,
+        fallback_sar: (u32, u32),
+        cancel: &AtomicBool,
+    ) -> Result<Option<Yuv420Frame>, YtbError> {
+        match self {
+            Self::D3d11(state) => state.build_gpu_frame(decoded, fallback_sar, cancel),
+            Self::D3d12(state) => state.build_gpu_frame(decoded, fallback_sar, cancel),
+        }
+    }
+}
+
+/// D3D11 描画器と LUID 一致する `ID3D12Device` を生成・注入して
+/// FFmpeg D3D12VA → D3D11 クロス API ゼロコピーデコーダを開く（Issue #598 案 A-2）。
+#[cfg(windows)]
+pub(super) fn open_d3d12_zero_copy_decoder(
+    parameters: ffmpeg::codec::Parameters,
+    shared: &D3d11SharedDeviceContext,
+) -> Result<(ffmpeg::decoder::Video, D3d12ZeroCopyState), YtbError> {
+    use windows::core::Interface;
+
+    if !shared.supports_zero_copy() {
+        return Err(YtbError::Ffmpeg(
+            "WARP または非動画デバイスのため D3D12VA クロス API ゼロコピーを無効化します".into(),
+        ));
+    }
+    if shared.is_invalidated() {
+        return Err(YtbError::Render(
+            "D3D11 デバイスが失効済みのため D3D12VA ゼロコピーを開けません".into(),
+        ));
+    }
+    let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
+    let Some((codec, pixel_format)) = find_hardware_decoder(
+        context.id(),
+        ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA,
+    ) else {
+        return Err(YtbError::Ffmpeg(
+            "d3d12va ゼロコピーに対応する decoder hwaccel が見つかりません".into(),
+        ));
+    };
+    let d3d12_ctx = D3d12CrossApiContext::create_for_d3d11(shared.adapter_luid(), shared.device())?;
+
+    // SAFETY: `av_hwdevice_ctx_alloc` で確保した D3D12VA `AVHWDeviceContext` へ、
+    // COM 参照カウントを加算した `ID3D12Device`（`clone().into_raw()`、FFmpeg 破棄時に Release）を設定する。
+    // `resource_flags` / `heap_flags` は既定（NONE）のままにしてデコーダ互換性を最大化する。
+    // `av_hwdevice_ctx_init` 失敗時は `av_buffer_unref` で解放し、成功時は `(*context_ptr).hw_device_ctx` へ移譲する。
+    unsafe {
+        let mut device_ctx_buf = ffmpeg::ffi::av_hwdevice_ctx_alloc(
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA,
+        );
+        if device_ctx_buf.is_null() {
+            return Err(YtbError::Ffmpeg(
+                "av_hwdevice_ctx_alloc(D3D12VA) に失敗しました".into(),
+            ));
+        }
+        let hwdev_ctx = (*device_ctx_buf).data as *mut ffmpeg::ffi::AVHWDeviceContext;
+        let d3d12_hwctx = (*hwdev_ctx).hwctx as *mut ffmpeg::ffi::AVD3D12VADeviceContext;
+        (*d3d12_hwctx).device = d3d12_ctx.d3d12_device().clone().into_raw().cast();
+
+        let init_res = ffmpeg::ffi::av_hwdevice_ctx_init(device_ctx_buf);
+        if init_res < 0 {
+            ffmpeg::ffi::av_buffer_unref(&mut device_ctx_buf);
+            return Err(ffmpeg::Error::from(init_res).into());
+        }
+        let context_ptr = context.as_mut_ptr();
+        (*context_ptr).hw_device_ctx = device_ctx_buf;
+        (*context_ptr).extra_hw_frames = 3;
+        (*context_ptr).opaque = (pixel_format as i32 as usize + 1) as *mut std::ffi::c_void;
+        (*context_ptr).get_format = Some(hardware_get_format);
+    }
+    let decoder = context
+        .decoder()
+        .open_as(codec)?
+        .video()
+        .map_err(Into::<YtbError>::into)?;
+    let state = D3d12ZeroCopyState::new(shared.clone(), d3d12_ctx);
+    Ok((decoder, state))
 }
 
 /// 描画器と同一の `ID3D11Device` / `ID3D11DeviceContext` / 再入可能ロックを注入して
