@@ -1,12 +1,18 @@
-//! Windows ターゲット向けビルドスクリプト。
-//! 1) `D3DCompile` で HLSL シェーダを DXBC (`*.cso`) へ事前コンパイルして `$OUT_DIR` へ出力し、
-//!    実行時に `d3dcompiler_47.dll` を一切ロードしない構成を維持する。
-//! 2) `embed-resource` でバージョン情報リソース（`VS_VERSION_INFO`）を実行ファイルへ埋め込む。
+//! ビルドスクリプト。
+//! 1) 全 OS 共通で FFmpeg `av_log` の `va_list` 整形用 C shim をコンパイルする。
+//! 2) Windows ターゲットでは `D3DCompile` で HLSL シェーダを DXBC (`*.cso`) へ事前コンパイルして
+//!    `$OUT_DIR` へ出力し、実行時に `d3dcompiler_47.dll` を一切ロードしない構成を維持する。
+//! 3) Windows ターゲットでは `embed-resource` でバージョン情報リソース（`VS_VERSION_INFO`）を実行ファイルへ埋め込む。
 
 fn main() {
     println!("cargo:rerun-if-changed=src/shaders/yuv.hlsl");
+    println!("cargo:rerun-if-changed=src/ffmpeg/av_log_shim.c");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+
+    cc::Build::new()
+        .file("src/ffmpeg/av_log_shim.c")
+        .compile("ytb_av_log_shim");
 
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

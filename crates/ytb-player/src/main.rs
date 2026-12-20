@@ -37,16 +37,21 @@ fn main() {
             print!("{}", ytb_player::audio::audio_device_help());
         }
         CliMode::Player(options) => {
-            if let Err(error) = initialize_logging(&options) {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
+            let mut av_log_guard = match initialize_logging(&options) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            };
             let exit_code = if options.force_window {
                 run_windowed_player(*options)
             } else {
                 run_ipc_only_player(*options)
             };
             ytb_player::model::perf_stages::flush_summary_if_enabled();
+            // std::process::exit は Drop を呼ばないため明示的に av_log 転送を停止・ドレインする。
+            av_log_guard.shutdown();
             std::process::exit(exit_code);
         }
     }
@@ -169,13 +174,25 @@ fn run_windowed_player(options: PlayerOptions) -> i32 {
     server_exit
 }
 
-fn initialize_logging(options: &PlayerOptions) -> io::Result<()> {
+fn build_default_env_filter_spec(
+    perf_enabled: bool,
+    av_log_level: ytb_player::ffmpeg::FfmpegLogLevel,
+) -> String {
+    let av_directive = av_log_level.tracing_directive();
+    if perf_enabled {
+        format!(
+            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log={av_directive},yb_perf_player_stages=info"
+        )
+    } else {
+        format!("warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log={av_directive}")
+    }
+}
+
+fn initialize_logging(options: &PlayerOptions) -> io::Result<ytb_player::ffmpeg::AvLogGuard> {
+    let av_log_level = ytb_player::ffmpeg::ffmpeg_log_level_from_env();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        let default_spec = if ytb_player::model::perf_stages::enabled() {
-            "warn,ytb_player::ffmpeg=info,yb_perf_player_stages=info"
-        } else {
-            "warn,ytb_player::ffmpeg=info"
-        };
+        let default_spec =
+            build_default_env_filter_spec(ytb_player::model::perf_stages::enabled(), av_log_level);
         tracing_subscriber::EnvFilter::new(default_spec)
     });
     if let Some(path) = &options.log_file {
@@ -188,7 +205,7 @@ fn initialize_logging(options: &PlayerOptions) -> io::Result<()> {
     } else {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
-    Ok(())
+    Ok(ytb_player::ffmpeg::install_av_log_bridge(av_log_level))
 }
 
 fn open_log_file(path: &Path) -> io::Result<File> {
@@ -247,5 +264,83 @@ impl Write for SharedLogWriterGuard {
             .lock()
             .map_err(|_| io::Error::other("log file lock poisoned"))?
             .flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_default_env_filter_spec;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::Layer;
+    use ytb_player::ffmpeg::FfmpegLogLevel;
+
+    struct CountLayer(Arc<AtomicUsize>);
+
+    impl<S: tracing::Subscriber> Layer<S> for CountLayer {
+        fn on_event(
+            &self,
+            _event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn count_av_log_events_for_filter(spec: &str) -> usize {
+        let count = Arc::new(AtomicUsize::new(0));
+        let filter = tracing_subscriber::EnvFilter::try_new(spec).unwrap();
+        let subscriber =
+            tracing_subscriber::registry().with(CountLayer(Arc::clone(&count)).with_filter(filter));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "ytb_player::ffmpeg::av_log", "debug");
+            tracing::info!(target: "ytb_player::ffmpeg::av_log", "info");
+            tracing::warn!(target: "ytb_player::ffmpeg::av_log", "warn");
+            tracing::error!(target: "ytb_player::ffmpeg::av_log", "error");
+        });
+        count.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn i599_default_env_filter_tracks_av_log_level() {
+        let warn_spec = build_default_env_filter_spec(false, FfmpegLogLevel::WARNING);
+        assert_eq!(
+            warn_spec,
+            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=warn"
+        );
+        let perf_spec = build_default_env_filter_spec(true, FfmpegLogLevel::WARNING);
+        assert_eq!(
+            perf_spec,
+            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=warn,yb_perf_player_stages=info"
+        );
+        assert_eq!(count_av_log_events_for_filter(&warn_spec), 2);
+        assert_eq!(count_av_log_events_for_filter(&perf_spec), 2);
+        assert_eq!(
+            count_av_log_events_for_filter(
+                "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=debug"
+            ),
+            4
+        );
+        assert_eq!(
+            count_av_log_events_for_filter(
+                "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=info"
+            ),
+            3
+        );
+        assert_eq!(
+            count_av_log_events_for_filter(
+                "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=error"
+            ),
+            1
+        );
+        assert_eq!(
+            count_av_log_events_for_filter(
+                "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=off"
+            ),
+            0
+        );
     }
 }

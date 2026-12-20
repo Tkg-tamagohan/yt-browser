@@ -227,8 +227,8 @@ fn open_hardware_decoder(
         ));
     }
     let mut context = ffmpeg::codec::context::Context::from_parameters(parameters)?;
-    let Some((codec, pixel_format)) = find_hardware_decoder(context.id(), backend.device_type())
-    else {
+    let codec_id = context.id();
+    let Some((codec, pixel_format)) = find_hardware_decoder(codec_id, backend.device_type()) else {
         return Err(YtbError::Ffmpeg(format!(
             "{} に対応する decoder hwaccel が見つかりません",
             backend.name()
@@ -257,11 +257,29 @@ fn open_hardware_decoder(
         (*context_ptr).opaque = (pixel_format as i32 as usize + 1) as *mut std::ffi::c_void;
         (*context_ptr).get_format = Some(hardware_get_format);
     }
-    context
+    let decoder = context
         .decoder()
         .open_as(codec)?
         .video()
-        .map_err(Into::into)
+        .map_err(Into::<YtbError>::into)?;
+    if matches!(backend, HardwareCopyBackend::Vulkan) {
+        tracing::warn!(
+            backend = backend.name(),
+            codec = codec.name(),
+            ?codec_id,
+            pix_fmt = ?pixel_format,
+            "vulkan-copy バックエンドを有効化しました（ドライバ / FFmpeg 依存の診断対象経路）"
+        );
+    } else {
+        tracing::info!(
+            backend = backend.name(),
+            codec = codec.name(),
+            ?codec_id,
+            pix_fmt = ?pixel_format,
+            "hwdec-copy デコーダの形式交渉情報を記録しました"
+        );
+    }
+    Ok(decoder)
 }
 
 /// FFmpeg `AVD3D11VADeviceContext::lock` コールバック。
@@ -471,7 +489,7 @@ impl D3d11ZeroCopyState {
                             }
                             tracing::warn!(
                                 error = %error,
-                                "D3D11VA 直接 SRV 作成不可のため同一デバイス内 K=4 リング経路 (B-1) へ自動退避します"
+                                "D3D11VA 直接 SRV 作成不可のため同一デバイス内 K=5 リング経路 (B-1) へ自動退避します"
                             );
                             self.cached_direct_srvs = None;
                             self.use_ring_fallback = true;
@@ -508,7 +526,7 @@ impl D3d11ZeroCopyState {
             }
         }
 
-        // 自動退避経路 (B-1): 同一 ID3D11Device 上の独立 K=4 リングへ可視 D3D11_BOX のみ GPU コピー。
+        // 自動退避経路 (B-1): 同一 ID3D11Device 上の独立 K=5 リングへ可視 D3D11_BOX のみ GPU コピー。
         let Some(gpu_frame) = self.ring.copy_from_array_slice(
             &texture,
             array_slice,

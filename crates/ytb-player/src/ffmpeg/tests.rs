@@ -2523,3 +2523,164 @@ fn devlost_10_evict_gpu_frames_on_device_lost_preserves_eof_and_error() {
         assert!(shared.failure().is_some());
     }
 }
+
+#[test]
+fn i601_should_reset_reused_transfer_buffer_matrix() {
+    let shape_a = HwFrameShape {
+        width: 128,
+        height: 72,
+        sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+    };
+    let shape_b = HwFrameShape {
+        width: 128,
+        height: 72,
+        sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE as i32,
+    };
+    assert!(!should_reset_reused_transfer_buffer(
+        false, false, false, None, None
+    ));
+    assert!(!should_reset_reused_transfer_buffer(
+        true,
+        true,
+        true,
+        Some(shape_a),
+        Some(shape_a)
+    ));
+    assert!(should_reset_reused_transfer_buffer(
+        true,
+        false,
+        true,
+        Some(shape_a),
+        Some(shape_a)
+    ));
+    assert!(should_reset_reused_transfer_buffer(
+        true,
+        true,
+        false,
+        Some(shape_a),
+        Some(shape_a)
+    ));
+    assert!(should_reset_reused_transfer_buffer(
+        true,
+        true,
+        true,
+        Some(shape_a),
+        Some(shape_b)
+    ));
+    assert!(should_reset_reused_transfer_buffer(
+        true,
+        true,
+        true,
+        Some(shape_a),
+        None
+    ));
+}
+
+#[test]
+fn i601_copy_plane_pooled_rejects_negative_linesize_and_bounds_errors() {
+    let mut frame = Video::new(Pixel::YUV420P, 4, 2);
+    // stride < row_len（行バイト幅 8 > 実 stride または 4 バイト要求で 2 バイト不足）
+    assert!(copy_plane_pooled(&frame, 0, 1024, 2, 8, 1, None).is_err());
+    // 確保データ不足（height が実プレーン高さを超過）
+    assert!(copy_plane_pooled(&frame, 0, 4, 8, 8, 1, None).is_err());
+    // 無効プレーン番号
+    assert!(copy_plane_pooled(&frame, 99, 4, 2, 8, 1, None).is_err());
+
+    // SAFETY: 一時的に `linesize[0]` を負値へ書き換えて境界拒否を検証し、Drop 前に元値へ戻す。
+    unsafe {
+        let ptr = frame.as_mut_ptr();
+        let saved = (*ptr).linesize[0];
+        (*ptr).linesize[0] = -saved.abs().max(1);
+        let err = copy_plane_pooled(&frame, 0, 4, 2, 8, 1, None);
+        (*ptr).linesize[0] = saved;
+        assert!(err.is_err(), "負の linesize はパニックせず Err を返すこと");
+    }
+    // 先行プレーン linesize[0] == 0 のまま plane=1 を要求しても ffmpeg-next Video::data 内でパニックしないこと。
+    // SAFETY: 一時的に `linesize[0]` を 0 にし、Drop 前に元値へ戻す。
+    unsafe {
+        let ptr = frame.as_mut_ptr();
+        let saved = (*ptr).linesize[0];
+        (*ptr).linesize[0] = 0;
+        let err = copy_plane_pooled(&frame, 1, 2, 1, 8, 1, None);
+        (*ptr).linesize[0] = saved;
+        assert!(
+            err.is_err(),
+            "linesize[0]==0 時の plane=1 はパニックせず Err を返すこと"
+        );
+    }
+}
+
+#[test]
+fn i601_convert_frame_handles_nv12_p010le_and_p012_p016_paths() {
+    let mut scaler_state = None;
+
+    // NV12 直接バイパス経路
+    let mut nv12 = Video::new(Pixel::NV12, 4, 4);
+    let y_stride = nv12.stride(0);
+    for row in 0..4 {
+        nv12.data_mut(0)[row * y_stride..row * y_stride + 4].fill(160);
+    }
+    let uv_stride = nv12.stride(1);
+    for row in 0..2 {
+        nv12.data_mut(1)[row * uv_stride..row * uv_stride + 4]
+            .copy_from_slice(&[100, 200, 100, 200]);
+    }
+    let out_nv12 = convert_frame_to_yuv420(&nv12, &mut scaler_state, (1, 1), None).unwrap();
+    assert_eq!(out_nv12.bit_depth, 8);
+    assert_eq!(
+        out_nv12.plane_layout,
+        crate::model::Yuv420PlaneLayout::SemiPlanar2
+    );
+    assert_eq!(out_nv12.y.as_slice(), &[160; 16]);
+    assert_eq!(
+        out_nv12.uv.as_slice(),
+        &[100, 200, 100, 200, 100, 200, 100, 200]
+    );
+
+    // P010LE 直接バイパス経路
+    let mut p010 = Video::new(Pixel::P010LE, 4, 4);
+    let y10_sample = (512_u16 << 6).to_le_bytes();
+    let y10_stride = p010.stride(0);
+    for row in 0..4 {
+        for x in 0..4 {
+            p010.data_mut(0)[row * y10_stride + x * 2..row * y10_stride + x * 2 + 2]
+                .copy_from_slice(&y10_sample);
+        }
+    }
+    let uv10_stride = p010.stride(1);
+    let uv10_sample = (400_u16 << 6).to_le_bytes();
+    for row in 0..2 {
+        for x in 0..4 {
+            p010.data_mut(1)[row * uv10_stride + x * 2..row * uv10_stride + x * 2 + 2]
+                .copy_from_slice(&uv10_sample);
+        }
+    }
+    let out_p010 = convert_frame_to_yuv420(&p010, &mut scaler_state, (1, 1), None).unwrap();
+    assert_eq!(out_p010.bit_depth, 10);
+    assert_eq!(
+        out_p010.plane_layout,
+        crate::model::Yuv420PlaneLayout::SemiPlanar2
+    );
+    assert!(out_p010.high_bit_upper_aligned);
+    assert_eq!(out_p010.y.as_slice(), y10_sample.repeat(16).as_slice());
+    assert_eq!(out_p010.uv.as_slice(), uv10_sample.repeat(8).as_slice());
+
+    // P012LE / P016LE は非バイパス swscale 経路へ入り 8bit YUV420P へ変換される
+    for pix in [Pixel::P012LE, Pixel::P016LE] {
+        let mut hi = Video::new(pix, 4, 4);
+        let ys = hi.stride(0);
+        for row in 0..4 {
+            hi.data_mut(0)[row * ys..row * ys + 8].fill(0x80);
+        }
+        let uvs = hi.stride(1);
+        for row in 0..2 {
+            hi.data_mut(1)[row * uvs..row * uvs + 8].fill(0x80);
+        }
+        let out = convert_frame_to_yuv420(&hi, &mut scaler_state, (1, 1), None)
+            .unwrap_or_else(|e| panic!("{pix:?} の swscale 変換に失敗: {e}"));
+        assert_eq!(out.width, 4);
+        assert_eq!(out.height, 4);
+        assert_eq!(out.bit_depth, 8);
+        assert_eq!(out.plane_layout, crate::model::Yuv420PlaneLayout::Planar3);
+    }
+}

@@ -91,7 +91,7 @@ pub(super) fn copy_yuv420_frame(
     let width = frame.width();
     let height = frame.height();
     let (sar_num, sar_den) = effective_frame_sample_aspect_ratio(frame, fallback_sar);
-    let y = copy_plane_pooled(frame, 0, width, height, output.bit_depth, 1, plane_pool);
+    let y = copy_plane_pooled(frame, 0, width, height, output.bit_depth, 1, plane_pool)?;
     let result = match output.plane_layout {
         Yuv420PlaneLayout::Planar3 => Yuv420Frame::new_planar_buffers(
             width,
@@ -109,7 +109,7 @@ pub(super) fn copy_yuv420_frame(
                 output.bit_depth,
                 1,
                 plane_pool,
-            ),
+            )?,
             copy_plane_pooled(
                 frame,
                 2,
@@ -118,7 +118,7 @@ pub(super) fn copy_yuv420_frame(
                 output.bit_depth,
                 1,
                 plane_pool,
-            ),
+            )?,
         ),
         Yuv420PlaneLayout::SemiPlanar2 => Yuv420Frame::new_semi_planar_buffers(
             width,
@@ -136,14 +136,14 @@ pub(super) fn copy_yuv420_frame(
                 output.bit_depth,
                 2,
                 plane_pool,
-            ),
+            )?,
         ),
     };
     result.validate()?;
     Ok(result)
 }
 
-fn copy_plane_pooled(
+pub(super) fn copy_plane_pooled(
     frame: &Video,
     plane: usize,
     width: u32,
@@ -151,28 +151,97 @@ fn copy_plane_pooled(
     bit_depth: u8,
     components: usize,
     plane_pool: Option<&Arc<PlaneBufferPool>>,
-) -> PlaneBuffer {
-    let stride = frame.stride(plane);
+) -> Result<PlaneBuffer, YtbError> {
+    if plane >= ffmpeg::ffi::AV_NUM_DATA_POINTERS as usize {
+        return Err(YtbError::Ffmpeg(format!(
+            "無効なプレーン番号です: plane={plane}"
+        )));
+    }
+    // SAFETY: `frame.as_ptr()` は借用中の有効な `AVFrame*` を返し、
+    // `plane < AV_NUM_DATA_POINTERS` を直前で検証済み。`linesize` / `data` は読み取りのみ。
+    let (raw_linesize, data_ptr_is_null, has_zero_preceding_linesize) = unsafe {
+        let ptr = frame.as_ptr();
+        let zero_before = (0..=plane).any(|i| (*ptr).linesize[i] == 0);
+        (
+            (*ptr).linesize[plane],
+            (*ptr).data[plane].is_null(),
+            zero_before,
+        )
+    };
+    if raw_linesize < 0 {
+        return Err(YtbError::Ffmpeg(format!(
+            "負の linesize は未対応です: plane={plane}, linesize={raw_linesize}"
+        )));
+    }
+    let stride = raw_linesize as usize;
     let bytes_per_sample = if bit_depth > 8 { 2 } else { 1 };
-    let row_len = width as usize * bytes_per_sample * components;
-    let total_len = row_len * height as usize;
+    let row_len = (width as usize)
+        .checked_mul(bytes_per_sample)
+        .and_then(|v| v.checked_mul(components))
+        .ok_or_else(|| YtbError::Ffmpeg(format!("row_len オーバーフロー: plane={plane}")))?;
+    let h = height as usize;
+    let total_len = row_len
+        .checked_mul(h)
+        .ok_or_else(|| YtbError::Ffmpeg(format!("total_len オーバーフロー: plane={plane}")))?;
+    if stride < row_len {
+        return Err(YtbError::Ffmpeg(format!(
+            "linesize が行バイト幅を下回っています: plane={plane}, stride={stride}, row_len={row_len}"
+        )));
+    }
+    if total_len == 0 {
+        let empty = match plane_pool {
+            Some(pool) => pool.acquire(0),
+            None => Vec::new(),
+        };
+        return Ok(match plane_pool {
+            Some(pool) => PlaneBuffer::from_pooled(empty, Arc::clone(pool)),
+            None => PlaneBuffer::from_vec(empty),
+        });
+    }
+    // ffmpeg-next の Video::data(plane) は linesize[i] == 0 が先行するとパニックするため事前拒否する。
+    if has_zero_preceding_linesize {
+        return Err(YtbError::Ffmpeg(format!(
+            "先行プレーンの linesize が 0 のためアクセスできません: plane={plane}"
+        )));
+    }
+    if data_ptr_is_null {
+        return Err(YtbError::Ffmpeg(format!(
+            "プレーンデータポインタが null です: plane={plane}"
+        )));
+    }
+    let required_len = if stride == row_len {
+        total_len
+    } else {
+        (h - 1)
+            .checked_mul(stride)
+            .and_then(|offset| offset.checked_add(row_len))
+            .ok_or_else(|| {
+                YtbError::Ffmpeg(format!("required_len オーバーフロー: plane={plane}"))
+            })?
+    };
+    let data = frame.data(plane);
+    if data.len() < required_len {
+        return Err(YtbError::Ffmpeg(format!(
+            "プレーンデータが不足しています: plane={plane}, actual={}, required={required_len}",
+            data.len()
+        )));
+    }
     let mut output = match plane_pool {
         Some(pool) => pool.acquire(total_len),
         None => Vec::with_capacity(total_len),
     };
-    let data = frame.data(plane);
     if stride == row_len {
         output.extend_from_slice(&data[..total_len]);
     } else {
-        for row in 0..height as usize {
+        for row in 0..h {
             let start = row * stride;
             output.extend_from_slice(&data[start..start + row_len]);
         }
     }
-    match plane_pool {
+    Ok(match plane_pool {
         Some(pool) => PlaneBuffer::from_pooled(output, Arc::clone(pool)),
         None => PlaneBuffer::from_vec(output),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -185,6 +254,7 @@ pub(super) fn copy_plane(
     components: usize,
 ) -> Vec<u8> {
     copy_plane_pooled(frame, plane, width, height, bit_depth, components, None)
+        .expect("copy_plane_pooled は正常フレームで成功すること")
         .as_slice()
         .to_vec()
 }
@@ -367,6 +437,13 @@ pub(super) fn convert_frame_to_yuv420(
     let state = match scaler_state.as_mut() {
         Some(state) if (state.src_format, state.width, state.height) == key => state,
         _ => {
+            tracing::info!(
+                src_format = ?frame.format(),
+                dst_format = ?output.pixel,
+                width = frame.width(),
+                height = frame.height(),
+                "swscale 非バイパス色変換コンテキストを初期化します"
+            );
             let scaler = ffmpeg::software::converter(
                 (frame.width(), frame.height()),
                 frame.format(),

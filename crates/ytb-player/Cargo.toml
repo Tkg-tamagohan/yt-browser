@@ -57,6 +57,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Cargo.lock に既存の cc 1 系を共用し、推移依存増 0 で FFmpeg av_log 用 C shim をコンパイルする。
+cc = "1"
+
 [target.'cfg(windows)'.build-dependencies]
 # Cargo.lock に既存の embed-resource 3 系を共用し、推移依存増 0 で VS_VERSION_INFO を埋め込む。
 embed-resource = "3"
