@@ -690,6 +690,23 @@ pub fn compute_control_bar_layout(
     })
 }
 
+/// 狭幅で `AboveBar` 状態バッジを同時表示している際のポップオーバー下端追加オフセット（論理 px）。
+/// `AboveBar` バッジが操作バー上端の外側 `STATUS_BADGE_HEADROOM_LOGICAL` 帯に収まるため、
+/// 同じ高さを差し引いてメニュー背景によるバッジ隠蔽を防ぐ。
+pub fn popover_bottom_offset_for_status_badge(
+    control_layout: &ControlBarLayout,
+    has_status_badge: bool,
+) -> f64 {
+    if has_status_badge
+        && compute_status_badge_placement(control_layout)
+            .is_some_and(|placement| placement.slot == StatusBadgeSlot::AboveBar)
+    {
+        STATUS_BADGE_HEADROOM_LOGICAL
+    } else {
+        0.0
+    }
+}
+
 /// ポップオーバー（再生速度 / 字幕トラック）の配置・可視件数・スクロール範囲を計算する。
 ///
 /// - アンカーボタン（`SpeedButton` / `SubtitleButton`）直上に下部バー上端から 6 px 空けて配置する。
@@ -702,6 +719,25 @@ pub fn compute_popover_layout(
     control_layout: &ControlBarLayout,
     item_ids: &[PopoverItemId],
     scroll_offset: usize,
+) -> Option<PopoverLayout> {
+    compute_popover_layout_with_offset(
+        kind,
+        window_size_logical,
+        control_layout,
+        item_ids,
+        scroll_offset,
+        0.0,
+    )
+}
+
+/// 下端追加オフセット（狭幅 `AboveBar` 状態バッジ回避用）を指定してポップオーバー配置を計算する。
+pub fn compute_popover_layout_with_offset(
+    kind: PopoverKind,
+    window_size_logical: (f64, f64),
+    control_layout: &ControlBarLayout,
+    item_ids: &[PopoverItemId],
+    scroll_offset: usize,
+    extra_bottom_offset_logical: f64,
 ) -> Option<PopoverLayout> {
     let (win_w, win_h) = window_size_logical;
     if !win_w.is_finite()
@@ -719,8 +755,13 @@ pub fn compute_popover_layout(
     };
     let anchor = control_layout.widget_rect(anchor_widget)?;
 
+    let extra_offset = if extra_bottom_offset_logical.is_finite() {
+        extra_bottom_offset_logical.max(0.0)
+    } else {
+        0.0
+    };
     let min_y = TITLE_BAR_HEIGHT_LOGICAL + POPOVER_GAP_BELOW_TITLE_LOGICAL;
-    let max_bottom = control_layout.bar_rect.y - POPOVER_GAP_ABOVE_BAR_LOGICAL;
+    let max_bottom = control_layout.bar_rect.y - POPOVER_GAP_ABOVE_BAR_LOGICAL - extra_offset;
     let available_h = max_bottom - min_y;
     if available_h <= POPOVER_PADDING_Y_LOGICAL * 2.0 {
         return None;

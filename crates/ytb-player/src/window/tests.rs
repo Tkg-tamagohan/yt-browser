@@ -2550,3 +2550,97 @@ fn cur_hide_04_rearms_cursor_hide_after_buffering_clears_without_showing_overlay
     app.handle_status_badge_cleared(size, 1.0, 640);
     assert_eq!(app.overlay_hide_deadline, None);
 }
+
+#[test]
+fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
+    use crate::overlay::{
+        compute_status_badge_placement, popover_bottom_offset_for_status_badge, PopoverKind,
+        StatusBadgeSlot,
+    };
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(300.0);
+        snap.sub_tracks = (1..=8)
+            .map(|id| OverlaySubTrack {
+                id,
+                language: format!("Track {id}"),
+                automatic: false,
+            })
+            .collect();
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "narrow-pop".to_string(), None);
+    app.overlay_visible = true;
+    app.open_popover = Some(PopoverKind::Subtitle);
+
+    // 1) 360x360 狭幅 + バッファ待ち（AboveBar）: 描画とヒットテストが同一の回避配置になり交差しない。
+    let size = (360.0, 360.0);
+    link.set_session_paused_for_cache(true);
+    let snap = link.overlay_snapshot();
+    let ctrl = compute_control_bar_layout(size, false, false).expect("360 ctrl");
+    let badge = compute_status_badge_placement(&ctrl).expect("badge");
+    assert_eq!(badge.slot, StatusBadgeSlot::AboveBar);
+    assert!(popover_bottom_offset_for_status_badge(&ctrl, true) > 0.0);
+
+    let pop = app
+        .current_popover_layout(size, &snap, false)
+        .expect("shifted popover");
+    assert!(
+        pop.rect.bottom() <= badge.rect.y,
+        "ポップオーバー ({:?}) と AboveBar バッジ ({:?}) が重なってはならない",
+        pop.rect,
+        badge.rect
+    );
+    let keys = app.build_overlay_visual_keys(360, 360);
+    let pop_key = keys.popover.expect("popover key");
+    assert_eq!(pop_key.y_px, pop.rect.y.round() as i32);
+
+    // ヒットテストも同じオフセット済み矩形を参照すること。
+    let first_item = pop.items[0].rect;
+    let hit = hit_test_window_with_context(
+        (
+            first_item.x + first_item.width * 0.5,
+            first_item.y + first_item.height * 0.5,
+        ),
+        &HitTestContext {
+            window_size_logical: size,
+            overlay_visible: true,
+            fullscreen: false,
+            maximized: false,
+            is_live: false,
+            has_hour: false,
+            popover: Some(&pop),
+        },
+    );
+    assert_eq!(hit, HitZone::PopoverItem(pop.items[0].id));
+
+    // 2) バッジ解除後は通常位置（バー上 6px）へ戻ること。
+    link.set_session_paused_for_cache(false);
+    let pop_normal = app
+        .current_popover_layout(size, &snap, false)
+        .expect("normal popover");
+    assert!((pop_normal.rect.bottom() - (ctrl.bar_rect.y - 6.0)).abs() < 1e-6);
+
+    // 3) 通常幅（640x360, StaticRow2）では追加オフセット 0 であること。
+    link.set_session_paused_for_cache(true);
+    let wide_ctrl = compute_control_bar_layout((640.0, 360.0), false, false).expect("640 ctrl");
+    assert_eq!(
+        popover_bottom_offset_for_status_badge(&wide_ctrl, true),
+        0.0
+    );
+
+    // 4) 狭幅かつ短高（360x270）で AboveBar バッジ表示中は行数を縮小して非重複を維持すること。
+    let short_pop = app
+        .current_popover_layout((360.0, 270.0), &snap, false)
+        .expect("short shifted popover");
+    let short_ctrl = compute_control_bar_layout((360.0, 270.0), false, false).expect("360x270");
+    let short_badge = compute_status_badge_placement(&short_ctrl).expect("short badge");
+    assert!(short_pop.rect.bottom() <= short_badge.rect.y);
+    assert!(short_pop.visible_items >= 3);
+    assert!(short_pop.rect.y >= 40.0);
+
+    // 5) 極小高（360x196）で AboveBar バッジ表示中は 3 行未満となるため自動閉鎖（None）になること。
+    assert!(app
+        .current_popover_layout((360.0, 196.0), &snap, false)
+        .is_none());
+}
