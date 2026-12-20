@@ -11,15 +11,12 @@ impl Db {
         pattern: &str,
     ) -> Result<crate::model::Filter, DbError> {
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO filters (target, kind, pattern) VALUES (?1, ?2, ?3)",
-            rusqlite::params![target, kind, pattern],
-        )?;
+        conn.prepare_cached("INSERT INTO filters (target, kind, pattern) VALUES (?1, ?2, ?3)")?
+            .execute(rusqlite::params![target, kind, pattern])?;
         let id = conn.last_insert_rowid();
-        let created_at: String =
-            conn.query_row("SELECT created_at FROM filters WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })?;
+        let created_at: String = conn
+            .prepare_cached("SELECT created_at FROM filters WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))?;
         Ok(crate::model::Filter {
             id,
             target: target.to_string(),
@@ -33,14 +30,16 @@ impl Db {
     /// NG フィルタ削除。行が存在しなければ false。
     pub fn filter_remove(&self, id: i64) -> Result<bool, DbError> {
         let conn = self.lock()?;
-        let n = conn.execute("DELETE FROM filters WHERE id = ?1", [id])?;
+        let n = conn
+            .prepare_cached("DELETE FROM filters WHERE id = ?1")?
+            .execute([id])?;
         Ok(n > 0)
     }
 
     /// NG フィルタ一覧（設定画面と Matcher の rebuild 用）。
     pub fn filter_list(&self) -> Result<Vec<crate::model::Filter>, DbError> {
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, target, kind, pattern, enabled, created_at
                  FROM filters ORDER BY id",
             )?;

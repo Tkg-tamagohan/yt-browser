@@ -14,6 +14,37 @@ const HISTORY_RETENTION_MAX: i64 = 10_000;
 /// 購読外チャンネルを含めて全件返すと統計タブが読みづらいため上位に絞る。
 const HISTORY_STATS_MAX_CHANNELS: i64 = 50;
 
+/// `history_list` の静的 SQL 4 分岐（CORE-NEW-04）。
+/// `?1 IS NULL OR ...` 分岐を除去して row-value 比較 `(last_watched_at, rowid) < (?1, ?2)`
+/// を使い、v29 の昇順索引 `idx_history_recent` の逆方向走査で TEMP B-TREE を解消する。
+const HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY: &str =
+    "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?1";
+const HISTORY_LIST_SQL_CURSOR_NO_QUERY: &str = "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE (last_watched_at, rowid) < (?1, ?2)
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?3";
+const HISTORY_LIST_SQL_NO_CURSOR_QUERY: &str = "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE title LIKE ?1 ESCAPE '\\'
+        OR channel_title LIKE ?1 ESCAPE '\\'
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?2";
+const HISTORY_LIST_SQL_CURSOR_QUERY: &str = "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE (last_watched_at, rowid) < (?1, ?2)
+       AND (title LIKE ?3 ESCAPE '\\'
+            OR channel_title LIKE ?3 ESCAPE '\\')
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?4";
+
 impl Db {
     /// 再生開始時に履歴行を確保する。既存行は位置や完了状態を壊さない。
     /// 明示的な再生開始なので、手動削除による保存抑止をここで解除する。
@@ -199,29 +230,39 @@ impl Db {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(like_pattern);
+        // 続きの有無を確定するため 1 件多めに取り、はみ出た 1 件は捨てる。
+        // next_cursor は返す側の末尾行を指す（フィード一覧の
+        // 「末尾行の次から」の読み替えと同じ構造、FR-25・仕様決定 AR 系）
+        let fetch_limit = limit.saturating_add(1);
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT video_id, title, channel_id, channel_title,
-                        position_sec, duration_sec, last_watched_at, completed, rowid
-                 FROM watch_history
-                 WHERE (?1 IS NULL
-                        OR last_watched_at < ?1
-                        OR (last_watched_at = ?1 AND rowid < ?2))
-                   AND (?3 IS NULL
-                        OR title LIKE ?3 ESCAPE '\\'
-                        OR channel_title LIKE ?3 ESCAPE '\\')
-                 ORDER BY last_watched_at DESC, rowid DESC
-                 LIMIT ?4",
-            )?;
-            // 続きの有無を確定するため 1 件多めに取り、はみ出た 1 件は捨てる。
-            // next_cursor は返す側の末尾行を指す（フィード一覧の
-            // 「末尾行の次から」の読み替えと同じ構造、FR-25・仕様決定 AR 系）
-            let mut rows = stmt.query(rusqlite::params![
-                cursor.map(|c| c.last_watched_at.as_str()),
-                cursor.map(|c| c.rowid),
-                pattern,
-                limit.saturating_add(1),
-            ])?;
+            let mut stmt;
+            let mut rows = match (cursor, pattern.as_deref()) {
+                (None, None) => {
+                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY)?;
+                    stmt.query(rusqlite::params![fetch_limit])?
+                }
+                (Some(c), None) => {
+                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_CURSOR_NO_QUERY)?;
+                    stmt.query(rusqlite::params![
+                        c.last_watched_at.as_str(),
+                        c.rowid,
+                        fetch_limit
+                    ])?
+                }
+                (None, Some(pat)) => {
+                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_NO_CURSOR_QUERY)?;
+                    stmt.query(rusqlite::params![pat, fetch_limit])?
+                }
+                (Some(c), Some(pat)) => {
+                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_CURSOR_QUERY)?;
+                    stmt.query(rusqlite::params![
+                        c.last_watched_at.as_str(),
+                        c.rowid,
+                        pat,
+                        fetch_limit
+                    ])?
+                }
+            };
             let mut items = Vec::new();
             let mut last_rowid = 0i64;
             let mut has_more = false;
@@ -440,5 +481,123 @@ impl Db {
             [HISTORY_RETENTION_MAX],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn explain(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let n = stmt.parameter_count();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(vec!["x"; n]), |r| {
+                Ok(format!(
+                    "{}|{}|{}|{}",
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?
+                ))
+            })
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn history_list_static_sql_avoids_temp_btree() {
+        let db = Db::connect_in_memory().unwrap();
+        let conn = db.lock().unwrap();
+        for (name, sql) in [
+            ("no_cursor_no_query", HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY),
+            ("cursor_no_query", HISTORY_LIST_SQL_CURSOR_NO_QUERY),
+            ("no_cursor_query", HISTORY_LIST_SQL_NO_CURSOR_QUERY),
+            ("cursor_query", HISTORY_LIST_SQL_CURSOR_QUERY),
+        ] {
+            let plan = explain(&conn, sql);
+            assert!(
+                !plan.contains("USE TEMP B-TREE"),
+                "{name} の実行計画に USE TEMP B-TREE が残っています:\n{plan}"
+            );
+            assert!(
+                plan.contains("idx_history_recent"),
+                "{name} が idx_history_recent を使っていません:\n{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_list_static_sql_row_value_cursor_and_limit_zero() {
+        let db = Db::connect_in_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO watch_history (video_id, title, channel_title, last_watched_at) VALUES
+                 ('hv_00000001', 'Alpha 1', 'CH', '2026-01-01 00:00:00'),
+                 ('hv_00000002', 'Alpha 2', 'CH', '2026-01-01 00:00:00'),
+                 ('hv_00000003', 'Beta 3',  'CH', '2026-01-01 00:00:00'),
+                 ('hv_00000004', 'Alpha 4', 'CH', '2026-01-02 00:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+        // limit = 0 は空・next_cursor = None
+        let empty = db.history_list(None, None, 0).unwrap();
+        assert!(empty.items.is_empty());
+        assert!(empty.next_cursor.is_none());
+
+        // 同時刻 rowid 降順をカーソル境界で欠落・重複なく辿る
+        let p1 = db.history_list(None, Some("Alpha"), 1).unwrap();
+        assert_eq!(
+            p1.items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hv_00000004"]
+        );
+        let p2 = db
+            .history_list(p1.next_cursor.as_ref(), Some("Alpha"), 1)
+            .unwrap();
+        assert_eq!(
+            p2.items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hv_00000002"]
+        );
+        let p3 = db
+            .history_list(p2.next_cursor.as_ref(), Some("Alpha"), 1)
+            .unwrap();
+        assert_eq!(
+            p3.items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["hv_00000001"]
+        );
+        assert!(p3.next_cursor.is_none());
+    }
+
+    #[test]
+    fn migrate_v29_replaces_desc_index_with_asc_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        for m in migrations::MIGRATIONS.iter().filter(|m| m.version < 29) {
+            conn.execute_batch(m.sql).unwrap();
+        }
+        let before = explain(&conn, HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY);
+        assert!(
+            before.contains("USE TEMP B-TREE"),
+            "v28 までは TEMP B-TREE が出る前提:\n{before}"
+        );
+        for m in migrations::MIGRATIONS.iter().filter(|m| m.version == 29) {
+            conn.execute_batch(m.sql).unwrap();
+        }
+        let after = explain(&conn, HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY);
+        assert!(
+            !after.contains("USE TEMP B-TREE"),
+            "v29 適用後に USE TEMP B-TREE が残っています:\n{after}"
+        );
+        assert!(after.contains("idx_history_recent"), "{after}");
     }
 }

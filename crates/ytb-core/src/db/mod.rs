@@ -36,9 +36,11 @@ use crate::util::dpapi::{
     default_secret_protector, SecretProtectError, SecretProtector, DPAPI_PREFIX,
 };
 
-/// SQLite 接続ごとの Prepared Statement キャッシュ容量（CORE-OPT-03）。
-/// フィード 24 分岐と主要クエリを追い出しなく収容するため 64 に拡張する。
-const DB_STMT_CACHE_CAPACITY: usize = 64;
+/// SQLite 接続ごとの Prepared Statement キャッシュ容量（CORE-OPT-03 / CORE-NEW-02）。
+/// フィード分岐（最大 48）と `bookmark`・`queue`・`livewait`・`filters`・`history_list`・
+/// `library_search` を含めた `prepare_cached`（計 95 箇所・read 側も 64 超）を追い出しなく収容するため
+/// 96 に拡張する。
+const DB_STMT_CACHE_CAPACITY: usize = 96;
 
 /// 起動時に単一クエリ・単一 `read_conn` 獲得で取得する DB メタ情報（CORE-OPT-02）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
