@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{AppContext, Context, Focusable, ScrollHandle, Window};
+use gpui::{AppContext, Context, Focusable, ScrollHandle, UniformListScrollHandle, Window};
 use tokio::sync::broadcast;
 use ytb_core::deps::{setup_deps_shown_enabled, SETTING_SETUP_DEPS_SHOWN};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
@@ -656,7 +656,7 @@ impl ShellView {
             main_scroll_handle: ScrollHandle::new(),
             main_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
             main_pane: cx.new(|_| ScrollablePane::new()),
-            queue_items_scroll_handle: ScrollHandle::new(),
+            queue_items_scroll_handle: UniformListScrollHandle::new(),
             queue_items_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
             queue_items_pane: cx.new(|_| ScrollablePane::new()),
             queue_waits_scroll_handle: ScrollHandle::new(),
