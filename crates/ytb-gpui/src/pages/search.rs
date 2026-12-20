@@ -143,6 +143,10 @@ pub struct SearchSessionState {
     pub search_seq: u64,
     pub searched_query: String,
     pub searched_once: bool,
+    /// 直近の検索失敗メッセージ（初回検索失敗のエラー状態表示用）。
+    pub last_error: Option<String>,
+    /// 直近に試行した検索クエリ（失敗時の再試行ボタン用）。
+    pub last_attempted_query: String,
     pub subscribe_in_flight: HashSet<String>,
     pub block_in_flight: HashSet<String>,
     /// 検索・追加読み込みの進行中にブロックされたチャンネル ID（応答到着時の再混入防止）。
@@ -169,6 +173,8 @@ impl SearchSessionState {
             search_seq: 0,
             searched_query: String::new(),
             searched_once: false,
+            last_error: None,
+            last_attempted_query: String::new(),
             subscribe_in_flight: HashSet::new(),
             block_in_flight: HashSet::new(),
             blocked_channels: HashSet::new(),
@@ -188,7 +194,14 @@ impl SearchSessionState {
     /// 新規検索開始時にセッション内ブロック記録を初期化し、照合用の要求世代を返す。
     pub fn begin_initial_request(&mut self) -> u64 {
         self.blocked_channels.clear();
+        self.last_error = None;
         self.begin_request()
+    }
+
+    /// 試行クエリを記録して新規検索を開始し、照合用の要求世代を返す。
+    pub fn begin_initial_request_for(&mut self, query: String) -> u64 {
+        self.last_attempted_query = query;
+        self.begin_initial_request()
     }
 
     fn filter_session_blocked(&self, mut page: SearchPage) -> SearchPage {
@@ -209,6 +222,7 @@ impl SearchSessionState {
             return false;
         }
         self.searching = false;
+        self.last_error = None;
         let filtered = self.filter_session_blocked(page);
         self.pagination = apply_initial_search(filtered);
         self.searched_query = query;
@@ -228,6 +242,7 @@ impl SearchSessionState {
             return false;
         }
         self.searching = false;
+        self.last_error = None;
         let filtered = self.filter_session_blocked(page);
         self.pagination = apply_load_more_search(&self.pagination, filtered, requested_count);
         true
@@ -240,6 +255,34 @@ impl SearchSessionState {
         }
         self.searching = false;
         true
+    }
+
+    /// エラーメッセージ付きで初回検索失敗完了を処理する。最新世代なら `last_error` を更新し `true` を返す。
+    pub fn finish_err_with_message(&mut self, seq: u64, message: impl Into<String>) -> bool {
+        if seq != self.search_seq {
+            return false;
+        }
+        self.searching = false;
+        self.last_error = Some(message.into());
+        true
+    }
+
+    /// 現在の `/search` 画面表示状態（エラー/再試行・結果・検索中・空・初期ヒント）を判定する。
+    ///
+    /// 前回の結果が残っている状態で新しい初回検索が失敗した場合も、`last_error` と再試行導線を
+    /// 隠さないよう `Error` 状態を `!results.is_empty()` より優先する。
+    pub fn view_state(&self) -> SearchViewState {
+        if self.last_error.is_some() && !self.searching {
+            SearchViewState::Error
+        } else if !self.pagination.results.is_empty() {
+            SearchViewState::Results
+        } else if self.searching {
+            SearchViewState::Searching
+        } else if self.searched_once || self.pagination.has_more {
+            SearchViewState::Empty
+        } else {
+            SearchViewState::InitialHint
+        }
     }
 
     /// チャンネルブロック成功時に表示済み一覧と `pending` 双方から該当チャンネルを除外し、
@@ -335,6 +378,17 @@ pub struct SearchRowCallbacks {
 pub struct SearchPageCallbacks {
     pub on_search: SearchClickCb,
     pub on_load_more: SearchClickCb,
+    pub on_retry: SearchClickCb,
+}
+
+/// `/search` 画面の表示状態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchViewState {
+    InitialHint,
+    Searching,
+    Error,
+    Results,
+    Empty,
 }
 
 /// 検索結果行描画に必要な共有読み取りコンテキスト。
@@ -378,7 +432,7 @@ fn build_search_sub_row(item: &SearchResult, theme: Theme, lang: Language) -> gp
     let views = fmt_views(lang, item.view_count);
     if !views.is_empty() {
         let text = if has_prev {
-            format!("・{views}")
+            format!("· {views}")
         } else {
             views
         };
@@ -389,7 +443,7 @@ fn build_search_sub_row(item: &SearchResult, theme: Theme, lang: Language) -> gp
     if let Some(dur_sec) = item.duration_sec {
         let dur = fmt_duration(dur_sec as f64);
         if !dur.is_empty() {
-            let text = if has_prev { format!("・{dur}") } else { dur };
+            let text = if has_prev { format!("· {dur}") } else { dur };
             sub_row = sub_row.child(div().flex_shrink_0().child(text));
         }
     }
@@ -675,48 +729,103 @@ pub fn render_search_page(
         .gap_3()
         .child(search_form);
 
-    if !session.pagination.results.is_empty() {
-        if let Some(vlist) = list_el {
+    match session.view_state() {
+        SearchViewState::Results => {
+            if let Some(vlist) = list_el {
+                page = page.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .rounded_md()
+                        .bg(theme.bg_panel)
+                        .border_1()
+                        .border_color(theme.border)
+                        .px_2()
+                        .child(vlist),
+                );
+            }
+        }
+        SearchViewState::Searching => {
+            page = page.child(
+                div().py_4().child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(SharedString::new_static(t(lang, "search.searching"))),
+                ),
+            );
+        }
+        SearchViewState::Error => {
+            let err_msg = session.last_error.as_deref().unwrap_or("");
+            let on_retry = Rc::clone(&callbacks.on_retry);
+            let retry_disabled =
+                session.searching || session.last_attempted_query.trim().is_empty();
             page = page.child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .rounded_md()
-                    .bg(theme.bg_panel)
-                    .border_1()
-                    .border_color(theme.border)
-                    .px_2()
-                    .child(vlist),
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(crate::i18n::t_fmt(
+                                lang,
+                                "search.failed",
+                                &[("message", err_msg)],
+                            )),
+                    )
+                    .child(button(
+                        "search-retry-btn",
+                        SharedString::new_static(t(lang, "search.retry")),
+                        ButtonVariant::Default,
+                        retry_disabled,
+                        theme,
+                        move |_, win, cx| on_retry(win, cx),
+                    )),
             );
         }
-    } else if (session.searched_once && !session.searching) || session.pagination.has_more {
-        let mut empty_box = div().py_4().flex().flex_col().items_start().gap_3();
-        if session.searched_once && !session.searching {
-            empty_box = empty_box.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(SharedString::new_static(t(lang, "search.empty"))),
+        SearchViewState::Empty => {
+            let mut empty_box = div().py_4().flex().flex_col().items_start().gap_3();
+            if session.searched_once && !session.searching {
+                empty_box = empty_box.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(SharedString::new_static(t(lang, "search.empty"))),
+                );
+            }
+            if session.pagination.has_more {
+                let load_more_label = if session.searching {
+                    SharedString::new_static(t(lang, "search.searching"))
+                } else {
+                    SharedString::new_static(t(lang, "search.loadMore"))
+                };
+                let on_more = Rc::clone(&callbacks.on_load_more);
+                empty_box = empty_box.child(button(
+                    "search-empty-load-more-btn",
+                    load_more_label,
+                    ButtonVariant::Default,
+                    session.searching,
+                    theme,
+                    move |_, win, cx| on_more(win, cx),
+                ));
+            }
+            page = page.child(empty_box);
+        }
+        SearchViewState::InitialHint => {
+            page = page.child(
+                div().py_4().child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(SharedString::new_static(t(lang, "search.initialHint"))),
+                ),
             );
         }
-        if session.pagination.has_more {
-            let load_more_label = if session.searching {
-                SharedString::new_static(t(lang, "search.searching"))
-            } else {
-                SharedString::new_static(t(lang, "search.loadMore"))
-            };
-            let on_more = Rc::clone(&callbacks.on_load_more);
-            empty_box = empty_box.child(button(
-                "search-empty-load-more-btn",
-                load_more_label,
-                ButtonVariant::Default,
-                session.searching,
-                theme,
-                move |_, win, cx| on_more(win, cx),
-            ));
-        }
-        page = page.child(empty_box);
     }
 
     page
@@ -1029,5 +1138,68 @@ mod tests {
             .map(|r| r.video_id.as_str())
             .collect();
         assert_eq!(ids2, vec!["vidGood0003"]);
+    }
+
+    /// SP-STATE-01: `/search` の 4 状態（初期ヒント・検索中・エラー/再試行・結果/空）が厳密に分離される。
+    #[test]
+    fn sp_state_01_search_four_states_and_retry_query() {
+        let mut st = SearchSessionState::new();
+        assert_eq!(st.view_state(), SearchViewState::InitialHint);
+        assert!(st.last_error.is_none());
+        assert!(st.last_attempted_query.is_empty());
+
+        let seq1 = st.begin_initial_request_for("rust gpui".to_string());
+        assert_eq!(st.view_state(), SearchViewState::Searching);
+        assert_eq!(st.last_attempted_query, "rust gpui");
+        assert!(st.last_error.is_none());
+
+        // 旧世代エラーは無視される
+        let seq2 = st.begin_initial_request_for("tokio".to_string());
+        assert!(!st.finish_err_with_message(seq1, "stale error"));
+        assert_eq!(st.view_state(), SearchViewState::Searching);
+        assert!(st.last_error.is_none());
+
+        // 最新世代エラーは Error 状態へ遷移し、試行クエリとエラーメッセージを保持
+        assert!(st.finish_err_with_message(seq2, "network down"));
+        assert_eq!(st.view_state(), SearchViewState::Error);
+        assert_eq!(st.last_error.as_deref(), Some("network down"));
+        assert_eq!(st.last_attempted_query, "tokio");
+
+        // 空結果で成功すると Empty へ遷移し、last_error は消去される
+        let seq3 = st.begin_initial_request_for("empty".to_string());
+        assert!(st.last_error.is_none());
+        assert!(st.apply_initial(
+            seq3,
+            "empty".to_string(),
+            SearchPage {
+                items: Vec::new(),
+                has_more: false,
+            },
+        ));
+        assert_eq!(st.view_state(), SearchViewState::Empty);
+
+        // 件数あり成功は Results へ遷移
+        let seq4 = st.begin_initial_request_for("ok".to_string());
+        assert!(st.apply_initial(
+            seq4,
+            "ok".to_string(),
+            SearchPage {
+                items: vec![sample_sr("vidOk000001", Some("UC1"))],
+                has_more: false,
+            },
+        ));
+        assert_eq!(st.view_state(), SearchViewState::Results);
+        assert!(st.last_error.is_none());
+
+        // 前回結果が残っている状態で別クエリの新規検索が失敗しても Error 状態と再試行クエリを隠さない
+        let seq5 = st.begin_initial_request_for("travel".to_string());
+        assert!(st.finish_err_with_message(seq5, "offline"));
+        assert_eq!(st.view_state(), SearchViewState::Error);
+        assert_eq!(st.last_error.as_deref(), Some("offline"));
+        assert_eq!(st.last_attempted_query, "travel");
+        // 再試行開始で searching 中は last_error をクリアして再表示を防ぐ
+        let _seq6 = st.begin_initial_request_for("travel".to_string());
+        assert!(st.last_error.is_none());
+        assert_eq!(st.view_state(), SearchViewState::Results);
     }
 }

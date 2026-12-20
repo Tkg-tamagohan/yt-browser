@@ -1,5 +1,6 @@
 //! 共有 `VideoContextMenu`・フィードドロップダウン・プレイリスト追加ポップオーバー操作。
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{Context, Entity, Window};
@@ -31,6 +32,7 @@ pub(in crate::shell) struct PlayDropdownState {
     pub kind: PlayDropdownKind,
     pub anchor_x: f32,
     pub anchor_y: f32,
+    pub highlighted: Option<usize>,
 }
 
 /// `shell/overlays/menus_and_dropdowns.rs` 以外からの状態書き換えをコンパイル時に遮断するコンテキストメニュー所有者。
@@ -207,12 +209,15 @@ impl ShellView {
         if same {
             self.play_dropdown = None;
         } else {
+            self.dropdown_scroll_handle = gpui::ScrollHandle::new();
             self.play_dropdown = Some(PlayDropdownState {
                 instance_id,
                 kind,
                 anchor_x,
                 anchor_y,
+                highlighted: None,
             });
+            window.focus(&self.dropdown_focus, cx);
         }
         cx.notify();
     }
@@ -280,6 +285,23 @@ impl ShellView {
         let instance_id = dd.instance_id;
         let entity = cx.entity().clone();
 
+        type PlayDropdownActivateCb = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+        let mut activators: Vec<PlayDropdownActivateCb> = Vec::new();
+        let mut push_opt = |label: gpui::SharedString,
+                            selected: bool,
+                            action: PlayDropdownActivateCb|
+         -> crate::components::dropdown::DropdownOption {
+            let click_action = Rc::clone(&action);
+            activators.push(action);
+            crate::components::dropdown::DropdownOption {
+                label,
+                selected,
+                on_select: Box::new(move |_, win, cx| {
+                    click_action(win, cx);
+                }),
+            }
+        };
+
         let (width, options) = match dd.kind {
             PlayDropdownKind::Quality => {
                 let mut opts = Vec::with_capacity(crate::logic::format::QUALITY_PRESETS.len() + 1);
@@ -287,10 +309,10 @@ impl ShellView {
                     let fmt_str = preset.format.to_string();
                     let active = st.format == preset.format;
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: crate::i18n::t(lang, preset.label_key).into(),
-                        selected: active,
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        crate::i18n::t(lang, preset.label_key).into(),
+                        active,
+                        Rc::new(move |_, cx| {
                             let fmt = fmt_str.clone();
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
@@ -301,7 +323,7 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 }
                 let is_custom_active = !st.format.is_empty()
                     && !crate::logic::format::QUALITY_PRESETS
@@ -309,10 +331,10 @@ impl ShellView {
                         .any(|p| p.format == st.format);
                 if let Some(custom_fmt) = self.custom_quality_format.clone() {
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: crate::i18n::t(lang, "settings.quality.custom").into(),
-                        selected: is_custom_active,
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        crate::i18n::t(lang, "settings.quality.custom").into(),
+                        is_custom_active,
+                        Rc::new(move |_, cx| {
                             let fmt = custom_fmt.clone();
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
@@ -323,19 +345,18 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 } else {
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: crate::i18n::t(lang, "player.quality.customConfigure").into(),
-                        selected: is_custom_active,
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        crate::i18n::t(lang, "player.quality.customConfigure").into(),
+                        is_custom_active,
+                        Rc::new(move |_, cx| {
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
                                 this.settings.filter_query.clear();
                                 this.settings.active_category = None;
-                                this.settings.sections_scroll_handle = gpui::ScrollHandle::new();
-                                this.cancel_autoscroll(cx);
+                                this.reset_settings_scroll(cx);
                                 this.settings
                                     .filter_input
                                     .update(cx, |i, cx| i.set_text("", cx));
@@ -343,7 +364,7 @@ impl ShellView {
                                 cx.notify();
                             });
                         }),
-                    });
+                    ));
                 }
                 (210.0, opts)
             }
@@ -351,10 +372,10 @@ impl ShellView {
                 let mut opts = Vec::with_capacity(st.sub_tracks.len() + 2);
                 {
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: crate::i18n::t(lang, "player.subtitle.off").into(),
-                        selected: st.sid == "no",
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        crate::i18n::t(lang, "player.subtitle.off").into(),
+                        st.sid == "no",
+                        Rc::new(move |_, cx| {
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
                                 this.send_player_action(
@@ -364,14 +385,14 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 }
                 {
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: crate::i18n::t(lang, "player.subtitle.auto").into(),
-                        selected: st.sid.is_empty() || st.sid == "auto",
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        crate::i18n::t(lang, "player.subtitle.auto").into(),
+                        st.sid.is_empty() || st.sid == "auto",
+                        Rc::new(move |_, cx| {
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
                                 this.send_player_action(
@@ -381,17 +402,17 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 }
                 for track in st.sub_tracks.iter() {
                     let sid_str = track.id.to_string();
                     let active = st.sid == sid_str;
                     let label = crate::logic::format::sub_track_label(track);
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: label.into(),
-                        selected: active,
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        label.into(),
+                        active,
+                        Rc::new(move |_, cx| {
                             let sid = sid_str.clone();
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
@@ -402,7 +423,7 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 }
                 (220.0, opts)
             }
@@ -416,10 +437,10 @@ impl ShellView {
                 let has_auto = self.audio_devices.iter().any(|d| d.name == "auto");
                 if !has_auto {
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: crate::i18n::t(lang, "player.audioDevice.auto").into(),
-                        selected: current_audio == "auto",
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        crate::i18n::t(lang, "player.audioDevice.auto").into(),
+                        current_audio == "auto",
+                        Rc::new(move |_, cx| {
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
                                 this.send_player_action(
@@ -431,7 +452,7 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 }
                 for dev in &self.audio_devices {
                     let active = current_audio == dev.name;
@@ -444,10 +465,10 @@ impl ShellView {
                         dev.name.clone()
                     };
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: label.into(),
-                        selected: active,
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        label.into(),
+                        active,
+                        Rc::new(move |_, cx| {
                             let device = dev_name.clone();
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
@@ -458,17 +479,17 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 }
                 let current_in_list = current_audio == "auto"
                     || self.audio_devices.iter().any(|d| d.name == current_audio);
                 if !current_in_list {
                     let current_name = current_audio.to_string();
                     let e = entity.clone();
-                    opts.push(crate::components::dropdown::DropdownOption {
-                        label: current_name.clone().into(),
-                        selected: true,
-                        on_select: Box::new(move |_, _, cx| {
+                    opts.push(push_opt(
+                        current_name.clone().into(),
+                        true,
+                        Rc::new(move |_, cx| {
                             let device = current_name.clone();
                             e.update(cx, |this, cx| {
                                 this.close_play_dropdown(cx);
@@ -479,7 +500,7 @@ impl ShellView {
                                 );
                             });
                         }),
-                    });
+                    ));
                 }
                 (280.0, opts)
             }
@@ -490,16 +511,42 @@ impl ShellView {
             PlayDropdownKind::Subtitle => "sub",
             PlayDropdownKind::AudioDevice => "adev",
         };
-        Some(crate::components::dropdown::render_dropdown_overlay(
-            format!("play-dd-{}-{kind_tag}", dd.instance_id),
-            dd.anchor_x,
-            dd.anchor_y,
-            width,
-            viewport_width,
-            viewport_height,
-            options,
-            self.theme,
-        ))
+        let e_move = entity.clone();
+        let nav = crate::components::dropdown::DropdownKeyNav {
+            focus_handle: &self.dropdown_focus,
+            scroll_handle: Some(&self.dropdown_scroll_handle),
+            highlighted: dd.highlighted,
+            on_move: Rc::new(move |idx, _, cx| {
+                e_move.update(cx, |this, cx| {
+                    if let Some(d) = this.play_dropdown.as_mut() {
+                        d.highlighted = Some(idx);
+                        crate::components::dropdown::sync_dropdown_scroll_to_index(
+                            &this.dropdown_scroll_handle,
+                            idx,
+                        );
+                        cx.notify();
+                    }
+                });
+            }),
+            on_activate: Rc::new(move |idx, win, cx| {
+                if let Some(act) = activators.get(idx) {
+                    act(win, cx);
+                }
+            }),
+        };
+        Some(
+            crate::components::dropdown::render_dropdown_overlay_with_nav(
+                format!("play-dd-{}-{kind_tag}", dd.instance_id),
+                dd.anchor_x,
+                dd.anchor_y,
+                width,
+                viewport_width,
+                viewport_height,
+                options,
+                self.theme,
+                Some(nav),
+            ),
+        )
     }
 
     pub(in crate::shell) fn close_context_menu_if_source_card(

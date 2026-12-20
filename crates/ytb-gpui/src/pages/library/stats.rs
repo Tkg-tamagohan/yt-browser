@@ -28,7 +28,7 @@ pub(super) fn render_library_stats_body(
             .p_4()
             .text_xs()
             .text_color(theme.fg_muted)
-            .child(t(lang, "related.loading").to_string())
+            .child(t(lang, "common.loading").to_string())
             .into_any_element();
     }
 
@@ -92,7 +92,7 @@ pub(super) fn render_library_stats_body(
                     div()
                         .text_xl()
                         .text_color(theme.accent)
-                        .child(fmt_watch_sec(stats.total_sec)),
+                        .child(fmt_watch_sec(lang, stats.total_sec)),
                 )
                 .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
                     lang,
@@ -144,7 +144,7 @@ pub(super) fn render_library_stats_body(
                             div()
                                 .text_sm()
                                 .text_color(theme.fg)
-                                .child(fmt_watch_sec(c.total_sec)),
+                                .child(fmt_watch_sec(lang, c.total_sec)),
                         )
                         .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
                             lang,
@@ -187,7 +187,7 @@ pub(super) fn render_library_stats_body(
                             div()
                                 .text_sm()
                                 .text_color(theme.fg)
-                                .child(fmt_watch_sec(d.total_sec)),
+                                .child(fmt_watch_sec(lang, d.total_sec)),
                         )
                         .child(div().text_xs().text_color(theme.fg_muted).child(t_fmt(
                             lang,

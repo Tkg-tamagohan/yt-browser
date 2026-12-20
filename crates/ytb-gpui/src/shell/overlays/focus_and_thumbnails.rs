@@ -106,6 +106,50 @@ pub(in crate::shell) struct ModalPrevFocus(ModalPrevFocusKind);
 enum ModalPrevFocusKind {
     TextInput(TextInputSlotId),
     Handle(FocusHandle),
+    NavTab(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellTabNavDirection {
+    Next,
+    Prev,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShellTabNavGuard {
+    modal_open: bool,
+    setup_open: bool,
+    overlay_open: bool,
+    has_ime_marked_text: bool,
+    consumed_by_modal_action: bool,
+}
+
+/// メインウィンドウの `Tab` / `Shift+Tab` で上部ナビ等へフォーカス移動すべきか判定する。
+fn resolve_shell_tab_nav(
+    guard: ShellTabNavGuard,
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    platform: bool,
+    shift: bool,
+) -> Option<ShellTabNavDirection> {
+    if !matches!(key, "tab" | "Tab")
+        || ctrl
+        || alt
+        || platform
+        || guard.consumed_by_modal_action
+        || guard.modal_open
+        || guard.setup_open
+        || guard.overlay_open
+        || guard.has_ime_marked_text
+    {
+        return None;
+    }
+    if shift {
+        Some(ShellTabNavDirection::Prev)
+    } else {
+        Some(ShellTabNavDirection::Next)
+    }
 }
 
 impl ShellView {
@@ -264,7 +308,7 @@ impl ShellView {
         self.clear_all_text_input_marked_text(cx);
     }
 
-    /// 現在フォーカス中の可視かつ有効な非モーダル要素（`TextInput` または `/play` の `SeekBar`）を検出する。
+    /// 現在フォーカス中の可視かつ有効な非モーダル要素（`TextInput`・`/play` の `SeekBar`・上部ナビタブ）を検出する。
     fn detect_current_non_modal_focus(&self, window: &Window, cx: &App) -> Option<ModalPrevFocus> {
         let mut found_input: Option<TextInputSlotId> = None;
         self.visit_text_inputs(|slot, input, visible| {
@@ -285,6 +329,13 @@ impl ShellView {
                     return Some(ModalPrevFocus(ModalPrevFocusKind::Handle(fh)));
                 }
             }
+        }
+        if let Some(idx) = self
+            .nav_tab_focus
+            .iter()
+            .position(|fh| fh.is_focused(window))
+        {
+            return Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(idx)));
         }
         None
     }
@@ -363,14 +414,18 @@ impl ShellView {
                     }
                 }
             }
+            ModalPrevFocusKind::NavTab(idx) => {
+                if let Some(fh) = self.nav_tab_focus.get(idx) {
+                    window.focus(fh, cx);
+                }
+            }
         }
     }
 
-    fn is_activate_target_focused(&self, _window: &Window, _cx: &App) -> bool {
-        // 現行 GPUI のボタン類は FocusHandle を持たず、SeekBar・SetupWizard へ残る
-        // フォーカスで Enter（選択行再生）を恒久抑止しないよう false とする。
-        // 将来フォーカス可能なボタン／リンクを導入した際はここへ判定を追加する。
-        false
+    fn is_activate_target_focused(&self, window: &Window, _cx: &App) -> bool {
+        // Opt-in フォーカス可能なナビタブへフォーカスがある間は、一覧ショートカットの Enter を抑止する。
+        // SeekBar・SetupWizard フォーカス時は一覧ショートカット Enter を引き続き維持する。
+        self.nav_tab_focus.iter().any(|fh| fh.is_focused(window))
     }
 
     fn visible_video_rows(&self) -> VisibleVideoRowsIter<'_> {
@@ -640,6 +695,29 @@ impl ShellView {
         }
 
         let mods = &ev.keystroke.modifiers;
+        if let Some(direction) = resolve_shell_tab_nav(
+            ShellTabNavGuard {
+                modal_open: self.is_modal_open(),
+                setup_open: self.setup_open,
+                overlay_open: self.context_menu.is_open()
+                    || self.feed.dropdown.is_some()
+                    || self.play_dropdown.is_some(),
+                has_ime_marked_text: self.has_any_text_input_marked_text(cx),
+                consumed_by_modal_action,
+            },
+            &ev.keystroke.key,
+            mods.control,
+            mods.alt,
+            mods.platform,
+            mods.shift,
+        ) {
+            match direction {
+                ShellTabNavDirection::Next => window.focus_next(cx),
+                ShellTabNavDirection::Prev => window.focus_prev(cx),
+            }
+            return;
+        }
+
         let Some(action) = resolve_shortcut(
             &ev.keystroke.key,
             mods.control,
@@ -1378,5 +1456,140 @@ mod tests {
             }
             other => panic!("expected fallback NeedsFetch after Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn shell_tab_nav_respects_modal_overlay_ime_and_modifiers() {
+        let open_guard = ShellTabNavGuard {
+            modal_open: false,
+            setup_open: false,
+            overlay_open: false,
+            has_ime_marked_text: false,
+            consumed_by_modal_action: false,
+        };
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", false, false, false, false),
+            Some(ShellTabNavDirection::Next)
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "Tab", false, false, false, true),
+            Some(ShellTabNavDirection::Prev)
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", true, false, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", false, true, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", false, false, true, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "enter", false, false, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    modal_open: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    setup_open: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    overlay_open: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    has_ime_marked_text: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    consumed_by_modal_action: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn modal_prev_focus_preserves_and_restores_nav_tab() {
+        let mut modal_prev: Option<ModalPrevFocus> = None;
+        let mut mouse_down_prev: Option<ModalPrevFocus> = None;
+
+        // Tab+Enter で未保存確認モーダルを開いた際のナビタブ退避（先着保持）
+        capture_modal_prev_focus_target(
+            &mut modal_prev,
+            &mut mouse_down_prev,
+            Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(3))),
+        );
+        capture_modal_prev_focus_target(
+            &mut modal_prev,
+            &mut mouse_down_prev,
+            Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(1))),
+        );
+
+        // モーダル表示中は取り出さず保持し続ける
+        assert!(take_modal_prev_focus_if_all_closed(false, true, &mut modal_prev).is_none());
+        assert!(take_modal_prev_focus_if_all_closed(true, false, &mut modal_prev).is_none());
+
+        // 全モーダル閉鎖後に元のナビタブインデックスが復元対象として取り出されスロットは空になる
+        let restored = take_modal_prev_focus_if_all_closed(false, false, &mut modal_prev);
+        assert!(matches!(
+            restored,
+            Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(3)))
+        ));
+        assert!(modal_prev.is_none());
     }
 }

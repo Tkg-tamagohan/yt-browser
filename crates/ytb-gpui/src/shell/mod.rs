@@ -494,6 +494,11 @@ pub struct ShellView {
     // 通知トースト・セッション内通知履歴（上限 200 件）
     toast_overlay: Entity<ToastOverlayView>,
     notice_history: NoticeHistoryStore,
+    // ナビタブ 5 件（Play / Feed / Search / Library / Settings）の Opt-in Tab フォーカスハンドル
+    nav_tab_focus: [FocusHandle; 5],
+    // 展開中プルダウンのキーボード操作（矢印・Enter/Space）用フォーカス・スクロールハンドル
+    dropdown_focus: FocusHandle,
+    dropdown_scroll_handle: ScrollHandle,
 }
 
 async fn fetch_video_action_snapshot(
@@ -1106,5 +1111,19 @@ mod tests {
         assert!(nav_bar_is_compact(719.9));
         assert!(!nav_bar_is_compact(720.0));
         assert!(!nav_bar_is_compact(1280.0));
+    }
+
+    /// FOCUS-01: ナビタブ 5 枠と Opt-in 確定キー判定、Disabled 不透明度定数を検証する。
+    #[test]
+    fn focus_01_nav_tab_slots_and_activate_keys() {
+        assert_eq!(NavTab::ALL.len(), 5);
+        assert!(crate::components::button::is_activate_key("enter"));
+        assert!(crate::components::button::is_activate_key("Enter"));
+        assert!(crate::components::button::is_activate_key("space"));
+        assert!(crate::components::button::is_activate_key(" "));
+        assert!(!crate::components::button::is_activate_key("tab"));
+        assert!(!crate::components::button::is_activate_key("escape"));
+        assert!(!crate::components::button::is_activate_key("a"));
+        assert!((crate::theme::DISABLED_OPACITY - 0.55).abs() < f32::EPSILON);
     }
 }

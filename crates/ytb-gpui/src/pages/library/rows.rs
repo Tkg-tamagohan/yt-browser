@@ -175,7 +175,7 @@ pub fn render_library_history_row(
         .text_xs()
         .line_height(px(16.0))
         .text_color(theme.fg_muted)
-        .child(parts.join("・"));
+        .child(parts.join(" · "));
 
     let mut actions_row = div()
         .w_full()
@@ -327,7 +327,7 @@ pub fn render_library_favorite_row(
         .text_xs()
         .line_height(px(16.0))
         .text_color(theme.fg_muted)
-        .child(parts.join("・"));
+        .child(parts.join(" · "));
 
     let mut actions_row = div()
         .w_full()
@@ -460,7 +460,7 @@ pub fn render_library_watch_later_row(
         .text_xs()
         .line_height(px(16.0))
         .text_color(theme.fg_muted)
-        .child(parts.join("・"));
+        .child(parts.join(" · "));
 
     let mut actions_row = div()
         .w_full()
@@ -704,7 +704,7 @@ pub fn render_library_history_load_more_row(
     on_load_more: LibraryClickCb,
 ) -> AnyElement {
     let label = if loading_more {
-        t(lang, "related.loading")
+        t(lang, "common.loading")
     } else {
         t(lang, "library.history.loadMore")
     };

@@ -211,7 +211,7 @@ pub fn render_library_playlist_load_more_row(
     on_load_more: LibraryClickCb,
 ) -> AnyElement {
     let label = if loading {
-        t(lang, "related.loading")
+        t(lang, "common.loading")
     } else {
         t(lang, "library.playlist.loadMore")
     };
@@ -657,7 +657,7 @@ pub(super) fn render_library_playlists_body(
                 .p_4()
                 .text_xs()
                 .text_color(theme.fg_muted)
-                .child(t(lang, "related.loading").to_string()),
+                .child(t(lang, "common.loading").to_string()),
         );
     } else {
         let mut empty_box = div().p_4().flex().flex_col().items_start().gap_2().child(
@@ -670,7 +670,7 @@ pub(super) fn render_library_playlists_body(
         if pl_state.pl_has_more {
             let on_more = Rc::clone(&callbacks.on_load_more_items);
             let label = if pl_state.pl_loading_more {
-                t(lang, "related.loading")
+                t(lang, "common.loading")
             } else {
                 t(lang, "library.playlist.loadMore")
             };

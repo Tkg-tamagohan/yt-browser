@@ -221,10 +221,10 @@ pub fn fmt_views(lang: Language, views: Option<i64>) -> String {
         Language::En => {
             if n >= 1_000_000_000 {
                 let s = format!("{:.1}", (n as f64) / 1_000_000_000.0);
-                t_fmt(lang, "search.views.oku", &[("count", &s)])
+                t_fmt(lang, "search.views.large", &[("count", &s)])
             } else if n >= 1_000_000 {
                 let s = format!("{:.1}", (n as f64) / 1_000_000.0);
-                t_fmt(lang, "search.views.man", &[("count", &s)])
+                t_fmt(lang, "search.views.medium", &[("count", &s)])
             } else if n >= 1_000 {
                 let s = format!("{:.1}K", (n as f64) / 1_000.0);
                 t_fmt(lang, "search.views.count", &[("count", &s)])
@@ -236,10 +236,10 @@ pub fn fmt_views(lang: Language, views: Option<i64>) -> String {
         Language::Ja => {
             if n >= 100_000_000 {
                 let s = format!("{:.1}", (n as f64) / 100_000_000.0);
-                t_fmt(lang, "search.views.oku", &[("count", &s)])
+                t_fmt(lang, "search.views.large", &[("count", &s)])
             } else if n >= 10_000 {
                 let s = format!("{:.1}", (n as f64) / 10_000.0);
-                t_fmt(lang, "search.views.man", &[("count", &s)])
+                t_fmt(lang, "search.views.medium", &[("count", &s)])
             } else {
                 let s = format_thousands_i64(n);
                 t_fmt(lang, "search.views.count", &[("count", &s)])

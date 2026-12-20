@@ -1,8 +1,16 @@
 //! 最小自社ボタンコンポーネント（`Default` / `Primary` / `Selected` / `Danger` / `Ghost`、disabled 対応）。
 
-use gpui::{div, prelude::*, px, App, ClickEvent, Div, ElementId, SharedString, Stateful, Window};
+use gpui::{
+    div, prelude::*, px, App, ClickEvent, Div, ElementId, FocusHandle, MouseButton, SharedString,
+    Stateful, Window,
+};
 
-use crate::theme::Theme;
+use crate::theme::{Theme, DISABLED_OPACITY};
+
+/// フォーカス可能コントロールを起動する確定キー（Enter / Space）か判定する。
+pub fn is_activate_key(key: &str) -> bool {
+    matches!(key, "enter" | "Enter" | "space" | " ")
+}
 
 /// ボタンの視覚バリアント。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,10 +87,50 @@ pub fn button(
         .child(label.into());
 
     if disabled {
-        base.opacity(0.55)
+        base.opacity(DISABLED_OPACITY)
     } else {
         base.hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
             .on_click(on_click)
+    }
+}
+
+/// Opt-in で `Tab` フォーカス・可視フォーカス枠・Enter/Space 確定に対応したボタン要素を生成する。
+///
+/// フォーカス保持要素として `MouseButton::Left` / `Right` 双方の `on_mouse_down` で
+/// `cx.stop_propagation()` を呼び、ルートの外側クリック閉鎖ハンドラへの伝播を防ぐ。
+pub fn button_focusable(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    disabled: bool,
+    theme: Theme,
+    focus_handle: Option<&FocusHandle>,
+    on_activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let on_click_cb = on_activate.clone();
+    let el = button(id, label, variant, disabled, theme, move |_, win, cx| {
+        on_click_cb(win, cx);
+    });
+    if disabled {
+        return el;
+    }
+    if let Some(fh) = focus_handle {
+        el.track_focus(fh)
+            .focus(move |s| s.border_color(theme.accent_bright))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(move |ev, win, cx| {
+                if is_activate_key(ev.keystroke.key.as_str()) {
+                    cx.stop_propagation();
+                    on_activate(win, cx);
+                }
+            })
+    } else {
+        el
     }
 }

@@ -557,6 +557,7 @@ pub struct SettingsCallbacks {
     pub on_select_ui_font_family: StrCb,
     pub on_select_ui_language: StrCb,
     pub on_toggle_confirm_unsaved: UnitCb,
+    pub on_clear_ytdlp_path: UnitCb,
     pub on_clear_deno_path: UnitCb,
     pub on_toggle_show_po_token: UnitCb,
     pub on_clear_po_token: UnitCb,

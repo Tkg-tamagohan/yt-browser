@@ -11,6 +11,8 @@ pub const SETTING_UI_FONT_FAMILY: &str = "ui.font_family";
 /// ウィンドウ最小幅（px）。要件: 最小幅 600px を維持する。
 pub const MIN_WINDOW_WIDTH_PX: f32 = 600.0;
 pub const MIN_WINDOW_HEIGHT_PX: f32 = 420.0;
+/// 無効状態コントロール共通の不透明度（二重減光を避ける単一基準）。
+pub const DISABLED_OPACITY: f32 = 0.55;
 
 /// `ui.theme` が取り得るテーマ指定。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -293,8 +295,8 @@ impl Theme {
             fg: rgb(0x202124).into(),
             fg_strong: rgb(0x202124).into(),
             fg_dim: rgb(0x3c4043).into(),
-            fg_muted: rgb(0x575b60).into(),
-            border: rgb(0xdadce0).into(),
+            fg_muted: rgb(0x4a4e54).into(),
+            border: rgb(0xc2c6cc).into(),
             border_row: rgb(0xe8eaed).into(),
             accent: rgb(0x1558b0).into(),
             accent_strong: rgb(0x1863c7).into(),
@@ -603,6 +605,41 @@ mod tests {
             assert_ne!(
                 theme.bg_selected, theme.bg_highlight,
                 "{theme_name}: bg_selected must differ from bg_highlight"
+            );
+        }
+    }
+
+    #[test]
+    fn theme_contrast_01_light_muted_border_and_disabled_opacity() {
+        // THEME-CONTRAST-01: DISABLED_OPACITY 統一値とライトテーマ fg_muted / border の補正値および WCAG AA を検証する
+        assert!((DISABLED_OPACITY - 0.55).abs() < f32::EPSILON);
+
+        let light = Theme::light();
+        let expected_muted: Hsla = rgb(0x4a4e54).into();
+        let expected_border: Hsla = rgb(0xc2c6cc).into();
+        assert_eq!(light.fg_muted, expected_muted);
+        assert_eq!(light.border, expected_border);
+        assert_ne!(light.border, light.bg);
+        assert_ne!(light.border, light.bg_panel);
+        assert_ne!(light.border, light.bg_button);
+
+        for (bg_name, bg) in [
+            ("bg", light.bg),
+            ("bg_panel", light.bg_panel),
+            ("bg_deep", light.bg_deep),
+            ("bg_inset", light.bg_inset),
+            ("bg_button", light.bg_button),
+            ("bg_hover", light.bg_hover),
+            ("bg_active", light.bg_active),
+            ("bg_selected", light.bg_selected),
+            ("bg_subtle", light.bg_subtle),
+            ("bg_superchat", light.bg_superchat),
+            ("bg_highlight", light.bg_highlight),
+        ] {
+            let ratio = contrast_ratio(light.fg_muted, bg);
+            assert!(
+                ratio >= 4.5,
+                "THEME-CONTRAST-01: light fg_muted on {bg_name} = {ratio:.2} (< 4.5)"
             );
         }
     }

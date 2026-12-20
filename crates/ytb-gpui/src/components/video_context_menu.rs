@@ -219,7 +219,7 @@ pub fn render_video_context_menu(
         for pl in playlists {
             let pl_id = pl.id;
             let pl_name = pl.name.clone();
-            let count_label = format!("（{}）", pl.item_count);
+            let count_label = format!("({})", pl.item_count);
             let mut item = div()
                 .id(SharedString::from(format!("ytb-vctx-pl-{pl_id}")))
                 .w_full()

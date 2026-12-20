@@ -227,6 +227,7 @@ pub(super) fn push_deps_and_diag_sections(
     } = *ctx;
     // ---- 17. deps（依存コマンド・PO Token・YouTube Data API キー） ----
     if visible.contains(&SettingsSectionId::Deps) {
+        let on_clear_ytdlp = cb.on_clear_ytdlp_path.clone();
         let on_clear_deno = cb.on_clear_deno_path.clone();
         let on_toggle_po = cb.on_toggle_show_po_token.clone();
         let on_clear_po = cb.on_clear_po_token.clone();
@@ -289,7 +290,25 @@ pub(super) fn push_deps_and_diag_sections(
             .child(field_block(
                 t(lang, "settings.deps.ytdlpPath"),
                 Some(t(lang, "settings.deps.ytdlpPath.desc").to_string().into()),
-                state.ytdlp_path_input.clone().into_any_element(),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(state.ytdlp_path_input.clone()),
+                    )
+                    .child(button(
+                        "set-ytdlp-clear",
+                        t(lang, "settings.deps.clear"),
+                        ButtonVariant::Default,
+                        ytdlp_clear_button_disabled(busy, &state.form.ytdlp_path),
+                        theme,
+                        move |_, win, cx| on_clear_ytdlp(win, cx),
+                    ))
+                    .into_any_element(),
                 theme,
             ))
             .child(field_block(
@@ -522,14 +541,22 @@ pub(super) fn push_deps_and_diag_sections(
                                 )
                             }),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let version_text = dep.version.clone().unwrap_or_else(|| "—".to_string());
+                        let version_cell = div()
+                            .id(("set-dep-ver", idx))
                             .w(px(150.0))
+                            .min_w_0()
                             .text_color(theme.fg_muted)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(dep.version.clone().unwrap_or_else(|| "—".to_string())),
-                    )
+                            .truncate()
+                            .child(version_text);
+                        match dep.version.as_deref() {
+                            Some(raw_ver) if !raw_ver.is_empty() => {
+                                version_cell.tooltip(text_tooltip(raw_ver.to_string(), theme))
+                            }
+                            _ => version_cell,
+                        }
+                    })
                     .child(path_cell);
 
                 let mut extra: Option<AnyElement> = None;
@@ -680,5 +707,37 @@ pub(super) fn push_deps_and_diag_sections(
                 move |_, win, cx| on_refresh_deps(win, cx),
             )));
         cards.push(card.into_any_element());
+    }
+}
+
+/// `yt-dlp` パスのクリアボタンを無効化すべきか判定する。
+pub(super) fn ytdlp_clear_button_disabled(busy: bool, ytdlp_path: &str) -> bool {
+    busy || ytdlp_path.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logic::settings::{default_settings_form_state, diff_settings_form_state};
+
+    /// ST-YTDLP-CLEAR-01: `yt-dlp` パスのクリアボタン無効判定と自動検出復帰時の差分検出を検証する。
+    #[test]
+    fn st_ytdlp_clear_01_button_guard_and_clear_diff() {
+        assert!(ytdlp_clear_button_disabled(false, ""));
+        assert!(ytdlp_clear_button_disabled(true, ""));
+        assert!(ytdlp_clear_button_disabled(true, r"C:\bin\yt-dlp.exe"));
+        assert!(!ytdlp_clear_button_disabled(false, r"C:\bin\yt-dlp.exe"));
+
+        let mut saved = default_settings_form_state();
+        saved.ytdlp_path = r"C:\bin\yt-dlp.exe".to_string();
+        let mut form = saved.clone();
+        form.ytdlp_path.clear();
+        assert!(form.ytdlp_path.is_empty());
+        assert!(ytdlp_clear_button_disabled(false, &form.ytdlp_path));
+
+        let rows = diff_settings_form_state(&saved, &form, Language::Ja, &[]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, ytb_core::yt::SETTING_YTDLP_PATH);
+        assert_eq!(rows[0].before_text, r"C:\bin\yt-dlp.exe");
     }
 }
