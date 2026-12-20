@@ -5392,3 +5392,868 @@ fn demux_recon_badge_04_direct_http_loadfile_wires_signal_and_local_keeps_none()
     drop(local_media);
     assert_eq!(Arc::strong_count(&local_signal), 1);
 }
+
+#[test]
+fn pr01_volume_and_speed_changed_during_start_on_device_survive_file_loaded() {
+    struct HandshakeNullSink {
+        inner: NullAudioSink,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl AudioSink for HandshakeNullSink {
+        fn spec(&self) -> crate::model::AudioSpec {
+            self.inner.spec()
+        }
+
+        fn start(
+            &self,
+            playback: Arc<PlaybackShared>,
+            on_eof: Box<dyn Fn(u64) + Send>,
+        ) -> Result<AudioSinkHandle, YtbError> {
+            self.inner.start(playback, on_eof)
+        }
+
+        fn supports_output_device(&self, _device_name: &str) -> bool {
+            true
+        }
+
+        fn start_on_device(
+            &self,
+            playback: Arc<PlaybackShared>,
+            device_name: &str,
+            on_eof: Box<dyn Fn(u64) + Send>,
+        ) -> Result<AudioSinkHandle, YtbError> {
+            if let Some(tx) = self.entered_tx.lock().expect("entered_tx poisoned").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().expect("release_rx poisoned").take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("release signal should arrive");
+            }
+            self.inner.start_on_device(playback, device_name, on_eof)
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let sink = Arc::new(HandshakeNullSink {
+        inner: NullAudioSink::new(),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let session = Arc::new(PlayerSession::new(
+        sink,
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    ));
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        2.0,
+    );
+    let media = LoadedMedia {
+        audio_track: Some(track),
+        streaming_audio: None,
+        video: None,
+        duration: 2.0,
+        is_live: false,
+        live_pts_anchor: None,
+        demux_reconnect: None,
+        title: "pr01".to_string(),
+        subtitles: Vec::new(),
+    };
+
+    let loader_session = Arc::clone(&session);
+    let loader = std::thread::spawn(move || {
+        loader_session.finish_media_load(0, media, 0.0, false, Vec::new());
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("start_on_device should be entered");
+    let vol_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("volume"),
+                serde_json::json!(35.0),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(vol_res.response.error, "success");
+    let speed_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("speed"),
+                serde_json::json!(1.75),
+            ],
+            request_id: Some(2),
+        },
+    );
+    assert_eq!(speed_res.response.error, "success");
+
+    release_tx.send(()).expect("release signal should be sent");
+    loader.join().expect("loader thread should finish");
+
+    let playback = session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .playback
+        .clone()
+        .expect("playback should be attached");
+    assert_eq!(playback.control().volume, 35.0);
+    assert_eq!(playback.control().speed, 1.75);
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(35.0))
+    );
+    assert_eq!(
+        session.property_value("speed"),
+        Some(serde_json::json!(1.75))
+    );
+    session.stop_current_playback(true);
+}
+
+fn run_pr02_split_dash_partial_commit_case(video_commits_ok: bool) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let video_clip = temp.path().join("pr02_split_video.mkv");
+    let audio_clip = temp.path().join("pr02_split_audio.mkv");
+    generate_live_test_av_clip(&video_clip);
+    generate_live_test_av_clip(&audio_clip);
+    let video_server = ToggleableClipHttpServer::start(std::fs::read(&video_clip).expect("read v"));
+    let audio_server = ToggleableClipHttpServer::start(std::fs::read(&audio_clip).expect("read a"));
+
+    let session = session();
+    let anchor = Arc::new(crate::demux::LivePtsAnchor::new(0.0));
+    let v_opened = crate::demux::SharedPacketDemuxer::open_with_selection_and_live(
+        video_server.media_input(),
+        None,
+        256 * 1024,
+        true,
+        false,
+        crate::demux::DemuxLiveConfig {
+            is_live: true,
+            live_pts_anchor: Some(Arc::clone(&anchor)),
+            reconnect_signal: None,
+        },
+    )
+    .expect("split video open");
+    let a_opened = crate::demux::SharedPacketDemuxer::open_with_selection_and_live(
+        audio_server.media_input(),
+        None,
+        256 * 1024,
+        false,
+        true,
+        crate::demux::DemuxLiveConfig {
+            is_live: true,
+            live_pts_anchor: Some(Arc::clone(&anchor)),
+            reconnect_signal: None,
+        },
+    )
+    .expect("split audio open");
+    let v_gen_arc = v_opened.demuxer.generation();
+    let a_gen_arc = a_opened.demuxer.generation();
+
+    let video = Arc::new(
+        crate::ffmpeg::VideoPlaybackHandle::start_shared(
+            v_opened.demuxer,
+            v_opened.video.expect("v stream"),
+            0.0,
+            crate::model::HwDecodeMode::No,
+            256 * 1024,
+            256 * 1024,
+            None,
+        )
+        .expect("v handle"),
+    );
+    let streaming_audio = Arc::new(
+        crate::decode::StreamingAudioDecodeHandle::start_shared(
+            a_opened.demuxer,
+            a_opened.audio.expect("a stream"),
+            crate::model::AudioSpec::null_default(),
+            0.0,
+            0.0,
+            None,
+        )
+        .expect("a handle"),
+    );
+    let media = LoadedMedia {
+        audio_track: None,
+        streaming_audio: Some(streaming_audio),
+        video: Some(Arc::clone(&video)),
+        duration: 0.0,
+        is_live: true,
+        live_pts_anchor: Some(Arc::clone(&anchor)),
+        demux_reconnect: None,
+        title: "pr02-split-dash".to_string(),
+        subtitles: Vec::new(),
+    };
+    session.finish_media_load(0, media, 0.0, false, Vec::new());
+
+    let log_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("request_log_messages"), Value::from("error")],
+            request_id: Some(89),
+        },
+    );
+    assert_eq!(log_res.response.error, "success");
+
+    let mut rx = session.subscribe();
+    let res =
+        session.jump_to_live_with_split_commit_override(Some(90), |v_prepared, a_prepared| {
+            if video_commits_ok {
+                let v_res = v_prepared.commit();
+                a_prepared.rollback();
+                (
+                    v_res,
+                    Err(YtbError::Ffmpeg("test audio commit failure".into())),
+                )
+            } else {
+                v_prepared.rollback();
+                let a_res = a_prepared.commit();
+                (
+                    Err(YtbError::Ffmpeg("test video commit failure".into())),
+                    a_res,
+                )
+            }
+        });
+
+    assert_ne!(res.response.error, "success");
+    if video_commits_ok {
+        assert_eq!(v_gen_arc.load(Ordering::Acquire), 1);
+        assert_eq!(a_gen_arc.load(Ordering::Acquire), 0);
+    } else {
+        assert_eq!(v_gen_arc.load(Ordering::Acquire), 0);
+        assert_eq!(a_gen_arc.load(Ordering::Acquire), 1);
+    }
+    assert_eq!(
+        video.shared().decode_generation(),
+        u64::MAX,
+        "片側コミット失敗時は映像書き込み世代を復元せず遮断したまま停止すること"
+    );
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(
+            core.video.is_none(),
+            "片側コミット失敗時は映像が停止されること"
+        );
+        assert!(
+            core.streaming_audio.is_none(),
+            "片側コミット失敗時は音声が停止されること"
+        );
+        assert!(
+            !core.seek_in_progress,
+            "fail_active_stream_locked 後に seek_in_progress が false であること"
+        );
+        assert_eq!(core.generation, 1);
+    }
+    assert!(session.window_link().session_playback_error());
+    assert!(!session.window_link().session_reconnecting());
+
+    let mut saw_error_end_file = false;
+    let mut saw_demux_log = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            SessionEvent::Broadcast(value)
+                if value.get("event").and_then(Value::as_str) == Some("end-file")
+                    && value.get("reason").and_then(Value::as_str) == Some("error") =>
+            {
+                saw_error_end_file = true;
+            }
+            SessionEvent::Targeted {
+                client_id: 1,
+                value,
+            } if value.get("event").and_then(Value::as_str) == Some("log-message") => {
+                let text = value.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.contains("source: video+audio") && text.contains("stage: demux") {
+                    saw_demux_log = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_error_end_file,
+        "片側コミット失敗時に end-file(error) が送出されること"
+    );
+    assert!(
+        saw_demux_log,
+        "片側コミット失敗時に source: video+audio, stage: demux のログイベントが送出されること"
+    );
+}
+
+#[test]
+fn pr02_split_dash_live_jump_partial_commit_video_ok_audio_err_fails_stream_without_av_split() {
+    run_pr02_split_dash_partial_commit_case(true);
+}
+
+#[test]
+fn pr02_split_dash_live_jump_partial_commit_video_err_audio_ok_fails_stream_without_av_split() {
+    run_pr02_split_dash_partial_commit_case(false);
+}
+
+#[test]
+fn pr03_eof_unload_skips_stop_after_seek_or_live_jump_advances_seek_seq() {
+    // 1. VOD シークで seek_seq が進んだ後の遅延 EOF アンロードは停止をスキップすること
+    let vod = Arc::new(PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        false,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    ));
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        5.0,
+    );
+    vod.finish_load(0, track, 5.0);
+    let (vod_gen, vod_eof_seek_seq) = {
+        let mut core = vod.core.lock().expect("session core poisoned");
+        core.eof_reached = true;
+        (core.generation, core.seek_seq)
+    };
+    let mut vod_rx = vod.subscribe();
+    let seek_res = vod.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("seek"),
+                Value::from(1.0),
+                Value::from("absolute"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(seek_res.response.error, "success");
+    let seek_seq_after_seek = {
+        let core = vod.core.lock().expect("session core poisoned");
+        assert_ne!(core.seek_seq, vod_eof_seek_seq);
+        core.seek_seq
+    };
+    assert!(
+        vod.stop_current_playback_matching_with_events(
+            true,
+            Some(vod_gen),
+            Some(vod_eof_seek_seq),
+            true,
+            None,
+            false,
+            |_| vec![SessionEvent::Broadcast(crate::protocol::end_file_event(
+                "eof",
+            ))],
+        )
+        .is_none(),
+        "seek_seq 進行後の古い EOF アンロードは停止しないこと"
+    );
+    assert!(vod
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .playback
+        .is_some());
+    assert!(vod_rx.try_recv().is_err());
+
+    // seek_seq と eof_reached が一致していれば通常どおり停止し end-file(eof) を送出する
+    vod.core.lock().expect("session core poisoned").eof_reached = true;
+    assert_eq!(
+        vod.stop_current_playback_matching_with_events(
+            true,
+            Some(vod_gen),
+            Some(seek_seq_after_seek),
+            true,
+            None,
+            false,
+            |_| vec![SessionEvent::Broadcast(crate::protocol::end_file_event(
+                "eof",
+            ))],
+        ),
+        Some((true, vod_gen + 1))
+    );
+    let event = vod_rx.try_recv().expect("end-file event expected");
+    assert!(matches!(
+        event,
+        SessionEvent::Broadcast(value)
+            if value.get("event").and_then(Value::as_str) == Some("end-file")
+                && value.get("reason").and_then(Value::as_str) == Some("eof")
+    ));
+
+    // 2. ライブ復帰（jump-to-live）で seek_seq が進んだ後の遅延 EOF アンロードもスキップすること
+    let temp = tempfile::tempdir().expect("tempdir");
+    let clip = temp.path().join("pr03_live_eof.mkv");
+    generate_live_test_av_clip(&clip);
+    let live = Arc::new(PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        false,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    ));
+    let _anchor = load_live_av_session(&live, &clip);
+    let (live_gen, live_eof_seek_seq) = {
+        let mut core = live.core.lock().expect("session core poisoned");
+        core.eof_reached = true;
+        (core.generation, core.seek_seq)
+    };
+    let mut live_rx = live.subscribe();
+    let jump_res = live.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("jump-to-live")],
+            request_id: Some(2),
+        },
+    );
+    assert_eq!(jump_res.response.error, "success");
+    assert_ne!(
+        live.core.lock().expect("session core poisoned").seek_seq,
+        live_eof_seek_seq
+    );
+    assert!(
+        live.stop_current_playback_matching_with_events(
+            true,
+            Some(live_gen),
+            Some(live_eof_seek_seq),
+            true,
+            None,
+            false,
+            |_| vec![SessionEvent::Broadcast(crate::protocol::end_file_event(
+                "eof",
+            ))],
+        )
+        .is_none(),
+        "jump-to-live で seek_seq が進んだ後の古い EOF アンロードは停止しないこと"
+    );
+    assert!(live
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .video
+        .is_some());
+    assert!(live_rx.try_recv().is_err());
+    live.stop_current_playback(true);
+}
+
+#[test]
+fn pr03_eof_unload_skips_stop_when_eof_reached_cleared() {
+    let session = Arc::new(PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        false,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    ));
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        5.0,
+    );
+    session.finish_load(0, track, 5.0);
+    let (generation, seek_seq) = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.eof_reached = true;
+        (core.generation, core.seek_seq)
+    };
+    let mut rx = session.subscribe();
+
+    // seek_seq が同一でも eof_reached が false に戻っていれば誤停止しない
+    session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .eof_reached = false;
+    assert!(
+        session
+            .stop_current_playback_matching_with_events(
+                true,
+                Some(generation),
+                Some(seek_seq),
+                true,
+                None,
+                false,
+                |_| vec![SessionEvent::Broadcast(crate::protocol::end_file_event(
+                    "eof",
+                ))],
+            )
+            .is_none(),
+        "eof_reached が解除済みなら EOF アンロードをスキップすること"
+    );
+    assert!(session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .playback
+        .is_some());
+    assert!(rx.try_recv().is_err());
+
+    // eof_reached が true かつ seek_seq が一致すれば停止して end-file(eof) を送出する
+    session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .eof_reached = true;
+    assert_eq!(
+        session.stop_current_playback_matching_with_events(
+            true,
+            Some(generation),
+            Some(seek_seq),
+            true,
+            None,
+            false,
+            |_| vec![SessionEvent::Broadcast(crate::protocol::end_file_event(
+                "eof",
+            ))],
+        ),
+        Some((true, generation + 1))
+    );
+    assert!(session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .playback
+        .is_none());
+    let event = rx.try_recv().expect("end-file event expected");
+    assert!(matches!(
+        event,
+        SessionEvent::Broadcast(value)
+            if value.get("event").and_then(Value::as_str) == Some("end-file")
+                && value.get("reason").and_then(Value::as_str) == Some("eof")
+    ));
+}
+
+#[test]
+fn pr03_pr16_eof_unload_does_not_stop_after_forward_frame_step_cache_hit() {
+    let make_frame = |pts: f64| {
+        crate::model::TimedYuv420Frame::new(
+            pts,
+            crate::model::Yuv420Frame::new_planar(
+                2,
+                2,
+                8,
+                1,
+                1,
+                false,
+                vec![0; 4],
+                vec![128; 1],
+                vec![128; 1],
+            ),
+        )
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let clip = temp.path().join("pr03_pr16_forward_step.mkv");
+    generate_live_test_av_clip(&clip);
+    let session = Arc::new(PlayerSession::new(
+        Arc::new(NullAudioSink::new()),
+        false,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    ));
+    let _anchor = load_live_av_session(&session, &clip);
+    let (video, video_shared, generation, eof_seek_seq) = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.is_live = false;
+        core.duration = Some(5.0);
+        core.pause = true;
+        core.fallback_base = 1.0;
+        core.fallback_started = Instant::now();
+        core.eof_reached = true;
+        let video = core.video.clone().expect("video");
+        let shared = video.shared();
+        (video, shared, core.generation, core.seek_seq)
+    };
+    video.stop();
+    video_shared.clear_queue_keep_cache();
+    let target = 1.0 + video_shared.params().frame_interval();
+    video_shared.push_test_frame_for_pacing(make_frame(target));
+    session.window_link().set_session_eof_reached(true);
+
+    let obs = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("observe_property"),
+                serde_json::json!(1),
+                Value::from("eof-reached"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(obs.response.error, "success");
+
+    let mut rx = session.subscribe();
+    let step_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-step")],
+            request_id: Some(2),
+        },
+    );
+    assert_eq!(step_res.response.error, "success");
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").seek_seq,
+        eof_seek_seq.wrapping_add(1)
+    );
+    assert!(
+        !session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .eof_reached
+    );
+    assert!(!session.window_link().session_eof_reached());
+    assert!(
+        step_res.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Targeted { client_id: 1, value }
+                if value.get("name").and_then(Value::as_str) == Some("eof-reached")
+                    && value.get("data") == Some(&Value::Bool(false))
+        )),
+        "前進コマ送りキャッシュ命中で eof-reached=false が通知されること"
+    );
+
+    // 遅延到着した ytb-eof-unload が古い seek_seq と require_eof_reached=true で呼ばれても停止しない
+    assert!(
+        session
+            .stop_current_playback_matching_with_events(
+                true,
+                Some(generation),
+                Some(eof_seek_seq),
+                true,
+                None,
+                false,
+                |_| vec![SessionEvent::Broadcast(crate::protocol::end_file_event(
+                    "eof",
+                ))],
+            )
+            .is_none(),
+        "前進コマ送りキャッシュ命中復帰後の遅延 EOF アンロードは停止しないこと"
+    );
+    assert!(session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .video
+        .is_some());
+    assert!(rx.try_recv().is_err());
+    session.stop_current_playback(true);
+}
+
+/// ライブ配信でも表示キューの次フレームを前進表示しつつ `frame_cache_enabled == false` を維持し、
+/// キュー空時はライブシーク禁止（no-op）のまま `seek_seq`・`eof_reached` 整合を保つことを検証する。
+#[test]
+fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifies_eof_false() {
+    let make_frame = |pts: f64| {
+        crate::model::TimedYuv420Frame::new(
+            pts,
+            crate::model::Yuv420Frame::new_planar(
+                2,
+                2,
+                8,
+                1,
+                1,
+                false,
+                vec![0; 4],
+                vec![128; 1],
+                vec![128; 1],
+            ),
+        )
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let clip = temp.path().join("pr16_forward_step.mkv");
+    generate_live_test_av_clip(&clip);
+    let session = session();
+    let _anchor = load_live_av_session(&session, &clip);
+    let (video, video_shared, initial_seek_seq) = {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.pause = true;
+        core.fallback_base = 1.0;
+        core.fallback_started = Instant::now();
+        core.eof_reached = true;
+        let video = core.video.clone().expect("video");
+        let shared = video.shared();
+        (video, shared, core.seek_seq)
+    };
+    video.stop();
+    let interval = video_shared.params().frame_interval();
+    video_shared.clear_queue_keep_cache();
+    let target1 = 1.0 + interval;
+    video_shared.push_test_frame_for_pacing(make_frame(target1));
+    session.window_link().set_session_eof_reached(true);
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "ライブ配信の初期状態で frame_cache_enabled が false であること"
+    );
+    assert!(video_shared.presented_pts_seconds().is_none());
+
+    let obs = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("observe_property"),
+                serde_json::json!(1),
+                Value::from("eof-reached"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(obs.response.error, "success");
+
+    // 1. ライブ配信中でも表示キューの次フレームを実際に前進表示し、
+    //    frame_cache_enabled == false を維持したまま seek_seq 加算・eof_reached=false 通知を行う
+    let live_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-step")],
+            request_id: Some(2),
+        },
+    );
+    assert_eq!(live_res.response.error, "success");
+    assert_eq!(video_shared.queue_len(), 0);
+    assert!(video_shared.has_step_frame());
+    let live_presented = video_shared
+        .presented_pts_seconds()
+        .expect("ライブ前進コマ送りで次フレームが提示されること");
+    assert!(
+        (live_presented - target1).abs() < 1e-6,
+        "ライブ前進コマ送り後の提示 PTS が次フレームに一致すること: {live_presented} vs {target1}"
+    );
+    assert!(
+        !video_shared.is_frame_cache_enabled(),
+        "ライブ前進コマ送りでも frame_cache_enabled が false のまま維持されること"
+    );
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert_eq!(core.seek_seq, initial_seek_seq.wrapping_add(1));
+        assert!(!core.eof_reached);
+    }
+    assert!(!session.window_link().session_eof_reached());
+    assert!(
+        live_res.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Targeted { client_id: 1, value }
+                if value.get("name").and_then(Value::as_str) == Some("eof-reached")
+                    && value.get("data") == Some(&Value::Bool(false))
+        )),
+        "ライブ配信でも eof_reached=true からの前進コマ送り命中で eof-reached=false を通知すること"
+    );
+
+    // 1b. ライブ配信中で表示キューが空の場合はシーク禁止経路（no-op success）へ進み、
+    //     frame_cache_enabled == false・seek_seq・提示 PTS を維持する
+    let live_empty_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-step")],
+            request_id: Some(3),
+        },
+    );
+    assert_eq!(live_empty_res.response.error, "success");
+    assert!(!video_shared.is_frame_cache_enabled());
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").seek_seq,
+        initial_seek_seq.wrapping_add(1)
+    );
+    assert!(
+        (video_shared
+            .presented_pts_seconds()
+            .expect("提示 PTS が維持されること")
+            - target1)
+            .abs()
+            < 1e-6
+    );
+
+    // 2. VOD かつ eof_reached=false では seek_seq を進めつつ eof-reached 通知を出さない
+    let target2 = target1 + interval;
+    video_shared.push_test_frame_for_pacing(make_frame(target2));
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.is_live = false;
+        core.duration = Some(5.0);
+        core.eof_reached = false;
+    }
+    let vod_res_no_eof = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-step")],
+            request_id: Some(4),
+        },
+    );
+    assert_eq!(vod_res_no_eof.response.error, "success");
+    assert_eq!(video_shared.queue_len(), 0);
+    assert!(
+        (video_shared
+            .presented_pts_seconds()
+            .expect("VOD 次フレームが提示されること")
+            - target2)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
+        session.core.lock().expect("session core poisoned").seek_seq,
+        initial_seek_seq.wrapping_add(2)
+    );
+    assert!(
+        !vod_res_no_eof.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Targeted { client_id: 1, value }
+                if value.get("name").and_then(Value::as_str) == Some("eof-reached")
+        )),
+        "eof_reached=false のときは eof-reached=false 通知を出さないこと"
+    );
+
+    // 3. VOD かつ eof_reached=true では seek_seq を進め eof_reached=false へ戻し通知する
+    let target3 = target2 + interval;
+    video_shared.push_test_frame_for_pacing(make_frame(target3));
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.eof_reached = true;
+    }
+    session.window_link().set_session_eof_reached(true);
+    let vod_res_eof = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![Value::from("frame-step")],
+            request_id: Some(5),
+        },
+    );
+    assert_eq!(vod_res_eof.response.error, "success");
+    assert_eq!(video_shared.queue_len(), 0);
+    assert!(
+        (video_shared
+            .presented_pts_seconds()
+            .expect("VOD 次フレームが提示されること")
+            - target3)
+            .abs()
+            < 1e-6
+    );
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert_eq!(core.seek_seq, initial_seek_seq.wrapping_add(3));
+        assert!(!core.eof_reached);
+    }
+    assert!(!session.window_link().session_eof_reached());
+    assert!(
+        vod_res_eof.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Targeted { client_id: 1, value }
+                if value.get("name").and_then(Value::as_str) == Some("eof-reached")
+                    && value.get("data") == Some(&Value::Bool(false))
+        )),
+        "eof_reached=true からの前進コマ送りキャッシュ命中で eof-reached=false を通知すること"
+    );
+    session.stop_current_playback(true);
+}

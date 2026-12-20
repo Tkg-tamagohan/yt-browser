@@ -233,6 +233,30 @@ impl PlayerSession {
             let _operation = crate::sync::lock_or_recover(&self.playback_operation);
             self.jump_to_live_locked(request_id)
         };
+        self.finish_jump_to_live_action(request_id, action)
+    }
+
+    #[cfg(test)]
+    pub(super) fn jump_to_live_with_split_commit_override(
+        self: &Arc<Self>,
+        request_id: Option<u64>,
+        commit_pair: impl FnOnce(
+            crate::demux::PreparedLiveJump,
+            crate::demux::PreparedLiveJump,
+        ) -> (Result<u64, YtbError>, Result<u64, YtbError>),
+    ) -> CommandOutcome {
+        let action = {
+            let _operation = crate::sync::lock_or_recover(&self.playback_operation);
+            self.jump_to_live_locked_with_commit(request_id, commit_pair)
+        };
+        self.finish_jump_to_live_action(request_id, action)
+    }
+
+    fn finish_jump_to_live_action(
+        self: &Arc<Self>,
+        request_id: Option<u64>,
+        action: JumpToLiveAction,
+    ) -> CommandOutcome {
         match action {
             JumpToLiveAction::Done(outcome) => outcome,
             JumpToLiveAction::FallbackReload {
@@ -272,6 +296,17 @@ impl PlayerSession {
     }
 
     fn jump_to_live_locked(&self, request_id: Option<u64>) -> JumpToLiveAction {
+        self.jump_to_live_locked_with_commit(request_id, commit_split_dash_live_jumps)
+    }
+
+    fn jump_to_live_locked_with_commit(
+        &self,
+        request_id: Option<u64>,
+        commit_pair: impl FnOnce(
+            crate::demux::PreparedLiveJump,
+            crate::demux::PreparedLiveJump,
+        ) -> (Result<u64, YtbError>, Result<u64, YtbError>),
+    ) -> JumpToLiveAction {
         let (
             generation,
             current_pos,
@@ -329,6 +364,7 @@ impl PlayerSession {
         };
         let mut video_gen: Option<u64> = None;
         let mut jump_error = None;
+        let mut partial_commit = false;
         match (&video, &streaming_audio, shared_demuxer) {
             // split DASH（2 本の独立 demuxer）は並列に reopen_input を実行して合計待機時間を
             // 5 秒以内に収め、双方成功時のみ 2 相コミットで同時確定して片側分裂を防ぐ。
@@ -353,33 +389,23 @@ impl PlayerSession {
                 });
                 match (v_res, a_res) {
                     (Ok(v_prepared), Ok(a_prepared)) => {
-                        let (v_commit, a_commit) = std::thread::scope(|scope| {
-                            let vc = scope.spawn(|| v_prepared.commit());
-                            let ac = scope.spawn(|| a_prepared.commit());
-                            (
-                                vc.join().unwrap_or_else(|_| {
-                                    Err(YtbError::Ffmpeg(
-                                        "映像ライブ復帰確定スレッドが異常終了しました".into(),
-                                    ))
-                                }),
-                                ac.join().unwrap_or_else(|_| {
-                                    Err(YtbError::Ffmpeg(
-                                        "音声ライブ復帰確定スレッドが異常終了しました".into(),
-                                    ))
-                                }),
-                            )
-                        });
+                        let (v_commit, a_commit) = commit_pair(v_prepared, a_prepared);
                         match (v_commit, a_commit) {
                             (Ok(next_gen), Ok(_)) => {
                                 video.finish_live_jump(next_gen);
                                 video_gen = Some(next_gen);
                             }
-                            (Ok(next_gen), Err(error)) => {
-                                video.finish_live_jump(next_gen);
-                                video_gen = Some(next_gen);
+                            (Ok(_), Err(error)) => {
+                                // 片側のみ確定済みの状態で世代復元や出力遮断解除を行うと A/V が分裂するため、
+                                // フォールバック再解決またはアクティブストリーム停止へ委ねる。
+                                partial_commit = true;
                                 jump_error = Some(error);
                             }
-                            (Err(error), _) => {
+                            (Err(error), Ok(_)) => {
+                                partial_commit = true;
+                                jump_error = Some(error);
+                            }
+                            (Err(error), Err(_)) => {
                                 jump_error = Some(error);
                             }
                         }
@@ -455,6 +481,49 @@ impl PlayerSession {
                         None, request_id,
                     )));
                 }
+            }
+
+            if partial_commit {
+                let stale_generation = {
+                    let mut core = crate::sync::lock_or_recover(&self.core);
+                    if core.generation != generation {
+                        if let Some(playback) = &playback {
+                            playback.finish_seek(current_pos);
+                        }
+                        true
+                    } else {
+                        core.seek_in_progress = false;
+                        false
+                    }
+                };
+                if stale_generation {
+                    return JumpToLiveAction::Done(outcome(CommandResponse::success(
+                        None, request_id,
+                    )));
+                }
+                self.fail_active_stream_locked(
+                    generation,
+                    ActiveStreamFailure {
+                        source: "video+audio",
+                        stage: StreamErrorStage::Demux,
+                        position: current_pos,
+                        message: error.to_string(),
+                    },
+                );
+                let mut events = Vec::new();
+                if cache_was_paused {
+                    events.extend(
+                        self.observer_events(
+                            ObservableProperty::PausedForCache,
+                            Value::Bool(false),
+                        ),
+                    );
+                }
+                return JumpToLiveAction::Done(CommandOutcome {
+                    response: CommandResponse::operation_error(request_id),
+                    events,
+                    shutdown: false,
+                });
             }
 
             if let Some(video) = &video {
@@ -778,6 +847,8 @@ impl PlayerSession {
             .shared()
             .cache_lookup(target, tolerance)
             .filter(|frame| (frame.pts_seconds - target).abs() <= tolerance);
+        // ライブ配信でも表示キューにデコード済みの次フレームがあれば前進表示を許可する。
+        // この経路は frame_cache_enabled を変更しないためゼロコピー契約を維持する。
         if direction > 0 {
             if let Some(frame) = video.shared().take_forward_step_frame(target) {
                 let frame_position = frame.pts_seconds;
@@ -794,19 +865,30 @@ impl PlayerSession {
                     }
                 }
                 {
-                    {
+                    let eof_was_reached = {
                         let mut core = crate::sync::lock_or_recover(&self.core);
+                        let eof_was_reached = core.eof_reached;
+                        core.seek_seq = core.seek_seq.wrapping_add(1);
                         core.eof_reached = false;
                         core.last_time_pos = Some(frame_position);
                         core.last_time_pos_emitted_at = None;
                         core.fallback_base = frame_position;
                         core.fallback_started = Instant::now();
-                    }
+                        eof_was_reached
+                    };
                     if let Some(playback) = &playback {
                         playback.finish_seek(frame_position);
                     }
                     self.window_link.set_session_eof_reached(false);
                     self.window_link.notify_seek(frame_position, generation);
+                    if eof_was_reached {
+                        events.extend(
+                            self.observer_events(
+                                ObservableProperty::EofReached,
+                                Value::Bool(false),
+                            ),
+                        );
+                    }
                     events.extend(self.observer_events(
                         ObservableProperty::TimePos,
                         serde_json::json!(frame_position),
@@ -1267,6 +1349,28 @@ pub(super) fn should_rollback_frame_cache(
     current_pause: bool,
 ) -> bool {
     seek_failed || current_generation != expected_generation || !current_pause
+}
+
+fn commit_split_dash_live_jumps(
+    v_prepared: crate::demux::PreparedLiveJump,
+    a_prepared: crate::demux::PreparedLiveJump,
+) -> (Result<u64, YtbError>, Result<u64, YtbError>) {
+    std::thread::scope(|scope| {
+        let vc = scope.spawn(|| v_prepared.commit());
+        let ac = scope.spawn(|| a_prepared.commit());
+        (
+            vc.join().unwrap_or_else(|_| {
+                Err(YtbError::Ffmpeg(
+                    "映像ライブ復帰確定スレッドが異常終了しました".into(),
+                ))
+            }),
+            ac.join().unwrap_or_else(|_| {
+                Err(YtbError::Ffmpeg(
+                    "音声ライブ復帰確定スレッドが異常終了しました".into(),
+                ))
+            }),
+        )
+    })
 }
 
 #[cfg(test)]
