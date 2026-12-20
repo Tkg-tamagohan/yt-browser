@@ -1096,6 +1096,10 @@ class TestDownloadFfmpeg(unittest.TestCase):
             "https://",
             "https://mirror.example.com/ffmpeg?token=1",
             "https://mirror.example.com/ffmpeg#frag",
+            "https://mirror.example.com/ffmpeg?",
+            "https://mirror.example.com/ffmpeg#",
+            "https://mirror.example.com/ffmpeg?/",
+            "https://mirror.example.com/ffmpeg;v=1",
         ):
             with self.subTest(bad_url=bad_url):
                 with mock.patch.dict(os.environ, {"YTB_FFMPEG_BASE_URL": bad_url}, clear=True):
@@ -1277,6 +1281,68 @@ class TestDownloadFfmpeg(unittest.TestCase):
             mock_download.assert_not_called()
             mock_inspect.assert_called_once_with(target)
             self.assertTrue((target / "ytb-ffmpeg-manifest.json").is_file())
+
+    def test_sc13_resolve_player_ffmpeg_dir_precedence(self) -> None:
+        key = download_ffmpeg.host_key()
+        expected_sha = download_ffmpeg.ASSETS[key]["sha256"]
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            env_ffmpeg = base / "env-ffmpeg"
+            env_ffmpeg.mkdir(parents=True)
+            target = repo / ".ffmpeg-cache" / key / "ffmpeg"
+            target.mkdir(parents=True)
+            marker = target / ".ytb-ffmpeg-sha256"
+
+            # マーカー未配置: ローカルでは FFMPEG_DIR を選択
+            self.assertEqual(
+                download_ffmpeg.resolve_player_ffmpeg_dir(
+                    repo,
+                    key,
+                    base_env={"FFMPEG_DIR": str(env_ffmpeg)},
+                ),
+                (env_ffmpeg, True),
+            )
+            # reuse_env_ffmpeg_dir=False では固定キャッシュ予定先を返す
+            self.assertEqual(
+                download_ffmpeg.resolve_player_ffmpeg_dir(
+                    repo,
+                    key,
+                    base_env={"FFMPEG_DIR": str(env_ffmpeg)},
+                    reuse_env_ffmpeg_dir=False,
+                ),
+                (target, False),
+            )
+            # GITHUB_ACTIONS=true では固定キャッシュを強制
+            self.assertEqual(
+                download_ffmpeg.resolve_player_ffmpeg_dir(
+                    repo,
+                    key,
+                    base_env={"FFMPEG_DIR": str(env_ffmpeg), "GITHUB_ACTIONS": "true"},
+                ),
+                (target, False),
+            )
+            # マーカー不一致: ローカルでは FFMPEG_DIR を選択
+            marker.write_text("0" * 64 + "\n", encoding="utf-8")
+            self.assertEqual(
+                download_ffmpeg.resolve_player_ffmpeg_dir(
+                    repo,
+                    key,
+                    base_env={"FFMPEG_DIR": str(env_ffmpeg)},
+                ),
+                (env_ffmpeg, True),
+            )
+            # マーカー一致: 実在する FFMPEG_DIR より固定キャッシュを優先
+            marker.write_text(expected_sha + "\n", encoding="utf-8")
+            self.assertEqual(
+                download_ffmpeg.resolve_player_ffmpeg_dir(
+                    repo,
+                    key,
+                    base_env={"FFMPEG_DIR": str(env_ffmpeg)},
+                ),
+                (target, False),
+            )
 
 if __name__ == "__main__":
     unittest.main()

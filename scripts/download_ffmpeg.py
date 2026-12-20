@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 TAG = "autobuild-2026-11-30-12-45"
@@ -74,11 +74,52 @@ def resolve_base_url(tag: str | None = None) -> str:
         return f"{DEFAULT_BASE_ROOT}/{resolved_tag}"
     normalized = raw.rstrip("/")
     parsed = urllib.parse.urlparse(normalized)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or "?" in normalized
+        or "#" in normalized
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError(
-            f"YTB_FFMPEG_BASE_URL must be an https:// URL without query/fragment: {raw!r}"
+            f"YTB_FFMPEG_BASE_URL must be an https:// URL without params/query/fragment: {raw!r}"
         )
     return normalized
+
+
+def resolve_player_ffmpeg_dir(
+    repo_root: Path,
+    key: str,
+    base_env: Mapping[str, str] | None = None,
+    *,
+    reuse_env_ffmpeg_dir: bool = True,
+) -> tuple[Path, bool]:
+    """FFmpeg 参照ディレクトリとローカル FFMPEG_DIR 再利用可否を単一の優先順位で返す。
+
+    優先順位:
+    1. `.ffmpeg-cache/<key>/ffmpeg/.ytb-ffmpeg-sha256` が固定 SHA-256 と一致する固定キャッシュ
+    2. ローカル限定（GITHUB_ACTIONS != "true"）かつ実在する環境変数 FFMPEG_DIR
+    3. 未整備時の固定キャッシュ予定先
+    """
+    target = repo_root / ".ffmpeg-cache" / key / "ffmpeg"
+    marker = target / ".ytb-ffmpeg-sha256"
+    if (
+        marker.is_file()
+        and marker.read_text(encoding="utf-8").strip() == ASSETS[key]["sha256"]
+    ):
+        return target, False
+    current = os.environ if base_env is None else base_env
+    env_ffmpeg_dir = current.get("FFMPEG_DIR", "").strip()
+    if (
+        reuse_env_ffmpeg_dir
+        and current.get("GITHUB_ACTIONS") != "true"
+        and env_ffmpeg_dir
+        and Path(env_ffmpeg_dir).is_dir()
+    ):
+        return Path(env_ffmpeg_dir), True
+    return target, False
 
 
 def find_common_worktree_cache(
@@ -269,23 +310,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     url = f"{resolve_base_url()}/{asset['name']}"
     target = ROOT / ".ffmpeg-cache" / key / "ffmpeg"
     marker = target / ".ytb-ffmpeg-sha256"
-    env_ffmpeg_dir = os.environ.get("FFMPEG_DIR", "").strip()
-    allow_env_reuse = (
-        args.reuse_env_ffmpeg_dir
-        and os.environ.get("GITHUB_ACTIONS") != "true"
-        and bool(env_ffmpeg_dir)
-        and Path(env_ffmpeg_dir).is_dir()
+    resolved_root, use_env = resolve_player_ffmpeg_dir(
+        ROOT,
+        key,
+        reuse_env_ffmpeg_dir=args.reuse_env_ffmpeg_dir,
     )
-    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == asset["sha256"]:
-        inspection = inspect_ffmpeg(target)
-    elif allow_env_reuse:
-        env_root = Path(env_ffmpeg_dir)
-        inspection = inspect_ffmpeg(env_root)
+    if use_env:
+        inspection = inspect_ffmpeg(resolved_root)
         print(
             f"[OK] FFmpeg {inspection['lgpl_version']} shared verified from FFMPEG_DIR "
-            f"(manifest skipped): {env_root}"
+            f"(manifest skipped): {resolved_root}"
         )
         return 0
+    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == asset["sha256"]:
+        inspection = inspect_ffmpeg(target)
     else:
         shared_cache = find_common_worktree_cache(ROOT, key, asset["sha256"])
         if shared_cache is not None and shared_cache.resolve() != target.resolve():

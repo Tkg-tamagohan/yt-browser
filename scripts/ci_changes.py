@@ -32,6 +32,11 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+try:
+    import download_ffmpeg
+except ImportError:
+    from scripts import download_ffmpeg
+
 ROOT = Path(__file__).resolve().parent.parent
 ZERO_SHA = "0" * 40
 
@@ -518,15 +523,13 @@ def _build_player_ffmpeg_env(
     host = "windows" if is_win else "linux"
     sep = ";" if is_win else ":"
     current = os.environ if base_env is None else base_env
-    env_ffmpeg_dir = current.get("FFMPEG_DIR", "").strip()
-    if (
-        current.get("GITHUB_ACTIONS") != "true"
-        and env_ffmpeg_dir
-        and Path(env_ffmpeg_dir).is_dir()
-    ):
-        ffmpeg_root = Path(env_ffmpeg_dir).resolve()
-    else:
-        ffmpeg_root = (repo_root / ".ffmpeg-cache" / host / "ffmpeg").resolve()
+    ffmpeg_root, _ = download_ffmpeg.resolve_player_ffmpeg_dir(
+        repo_root,
+        host,
+        base_env=current,
+        reuse_env_ffmpeg_dir=True,
+    )
+    ffmpeg_root = ffmpeg_root.resolve()
     ffmpeg_bin = ffmpeg_root / "bin"
     existing_path = current.get("PATH", "")
     overrides: dict[str, str] = {
