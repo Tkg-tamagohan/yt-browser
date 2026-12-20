@@ -228,6 +228,8 @@ pub(super) struct PacketQueueInner {
 /// 1 ストリーム分の ordered packet queue。制御 event は bytes 上限の対象外。
 pub struct DemuxPacketStream {
     pub(super) inner: Mutex<PacketQueueInner>,
+    /// `inner.events.is_empty()` のロックレス参照用ミラー。全変更経路で `inner` 保持中に `Release` 更新する。
+    empty: AtomicBool,
     memory: Arc<SharedPacketMemory>,
     pub(super) stream_capacity_bytes: Option<usize>,
     woke: Condvar,
@@ -249,6 +251,7 @@ impl DemuxPacketStream {
                 #[cfg(test)]
                 stream_budget_waiters: 0,
             }),
+            empty: AtomicBool::new(true),
             memory,
             stream_capacity_bytes: stream_capacity_bytes.map(|limit| limit.max(1)),
             woke: Condvar::new(),
@@ -258,28 +261,30 @@ impl DemuxPacketStream {
         }
     }
 
-    fn wait_stream_budget(
+    /// ストリーム単位の予算を待機し、通過時は同一 `inner` ロック内で空状態（`used_bytes == 0`）を返す。
+    /// 中断・キャンセル・クローズ時は `None` を返す。
+    pub(super) fn wait_stream_budget_and_check_empty(
         &self,
         bytes: usize,
         cancel: &AtomicBool,
         interrupt: &AtomicBool,
         ignore_stream_limit: bool,
-    ) -> bool {
-        let Some(limit) = self.stream_capacity_bytes else {
-            return true;
-        };
-        if ignore_stream_limit {
-            return true;
-        }
+    ) -> Option<bool> {
         let mut inner = crate::sync::lock_or_recover(&self.inner);
+        let limit = (!ignore_stream_limit)
+            .then_some(self.stream_capacity_bytes)
+            .flatten();
+        let Some(limit) = limit else {
+            return Some(inner.used_bytes == 0);
+        };
         #[cfg(test)]
         let mut counted_waiter = false;
-        let allowed = loop {
+        let result = loop {
             if inner.closed || cancel.load(Ordering::Acquire) || interrupt.load(Ordering::Acquire) {
-                break false;
+                break None;
             }
             if inner.used_bytes + bytes <= limit || (inner.used_bytes == 0 && bytes > limit) {
-                break true;
+                break Some(inner.used_bytes == 0);
             }
             #[cfg(test)]
             if !counted_waiter {
@@ -294,7 +299,7 @@ impl DemuxPacketStream {
             inner.stream_budget_waiters = inner.stream_budget_waiters.saturating_sub(1);
             self.budget_wait_entered.notify_all();
         }
-        allowed
+        result
     }
 
     #[cfg(test)]
@@ -335,12 +340,13 @@ impl DemuxPacketStream {
         overflow_capacity: Option<usize>,
     ) -> bool {
         let bytes = packet.size().saturating_add(PACKET_ACCOUNTING_OVERHEAD);
-        if !self.wait_stream_budget(bytes, cancel, interrupt, overflow_capacity.is_some()) {
+        let Some(stream_empty) = self.wait_stream_budget_and_check_empty(
+            bytes,
+            cancel,
+            interrupt,
+            overflow_capacity.is_some(),
+        ) else {
             return false;
-        }
-        let stream_empty = {
-            let inner = crate::sync::lock_or_recover(&self.inner);
-            inner.used_bytes == 0
         };
         if !self
             .memory
@@ -356,6 +362,7 @@ impl DemuxPacketStream {
         }
         inner.used_bytes = inner.used_bytes.saturating_add(bytes);
         inner.events.push_back((DemuxEvent::Packet(packet), bytes));
+        self.empty.store(false, Ordering::Release);
         drop(inner);
         self.woke.notify_one();
         true
@@ -367,6 +374,7 @@ impl DemuxPacketStream {
             return;
         }
         inner.events.push_back((event, 0));
+        self.empty.store(false, Ordering::Release);
         drop(inner);
         self.woke.notify_one();
     }
@@ -379,6 +387,7 @@ impl DemuxPacketStream {
                 released += bytes;
             }
             inner.used_bytes = 0;
+            self.empty.store(true, Ordering::Release);
             if inner.events.capacity() > 64 {
                 inner.events.shrink_to(64);
             }
@@ -387,6 +396,12 @@ impl DemuxPacketStream {
         self.space_available.notify_all();
     }
 
+    /// ロックを取得せず `Ordering::Acquire` でキューの空状態を読み取る。
+    pub(super) fn is_empty_atomic(&self) -> bool {
+        self.empty.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         crate::sync::lock_or_recover(&self.inner).events.is_empty()
     }
@@ -396,6 +411,9 @@ impl DemuxPacketStream {
         loop {
             if let Some((event, bytes)) = inner.events.pop_front() {
                 inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
+                if inner.events.is_empty() {
+                    self.empty.store(true, Ordering::Release);
+                }
                 drop(inner);
                 self.memory.release(bytes);
                 if bytes > 0 {
@@ -426,6 +444,9 @@ impl DemuxPacketStream {
             {
                 if let Some((event, bytes)) = inner.events.pop_front() {
                     inner.used_bytes = inner.used_bytes.saturating_sub(bytes);
+                    if inner.events.is_empty() {
+                        self.empty.store(true, Ordering::Release);
+                    }
                     drop(inner);
                     self.memory.release(bytes);
                     if bytes > 0 {
@@ -451,6 +472,7 @@ impl DemuxPacketStream {
                 .drain(..)
                 .map(|(_, bytes)| bytes)
                 .sum::<usize>();
+            self.empty.store(true, Ordering::Release);
             inner.events.shrink_to(0);
             total
         };

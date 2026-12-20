@@ -187,12 +187,16 @@ pub(super) fn clear_and_broadcast_seek(
     }
 }
 
-pub(super) fn note_packet_position(state: &DemuxThreadState, stream_index: usize, packet: &Packet) {
+pub(super) fn note_packet_position(
+    state: &DemuxThreadState,
+    positions: &mut (Option<f64>, Option<f64>),
+    stream_index: usize,
+    packet: &Packet,
+) {
     let timestamp = packet.pts().or_else(|| packet.dts());
     let Some(timestamp) = timestamp else {
         return;
     };
-    let mut positions = crate::sync::lock_or_recover(&state.stream_positions);
     if state
         .video_stream
         .as_ref()
@@ -212,9 +216,8 @@ pub(super) fn note_packet_position(state: &DemuxThreadState, stream_index: usize
     }
 }
 
-pub(super) fn current_stream_pts(state: &DemuxThreadState) -> Option<f64> {
-    let positions = crate::sync::lock_or_recover(&state.stream_positions);
-    match *positions {
+pub(super) fn current_stream_pts(positions: (Option<f64>, Option<f64>)) -> Option<f64> {
+    match positions {
         (Some(video), Some(audio)) => Some(video.min(audio)),
         (Some(video), None) => Some(video),
         (None, Some(audio)) => Some(audio),
@@ -222,9 +225,8 @@ pub(super) fn current_stream_pts(state: &DemuxThreadState) -> Option<f64> {
     }
 }
 
-pub(super) fn max_stream_pts(state: &DemuxThreadState) -> Option<f64> {
-    let positions = crate::sync::lock_or_recover(&state.stream_positions);
-    match *positions {
+pub(super) fn max_stream_pts(positions: (Option<f64>, Option<f64>)) -> Option<f64> {
+    match positions {
         (Some(video), Some(audio)) => Some(video.max(audio)),
         (Some(video), None) => Some(video),
         (None, Some(audio)) => Some(audio),
@@ -232,14 +234,22 @@ pub(super) fn max_stream_pts(state: &DemuxThreadState) -> Option<f64> {
     }
 }
 
-pub(super) fn resume_position_after_reopen(state: &DemuxThreadState) -> f64 {
-    current_stream_pts(state)
+pub(super) fn resume_position_after_reopen(
+    state: &DemuxThreadState,
+    positions: (Option<f64>, Option<f64>),
+) -> f64 {
+    current_stream_pts(positions)
         .unwrap_or_else(|| *crate::sync::lock_or_recover(&state.last_seek_target_seconds))
 }
 
-pub(super) fn reset_positions_for_seek(state: &DemuxThreadState, target_seconds: f64) {
+pub(super) fn reset_positions_for_seek(
+    state: &DemuxThreadState,
+    local_positions: &mut (Option<f64>, Option<f64>),
+    target_seconds: f64,
+) {
     *crate::sync::lock_or_recover(&state.last_seek_target_seconds) = target_seconds;
     *crate::sync::lock_or_recover(&state.stream_positions) = (None, None);
+    *local_positions = (None, None);
 }
 
 pub(super) fn broadcast_reconnect(state: &DemuxThreadState, discard_before_seconds: Option<f64>) {
@@ -275,6 +285,7 @@ pub(super) fn process_control(
     state: &DemuxThreadState,
     control: DemuxControl,
     eof: &mut bool,
+    local_positions: &mut (Option<f64>, Option<f64>),
 ) -> bool {
     match control {
         DemuxControl::Seek {
@@ -321,7 +332,7 @@ pub(super) fn process_control(
             let succeeded = result.is_ok();
             if succeeded {
                 *eof = false;
-                reset_positions_for_seek(state, target_seconds);
+                reset_positions_for_seek(state, local_positions, target_seconds);
                 clear_and_broadcast_seek(state, target_seconds, generation, cache_leading_frames);
             } else if let Err(error) = &result {
                 // Seek 失敗時は DemuxEvent::Error を確定送出するため eof=true へ遷移させ、
@@ -389,6 +400,7 @@ pub(super) fn process_control(
                     *ictx = reopened;
                     *eof = false;
                     *crate::sync::lock_or_recover(&state.stream_positions) = (None, None);
+                    *local_positions = (None, None);
                     let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     for (_, queue) in [&state.video_stream, &state.audio_stream]
                         .into_iter()

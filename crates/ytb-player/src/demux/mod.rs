@@ -80,6 +80,8 @@ pub(super) struct DemuxThreadState {
     pub(super) video_time_base: Option<ffmpeg::Rational>,
     pub(super) audio_time_base: Option<ffmpeg::Rational>,
     pub(super) last_seek_target_seconds: Mutex<f64>,
+    /// 定常経路の PTS 更新は `run_demux_thread` の `local_positions` で行い、
+    /// 本フィールドはシーク・再接続境界での同期リセットとテスト検証用に保持する。
     pub(super) stream_positions: Mutex<(Option<f64>, Option<f64>)>,
     #[cfg(test)]
     pub(super) after_reopen_for_reconnect_hook: Option<AfterReopenForReconnectHook>,
@@ -524,6 +526,7 @@ fn run_demux_thread(
     control_rx: mpsc::Receiver<DemuxControl>,
 ) {
     let mut eof = false;
+    let mut local_positions: (Option<f64>, Option<f64>) = (None, None);
     let mut reconnect = ReconnectTracker::default();
     loop {
         if state.cancel.load(Ordering::Acquire) {
@@ -532,7 +535,9 @@ fn run_demux_thread(
         if eof {
             match control_rx.recv() {
                 Ok(control) => {
-                    if process_control(&mut ictx, &state, control, &mut eof) || eof {
+                    if process_control(&mut ictx, &state, control, &mut eof, &mut local_positions)
+                        || eof
+                    {
                         reconnect.reset_all();
                     }
                 }
@@ -543,7 +548,7 @@ fn run_demux_thread(
         let mut received_any_control = false;
         while let Ok(control) = control_rx.try_recv() {
             received_any_control = true;
-            if process_control(&mut ictx, &state, control, &mut eof) || eof {
+            if process_control(&mut ictx, &state, control, &mut eof, &mut local_positions) || eof {
                 reconnect.reset_all();
             }
         }
@@ -558,7 +563,14 @@ fn run_demux_thread(
             if !received_any_control {
                 match control_rx.recv_timeout(RECONNECT_BACKOFF_POLL_INTERVAL) {
                     Ok(control) => {
-                        if process_control(&mut ictx, &state, control, &mut eof) || eof {
+                        if process_control(
+                            &mut ictx,
+                            &state,
+                            control,
+                            &mut eof,
+                            &mut local_positions,
+                        ) || eof
+                        {
                             reconnect.reset_all();
                         }
                     }
@@ -581,8 +593,8 @@ fn run_demux_thread(
                 .clone()
                 .unwrap_or_else(|| "入力読み取りが中断されました".to_string());
             let resume_target = reconnect.resume_target_for_pending(
-                current_stream_pts(&state),
-                resume_position_after_reopen(&state),
+                current_stream_pts(local_positions),
+                resume_position_after_reopen(&state, local_positions),
             );
             let episode = reconnect.episodes.max(1);
             match attempt_reconnect_episode(
@@ -593,6 +605,7 @@ fn run_demux_thread(
                 episode,
             ) {
                 ReconnectEpisodeOutcome::Reconnected => {
+                    local_positions = (None, None);
                     reconnect.needs_reopen = false;
                     reconnect.pending_origin_error = None;
                 }
@@ -635,9 +648,13 @@ fn run_demux_thread(
                     None
                 };
                 if let Some(queue) = target {
-                    note_packet_position(&state, index, &packet);
-                    reconnect.note_premature_eof_recheck_progress(max_stream_pts(&state));
-                    reconnect.note_packet_progress(state.is_live, current_stream_pts(&state));
+                    note_packet_position(&state, &mut local_positions, index, &packet);
+                    if reconnect.premature_eof_recheck_pending {
+                        reconnect
+                            .note_premature_eof_recheck_progress(max_stream_pts(local_positions));
+                    }
+                    reconnect
+                        .note_packet_progress(state.is_live, current_stream_pts(local_positions));
                     // 片側キューのバックプレッシャで他方ストリームを読めなくなる
                     // 循環待ちを避ける。相手キューが空の間だけ通常上限の 4 倍まで
                     // 読み進め、音声 clock が進めば映像キュー側の解放へ繋げる。
@@ -649,12 +666,12 @@ fn run_demux_thread(
                         state
                             .audio_stream
                             .as_ref()
-                            .is_some_and(|(_, audio_queue)| audio_queue.is_empty())
+                            .is_some_and(|(_, audio_queue)| audio_queue.is_empty_atomic())
                     } else {
                         state
                             .video_stream
                             .as_ref()
-                            .is_some_and(|(_, video_queue)| video_queue.is_empty())
+                            .is_some_and(|(_, video_queue)| video_queue.is_empty_atomic())
                     };
                     let overflow_capacity = other_starving.then(|| {
                         state
@@ -678,14 +695,14 @@ fn run_demux_thread(
                     continue;
                 }
                 let is_remote = is_remote_http_location(&state.input.location);
-                let current_pts = current_stream_pts(&state);
+                let current_pts = current_stream_pts(local_positions);
                 let latest_position = current_pts
-                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                    .unwrap_or_else(|| resume_position_after_reopen(&state, local_positions))
                     .max(0.0);
                 // 複合コンテナで片側トラック（例: 音声）だけ先に終わっても、他方トラックが
                 // コンテナ終端付近まで読めていれば真の EOF のため max_stream_pts で判定する。
-                let eof_position = max_stream_pts(&state)
-                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                let eof_position = max_stream_pts(local_positions)
+                    .unwrap_or_else(|| resume_position_after_reopen(&state, local_positions))
                     .max(0.0);
                 let premature = is_premature_remote_eof(
                     is_remote,
@@ -737,6 +754,7 @@ fn run_demux_thread(
                     reconnect.episodes,
                 ) {
                     ReconnectEpisodeOutcome::Reconnected => {
+                        local_positions = (None, None);
                         reconnect.needs_reopen = false;
                         reconnect.pending_origin_error = None;
                     }
@@ -760,12 +778,12 @@ fn run_demux_thread(
                     continue;
                 }
                 let error_text = redact_manifest_error_text(&error.to_string());
-                let current_pts = current_stream_pts(&state);
+                let current_pts = current_stream_pts(local_positions);
                 let latest_position = current_pts
-                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                    .unwrap_or_else(|| resume_position_after_reopen(&state, local_positions))
                     .max(0.0);
-                let eof_position = max_stream_pts(&state)
-                    .unwrap_or_else(|| resume_position_after_reopen(&state))
+                let eof_position = max_stream_pts(local_positions)
+                    .unwrap_or_else(|| resume_position_after_reopen(&state, local_positions))
                     .max(0.0);
                 // 評価順: near_eof -> 確定 HTTP 4xx -> 非リモート即エラー -> reconnect_episodes 上限
                 let near_eof = !state.is_live
@@ -824,6 +842,7 @@ fn run_demux_thread(
                     reconnect.episodes,
                 ) {
                     ReconnectEpisodeOutcome::Reconnected => {
+                        local_positions = (None, None);
                         reconnect.needs_reopen = false;
                         reconnect.pending_origin_error = None;
                     }
