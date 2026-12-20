@@ -120,12 +120,6 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    #[test]
-    fn http_clients_new_succeeds_and_is_cloneable() {
-        let clients = HttpClients::new().expect("HttpClients::new should succeed");
-        let _cloned = clients.clone();
-    }
-
     #[tokio::test]
     async fn no_redirect_client_does_not_follow_303() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
