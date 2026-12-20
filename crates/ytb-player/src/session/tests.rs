@@ -6257,3 +6257,573 @@ fn pr16_forward_frame_step_cache_hit_guards_live_increments_seek_seq_and_notifie
     );
     session.stop_current_playback(true);
 }
+
+#[tokio::test]
+async fn pr07_paused_session_handles_render_failure_on_state_notify_without_resume() {
+    let session = session();
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        10.0,
+    );
+    session.finish_load(0, track, 10.0);
+    let pause_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("pause"),
+                Value::Bool(true),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(pause_res.response.error, "success");
+    assert!(!session.position_notifier_active());
+
+    let mut rx = session.subscribe();
+    session.start_position_notifier();
+    session
+        .window_link()
+        .report_render_failure("simulated gpu device lost".to_string());
+    session.notify_state_change();
+
+    let saw_error = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(SessionEvent::Broadcast(value))
+                    if value.get("event").and_then(Value::as_str) == Some("end-file")
+                        && value.get("reason").and_then(Value::as_str) == Some("error") =>
+                {
+                    break true;
+                }
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .expect("一時停止中でも状態通知経由でエラー終了が配信されること");
+    assert!(saw_error);
+    {
+        let core = session.core.lock().expect("session core poisoned");
+        assert!(core.pause, "エラー検知時に一時停止を解除しないこと");
+        assert!(core.playback.is_none());
+    }
+    assert!(session.window_link().session_playback_error());
+    session.request_shutdown();
+}
+
+#[test]
+fn pr08_fallback_reload_skips_window_and_observer_updates_when_generation_stale() {
+    let session = session();
+    let obs_pause = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("observe_property"),
+                serde_json::json!(1),
+                Value::from("pause"),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(obs_pause.response.error, "success");
+    let obs_cache = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("observe_property"),
+                serde_json::json!(2),
+                Value::from("paused-for-cache"),
+            ],
+            request_id: Some(2),
+        },
+    );
+    assert_eq!(obs_cache.response.error, "success");
+
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.generation = 5;
+        core.pause = true;
+    }
+    session.window_link().set_paused(true);
+    session.sync_window_overlay_snapshot();
+
+    let res = session.trigger_fallback_reload_for_test(
+        "https://www.youtube.com/watch?v=stale".to_string(),
+        4,
+        true,
+        true,
+    );
+    assert_eq!(res.response.error, "success");
+    assert!(
+        res.events.is_empty(),
+        "旧世代 FallbackReload では observer イベントを送出しないこと"
+    );
+    assert!(session.window_link().overlay_snapshot().pause);
+    let core = session.core.lock().expect("session core poisoned");
+    assert_eq!(core.generation, 5);
+    assert!(core.active_load_cancel.is_none());
+}
+
+#[test]
+fn pr09_concurrent_volume_speed_pause_keep_core_playback_and_overlay_snapshot_consistent() {
+    let session = session();
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        30.0,
+    );
+    session.finish_load(0, track, 30.0);
+
+    let s_vol = Arc::clone(&session);
+    let t_vol = std::thread::spawn(move || {
+        for i in 0..200 {
+            let v = (i * 3 % 150) as f64;
+            let _ = s_vol.handle_command(
+                1,
+                CommandRequest {
+                    command: vec![
+                        Value::from("set_property"),
+                        Value::from("volume"),
+                        serde_json::json!(v),
+                    ],
+                    request_id: None,
+                },
+            );
+        }
+    });
+    let s_spd = Arc::clone(&session);
+    let t_spd = std::thread::spawn(move || {
+        for i in 0..200 {
+            let sp = 0.5 + (i % 8) as f64 * 0.5;
+            let _ = s_spd.handle_command(
+                2,
+                CommandRequest {
+                    command: vec![
+                        Value::from("set_property"),
+                        Value::from("speed"),
+                        serde_json::json!(sp),
+                    ],
+                    request_id: None,
+                },
+            );
+        }
+    });
+    let s_pause = Arc::clone(&session);
+    let t_pause = std::thread::spawn(move || {
+        for i in 0..200 {
+            let _ = s_pause.handle_command(
+                3,
+                CommandRequest {
+                    command: vec![
+                        Value::from("set_property"),
+                        Value::from("pause"),
+                        Value::Bool(i % 2 == 0),
+                    ],
+                    request_id: None,
+                },
+            );
+        }
+    });
+    t_vol.join().expect("volume thread");
+    t_spd.join().expect("speed thread");
+    t_pause.join().expect("pause thread");
+
+    let (core_vol, core_spd, core_pause, playback) = {
+        let core = session.core.lock().expect("session core poisoned");
+        (
+            core.volume,
+            core.speed,
+            core.pause,
+            core.playback.clone().expect("playback attached"),
+        )
+    };
+    let snap = session.window_link().overlay_snapshot();
+    let ctrl = playback.control();
+    assert_eq!(ctrl.volume, core_vol);
+    assert_eq!(snap.volume, core_vol);
+    assert_eq!(ctrl.speed, core_spd);
+    assert_eq!(snap.speed, core_spd);
+    assert_eq!(ctrl.paused, core_pause);
+    assert_eq!(snap.pause, core_pause);
+    assert_eq!(session.window_link().playback_paused(), core_pause);
+    assert_eq!(session.window_link().playback_speed(), core_spd);
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn pr09_finish_media_load_and_hdr_updates_apply_latest_core_state_atomically() {
+    struct HandshakeNullSink {
+        inner: NullAudioSink,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl AudioSink for HandshakeNullSink {
+        fn spec(&self) -> crate::model::AudioSpec {
+            self.inner.spec()
+        }
+
+        fn start(
+            &self,
+            playback: Arc<PlaybackShared>,
+            on_eof: Box<dyn Fn(u64) + Send>,
+        ) -> Result<AudioSinkHandle, YtbError> {
+            self.inner.start(playback, on_eof)
+        }
+
+        fn supports_output_device(&self, _device_name: &str) -> bool {
+            true
+        }
+
+        fn start_on_device(
+            &self,
+            playback: Arc<PlaybackShared>,
+            device_name: &str,
+            on_eof: Box<dyn Fn(u64) + Send>,
+        ) -> Result<AudioSinkHandle, YtbError> {
+            if let Some(tx) = self.entered_tx.lock().expect("entered_tx poisoned").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().expect("release_rx poisoned").take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("release signal");
+            }
+            self.inner.start_on_device(playback, device_name, on_eof)
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let sink = Arc::new(HandshakeNullSink {
+        inner: NullAudioSink::new(),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let session = Arc::new(PlayerSession::new(
+        sink,
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    ));
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        3.0,
+    );
+    let media = LoadedMedia {
+        audio_track: Some(track),
+        streaming_audio: None,
+        video: None,
+        duration: 3.0,
+        is_live: false,
+        live_pts_anchor: None,
+        demux_reconnect: None,
+        title: "pr09-atomic".to_string(),
+        subtitles: Vec::new(),
+    };
+
+    let loader_session = Arc::clone(&session);
+    let loader = std::thread::spawn(move || {
+        loader_session.finish_media_load(0, media, 0.0, false, Vec::new());
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("start_on_device entered");
+
+    for (prop, val) in [
+        ("volume", serde_json::json!(42.0)),
+        ("speed", serde_json::json!(2.0)),
+        ("pause", Value::Bool(true)),
+        ("mute", Value::Bool(true)),
+    ] {
+        let res = session.handle_command(
+            1,
+            CommandRequest {
+                command: vec![Value::from("set_property"), Value::from(prop), val],
+                request_id: None,
+            },
+        );
+        assert_eq!(res.response.error, "success");
+    }
+    session.configure_hdr_options(ToneMapping::Mobius, true);
+
+    release_tx.send(()).expect("release signal sent");
+    loader.join().expect("loader join");
+
+    let playback = session
+        .core
+        .lock()
+        .expect("session core poisoned")
+        .playback
+        .clone()
+        .expect("playback attached");
+    let ctrl = playback.control();
+    let snap = session.window_link().overlay_snapshot();
+    assert_eq!(ctrl.volume, 42.0);
+    assert_eq!(snap.volume, 42.0);
+    assert_eq!(ctrl.speed, 2.0);
+    assert_eq!(snap.speed, 2.0);
+    assert_eq!(session.window_link().playback_speed(), 2.0);
+    assert!(ctrl.paused);
+    assert!(snap.pause);
+    assert!(session.window_link().playback_paused());
+    assert!(ctrl.muted);
+    assert!(snap.mute);
+    assert_eq!(
+        session.window_link().hdr_options(),
+        (ToneMapping::Mobius, true)
+    );
+    assert_eq!(
+        session.window_link().media_title().as_deref(),
+        Some("pr09-atomic")
+    );
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn pr10_set_property_volume_clamps_range_and_rejects_non_finite() {
+    let session = session();
+    let high = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("volume"),
+                serde_json::json!(999.0),
+            ],
+            request_id: Some(1),
+        },
+    );
+    assert_eq!(high.response.error, "success");
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(MAX_VOLUME_PERCENT))
+    );
+
+    let low = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("volume"),
+                serde_json::json!(-50.0),
+            ],
+            request_id: Some(2),
+        },
+    );
+    assert_eq!(low.response.error, "success");
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(0.0))
+    );
+
+    let invalid = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("set_property"),
+                Value::from("volume"),
+                Value::from("NaN"),
+            ],
+            request_id: Some(3),
+        },
+    );
+    assert_ne!(invalid.response.error, "success");
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(0.0))
+    );
+}
+
+#[test]
+fn pr10_new_with_ytdl_sanitizes_out_of_range_and_non_finite_volume() {
+    let make = |volume: f64| {
+        PlayerSession::new_with_ytdl(
+            Arc::new(NullAudioSink::new()),
+            true,
+            volume,
+            1.0,
+            "auto".to_string(),
+            YtdlOptions::default(),
+        )
+    };
+    assert_eq!(
+        make(500.0).property_value("volume"),
+        Some(serde_json::json!(MAX_VOLUME_PERCENT))
+    );
+    assert_eq!(
+        make(-20.0).property_value("volume"),
+        Some(serde_json::json!(0.0))
+    );
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            make(non_finite).property_value("volume"),
+            Some(serde_json::json!(100.0))
+        );
+    }
+}
+
+#[test]
+fn pr14_spawn_load_thread_failure_invokes_fail_load() {
+    let session = session();
+    let mut rx = session.subscribe();
+    let generation = {
+        let core = session.core.lock().expect("session core poisoned");
+        core.generation
+    };
+    session.spawn_load_thread_with(
+        generation,
+        || {},
+        |_task| Err(std::io::Error::other("simulated thread exhaustion")),
+    );
+    assert!(session.window_link().session_playback_error());
+    let mut saw_error_end_file = false;
+    while let Ok(event) = rx.try_recv() {
+        if let SessionEvent::Broadcast(value) = event {
+            if value.get("event").and_then(Value::as_str) == Some("end-file")
+                && value.get("reason").and_then(Value::as_str) == Some("error")
+            {
+                saw_error_end_file = true;
+            }
+        }
+    }
+    assert!(
+        saw_error_end_file,
+        "スレッド起動失敗時に fail_load 経由で end-file(error) が送出されること"
+    );
+}
+
+#[test]
+fn pr15_on_eof_loop_spawn_failure_falls_back_to_finalize_eof_without_panic() {
+    let session = session();
+    let track = test_audio_track(
+        crate::model::AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        2.0,
+    );
+    session.finish_load(0, track, 2.0);
+    let (generation, audio_epoch) = {
+        let core = session.core.lock().expect("session core poisoned");
+        let playback = core.playback.as_ref().expect("playback");
+        let epoch = playback.seek_epoch();
+        // 終端到達済みの AudioClock 状態にする。
+        let total = (2.0 * 48_000.0) as u64;
+        playback.clock.seek_to(2.0, total);
+        assert!(playback.is_eof());
+        (core.generation, epoch)
+    };
+    session.spawn_loop_seek_with(generation, Some(audio_epoch), 0.0, 1.5, 0, |_task| {
+        Err(std::io::Error::other("simulated loop thread failure"))
+    });
+    assert!(
+        session
+            .core
+            .lock()
+            .expect("session core poisoned")
+            .eof_reached,
+        "ループシークスレッド起動失敗時は finalize_eof へ退避し EOF を失わないこと"
+    );
+    session.stop_current_playback(true);
+}
+
+#[test]
+fn pr17_spawn_manifest_load_works_outside_tokio_runtime() {
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "Tokio ランタイム外で実行すること"
+    );
+    let session = session();
+    let mut rx = session.subscribe();
+    let manifest = StreamManifest {
+        original_url: "https://www.youtube.com/watch?v=pr17".to_string(),
+        title: "pr17".to_string(),
+        duration_seconds: 0.0,
+        is_live: false,
+        format_expression: "best".to_string(),
+        selected_format_id: "0".to_string(),
+        video: None,
+        audio: None,
+        subtitles: Vec::new(),
+        expires_at_unix: None,
+        resolution_args: Vec::new(),
+    };
+    session.spawn_manifest_load(0, manifest, 0.0, false);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_end_file_error = false;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(SessionEvent::Broadcast(value))
+                if value.get("event").and_then(Value::as_str) == Some("end-file")
+                    && value.get("reason").and_then(Value::as_str) == Some("error") =>
+            {
+                saw_end_file_error = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => {
+                std::thread::yield_now();
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_end_file_error,
+        "Tokio 外でも spawn_manifest_load が panic せずスレッド実行して fail_load へ到達すること"
+    );
+}
+
+#[test]
+fn pr18_recovery_progress_accumulates_advance_at_high_speed_up_to_16x() {
+    let mut progress = StreamRetryRecoveryProgress::default();
+    let start = Instant::now();
+    assert!(!progress.note_active_tick(start, 0.0, 16.0, false));
+    // dt=0.5s, speed=16.0 -> max_continuous = 0.5 * 16.0 * 2.0 + 0.5 = 16.5s
+    // 16x で 0.5s 経過したときの進行 8.0s が切り捨てられず蓄積されること。
+    let mut recovered = false;
+    for step in 1..=121 {
+        let now = start + Duration::from_millis(500 * step);
+        let pos = 8.0 * step as f64;
+        if progress.note_active_tick(now, pos, 16.0, false) {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "16x 再生時の連続進行量が上限クランプ 4x で棄却されず安定回復へ到達すること"
+    );
+
+    // 1 ステップで 16x の許容範囲（max_continuous=16.5s）を超える不連続ジャンプは除外される。
+    let mut jump = StreamRetryRecoveryProgress::default();
+    let t0 = Instant::now();
+    assert!(!jump.note_active_tick(t0, 0.0, 16.0, false));
+    assert!(!jump.note_active_tick(t0 + Duration::from_secs(60), 1000.0, 16.0, false));
+}
+
+#[test]
+fn pr19_configure_cache_options_falls_back_to_default_on_non_finite_wheel_delta() {
+    let session = session();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        session.configure_cache_options(None, None, bad);
+        assert_eq!(session.cache_options().2, 5.0);
+    }
+    session.configure_cache_options(None, None, 0.5);
+    assert_eq!(session.cache_options().2, 1.0);
+    session.configure_cache_options(None, None, 25.0);
+    assert_eq!(session.cache_options().2, 20.0);
+    session.configure_cache_options(None, None, 7.5);
+    assert_eq!(session.cache_options().2, 7.5);
+}

@@ -78,8 +78,8 @@ pub const VOLUME_LABEL_WIDTH_LOGICAL: f64 = 38.0;
 pub const LIVE_BADGE_WIDTH_LOGICAL: f64 = 50.0;
 /// 「ライブ先頭へ」ボタンの論理幅（px）。
 pub const JUMP_TO_LIVE_WIDTH_LOGICAL: f64 = 96.0;
-/// 音量スライダー上限（%）。
-pub const MAX_VOLUME_PERCENT: f64 = 130.0;
+/// 音量スライダー上限（%）。実体は共有層 `crate::model` に置く。
+pub use crate::model::MAX_VOLUME_PERCENT;
 /// 前後スキップボタンの移動秒数（D1 固定定数）。
 pub const SEEK_SKIP_SECONDS: f64 = 5.0;
 

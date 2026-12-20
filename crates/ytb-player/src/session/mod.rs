@@ -12,7 +12,7 @@ use crate::decode::StreamingAudioDecodeHandle;
 use crate::error::redact_manifest_error_text;
 use crate::ffmpeg::VideoPlaybackHandle;
 use crate::hdr::ToneMapping;
-use crate::model::{AudioTrack, HwDecodeMode, StreamErrorStage};
+use crate::model::{AudioTrack, HwDecodeMode, StreamErrorStage, MAX_VOLUME_PERCENT};
 use crate::protocol::CommandResponse;
 use crate::render::GpuYuvRenderer;
 use crate::subtitle::SubtitleTrack;
@@ -111,7 +111,7 @@ impl StreamRetryRecoveryProgress {
             if !is_live && position.is_finite() {
                 if let Some(prev_pos) = self.last_position {
                     let delta = position - prev_pos;
-                    let max_continuous = dt.as_secs_f64() * speed.clamp(0.25, 4.0) * 2.0 + 0.5;
+                    let max_continuous = dt.as_secs_f64() * speed.clamp(0.25, 16.0) * 2.0 + 0.5;
                     if delta > 0.0 && delta <= max_continuous {
                         self.active_advance_seconds += delta;
                     }
@@ -242,6 +242,11 @@ impl PlayerSession {
     ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, MAX_VOLUME_PERCENT)
+        } else {
+            100.0
+        };
         let speed = if speed.is_finite() && speed > 0.0 {
             speed.clamp(0.1, 16.0)
         } else {
@@ -321,28 +326,28 @@ impl PlayerSession {
 
     /// 窓スレッド用の軽量オーバーレイスナップショットを現行 `SessionCore` から同期する。
     pub(super) fn sync_window_overlay_snapshot(&self) {
-        let (pause, duration, volume, mute, speed, is_live, sid, sub_tracks) = {
-            let core = crate::sync::lock_or_recover(&self.core);
-            let tracks = core
-                .subtitles
-                .iter()
-                .map(|track| OverlaySubTrack {
-                    id: track.id,
-                    language: track.language.clone(),
-                    automatic: track.automatic,
-                })
-                .collect();
-            (
-                core.pause,
-                core.duration,
-                core.volume,
-                core.mute,
-                core.speed,
-                core.is_live,
-                core.sid,
-                tracks,
-            )
-        };
+        let core = crate::sync::lock_or_recover(&self.core);
+        self.sync_window_overlay_snapshot_locked(&core);
+    }
+
+    /// 呼び出し元が保持中の `SessionCore` ロック配下から窓スナップショットを原子的に同期する。
+    fn sync_window_overlay_snapshot_locked(&self, core: &SessionCore) {
+        let tracks = core
+            .subtitles
+            .iter()
+            .map(|track| OverlaySubTrack {
+                id: track.id,
+                language: track.language.clone(),
+                automatic: track.automatic,
+            })
+            .collect();
+        let pause = core.pause;
+        let duration = core.duration;
+        let volume = core.volume;
+        let mute = core.mute;
+        let speed = core.speed;
+        let is_live = core.is_live;
+        let sid = core.sid;
         self.window_link.update_overlay_snapshot(|snap| {
             snap.pause = pause;
             snap.duration = duration;
@@ -351,7 +356,7 @@ impl PlayerSession {
             snap.speed = speed;
             snap.is_live = is_live;
             snap.sid = sid;
-            snap.sub_tracks = sub_tracks;
+            snap.sub_tracks = tracks;
         });
     }
 
@@ -369,12 +374,13 @@ impl PlayerSession {
             let mut core = crate::sync::lock_or_recover(&self.core);
             core.tone_mapping = tone_mapping;
             core.hdr_compute_peak = hdr_compute_peak;
+            self.window_link
+                .set_hdr_options_no_wake(tone_mapping, hdr_compute_peak);
+            if let Some(video) = core.video.as_ref() {
+                video.shared().set_hdr_compute_peak(hdr_compute_peak);
+            }
         }
-        self.window_link
-            .set_hdr_options(tone_mapping, hdr_compute_peak);
-        if let Some(video) = crate::sync::lock_or_recover(&self.core).video.as_ref() {
-            video.shared().set_hdr_compute_peak(hdr_compute_peak);
-        }
+        self.window_link.wake();
         self.notify_state_change();
     }
 
@@ -399,7 +405,11 @@ impl PlayerSession {
         let mut core = crate::sync::lock_or_recover(&self.core);
         core.demuxer_max_bytes = demuxer_max_bytes;
         core.demuxer_max_back_bytes = demuxer_max_back_bytes;
-        core.wheel_volume_delta = wheel_volume_delta.clamp(1.0, 20.0);
+        core.wheel_volume_delta = if wheel_volume_delta.is_finite() {
+            wheel_volume_delta.clamp(1.0, 20.0)
+        } else {
+            5.0
+        };
         drop(core);
         self.notify_state_change();
     }
@@ -456,16 +466,17 @@ impl PlayerSession {
         if !ticks.is_finite() || ticks == 0.0 {
             return;
         }
-        let (playback, volume) = {
+        let volume = {
             let mut core = crate::sync::lock_or_recover(&self.core);
+            // ホイール操作上限 100.0 は既存契約（p9c_input_001）のため維持する。
             let volume = (core.volume + core.wheel_volume_delta * ticks).clamp(0.0, 100.0);
             core.volume = volume;
-            (core.playback.clone(), volume)
+            if let Some(playback) = &core.playback {
+                playback.set_volume(volume);
+            }
+            self.sync_window_overlay_snapshot_locked(&core);
+            volume
         };
-        if let Some(playback) = playback {
-            playback.set_volume(volume);
-        }
-        self.sync_window_overlay_snapshot();
         self.emit_events(
             self.observer_events(ObservableProperty::Volume, serde_json::json!(volume)),
         );
@@ -475,8 +486,8 @@ impl PlayerSession {
         if !raw_volume.is_finite() {
             return;
         }
-        let volume = raw_volume.clamp(0.0, 130.0);
-        let (playback, unmuted) = {
+        let volume = raw_volume.clamp(0.0, MAX_VOLUME_PERCENT);
+        let unmuted = {
             let mut core = crate::sync::lock_or_recover(&self.core);
             core.volume = volume;
             let unmuted = if volume > 0.0 && core.mute {
@@ -485,15 +496,15 @@ impl PlayerSession {
             } else {
                 false
             };
-            (core.playback.clone(), unmuted)
-        };
-        if let Some(playback) = playback {
-            playback.set_volume(volume);
-            if unmuted {
-                playback.set_muted(false);
+            if let Some(playback) = &core.playback {
+                playback.set_volume(volume);
+                if unmuted {
+                    playback.set_muted(false);
+                }
             }
-        }
-        self.sync_window_overlay_snapshot();
+            self.sync_window_overlay_snapshot_locked(&core);
+            unmuted
+        };
         let mut events =
             self.observer_events(ObservableProperty::Volume, serde_json::json!(volume));
         if unmuted {
@@ -503,15 +514,15 @@ impl PlayerSession {
     }
 
     fn toggle_mute_from_window_input(&self) {
-        let (playback, mute) = {
+        let mute = {
             let mut core = crate::sync::lock_or_recover(&self.core);
             core.mute = !core.mute;
-            (core.playback.clone(), core.mute)
+            if let Some(playback) = &core.playback {
+                playback.set_muted(core.mute);
+            }
+            self.sync_window_overlay_snapshot_locked(&core);
+            core.mute
         };
-        if let Some(playback) = playback {
-            playback.set_muted(mute);
-        }
-        self.sync_window_overlay_snapshot();
         self.emit_events(self.observer_events(ObservableProperty::Mute, Value::Bool(mute)));
     }
 
@@ -544,60 +555,70 @@ impl PlayerSession {
     }
 
     fn apply_pause_from_window_input(&self, target_pause: Option<bool>) {
-        let Some((pause, playback, video, cache_update)) = ({
-            let mut core = crate::sync::lock_or_recover(&self.core);
-            let pause = target_pause.unwrap_or(!core.pause);
-            // keep-open=yes 契約では EOF 待機中にシークなしで再生状態へ戻さない。
-            if (target_pause.is_some() && pause == core.pause) || (!pause && core.eof_reached) {
-                None
-            } else {
-                if pause {
-                    core.fallback_base = fallback_position(&core);
-                } else {
-                    core.fallback_started = Instant::now();
-                }
-                core.pause = pause;
-                core.last_time_pos_emitted_at = None;
-                if let Some(progress) = core.stream_retry_recovery.as_mut() {
-                    progress.pause_tracking();
-                }
-                let cache_paused = paused_for_cache(&core);
-                let cache_update = if cache_paused != core.paused_for_cache {
-                    core.paused_for_cache = cache_paused;
-                    Some(Value::Bool(cache_paused))
-                } else {
+        let Some((pause, time_pos_update, cache_update, cache_edge_changed, window_paused_changed)) =
+            ({
+                let mut core = crate::sync::lock_or_recover(&self.core);
+                let pause = target_pause.unwrap_or(!core.pause);
+                // keep-open=yes 契約では EOF 待機中にシークなしで再生状態へ戻さない。
+                if (target_pause.is_some() && pause == core.pause) || (!pause && core.eof_reached) {
                     None
-                };
-                self.window_link.set_session_paused_for_cache(cache_paused);
-                Some((
-                    pause,
-                    core.playback.clone(),
-                    (!pause)
-                        .then(|| core.video.as_ref().map(|v| v.shared()))
-                        .flatten(),
-                    cache_update,
-                ))
-            }
-        }) else {
+                } else {
+                    if pause {
+                        core.fallback_base = fallback_position(&core);
+                    } else {
+                        core.fallback_started = Instant::now();
+                    }
+                    core.pause = pause;
+                    core.last_time_pos_emitted_at = None;
+                    if let Some(progress) = core.stream_retry_recovery.as_mut() {
+                        progress.pause_tracking();
+                    }
+                    let cache_paused = paused_for_cache(&core);
+                    let cache_update = if cache_paused != core.paused_for_cache {
+                        core.paused_for_cache = cache_paused;
+                        Some(Value::Bool(cache_paused))
+                    } else {
+                        None
+                    };
+                    let cache_edge_changed = self
+                        .window_link
+                        .set_session_paused_for_cache_no_wake(cache_paused);
+                    if !pause {
+                        if let Some(video) = core.video.as_ref() {
+                            let video_shared = video.shared();
+                            video_shared.set_frame_cache_enabled(false);
+                            video_shared.clear_frame_cache();
+                        }
+                    }
+                    if let Some(playback) = &core.playback {
+                        playback.set_paused(pause);
+                    }
+                    let window_paused_changed = self.window_link.set_paused_no_wake(pause);
+                    let time_pos_update = if pause {
+                        take_changed_time_pos_locked(&mut core)
+                    } else {
+                        None
+                    };
+                    self.sync_window_overlay_snapshot_locked(&core);
+                    Some((
+                        pause,
+                        time_pos_update,
+                        cache_update,
+                        cache_edge_changed,
+                        window_paused_changed,
+                    ))
+                }
+            })
+        else {
             return;
         };
-        if let Some(video_shared) = video {
-            video_shared.set_frame_cache_enabled(false);
-            video_shared.clear_frame_cache();
+        if cache_edge_changed {
+            self.window_link.notify_window_state_change();
         }
-        self.window_link.set_paused(pause);
-        if let Some(playback) = playback {
-            playback.set_paused(pause);
-        }
-        let time_pos_update = if pause {
-            let mut core = crate::sync::lock_or_recover(&self.core);
-            take_changed_time_pos_locked(&mut core)
-        } else {
-            None
-        };
-        self.sync_window_overlay_snapshot();
         self.notify_state_change();
-        self.window_link.wake();
+        if window_paused_changed {
+            self.window_link.wake();
+        }
         let mut events = self.observer_events(ObservableProperty::Pause, Value::Bool(pause));
         if let Some(position) = time_pos_update {
             events.extend(

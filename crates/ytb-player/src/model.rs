@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::ringbuf::SpscPcmRingBuffer;
 
+/// 音量パーセントの上限（%）。UI スライダー・IPC・CLI・音声描画で共有する。
+pub const MAX_VOLUME_PERCENT: f64 = 130.0;
+
 /// FFmpeg へ渡す 1 入力の場所、HTTP ヘッダ、lavf オプション。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaInput {

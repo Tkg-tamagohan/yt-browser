@@ -1752,10 +1752,10 @@ where
         fill_silence(data);
         return playback.is_eof();
     }
-    let volume = if control.muted {
+    let volume = if control.muted || !control.volume.is_finite() {
         0.0
     } else {
-        (control.volume / 100.0) as f32
+        (control.volume.clamp(0.0, crate::model::MAX_VOLUME_PERCENT) / 100.0) as f32
     };
     let rate_ratio = f64::from(playback.track.spec.sample_rate) / f64::from(output_sample_rate);
     let speed = control.speed.max(0.0) * rate_ratio;
@@ -3320,6 +3320,39 @@ mod tests {
         let _ = fill_output(&mut recovered_buf, &mem_playback, 2, 48_000);
         assert!(mem_playback.clock.consumed_frames() > 0);
         assert!(recovered_buf.iter().any(|&s| s > 0.0));
+    }
+
+    #[test]
+    fn pr10_audio_render_clamps_volume_and_silences_nan() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 1,
+        };
+        let track = AudioTrack {
+            spec,
+            samples: vec![0.5_f32; 64],
+            duration: 64.0 / 48_000.0,
+            title: "pr10-volume".to_string(),
+        };
+
+        let high = PlaybackShared::new(track.clone(), PlaybackControl::new(false, 500.0), 0.0);
+        high.mark_ready();
+        let mut high_buf = [0.0_f32; 8];
+        fill_output(&mut high_buf, &high, 1, 48_000);
+        let expected_high = 0.5_f32 * (crate::model::MAX_VOLUME_PERCENT / 100.0) as f32;
+        assert!(high_buf.iter().all(|&s| (s - expected_high).abs() < 1e-6));
+
+        let neg = PlaybackShared::new(track.clone(), PlaybackControl::new(false, -10.0), 0.0);
+        neg.mark_ready();
+        let mut neg_buf = [1.0_f32; 8];
+        fill_output(&mut neg_buf, &neg, 1, 48_000);
+        assert!(neg_buf.iter().all(|&s| s == 0.0));
+
+        let nan = PlaybackShared::new(track, PlaybackControl::new(false, f64::NAN), 0.0);
+        nan.mark_ready();
+        let mut nan_buf = [1.0_f32; 8];
+        fill_output(&mut nan_buf, &nan, 1, 48_000);
+        assert!(nan_buf.iter().all(|&s| s == 0.0));
     }
 
     #[test]

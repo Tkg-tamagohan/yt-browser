@@ -344,9 +344,14 @@ impl PlayerSession {
             return outcome(CommandResponse::property_unavailable(request_id));
         };
         let mut transitioned_to_paused = false;
-        let valid = match observable {
-            ObservableProperty::Pause => value.as_bool().map(|pause| {
-                let (playback, video, became_paused) = {
+        let mut captured_notify_value: Option<Value> = None;
+        let mut pause_cache_update: Option<Value> = None;
+        let mut pause_time_pos_update: Option<f64> = None;
+        let mut pause_cache_edge_changed = false;
+        let mut synced_snapshot_locked = false;
+        let valid =
+            match observable {
+                ObservableProperty::Pause => value.as_bool().map(|pause| {
                     let mut core = crate::sync::lock_or_recover(&self.core);
                     let became_paused = pause && !core.pause;
                     if became_paused {
@@ -362,169 +367,169 @@ impl PlayerSession {
                     }
                     core.pause = pause;
                     core.last_time_pos_emitted_at = None;
-                    (
-                        core.playback.clone(),
-                        (!pause)
-                            .then(|| core.video.as_ref().map(|v| v.shared()))
-                            .flatten(),
-                        became_paused,
-                    )
-                };
-                transitioned_to_paused = became_paused;
-                if let Some(video_shared) = video {
-                    video_shared.set_frame_cache_enabled(false);
-                    video_shared.clear_frame_cache();
-                }
-                self.window_link.set_paused(pause);
-                if let Some(playback) = playback {
-                    playback.set_paused(pause);
-                }
-            }),
-            ObservableProperty::Volume => {
-                value
+                    transitioned_to_paused = became_paused;
+                    if !pause {
+                        if let Some(video) = core.video.as_ref() {
+                            let video_shared = video.shared();
+                            video_shared.set_frame_cache_enabled(false);
+                            video_shared.clear_frame_cache();
+                        }
+                    }
+                    self.window_link.set_paused_no_wake(pause);
+                    if let Some(playback) = &core.playback {
+                        playback.set_paused(pause);
+                    }
+                    let cache_paused = paused_for_cache(&core);
+                    pause_cache_edge_changed = self
+                        .window_link
+                        .set_session_paused_for_cache_no_wake(cache_paused);
+                    if cache_paused != core.paused_for_cache {
+                        core.paused_for_cache = cache_paused;
+                        pause_cache_update = Some(Value::Bool(cache_paused));
+                    }
+                    if transitioned_to_paused {
+                        pause_time_pos_update = take_changed_time_pos_locked(&mut core);
+                    }
+                    self.sync_window_overlay_snapshot_locked(&core);
+                    synced_snapshot_locked = true;
+                    captured_notify_value = Some(Value::Bool(core.pause));
+                }),
+                ObservableProperty::Volume => value
                     .as_f64()
                     .filter(|volume| volume.is_finite())
                     .map(|volume| {
-                        let playback = {
-                            let mut core = crate::sync::lock_or_recover(&self.core);
-                            core.volume = volume;
-                            core.playback.clone()
-                        };
-                        if let Some(playback) = playback {
-                            playback.set_volume(volume);
+                        let clamped = volume.clamp(0.0, crate::model::MAX_VOLUME_PERCENT);
+                        let mut core = crate::sync::lock_or_recover(&self.core);
+                        core.volume = clamped;
+                        if let Some(playback) = &core.playback {
+                            playback.set_volume(clamped);
                         }
-                    })
-            }
-            ObservableProperty::Mute => parse_mpv_bool(&value).map(|mute| {
-                let playback = {
+                        self.sync_window_overlay_snapshot_locked(&core);
+                        synced_snapshot_locked = true;
+                        captured_notify_value = Some(serde_json::json!(core.volume));
+                    }),
+                ObservableProperty::Mute => parse_mpv_bool(&value).map(|mute| {
                     let mut core = crate::sync::lock_or_recover(&self.core);
                     core.mute = mute;
-                    core.playback.clone()
-                };
-                if let Some(playback) = playback {
-                    playback.set_muted(mute);
-                }
-            }),
-            ObservableProperty::AudioDevice => value
-                .as_str()
-                .filter(|device| !device.is_empty())
-                .and_then(|device| self.switch_audio_device(device).then_some(())),
-            ObservableProperty::YtdlFormat => value.as_str().map(|format| {
-                crate::sync::lock_or_recover(&self.core).ytdl_format = format.to_string();
-            }),
-            ObservableProperty::Speed => value
-                .as_f64()
-                .filter(|speed| speed.is_finite() && *speed > 0.0)
-                .map(|speed| {
-                    let clamped = speed.clamp(0.1, 16.0);
-                    let playback = {
+                    if let Some(playback) = &core.playback {
+                        playback.set_muted(mute);
+                    }
+                    self.sync_window_overlay_snapshot_locked(&core);
+                    synced_snapshot_locked = true;
+                    captured_notify_value = Some(Value::Bool(core.mute));
+                }),
+                ObservableProperty::AudioDevice => value
+                    .as_str()
+                    .filter(|device| !device.is_empty())
+                    .and_then(|device| self.switch_audio_device(device).then_some(())),
+                ObservableProperty::YtdlFormat => value.as_str().map(|format| {
+                    crate::sync::lock_or_recover(&self.core).ytdl_format = format.to_string();
+                }),
+                ObservableProperty::Speed => value
+                    .as_f64()
+                    .filter(|speed| speed.is_finite() && *speed > 0.0)
+                    .map(|speed| {
+                        let clamped = speed.clamp(0.1, 16.0);
                         let mut core = crate::sync::lock_or_recover(&self.core);
                         core.fallback_base = fallback_position(&core);
                         core.fallback_started = Instant::now();
                         core.speed = clamped;
-                        core.playback.clone()
-                    };
-                    self.window_link.set_speed(clamped);
-                    if let Some(playback) = playback {
-                        playback.set_speed(clamped);
-                    }
+                        self.window_link.set_speed_no_wake(clamped);
+                        if let Some(playback) = &core.playback {
+                            playback.set_speed(clamped);
+                        }
+                        self.sync_window_overlay_snapshot_locked(&core);
+                        synced_snapshot_locked = true;
+                        captured_notify_value = Some(serde_json::json!(core.speed));
+                    }),
+                ObservableProperty::AbLoopA => {
+                    self.set_ab_loop_value(value.clone(), true).then_some(())
+                }
+                ObservableProperty::AbLoopB => {
+                    self.set_ab_loop_value(value.clone(), false).then_some(())
+                }
+                ObservableProperty::Sid => self.set_sid_value(value.clone()).then_some(()),
+                ObservableProperty::Fullscreen => value.as_bool().map(|fullscreen| {
+                    self.window_link.set_fullscreen(fullscreen);
                 }),
-            ObservableProperty::AbLoopA => {
-                self.set_ab_loop_value(value.clone(), true).then_some(())
-            }
-            ObservableProperty::AbLoopB => {
-                self.set_ab_loop_value(value.clone(), false).then_some(())
-            }
-            ObservableProperty::Sid => self.set_sid_value(value.clone()).then_some(()),
-            ObservableProperty::Fullscreen => value.as_bool().map(|fullscreen| {
-                self.window_link.set_fullscreen(fullscreen);
-            }),
-            ObservableProperty::WindowMaximized => value.as_bool().map(|maximized| {
-                self.window_link.set_maximized(maximized);
-            }),
-            ObservableProperty::Ontop => value.as_bool().map(|ontop| {
-                self.window_link.set_ontop(ontop);
-            }),
-            ObservableProperty::Border => value.as_bool().map(|border| {
-                self.window_link.set_border(border);
-            }),
-            ObservableProperty::Geometry => value
-                .as_str()
-                .filter(|geometry| parse_geometry(geometry).is_ok())
-                .map(|geometry| {
-                    self.window_link
-                        .set_geometry((!geometry.is_empty()).then(|| geometry.to_string()));
+                ObservableProperty::WindowMaximized => value.as_bool().map(|maximized| {
+                    self.window_link.set_maximized(maximized);
                 }),
-            ObservableProperty::ToneMapping => {
-                value
+                ObservableProperty::Ontop => value.as_bool().map(|ontop| {
+                    self.window_link.set_ontop(ontop);
+                }),
+                ObservableProperty::Border => value.as_bool().map(|border| {
+                    self.window_link.set_border(border);
+                }),
+                ObservableProperty::Geometry => value
                     .as_str()
-                    .and_then(ToneMapping::parse)
-                    .map(|tone_mapping| {
-                        let hdr_compute_peak = {
+                    .filter(|geometry| parse_geometry(geometry).is_ok())
+                    .map(|geometry| {
+                        self.window_link
+                            .set_geometry((!geometry.is_empty()).then(|| geometry.to_string()));
+                    }),
+                ObservableProperty::ToneMapping => {
+                    value
+                        .as_str()
+                        .and_then(ToneMapping::parse)
+                        .map(|tone_mapping| {
                             let mut core = crate::sync::lock_or_recover(&self.core);
                             core.tone_mapping = tone_mapping;
-                            core.hdr_compute_peak
-                        };
-                        self.window_link
-                            .set_hdr_options(tone_mapping, hdr_compute_peak);
-                        if let Some(video) = crate::sync::lock_or_recover(&self.core).video.as_ref()
-                        {
-                            video.shared().set_hdr_compute_peak(hdr_compute_peak);
-                        }
-                    })
-            }
-            ObservableProperty::HdrComputePeak => value.as_bool().map(|hdr_compute_peak| {
-                let tone_mapping = {
+                            let hdr_compute_peak = core.hdr_compute_peak;
+                            self.window_link
+                                .set_hdr_options_no_wake(tone_mapping, hdr_compute_peak);
+                            if let Some(video) = core.video.as_ref() {
+                                video.shared().set_hdr_compute_peak(hdr_compute_peak);
+                            }
+                            self.sync_window_overlay_snapshot_locked(&core);
+                            synced_snapshot_locked = true;
+                            captured_notify_value =
+                                Some(Value::String(core.tone_mapping.as_mpv_name().to_string()));
+                        })
+                }
+                ObservableProperty::HdrComputePeak => value.as_bool().map(|hdr_compute_peak| {
                     let mut core = crate::sync::lock_or_recover(&self.core);
                     core.hdr_compute_peak = hdr_compute_peak;
-                    core.tone_mapping
-                };
-                self.window_link
-                    .set_hdr_options(tone_mapping, hdr_compute_peak);
-                if let Some(video) = crate::sync::lock_or_recover(&self.core).video.as_ref() {
-                    video.shared().set_hdr_compute_peak(hdr_compute_peak);
+                    let tone_mapping = core.tone_mapping;
+                    self.window_link
+                        .set_hdr_options_no_wake(tone_mapping, hdr_compute_peak);
+                    if let Some(video) = core.video.as_ref() {
+                        video.shared().set_hdr_compute_peak(hdr_compute_peak);
+                    }
+                    self.sync_window_overlay_snapshot_locked(&core);
+                    synced_snapshot_locked = true;
+                    captured_notify_value = Some(Value::Bool(core.hdr_compute_peak));
+                }),
+                ObservableProperty::Hwdec => {
+                    value.as_str().and_then(HwDecodeMode::parse).map(|hwdec| {
+                        crate::sync::lock_or_recover(&self.core).hwdec = hwdec;
+                    })
                 }
-            }),
-            ObservableProperty::Hwdec => {
-                value.as_str().and_then(HwDecodeMode::parse).map(|hwdec| {
-                    crate::sync::lock_or_recover(&self.core).hwdec = hwdec;
-                })
-            }
-            _ => None,
-        };
+                _ => None,
+            };
         if valid.is_none() {
             return outcome(CommandResponse::invalid_parameter(request_id));
         }
-        // 通知値はクランプ・正規化後の実状態から取る（speed 100→16 等）。
-        self.sync_window_overlay_snapshot();
+        // 通知値はロック内で採取済みのクランプ・正規化後の実状態を使い、全ロック解放後に通知する。
+        if !synced_snapshot_locked {
+            self.sync_window_overlay_snapshot();
+        }
+        if pause_cache_edge_changed {
+            self.window_link.notify_window_state_change();
+        }
         self.notify_state_change();
         self.window_link.wake();
-        let notify_value = observable.read_value(self).unwrap_or(value);
+        let notify_value = captured_notify_value
+            .or_else(|| observable.read_value(self))
+            .unwrap_or(value);
         let mut events = self.observer_events(observable, notify_value);
         if observable == ObservableProperty::Pause {
-            let (cache_update, time_pos_update) = {
-                let mut core = crate::sync::lock_or_recover(&self.core);
-                let cache_paused = paused_for_cache(&core);
-                self.window_link.set_session_paused_for_cache(cache_paused);
-                let cache_update = if cache_paused != core.paused_for_cache {
-                    core.paused_for_cache = cache_paused;
-                    Some(Value::Bool(cache_paused))
-                } else {
-                    None
-                };
-                let time_pos_update = if transitioned_to_paused {
-                    take_changed_time_pos_locked(&mut core)
-                } else {
-                    None
-                };
-                (cache_update, time_pos_update)
-            };
-            if let Some(position) = time_pos_update {
+            if let Some(position) = pause_time_pos_update {
                 events.extend(
                     self.observer_events(ObservableProperty::TimePos, serde_json::json!(position)),
                 );
             }
-            if let Some(value) = cache_update {
+            if let Some(value) = pause_cache_update {
                 events.extend(self.observer_events(ObservableProperty::PausedForCache, value));
             }
         }
