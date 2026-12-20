@@ -215,6 +215,17 @@ pub(super) fn attempt_reconnect_episode(
     resume_target: f64,
     episode: u32,
 ) -> ReconnectEpisodeOutcome {
+    // 事前キャンセル・割り込み済みの呼び出しで再接続バッジを一瞬でも点灯させない。
+    if state.cancel.load(Ordering::Acquire) {
+        return ReconnectEpisodeOutcome::Cancelled;
+    }
+    if state.interrupt.load(Ordering::Acquire) {
+        return ReconnectEpisodeOutcome::Interrupted;
+    }
+    let _reconnect_scope = state
+        .reconnect_signal
+        .as_ref()
+        .map(|signal| signal.enter_episode());
     let mut last_attempt_error: Option<String> = None;
     for (attempt_idx, delay) in RECONNECT_ATTEMPT_BACKOFFS.into_iter().enumerate() {
         match wait_reconnect_backoff(delay, &state.cancel, &state.interrupt) {

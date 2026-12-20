@@ -21,7 +21,7 @@ use crate::error::{
     is_permanent_http_client_error_message, is_permanent_http_ffmpeg_error,
     redact_manifest_error_text, YtbError,
 };
-use crate::model::MediaInput;
+use crate::model::{DemuxReconnectSignal, MediaInput};
 
 pub use control::PreparedLiveJump;
 use control::{
@@ -37,7 +37,7 @@ pub use open::{
     probe_stream_types, probe_stream_types_input, probe_stream_types_input_with_cancel,
     DemuxStreamInfo,
 };
-use open::{is_premature_remote_eof, is_remote_http_location, open_media_input_with_interrupts};
+use open::{is_premature_remote_eof, open_media_input_with_interrupts};
 pub use queue::{DemuxEvent, DemuxPacketStream, LivePtsAnchor};
 pub(crate) use queue::{DemuxLiveConfig, SharedPacketMemory, StreamCapacityLimits};
 use reconnect::{attempt_reconnect_episode, ReconnectEpisodeOutcome, ReconnectTracker};
@@ -48,6 +48,10 @@ const OVERFLOW_EXTRA_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 pub(super) const RECONNECT_BACKOFF_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(super) const LIVE_JUMP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn is_remote_http_location(location: &str) -> bool {
+    open::is_remote_http_location(location)
+}
 
 #[cfg(test)]
 pub(crate) fn ffmpeg_executable_for_test() -> PathBuf {
@@ -83,6 +87,7 @@ pub(super) struct DemuxThreadState {
     /// 定常経路の PTS 更新は `run_demux_thread` の `local_positions` で行い、
     /// 本フィールドはシーク・再接続境界での同期リセットとテスト検証用に保持する。
     pub(super) stream_positions: Mutex<(Option<f64>, Option<f64>)>,
+    pub(super) reconnect_signal: Option<Arc<DemuxReconnectSignal>>,
     #[cfg(test)]
     pub(super) after_reopen_for_reconnect_hook: Option<AfterReopenForReconnectHook>,
 }
@@ -263,6 +268,7 @@ impl SharedPacketDemuxer {
             audio_time_base: audio.as_ref().map(|stream| stream.time_base),
             last_seek_target_seconds: Mutex::new(0.0),
             stream_positions: Mutex::new((None, None)),
+            reconnect_signal: live.reconnect_signal,
             #[cfg(test)]
             after_reopen_for_reconnect_hook: None,
         };

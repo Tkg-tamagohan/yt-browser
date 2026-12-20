@@ -2669,3 +2669,111 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
         speed_pop.rect.y.round() as i32
     );
 }
+
+#[test]
+fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let app = PlayerWindowApp::new(Arc::clone(&link), "demux-badge-test".to_string(), None);
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_count_cb = Arc::clone(&wake_count);
+    link.set_state_wake_notify(Some(Arc::new(move || {
+        wake_count_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    let make_signal = |generation: u64| {
+        let weak = Arc::downgrade(&link);
+        Arc::new(crate::model::DemuxReconnectSignal::new(Some(Arc::new(
+            move |_| {
+                if let Some(link) = weak.upgrade() {
+                    link.sync_demux_reconnecting(generation);
+                }
+            },
+        ))))
+    };
+
+    // 世代 1 登録と 0 -> 1 -> 2 遷移での起床回数検証。
+    link.set_playback(None, None, 0.0, 60.0, 1);
+    let sig_g1 = make_signal(1);
+    link.set_demux_reconnect_signal(1, Some(Arc::clone(&sig_g1)));
+    assert!(!link.demux_reconnecting());
+    assert_eq!(wake_count.load(Ordering::Acquire), 0);
+
+    let g1_video = sig_g1.enter_episode();
+    assert!(link.demux_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(wake_count.load(Ordering::Acquire), 1);
+
+    let g1_audio = sig_g1.enter_episode();
+    assert!(link.demux_reconnecting());
+    assert_eq!(wake_count.load(Ordering::Acquire), 1);
+    // 同値の再同期は起床させない（定常 0.0 Hz 維持）。
+    link.sync_demux_reconnecting(1);
+    assert_eq!(wake_count.load(Ordering::Acquire), 1);
+
+    // 世代 2 へ切り替え時に demux_reconnecting が即座に false へリセットされ、
+    // 旧世代 sig_g1 の通知・登録が新世代へ干渉しないこと。
+    link.set_playback(None, None, 0.0, 60.0, 2);
+    assert!(!link.demux_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    let wake_after_g2 = wake_count.load(Ordering::Acquire);
+
+    drop(g1_video);
+    drop(g1_audio);
+    let g1_late = sig_g1.enter_episode();
+    link.set_demux_reconnect_signal(1, Some(Arc::clone(&sig_g1)));
+    assert!(!link.demux_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(wake_count.load(Ordering::Acquire), wake_after_g2);
+    drop(g1_late);
+
+    // 優先度（Error > Reconnecting > Buffering > None）と session_reconnecting との直交性。
+    let sig_g2 = make_signal(2);
+    link.set_demux_reconnect_signal(2, Some(Arc::clone(&sig_g2)));
+    link.set_session_paused_for_cache(true);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Buffering);
+
+    let g2_scope = sig_g2.enter_episode();
+    assert!(link.demux_reconnecting());
+    assert!(!link.session_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+
+    link.set_session_reconnecting(true);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    link.set_session_reconnecting(false);
+    assert!(link.demux_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+
+    link.set_session_playback_error(true);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+    link.set_session_playback_error(false);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+
+    link.report_render_failure("render failed".to_string());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+
+    // clear_playback で原子的にクリアされ、旧ガード解放で再点灯・起床しないこと。
+    link.clear_playback(2);
+    assert!(!link.demux_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    let wake_after_clear = wake_count.load(Ordering::Acquire);
+    drop(g2_scope);
+    assert!(!link.demux_reconnecting());
+    assert_eq!(wake_count.load(Ordering::Acquire), wake_after_clear);
+
+    // 登録前に既に active だったシグナルも set_demux_reconnect_signal 時に即時同期されること。
+    let sig_g3 = make_signal(3);
+    let g3_scope = sig_g3.enter_episode();
+    link.set_playback(None, None, 0.0, 60.0, 3);
+    assert!(!link.demux_reconnecting());
+    let wake_before_reg = wake_count.load(Ordering::Acquire);
+    link.set_demux_reconnect_signal(3, Some(Arc::clone(&sig_g3)));
+    assert!(link.demux_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(wake_count.load(Ordering::Acquire), wake_before_reg + 1);
+    drop(g3_scope);
+    assert!(!link.demux_reconnecting());
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(wake_count.load(Ordering::Acquire), wake_before_reg + 2);
+}

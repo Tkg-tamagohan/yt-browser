@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ringbuf::SpscPcmRingBuffer;
@@ -246,6 +246,75 @@ impl PlaybackStatusBadge {
             Self::Buffering => Some("Buffering"),
             Self::Reconnecting => Some("Reconnect"),
             Self::Error => Some("Error"),
+        }
+    }
+}
+
+type DemuxReconnectEdgeCallback = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// `demux` 再接続エピソードの活性状態を参照カウント付きで共有する軽量シグナル。
+/// DASH の映像・音声 2 ストリームが同一インスタンスを共有し、
+/// `0 -> 1` と `1 -> 0` の遷移時のみエッジ通知を送る。
+pub struct DemuxReconnectSignal {
+    active_episodes: AtomicUsize,
+    on_edge: Option<DemuxReconnectEdgeCallback>,
+}
+
+impl std::fmt::Debug for DemuxReconnectSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DemuxReconnectSignal")
+            .field(
+                "active_episodes",
+                &self.active_episodes.load(Ordering::Relaxed),
+            )
+            .field("has_on_edge", &self.on_edge.is_some())
+            .finish()
+    }
+}
+
+impl DemuxReconnectSignal {
+    /// エッジ通知コールバック（任意）を受け取り、非活性状態（参照カウント 0）で生成する。
+    pub fn new(on_edge: Option<Arc<dyn Fn(bool) + Send + Sync>>) -> Self {
+        Self {
+            active_episodes: AtomicUsize::new(0),
+            on_edge,
+        }
+    }
+
+    /// 1 本以上の `demux` ストリームが再接続エピソード実行中か返す。
+    pub fn is_active(&self) -> bool {
+        self.active_episodes.load(Ordering::Acquire) > 0
+    }
+
+    /// 再接続エピソード開始を宣言し、完了時に自動解除する RAII ガードを返す。
+    /// `0 -> 1` 遷移時のみ `on_edge(true)` を発火する。
+    pub fn enter_episode(&self) -> DemuxReconnectScope<'_> {
+        if self.active_episodes.fetch_add(1, Ordering::AcqRel) == 0 {
+            if let Some(on_edge) = &self.on_edge {
+                on_edge(true);
+            }
+        }
+        DemuxReconnectScope { signal: self }
+    }
+}
+
+/// `DemuxReconnectSignal::enter_episode` が返す RAII ガード。
+/// ドロップ時に参照カウントを減算し、`1 -> 0` 遷移時のみ `on_edge(false)` を発火する。
+pub struct DemuxReconnectScope<'a> {
+    signal: &'a DemuxReconnectSignal,
+}
+
+impl Drop for DemuxReconnectScope<'_> {
+    fn drop(&mut self) {
+        let prev = self.signal.active_episodes.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(
+            prev > 0,
+            "DemuxReconnectSignal 参照カウントがアンダーフローしました"
+        );
+        if prev == 1 {
+            if let Some(on_edge) = &self.signal.on_edge {
+                on_edge(false);
+            }
         }
     }
 }

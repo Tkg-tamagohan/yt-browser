@@ -981,7 +981,7 @@ impl PlayerWindowApp {
             || audio.as_ref().is_some_and(|a| a.stream_failure().is_some());
         PlaybackStatusBadge::resolve(
             has_error,
-            self.link.session_reconnecting(),
+            self.link.session_reconnecting() || self.link.demux_reconnecting(),
             self.link.session_paused_for_cache(),
         )
     }
