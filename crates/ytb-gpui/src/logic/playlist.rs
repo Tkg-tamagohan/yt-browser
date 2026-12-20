@@ -254,6 +254,7 @@ impl PlaylistTabState {
     pub fn can_bulk_op(&self, playlist_id: i64) -> bool {
         self.selected_id == Some(playlist_id)
             && !self.sort_busy
+            && !self.play_queue_busy.is_active()
             && self.syncing_id != Some(playlist_id)
     }
 
@@ -821,12 +822,14 @@ mod tests {
         assert!(!st.can_move_item(0, 1));
         st.reorder_busy = false;
 
-        // play_queue_busy 中は同期・追加読込・項目移動を抑止する
+        // play_queue_busy 中は同期・一括操作・追加読込・項目移動を抑止する
         let pq_permit = st.play_queue_busy.try_acquire(()).expect("play_queue_busy");
         assert!(!st.can_sync(10));
+        assert!(!st.can_bulk_op(10));
         assert!(!st.can_load_more(10));
         assert!(!st.can_move_item(0, 1));
         pq_permit.release();
+        assert!(st.can_bulk_op(10));
 
         // sort_busy 中は同期・一括操作・項目移動を抑止する
         st.sort_busy = true;

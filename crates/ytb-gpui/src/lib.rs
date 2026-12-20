@@ -36,8 +36,8 @@ use crate::i18n::{Language, SETTING_UI_LANGUAGE};
 use crate::image_cache::{ImageCache, ImageCacheConfig};
 use crate::platform::single_instance::{
     acquire_or_forward, bring_current_process_window_to_front, clear_main_window_hwnd,
-    find_current_process_first_window, register_main_window_hwnd, run_pipe_server,
-    SingleInstanceOutcome, DEFAULT_MUTEX_NAME, DEFAULT_PIPE_NAME,
+    find_current_process_first_window, register_main_window_hwnd, resolve_default_pipe_name,
+    run_pipe_server, SingleInstanceOutcome, DEFAULT_MUTEX_NAME,
 };
 use crate::shell::{ShellInit, ShellView};
 use crate::theme::{
@@ -172,11 +172,19 @@ pub fn run() {
     let single_instance_guard = if !host_policy.acquire_single_instance {
         None
     } else {
-        match acquire_or_forward(DEFAULT_MUTEX_NAME, DEFAULT_PIPE_NAME, &argv) {
-            Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
-            Ok(SingleInstanceOutcome::SecondaryForwarded) => return,
+        match resolve_default_pipe_name() {
+            Ok(pipe_name) => match acquire_or_forward(DEFAULT_MUTEX_NAME, &pipe_name, &argv) {
+                Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
+                Ok(SingleInstanceOutcome::SecondaryForwarded) => return,
+                Err(e) => {
+                    eprintln!("単一インスタンス初期化に失敗（続行）: {e}");
+                    None
+                }
+            },
             Err(e) => {
-                eprintln!("単一インスタンス初期化に失敗（続行）: {e}");
+                eprintln!(
+                    "単一インスタンス用ユーザー SID の取得に失敗（単一インスタンス制御をスキップ）: {e}"
+                );
                 None
             }
         }

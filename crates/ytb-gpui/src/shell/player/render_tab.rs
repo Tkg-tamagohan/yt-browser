@@ -1,6 +1,6 @@
 //! 再生画面 `/` の入力カード・一覧枠および動画概要欄パネル描画。
 
-use gpui::{div, prelude::*, px, Context, IntoElement};
+use gpui::{div, prelude::*, px, Context, IntoElement, SharedString};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toast::ToastKind;
@@ -12,6 +12,18 @@ use crate::platform;
 use ytb_core::model::PlayerAction;
 
 use super::super::{CachedDescLine, CachedDescSegment, PlayerCardEntry, ShellView};
+
+/// 概要欄のクリック可能セグメント（URL / シーク）の要素 ID を生成する。
+///
+/// 100 件超の行・セグメントでも基数パッキングによる衝突が起きないよう区切り付き文字列で識別する。
+fn desc_segment_element_id(
+    prefix: &str,
+    instance_id: u32,
+    line_idx: usize,
+    seg_idx: usize,
+) -> SharedString {
+    SharedString::from(format!("{prefix}-{instance_id}-{line_idx}-{seg_idx}"))
+}
 
 impl ShellView {
     pub(in crate::shell) fn render_play_tab(
@@ -394,9 +406,11 @@ impl ShellView {
                         let url = url.clone();
                         row = row.child(
                             div()
-                                .id((
+                                .id(desc_segment_element_id(
                                     "ytb-desc-url",
-                                    (instance_id as usize) * 10000 + line_idx * 100 + seg_idx,
+                                    instance_id,
+                                    line_idx,
+                                    seg_idx,
                                 ))
                                 .text_color(theme.accent)
                                 .cursor_pointer()
@@ -416,9 +430,11 @@ impl ShellView {
                         let seconds = *seconds;
                         row = row.child(
                             div()
-                                .id((
+                                .id(desc_segment_element_id(
                                     "ytb-desc-seek",
-                                    (instance_id as usize) * 10000 + line_idx * 100 + seg_idx,
+                                    instance_id,
+                                    line_idx,
+                                    seg_idx,
                                 ))
                                 .px_1()
                                 .rounded_sm()
@@ -442,5 +458,33 @@ impl ShellView {
         }
 
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::desc_segment_element_id;
+
+    /// GU-01: 行・セグメント数が 100 以上でも基数パッキング由来の要素 ID 衝突が起きないことを確認する。
+    #[test]
+    fn desc_segment_element_id_avoids_radix_collisions() {
+        let seg_overflow_a = desc_segment_element_id("ytb-desc-url", 0, 0, 100);
+        let seg_overflow_b = desc_segment_element_id("ytb-desc-url", 0, 1, 0);
+        assert_ne!(seg_overflow_a, seg_overflow_b);
+        assert_eq!(seg_overflow_a.as_ref(), "ytb-desc-url-0-0-100");
+        assert_eq!(seg_overflow_b.as_ref(), "ytb-desc-url-0-1-0");
+
+        let line_overflow_a = desc_segment_element_id("ytb-desc-seek", 0, 100, 0);
+        let line_overflow_b = desc_segment_element_id("ytb-desc-seek", 1, 0, 0);
+        assert_ne!(line_overflow_a, line_overflow_b);
+        assert_eq!(line_overflow_a.as_ref(), "ytb-desc-seek-0-100-0");
+        assert_eq!(line_overflow_b.as_ref(), "ytb-desc-seek-1-0-0");
+
+        let mixed_a = desc_segment_element_id("ytb-desc-url", 1, 2, 105);
+        let mixed_b = desc_segment_element_id("ytb-desc-url", 1, 3, 5);
+        assert_ne!(mixed_a, mixed_b);
+
+        let seek_same_pos = desc_segment_element_id("ytb-desc-seek", 1, 2, 105);
+        assert_ne!(mixed_a, seek_same_pos);
     }
 }
