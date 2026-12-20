@@ -10,7 +10,7 @@ use ytb_player::hdr::{
     SurfaceCapabilitiesInfo, SurfaceColorSpaceKind, SurfaceFormatCapability, ToneMapping,
     YuvColorSpace,
 };
-use ytb_player::render::{write_png, GpuYuvRenderer, RenderColorOptions};
+use ytb_player::render::{write_png, RenderColorOptions};
 
 #[test]
 fn p7_hdr_001_probe_interprets_bt2020_pq_metadata() {
@@ -64,7 +64,7 @@ fn p7_hdr_003_tone_mapped_pngs_are_reproducible_and_distinct() {
     let frame = decode_first_yuv420_frame(&input).unwrap();
     let measured_peak = measure_peak_nits(&frame, &probe.color_metadata);
     assert!(measured_peak.is_some_and(|peak| peak > 0.0));
-    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let renderer = crate::shared_headless_renderer().unwrap();
     let tone_mappings = ToneMapping::ALL;
     let mut pngs = Vec::new();
     let mut pixels = Vec::new();
@@ -221,7 +221,7 @@ fn neutral_pq_frame(y_value: u8) -> ytb_player::model::Yuv420Frame {
 #[test]
 fn p9c_hdr_001_all_tone_mapping_modes_preserve_hdr_brightness_order() {
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let renderer = crate::shared_headless_renderer().unwrap();
     let metadata = ytb_player::hdr::VideoColorMetadata {
         color_space: YuvColorSpace::Bt2020,
         transfer: HdrTransfer::Pq,
@@ -366,7 +366,7 @@ fn p9c_color_001_yuvj420p_probe_and_render_preserve_full_range() {
         "yuvj420p バイパスで白が Limited 上限(235)へ潰れないこと: right_y={right_y}"
     );
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let renderer = match GpuYuvRenderer::new_headless() {
+    let renderer = match crate::shared_headless_renderer() {
         Ok(r) => r,
         Err(err) => {
             eprintln!("D3D11 デバイス作成不可のため描画確認をスキップ: {err}");

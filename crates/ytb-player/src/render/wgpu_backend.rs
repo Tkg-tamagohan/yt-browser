@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, OnceLock};
 
 use crate::error::YtbError;
 use crate::hdr::RenderTargetFormat;
@@ -616,12 +616,13 @@ pub struct GpuYuvRenderer {
 }
 
 impl GpuYuvRenderer {
-    /// ヘッドレス検証用に fallback adapter で描画器を作る。
-    pub fn new_headless() -> Result<Self, YtbError> {
-        pollster::block_on(Self::new_headless_async())
+    /// ヘッドレス検証用の `wgpu::Instance` と `wgpu::Adapter` を生成する。
+    fn create_headless_instance_and_adapter() -> Result<(wgpu::Instance, wgpu::Adapter), YtbError> {
+        pollster::block_on(Self::create_headless_instance_and_adapter_async())
     }
 
-    async fn new_headless_async() -> Result<Self, YtbError> {
+    async fn create_headless_instance_and_adapter_async(
+    ) -> Result<(wgpu::Instance, wgpu::Adapter), YtbError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -645,7 +646,39 @@ impl GpuYuvRenderer {
                     })?
             }
         };
-        Self::from_adapter(&adapter).await
+        Ok((instance, adapter))
+    }
+
+    /// ヘッドレス用の `wgpu::Instance` と `wgpu::Adapter` をプロセス内で共有して返す。
+    /// Mesa lavapipe で反復生成・破棄しないよう一度だけ初期化し、失敗時はキャッシュしない。
+    fn shared_headless_instance_and_adapter(
+    ) -> Result<&'static (wgpu::Instance, wgpu::Adapter), YtbError> {
+        static SHARED: OnceLock<(wgpu::Instance, wgpu::Adapter)> = OnceLock::new();
+        static INIT_LOCK: Mutex<()> = Mutex::new(());
+        if let Some(cached) = SHARED.get() {
+            return Ok(cached);
+        }
+        let _guard = crate::sync::lock_or_recover(&INIT_LOCK);
+        if let Some(cached) = SHARED.get() {
+            return Ok(cached);
+        }
+        let created = Self::create_headless_instance_and_adapter()?;
+        let _ = SHARED.set(created);
+        SHARED.get().ok_or_else(|| {
+            YtbError::Render("共有 headless wgpu adapter を取得できません".to_string())
+        })
+    }
+
+    /// 既存の `wgpu::Adapter` からヘッドレス描画器を作る（`wgpu::Device` は共有しない）。
+    fn new_headless_from_adapter(adapter: &wgpu::Adapter) -> Result<Self, YtbError> {
+        pollster::block_on(Self::from_adapter(adapter))
+    }
+
+    /// ヘッドレス検証用にプロセス内共有の instance/adapter から描画器を作る。
+    /// 状態汚染を防ぐため、`wgpu::Device` と `wgpu::Queue` は呼び出しごとに新規作成する。
+    pub fn new_headless() -> Result<Self, YtbError> {
+        let (_instance, adapter) = Self::shared_headless_instance_and_adapter()?;
+        Self::new_headless_from_adapter(adapter)
     }
 
     /// surface 互換の adapter で描画器を作り、surface capabilities を返す。

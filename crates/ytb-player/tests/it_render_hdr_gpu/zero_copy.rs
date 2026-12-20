@@ -13,7 +13,7 @@ use ytb_player::hdr::{
     HdrTransfer, ToneMapping, VideoColorMetadata, VideoColorRange, YuvColorSpace,
 };
 use ytb_player::model::{HwDecodeMode, PlaneBuffer, PlaneBufferPool, Yuv420Frame};
-use ytb_player::render::{GpuYuvRenderer, RenderColorOptions};
+use ytb_player::render::RenderColorOptions;
 use ytb_player::window::WindowPlaybackLink;
 
 #[test]
@@ -23,7 +23,7 @@ fn v42_zc_001_single_device_zero_copy_or_multistage_fallback_decodes_first_keyfr
     let clip = temp.path().join("red.webm");
     generate_vp9_clip(&clip, 320, 180);
 
-    let renderer = Arc::new(GpuYuvRenderer::new_headless().unwrap());
+    let renderer = Arc::new(crate::shared_headless_renderer().unwrap());
     let opened = ytb_player::demux::SharedPacketDemuxer::open_with_selection(
         ytb_player::model::MediaInput::local(&clip),
         None,
@@ -116,7 +116,7 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
     use ytb_player::render::D3d11ZeroCopyRing;
 
-    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let renderer = crate::shared_headless_renderer().unwrap();
     let shared_ctx = renderer.shared_device_context();
     if !supports_planar_format(shared_ctx.device(), DXGI_FORMAT_NV12) {
         return;
@@ -193,7 +193,7 @@ fn v42_zc_002_ring_slot_never_overwrites_in_use_slot_and_unblocks_within_100ms_o
 #[test]
 fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let renderer = crate::shared_headless_renderer().unwrap();
 
     // 1. 8bit NV12 vs YUV420P (BT.709)
     let planar8 = Yuv420Frame::new_planar(
@@ -282,7 +282,7 @@ fn v42_zc_003_color_parity_nv12_p010_and_all_9_tone_mappers_within_1_lsb() {
 fn v42_zc_004_20_resolution_switches_plane_pool_bounded_and_startup_barrier() {
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. 20 回の解像度・ビット深度切替で PlaneBufferPool と描画キャッシュが有界であること。
-    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let renderer = crate::shared_headless_renderer().unwrap();
     let pool = Arc::new(PlaneBufferPool::new());
     for i in 0..20_u32 {
         let w = 16 + (i % 5) * 4;
@@ -356,7 +356,7 @@ fn v42_zc_003_direct_array_slice_uv_max_prevents_padding_bleed_and_cs_peak_match
     use ytb_player::hdr::{normalized_luma, pq_eotf_nits};
     use ytb_player::render::{D3d11ZeroCopyFrame, D3d11ZeroCopyRing};
 
-    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let renderer = crate::shared_headless_renderer().unwrap();
     let shared_ctx = renderer.shared_device_context();
 
     // ゼロコピー対応ハードウェア GPU（RX 7800 XT 等）では複数スライス配列の array_slice=1 で
@@ -850,10 +850,10 @@ fn w2b_2_cs_peak_tree_reduction_matches_cpu_reference_bit_exact() {
         VideoColorRange, YuvColorSpace,
     };
     use ytb_player::model::Yuv420Frame;
-    use ytb_player::render::{D3d11ZeroCopyFrame, D3d11ZeroCopyRing, GpuYuvRenderer};
+    use ytb_player::render::{D3d11ZeroCopyFrame, D3d11ZeroCopyRing};
 
     let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let renderer = match GpuYuvRenderer::new_headless() {
+    let renderer = match crate::shared_headless_renderer() {
         Ok(r) => r,
         Err(err) => {
             eprintln!("D3D11 デバイス作成不可のためスキップ: {err}");

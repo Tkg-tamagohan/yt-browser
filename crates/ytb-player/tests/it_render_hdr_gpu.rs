@@ -8,6 +8,14 @@ use std::sync::Mutex;
 // 並行生成・破棄すると SIGSEGV を起こすことがあるため、ヘッドレス GPU テストを直列化する。
 pub(crate) static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// ヘッドレス GPU テスト用描画器を作成する。
+/// 非 Windows では `wgpu_backend` 側で `Instance` / `Adapter` をプロセス内共有し、
+/// テスト間の状態汚染を防ぐため `Device` は呼び出しごとに新規作成する。
+pub(crate) fn shared_headless_renderer(
+) -> Result<ytb_player::render::GpuYuvRenderer, ytb_player::error::YtbError> {
+    ytb_player::render::GpuYuvRenderer::new_headless()
+}
+
 #[path = "it_render_hdr_gpu/hdr.rs"]
 mod hdr;
 #[path = "it_render_hdr_gpu/hwdecode.rs"]
@@ -27,7 +35,7 @@ mod golden_tone_mapping_and_color {
         HdrTransfer, ToneMapping, VideoColorMetadata, VideoColorRange, YuvColorSpace,
     };
     use ytb_player::model::Yuv420Frame;
-    use ytb_player::render::{GpuYuvRenderer, RenderColorOptions};
+    use ytb_player::render::RenderColorOptions;
 
     fn pq_eotf(encoded: f64) -> f64 {
         const M1: f64 = 0.1593017578125;
@@ -449,7 +457,7 @@ mod golden_tone_mapping_and_color {
     #[test]
     fn w2a_5_golden_all_9_tone_mappers_pq_and_hlg_8bit_and_10bit_within_1_lsb() {
         let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let renderer = crate::shared_headless_renderer().unwrap();
 
         let samples_8bit = [
             (48_u8, 128_u8, 128_u8),
@@ -543,7 +551,7 @@ mod golden_tone_mapping_and_color {
     #[test]
     fn w2a_5_golden_sdr_matrices_ranges_and_bit_depths_within_1_lsb() {
         let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let renderer = crate::shared_headless_renderer().unwrap();
 
         let samples_8bit = [
             (16_u8, 128_u8, 128_u8),
@@ -728,7 +736,7 @@ mod golden_tone_mapping_and_color {
         use ytb_player::hdr::{HdrSurfaceOutput, RenderTargetFormat};
 
         let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
-        let renderer = GpuYuvRenderer::new_headless().unwrap();
+        let renderer = crate::shared_headless_renderer().unwrap();
 
         let p010_samples = [
             (220_u16, 512_u16, 512_u16),
