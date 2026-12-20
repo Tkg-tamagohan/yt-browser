@@ -797,3 +797,112 @@ async fn ipc_listener_enforces_concurrency_limit() {
     assert_eq!(received, target);
     drop(stalled);
 }
+
+/// NH-1MiB: `write_message` は 1 MiB 境界ちょうどを許可し、1 バイト超過時は
+/// 何も書き込まず `io::ErrorKind::InvalidData` を返す。
+#[test]
+fn write_message_rejects_response_over_1mib() {
+    let base_len = serde_json::to_vec(&json!({ "ok": true, "pad": "" }))
+        .unwrap()
+        .len();
+    let exact = json!({
+        "ok": true,
+        "pad": "a".repeat(MAX_RESPONSE_LEN - base_len),
+    });
+    assert_eq!(serde_json::to_vec(&exact).unwrap().len(), MAX_RESPONSE_LEN);
+    let mut exact_buf = Vec::new();
+    write_message(&mut exact_buf, &exact).unwrap();
+    assert_eq!(exact_buf.len(), 4 + MAX_RESPONSE_LEN);
+
+    let over = json!({
+        "ok": true,
+        "pad": "a".repeat(MAX_RESPONSE_LEN - base_len + 1),
+    });
+    let mut over_buf = Vec::new();
+    let err = write_message(&mut over_buf, &over).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(over_buf.is_empty());
+}
+
+/// NH-1MiB: `list_playlists` 応答が 1 MiB を超える場合（`lister` の `Ok` 超過・
+/// `Err(InvalidData)`・`read_playlists` での JSON エスケープ後超過を含む）は
+/// `Response::Error(ErrorCode::ResponseTooLarge)`（`"response_too_large"`）を返す。
+#[test]
+fn handle_request_list_playlists_returns_response_too_large_over_1mib() {
+    let base_json = Response::Playlists(vec![PlaylistSummary {
+        id: 1,
+        name: String::new(),
+    }])
+    .to_json();
+    let base_bytes = serde_json::to_vec(&base_json).unwrap().len();
+
+    // ちょうど 1 MiB の一覧はそのまま返す
+    let exact_list = vec![PlaylistSummary {
+        id: 1,
+        name: "a".repeat(MAX_RESPONSE_LEN - base_bytes),
+    }];
+    let exact_res = handle_request(
+        br#"{"action":"list_playlists"}"#,
+        |_| panic!("開いてはいけない"),
+        || Ok(exact_list.clone()),
+    );
+    assert_eq!(exact_res, Response::Playlists(exact_list));
+
+    // 1 バイト超過の Ok 一覧は response_too_large を返す
+    let over_list = vec![PlaylistSummary {
+        id: 1,
+        name: "a".repeat(MAX_RESPONSE_LEN - base_bytes + 1),
+    }];
+    let over_res = handle_request(
+        br#"{"action":"list_playlists"}"#,
+        |_| panic!("開いてはいけない"),
+        || Ok(over_list),
+    );
+    assert_eq!(over_res, Response::Error(ErrorCode::ResponseTooLarge));
+    assert_eq!(
+        over_res.to_json(),
+        json!({ "ok": false, "error": "response_too_large" })
+    );
+
+    // InvalidData も response_too_large へ写像する
+    let invalid_res = handle_request(
+        br#"{"action":"list_playlists"}"#,
+        |_| panic!("開いてはいけない"),
+        || Err(io::Error::new(io::ErrorKind::InvalidData, "too large")),
+    );
+    assert_eq!(invalid_res, Response::Error(ErrorCode::ResponseTooLarge));
+
+    // JSON エスケープ（`"` -> `\"`）で 1 MiB を超える DB 行も read_playlists で打ち切る
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("yt-browser.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0)",
+            [],
+        )
+        .unwrap();
+        let escaped_chunk = "\"".repeat(70_000);
+        for i in 0..9 {
+            conn.execute(
+                "INSERT INTO playlists (name, sort_order) VALUES (?1, ?2)",
+                rusqlite::params![escaped_chunk, i],
+            )
+            .unwrap();
+        }
+    }
+    let db_err = read_playlists(&path).unwrap_err();
+    assert_eq!(db_err.kind(), io::ErrorKind::InvalidData);
+    let db_res = handle_request(
+        br#"{"action":"list_playlists"}"#,
+        |_| panic!("開いてはいけない"),
+        || read_playlists(&path),
+    );
+    assert_eq!(db_res, Response::Error(ErrorCode::ResponseTooLarge));
+
+    // エラー応答自体は 1 MiB 未満のため write_message で送出できる
+    let mut err_buf = Vec::new();
+    write_message(&mut err_buf, &db_res.to_json()).unwrap();
+    assert!(!err_buf.is_empty());
+}

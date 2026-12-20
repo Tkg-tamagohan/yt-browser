@@ -29,7 +29,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// ホスト名。Native Messaging のホスト名は英小文字、数字、`_`、`.` に限られるため、
@@ -41,6 +41,12 @@ pub const EXTENSION_ID: &str = "hmfhiknpeefgjdmkjoofahdpkflfnkdl";
 
 /// 受け取るメッセージの上限。要求は URL 1 本なので小さく抑える。
 const MAX_MESSAGE_LEN: u32 = 64 * 1024;
+
+/// ホスト → 拡張の応答 JSON 上限（Native Messaging 仕様の 1 MiB）。
+const MAX_RESPONSE_LEN: usize = 1024 * 1024;
+
+/// `{"ok":true,"playlists":[]}` の固定バイト長。
+const PLAYLISTS_RESPONSE_BASE_LEN: usize = br#"{"ok":true,"playlists":[]}"#.len();
 
 /// ローカル IPC リスナーの最大同時クライアント処理数（CWE-400 対策）。
 const MAX_IPC_CONCURRENT_CLIENTS: usize = 16;
@@ -485,6 +491,8 @@ pub enum ErrorCode {
     OpenFailed,
     /// `list_playlists` で本体の DB を開けない・読めない
     DbUnavailable,
+    /// 応答 JSON が Native Messaging の 1 MiB 上限を超えた
+    ResponseTooLarge,
 }
 
 impl ErrorCode {
@@ -495,6 +503,7 @@ impl ErrorCode {
             Self::InvalidAction => "invalid_action",
             Self::OpenFailed => "open_failed",
             Self::DbUnavailable => "db_unavailable",
+            Self::ResponseTooLarge => "response_too_large",
         }
     }
 }
@@ -547,13 +556,95 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
 }
 
 /// JSON 値を 4 バイトのネイティブエンディアン長付きで書く。
+/// Native Messaging の応答上限（1 MiB）を超える場合は書き込まずに `InvalidData` を返す。
 pub fn write_message<W: Write>(writer: &mut W, value: &serde_json::Value) -> io::Result<()> {
     let body = serde_json::to_vec(value)?;
+    if body.len() > MAX_RESPONSE_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("応答長 {} が上限 {MAX_RESPONSE_LEN} を超える", body.len()),
+        ));
+    }
     let len = u32::try_from(body.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "応答が大きすぎる"))?;
     writer.write_all(&len.to_ne_bytes())?;
     writer.write_all(&body)?;
     writer.flush()
+}
+
+/// `playlists` 応答要素を中間 `serde_json::Value` を作らず計測するための参照ビュー。
+#[derive(Serialize)]
+struct PlaylistItemRef<'a> {
+    id: i64,
+    name: &'a str,
+}
+
+/// シリアライズ後のバイト数を上限付きで計測する書き込み先。
+/// 上限超過時は即座に `InvalidData` を返して打ち切る。
+struct BoundedCounter {
+    len: usize,
+    limit: usize,
+}
+
+impl Write for BoundedCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self
+            .len
+            .checked_add(buf.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("応答長が上限 {} を超える", self.limit),
+                )
+            })?;
+        self.len = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `list_playlists` の 1 要素ぶんの実 JSON バイト長を加算し、1 MiB 超過時は `InvalidData` を返す。
+fn accumulate_playlist_item_len(
+    total_len: &mut usize,
+    has_prev: bool,
+    item: &PlaylistSummary,
+) -> io::Result<()> {
+    let mut counter = BoundedCounter {
+        len: *total_len,
+        limit: MAX_RESPONSE_LEN,
+    };
+    if has_prev {
+        counter.write_all(b",")?;
+    }
+    let item_ref = PlaylistItemRef {
+        id: item.id,
+        name: &item.name,
+    };
+    serde_json::to_writer(&mut counter, &item_ref).map_err(|e| {
+        if e.io_error_kind() == Some(io::ErrorKind::InvalidData) {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("応答長が上限 {MAX_RESPONSE_LEN} を超える"),
+            )
+        } else {
+            io::Error::other(e)
+        }
+    })?;
+    *total_len = counter.len;
+    Ok(())
+}
+
+/// `list_playlists` の応答配列全体が 1 MiB 以内に収まるか検証する。
+fn check_playlists_response_len(list: &[PlaylistSummary]) -> io::Result<()> {
+    let mut total_len = PLAYLISTS_RESPONSE_BASE_LEN;
+    for (idx, item) in list.iter().enumerate() {
+        accumulate_playlist_item_len(&mut total_len, idx > 0, item)?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -608,10 +699,22 @@ where
         Err(code) => return Response::Error(code),
     };
     // list_playlists は URL を取らない一覧要求で、DB から読んだ結果をそのまま返す。
-    // DB が開けない・読めないときは db_unavailable で失敗を知らせる
+    // 応答が 1 MiB を超える場合は response_too_large、DB 障害は db_unavailable で知らせる
     if action == Action::ListPlaylists {
         return match lister() {
-            Ok(list) => Response::Playlists(list),
+            Ok(list) => {
+                if check_playlists_response_len(&list).is_err() {
+                    eprintln!(
+                        "yt-browser native host: プレイリスト一覧応答が上限 {MAX_RESPONSE_LEN} バイトを超過しました"
+                    );
+                    return Response::Error(ErrorCode::ResponseTooLarge);
+                }
+                Response::Playlists(list)
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("yt-browser native host: プレイリスト一覧応答が上限を超過: {e}");
+                Response::Error(ErrorCode::ResponseTooLarge)
+            }
             Err(e) => {
                 eprintln!("yt-browser native host: プレイリスト一覧を読めません: {e}");
                 Response::Error(ErrorCode::DbUnavailable)
@@ -698,8 +801,12 @@ fn read_playlists(path: &Path) -> io::Result<Vec<PlaylistSummary>> {
         })
         .map_err(io::Error::other)?;
     let mut out = Vec::new();
+    let mut total_len = PLAYLISTS_RESPONSE_BASE_LEN;
     for row in rows {
-        out.push(row.map_err(io::Error::other)?);
+        let item = row.map_err(io::Error::other)?;
+        // 巨大テーブルを全件読み込まないよう、1 行ごとに実 JSON 長を見積もって打ち切る
+        accumulate_playlist_item_len(&mut total_len, !out.is_empty(), &item)?;
+        out.push(item);
     }
     Ok(out)
 }
