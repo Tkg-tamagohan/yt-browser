@@ -2368,6 +2368,76 @@ pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
             self.assertEqual(res_no_file.worst(), cdc.ERROR)
             self.assertIn("見つからない", "\n".join(m for _, m in res_no_file.items))
 
+    def test_sc06_protected_settings_docs_whitespace_and_newline_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            export_rs = Path(td) / "export.rs"
+            features_md = Path(td) / "features.md"
+            _write_text(
+                export_rs,
+                """
+pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &["alpha.key", "beta.key", "gamma.key"];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
+""",
+            )
+            # 同一段落内の空白・単一改行で折り返された正しい一覧は OK となり、
+            # 空行を挟んだ別段落のバッククォート付き括弧は誤検知しないこと
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー
+  （`alpha.key`、`beta.key`、`gamma.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー （`alpha.key`）を暗号化する。
+参照のみの言及: ローカル保護 3 キー
+
+（`unrelated.note`）は別段落の補足。
+""",
+            )
+            res_ok = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_ok.worst(), cdc.OK, res_ok.items)
+
+            # 別箇所に正しい一覧が併記されていても、空白・改行を挟んだ誤記一覧を検出すること
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー（`alpha.key`、`beta.key`、`gamma.key`）を除外する。
+再掲: ローカル保護 3 キー （`alpha.key`、`beta.key`、`typo.key`）を除外する。
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー（`alpha.key`）を暗号化する。
+再掲: `ENCRYPTED_LOCAL_SETTINGS` 1 キー
+  （`beta.key`）を暗号化する。
+""",
+            )
+            res_bad = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_bad.worst(), cdc.ERROR)
+            joined = "\n".join(m for _, m in res_bad.items)
+            self.assertIn("typo.key", joined)
+            self.assertIn("gamma.key", joined)
+            self.assertIn("ENCRYPTED_LOCAL_SETTINGS", joined)
+            self.assertIn("beta.key", joined)
+
+            # 空行を挟んだ別段落の括弧しか無い場合は一覧欠落エラーとなること
+            _write_text(
+                features_md,
+                """
+ローカル保護 3 キー
+
+（`alpha.key`、`beta.key`、`gamma.key`）
+`ENCRYPTED_LOCAL_SETTINGS` 1 キー
+
+（`alpha.key`）
+""",
+            )
+            res_blank = cdc.check_protected_settings_docs(
+                export_rs=export_rs, features_md=features_md
+            )
+            self.assertEqual(res_blank.worst(), cdc.ERROR)
+            blank_joined = "\n".join(m for _, m in res_blank.items)
+            self.assertIn("LOCAL_PROTECTED_SETTINGS のキー一覧表記が見つからない", blank_joined)
+            self.assertIn("ENCRYPTED_LOCAL_SETTINGS のキー一覧表記が見つからない", blank_joined)
+
     def test_sc06_consistency_package_unified_reexports(self) -> None:
         import rust_cycle_check
         from _consistency import dev_assets, model, rust_cfg, rust_invariants, rust_lex

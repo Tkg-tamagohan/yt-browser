@@ -130,13 +130,14 @@ FEATURES_MD = DOCS_DIR / "features.md"
 _RUST_STR_SLICE_BODY_RE = re.compile(
     r'^(?:\s*"[^"]+"\s*,)*\s*(?:"[^"]+"\s*,?)?\s*$'
 )
+_SAME_PARAGRAPH_GAP = r"(?:[ \t\u3000]*(?:\r?\n[ \t\u3000]*)?)"
 _PROTECTED_COUNT_RE = re.compile(r"ローカル保護\s*(\d+)\s*キー")
 _ENCRYPTED_COUNT_RE = re.compile(r"`ENCRYPTED_LOCAL_SETTINGS`\s*(\d+)\s*キー")
 _PROTECTED_KEY_LIST_RE = re.compile(
-    r"ローカル保護\s*\d+\s*キー[（(]([^）)]*`[^）)]*)[）)]"
+    rf"ローカル保護\s*\d+\s*キー{_SAME_PARAGRAPH_GAP}[（(]([^）)]*`[^）)]*)[）)]"
 )
 _ENCRYPTED_KEY_LIST_RE = re.compile(
-    r"`ENCRYPTED_LOCAL_SETTINGS`\s*\d+\s*キー[（(]([^）)]*`[^）)]*)[）)]"
+    rf"`ENCRYPTED_LOCAL_SETTINGS`\s*\d+\s*キー{_SAME_PARAGRAPH_GAP}[（(]([^）)]*`[^）)]*)[）)]"
 )
 
 
