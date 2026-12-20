@@ -4962,21 +4962,75 @@ fn smtc_04_media_play_during_eof_keeps_paused_and_notifier_inactive() {
 fn fbs_zc_01_playing_single_back_step_keeps_cache_disabled_until_consecutive_paused_step() {
     let temp = tempfile::tempdir().unwrap();
     let clip = temp.path().join("vod_frame_step.mkv");
-    generate_live_test_av_clip(&clip);
+    // キーフレーム間隔 30（15fps で 2.0s 単一 GOP）にし、キーフレーム間シークで先行フレーム蓄積有無を検証する。
+    let output = std::process::Command::new(ffmpeg_executable())
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2.0:size=32x32:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.0:sample_rate=48000",
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&clip)
+        .output()
+        .expect("ffmpeg を起動できること");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     let session = session();
     let _anchor = load_live_av_session(&session, &clip);
     let video_shared = {
         let mut core = session.core.lock().expect("session core poisoned");
         core.is_live = false;
-        core.duration = Some(10.0);
+        core.duration = Some(2.0);
         core.pause = false;
         let shared = core.video.as_ref().expect("video").shared();
-        shared.set_frame_cache_enabled(false);
+        shared.disable_and_clear_frame_cache();
         shared
     };
 
-    // 再生中（!was_paused）の初回単発逆コマ送りでは frame_cache_enabled を立てないこと。
+    let wait_for_decoded_queue = |shared: &crate::ffmpeg::VideoPlaybackShared| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while shared.queue_len() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "デコーダが目標フレームを queue へ投入すること"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // GOP 内部（0.6s）へ移動して初回逆コマ送りの先行フレーム領域を確保する。
+    let seek_res = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("seek"),
+                Value::from(0.6),
+                Value::from("absolute"),
+            ],
+            request_id: Some(79),
+        },
+    );
+    assert_eq!(seek_res.response.error, "success");
+    wait_for_decoded_queue(&video_shared);
+    assert!(!video_shared.is_frame_cache_enabled());
+    assert_eq!(video_shared.cache_len(), 0);
+
+    // 再生中（!was_paused）の初回単発逆コマ送りではフラグも先行フレーム蓄積も有効化しないこと。
     let first = session.handle_command(
         1,
         CommandRequest {
@@ -4986,12 +5040,18 @@ fn fbs_zc_01_playing_single_back_step_keeps_cache_disabled_until_consecutive_pau
     );
     assert_eq!(first.response.error, "success");
     assert_eq!(session.property_value("pause"), Some(Value::Bool(true)));
+    wait_for_decoded_queue(&video_shared);
     assert!(
         !video_shared.is_frame_cache_enabled(),
         "再生中の初回単発 frame-back-step では frame_cache_enabled を有効化しないこと"
     );
+    assert_eq!(
+        video_shared.cache_len(),
+        0,
+        "再生中の初回単発 frame-back-step 完了後も先行フレームがキャッシュへ残らないこと"
+    );
 
-    // 一時停止中の連続 2 回目から frame_cache_enabled を有効化すること。
+    // 一時停止中の連続 2 回目から frame_cache_enabled と先行フレーム蓄積を有効化すること。
     let second = session.handle_command(
         1,
         CommandRequest {
@@ -5000,9 +5060,14 @@ fn fbs_zc_01_playing_single_back_step_keeps_cache_disabled_until_consecutive_pau
         },
     );
     assert_eq!(second.response.error, "success");
+    wait_for_decoded_queue(&video_shared);
     assert!(
         video_shared.is_frame_cache_enabled(),
         "一時停止中の連続 2 回目の frame-back-step で frame_cache_enabled が有効化されること"
+    );
+    assert!(
+        video_shared.cache_len() > 0,
+        "一時停止中の連続 2 回目の frame-back-step では先行フレームがキャッシュへ蓄積されること"
     );
 
     session.stop_current_playback(true);

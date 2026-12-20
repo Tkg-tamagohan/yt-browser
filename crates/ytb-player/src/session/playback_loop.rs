@@ -821,12 +821,13 @@ impl PlayerSession {
                 }
             }
         }
-        // 再生中（!was_paused）の単発逆コマ送りでは常駐キャッシュを有効化せず、
+        // 再生中（!was_paused）の単発逆コマ送りでは常駐キャッシュも先行フレーム蓄積も有効化せず、
         // 一時停止中の連続操作からオンデマンドで有効化する。
-        if !is_live && was_paused {
+        let keep_cache = !is_live && was_paused;
+        if keep_cache {
             video.shared().set_frame_cache_enabled(true);
         }
-        let seek_outcome = self.seek_to_locked(target, request_id, true);
+        let seek_outcome = self.seek_to_locked(target, request_id, keep_cache);
         let seek_failed =
             seek_outcome.response.error != "success" || video.shared().error().is_some();
         let rollback_frame_cache = {

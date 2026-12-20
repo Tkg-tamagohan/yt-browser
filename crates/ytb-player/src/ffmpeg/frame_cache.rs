@@ -761,7 +761,9 @@ impl VideoPlaybackShared {
     /// 表示キューを通さずキャッシュへだけ積む。シーク目標より前の
     /// GOP 先行フレームを逆コマ送り用に保持するために使う。
     pub fn cache_only_frame(&self, frame: TimedYuv420Frame) {
-        crate::sync::lock_or_recover(&self.frame_cache).push(frame);
+        if self.frame_cache_enabled.load(Ordering::Acquire) {
+            crate::sync::lock_or_recover(&self.frame_cache).push(frame);
+        }
     }
 
     /// 表示キューと step フレームだけをクリアし、フレームキャッシュは保持する。
