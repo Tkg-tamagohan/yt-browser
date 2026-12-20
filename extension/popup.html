@@ -49,11 +49,17 @@
       select:disabled {
         opacity: 0.45;
       }
+      button:focus-visible,
+      select:focus-visible {
+        outline: 2px solid #8ab4f8;
+        outline-offset: 2px;
+      }
       .status-msg {
         margin: 8px 0 0;
         color: #f28b82;
         font-size: 12px;
         line-height: 1.4;
+        white-space: pre-line;
       }
     </style>
   </head>
@@ -63,11 +69,11 @@
       再生位置を引き継いで開く
     </button>
     <button id="queue" type="button" disabled>キューに追加</button>
-    <select id="plSelect" disabled>
+    <select id="plSelect" aria-label="追加先プレイリスト" disabled>
       <option value="">プレイリストを取得中…</option>
     </select>
     <button id="plAdd" type="button" disabled>プレイリストへ追加</button>
-    <p id="statusMsg" class="status-msg" hidden></p>
+    <p id="statusMsg" class="status-msg" role="alert" hidden></p>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

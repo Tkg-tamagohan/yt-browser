@@ -3,6 +3,8 @@
 // CB-02: hasUsablePosition — t= を付ける意味がある再生位置の判定
 // CB-03: classifyKind / classify / schemePrefix — URL 種別判定と末尾境界
 // CB-04: manifest.json・popup.html/js・shared.js 間の構文・DOM ID・export 整合
+// CB-05: formatPositionPreview — 再生位置プレビュー文字列（M:SS / H:MM:SS / 無効値）
+// CB-06: runWithTimeout / formatNativeErrorReason — タイムアウト識別とエラー文言分岐
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -13,6 +15,8 @@ import * as sharedExports from "./shared.js";
 import {
   classify,
   classifyKind,
+  formatNativeErrorReason,
+  formatPositionPreview,
   hasUsablePosition,
   isTrustedExtensionSender,
   runWithTimeout,
@@ -274,6 +278,86 @@ describe("CB-04 拡張マニフェスト・DOM ID・共有モジュールの整�
       execFileSync(process.execPath, ["--check", join(extDir, file)], {
         stdio: "pipe",
       });
+    }
+  });
+});
+
+describe("CB-05 formatPositionPreview", () => {
+  test("1 時間未満は M:SS、1 時間以上は H:MM:SS へ切り捨て整形する", () => {
+    assert.equal(formatPositionPreview(1), "0:01");
+    assert.equal(formatPositionPreview(9.9), "0:09");
+    assert.equal(formatPositionPreview(65), "1:05");
+    assert.equal(formatPositionPreview(3599), "59:59");
+    assert.equal(formatPositionPreview(3600), "1:00:00");
+    assert.equal(formatPositionPreview(3661.8), "1:01:01");
+  });
+
+  test("1 秒未満・非数・非数値は null を返す", () => {
+    for (const bad of [
+      0,
+      0.5,
+      -3,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      null,
+      undefined,
+      "90",
+    ]) {
+      assert.equal(formatPositionPreview(bad), null, String(bad));
+    }
+  });
+});
+
+describe("CB-06 runWithTimeout / formatNativeErrorReason", () => {
+  test("runWithTimeout のタイムアウトエラーは Error 互換かつ NativeTimeoutError 名を持つ", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let capturedErr = null;
+    runWithTimeout(
+      () => {},
+      5000,
+      (err) => {
+        capturedErr = err;
+      },
+    );
+    t.mock.timers.tick(5000);
+    assert.ok(capturedErr instanceof Error);
+    assert.equal(capturedErr.name, "NativeTimeoutError");
+    const reason = formatNativeErrorReason(capturedErr, null);
+    assert.match(reason, /タイムアウト/);
+    assert.ok(reason.includes(capturedErr.message));
+  });
+
+  test("ホスト未登録・その他通信切断・アプリ応答エラーを分岐して整形する", () => {
+    const notFound = new Error("Specified native messaging host not found.");
+    const notFoundReason = formatNativeErrorReason(notFound, null);
+    assert.match(notFoundReason, /未登録/);
+    assert.ok(notFoundReason.includes(notFound.message));
+
+    const noSuchApp = new Error("No such native application io.example.app");
+    assert.match(formatNativeErrorReason(noSuchApp, null), /未登録/);
+
+    const disconnected = new Error("Native host has exited.");
+    const disconnectedReason = formatNativeErrorReason(disconnected, null);
+    assert.match(disconnectedReason, /通信が切断/);
+    assert.doesNotMatch(disconnectedReason, /タイムアウト|未登録/);
+    assert.ok(disconnectedReason.includes(disconnected.message));
+
+    // err.name が NativeTimeoutError でない場合は文言に timeout を含んでも通信切断扱い
+    const genericWithTimeoutWord = new Error("read timeout while reading pipe");
+    assert.match(
+      formatNativeErrorReason(genericWithTimeoutWord, null),
+      /通信が切断/,
+    );
+
+    assert.equal(
+      formatNativeErrorReason(null, { ok: false, error: "bad_url" }),
+      "アプリが失敗を返しました（bad_url）",
+    );
+    for (const emptyRes of [null, undefined, {}, { error: "" }]) {
+      assert.equal(
+        formatNativeErrorReason(null, emptyRes),
+        "アプリが失敗を返しました（unknown）",
+      );
     }
   });
 });
