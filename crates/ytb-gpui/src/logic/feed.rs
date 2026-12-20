@@ -767,6 +767,46 @@ impl PrefetchGuard {
     }
 }
 
+/// チャンネル別のカテゴリ変更要求を直列化し、飛行中の後続要求を最新値 1 件へ集約して追い送りする。
+#[derive(Debug, Default)]
+pub struct ChannelCategoryQueue {
+    in_flight: HashSet<String>,
+    pending: HashMap<String, Option<i64>>,
+}
+
+impl ChannelCategoryQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 変更要求を登録する。即時開始すべき場合は `true`、飛行中の追い送り予約として保留した場合は `false` を返す。
+    pub fn enqueue(&mut self, channel_id: &str, category_id: Option<i64>) -> bool {
+        if self.in_flight.contains(channel_id) {
+            self.pending.insert(channel_id.to_string(), category_id);
+            false
+        } else {
+            self.in_flight.insert(channel_id.to_string());
+            true
+        }
+    }
+
+    /// 飛行中リクエスト完了時に呼び出し、保留中の最新値があれば `Some(next_category_id)` を返す（飛行中継続）。
+    /// 保留がない場合は飛行中状態を解除して `None` を返す。
+    pub fn finish_and_take_next(&mut self, channel_id: &str) -> Option<Option<i64>> {
+        if let Some(next_category_id) = self.pending.remove(channel_id) {
+            Some(next_category_id)
+        } else {
+            self.in_flight.remove(channel_id);
+            None
+        }
+    }
+
+    /// 対象チャンネルのカテゴリ変更が飛行中または追い送り待ちか返す。
+    pub fn is_busy(&self, channel_id: &str) -> bool {
+        self.in_flight.contains(channel_id) || self.pending.contains_key(channel_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,5 +1419,36 @@ mod tests {
         assert_eq!(guard.last_bucket(), None);
         assert_eq!(guard.covered_range(), 0..0);
         assert!(guard.should_prefetch(15..31, 8));
+    }
+
+    /// GU-07: チャンネル別のカテゴリ変更が直列化され、飛行中の後続要求が最新値 1 件へ集約されることを確認する。
+    #[test]
+    fn channel_category_queue_serializes_and_coalesces_latest() {
+        let mut q = ChannelCategoryQueue::new();
+        assert!(!q.is_busy("UC1"));
+
+        // 初回は即時実行、同一チャンネルの飛行中後続は最新値へ上書き集約される
+        assert!(q.enqueue("UC1", Some(1)));
+        assert!(q.is_busy("UC1"));
+        assert!(!q.enqueue("UC1", Some(2)));
+        assert!(!q.enqueue("UC1", None));
+
+        // 別チャンネルは独立して即時実行可能
+        assert!(q.enqueue("UC2", Some(10)));
+        assert!(q.is_busy("UC2"));
+        assert_eq!(q.finish_and_take_next("UC2"), None);
+        assert!(!q.is_busy("UC2"));
+
+        // UC1 の 1 件目完了で最新値 None だけが追い送り対象として取り出される
+        assert_eq!(q.finish_and_take_next("UC1"), Some(None));
+        assert!(q.is_busy("UC1"));
+
+        // 追い送り完了で待機なしとなりアイドル復帰する
+        assert_eq!(q.finish_and_take_next("UC1"), None);
+        assert!(!q.is_busy("UC1"));
+
+        // アイドル後の新規要求は再び即時実行可能
+        assert!(q.enqueue("UC1", Some(3)));
+        assert_eq!(q.finish_and_take_next("UC1"), None);
     }
 }

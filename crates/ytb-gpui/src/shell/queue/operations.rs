@@ -41,24 +41,39 @@ impl ShellView {
                 .spawn(async move {
                     let states = workflow::queue::queue_playlist_load(&db).await?;
                     let mut restored = Vec::new();
+                    let mut failed = Vec::new();
                     for s in states {
-                        if let Ok(entries) =
-                            workflow::playlist::playlist_items(s.playlist_id, &db).await
-                        {
-                            restored.push((s, entries));
+                        match workflow::playlist::playlist_items(s.playlist_id, &db).await {
+                            Ok(entries) => restored.push((s, entries)),
+                            Err(e) => {
+                                let err_msg = e.to_string();
+                                tracing::warn!(
+                                    playlist_id = s.playlist_id,
+                                    error = %err_msg,
+                                    "プレイリストキューの復元項目取得に失敗"
+                                );
+                                failed.push((s.playlist_id, err_msg));
+                            }
                         }
                     }
-                    Ok::<_, workflow::WorkflowError>(restored)
+                    Ok::<_, workflow::WorkflowError>((restored, failed))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match res {
-                    Ok(Ok(restored)) => {
+                    Ok(Ok((restored, failed))) => {
                         for (state, entries) in restored {
                             let fx = view
                                 .queue_store
                                 .apply_restored_playlist_queue(&state, &entries);
                             view.apply_queue_effects(fx, cx);
+                        }
+                        if let Some(msg) = super::format_playlist_restore_failures(&failed) {
+                            view.push_toast(
+                                t_fmt(view.lang, "queue.restoreFailed", &[("message", &msg)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
                         }
                     }
                     Ok(Err(e)) => {

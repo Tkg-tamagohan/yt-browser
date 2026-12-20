@@ -498,10 +498,27 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.feed.close_dropdown();
+        if !self
+            .feed
+            .channel_category_queue
+            .enqueue(&channel_id, category_id)
+        {
+            cx.notify();
+            return;
+        }
+        self.spawn_set_channel_category(channel_id, category_id, cx);
+        cx.notify();
+    }
+
+    fn spawn_set_channel_category(
+        &mut self,
+        channel_id: String,
+        category_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         let cid_req = channel_id.clone();
-        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = rt
@@ -509,20 +526,57 @@ impl ShellView {
                     workflow::feed::set_channel_category(&cid_req, category_id, &db).await
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(Ok(())) => {
-                    view.feed
-                        .set_channel_category_local(&channel_id, category_id);
-                    if should_close_feed_dropdown(
-                        view.feed.dropdown.as_ref(),
-                        &view.feed.channels,
-                        view.feed.chan_cat_filter,
-                    ) {
-                        view.close_feed_dropdown(cx);
+            let _ = this.update(cx, |view, cx| {
+                let succeeded = match res {
+                    Ok(Ok(())) => {
+                        view.feed
+                            .set_channel_category_local(&channel_id, category_id);
+                        if should_close_feed_dropdown(
+                            view.feed.dropdown.as_ref(),
+                            &view.feed.channels,
+                            view.feed.chan_cat_filter,
+                        ) {
+                            view.close_feed_dropdown(cx);
+                        }
+                        true
                     }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                        false
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                        false
+                    }
+                };
+                if let Some(next_category_id) = view
+                    .feed
+                    .channel_category_queue
+                    .finish_and_take_next(&channel_id)
+                {
+                    view.spawn_set_channel_category(channel_id, next_category_id, cx);
+                } else {
                     view.feed_refresh_meta(cx);
                     if view.feed.filter_cat.is_some() {
-                        if !channel_matches_category_filter(category_id, view.feed.filter_cat) {
+                        let committed_cat = view
+                            .feed
+                            .channels
+                            .iter()
+                            .find(|c| c.channel_id == channel_id)
+                            .and_then(|c| c.category_id);
+                        let matches_filter =
+                            channel_matches_category_filter(committed_cat, view.feed.filter_cat);
+                        if !matches_filter {
                             view.feed.remove_channel_items(&channel_id);
                             if should_close_context_menu_on_feed_channel_removal(
                                 view.context_menu.target(),
@@ -532,25 +586,11 @@ impl ShellView {
                             }
                             view.prune_shortcut_selection();
                         }
-                        view.feed_load_items(cx);
+                        if succeeded || !matches_filter {
+                            view.feed_load_items(cx);
+                        }
                     }
                     cx.notify();
-                }
-                Ok(Err(e)) => {
-                    let msg = e.to_string();
-                    view.push_toast(
-                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    view.push_toast(
-                        t_fmt(view.lang, "feed.failed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
                 }
             });
         })
@@ -1052,6 +1092,7 @@ impl ShellView {
                         image_cache: &this.image_cache,
                         thumbs: &this.thumbs,
                         waiting_ids: &this.live_wait_ids,
+                        block_in_flight: &this.search.session.block_in_flight,
                         active_menu_trigger_key: active_trigger,
                         selected_video_id: selected_vid,
                         tz_offset_minutes: this.tz_offset_minutes,
@@ -1128,6 +1169,7 @@ impl ShellView {
             image_cache: &self.image_cache,
             thumbs: &self.thumbs,
             waiting_ids: &self.live_wait_ids,
+            block_in_flight: &self.search.session.block_in_flight,
             active_menu_trigger_key: active_trigger,
             selected_video_id: selected_vid,
             tz_offset_minutes: self.tz_offset_minutes,
