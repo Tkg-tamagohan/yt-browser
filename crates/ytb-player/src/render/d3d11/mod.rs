@@ -1029,8 +1029,8 @@ fn try_create_device(
             Some(&mut context),
         )?;
     }
-    let device = device.ok_or_else(windows::core::Error::from_win32)?;
-    let context = context.ok_or_else(windows::core::Error::from_win32)?;
+    let device = device.ok_or_else(windows::core::Error::from_thread)?;
+    let context = context.ok_or_else(windows::core::Error::from_thread)?;
     Ok((device, context))
 }
 

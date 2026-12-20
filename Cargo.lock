@@ -7645,7 +7645,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wgpu 30.0.2",
- "windows 0.61.3",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winit",
 ]
