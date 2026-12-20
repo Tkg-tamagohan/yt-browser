@@ -108,6 +108,49 @@ enum ModalPrevFocusKind {
     Handle(FocusHandle),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellTabNavDirection {
+    Next,
+    Prev,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ShellTabNavGuard {
+    modal_open: bool,
+    setup_open: bool,
+    overlay_open: bool,
+    has_ime_marked_text: bool,
+    consumed_by_modal_action: bool,
+}
+
+/// メインウィンドウの `Tab` / `Shift+Tab` で上部ナビ等へフォーカス移動すべきか判定する。
+fn resolve_shell_tab_nav(
+    guard: ShellTabNavGuard,
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    platform: bool,
+    shift: bool,
+) -> Option<ShellTabNavDirection> {
+    if !matches!(key, "tab" | "Tab")
+        || ctrl
+        || alt
+        || platform
+        || guard.consumed_by_modal_action
+        || guard.modal_open
+        || guard.setup_open
+        || guard.overlay_open
+        || guard.has_ime_marked_text
+    {
+        return None;
+    }
+    if shift {
+        Some(ShellTabNavDirection::Prev)
+    } else {
+        Some(ShellTabNavDirection::Next)
+    }
+}
+
 impl ShellView {
     /// スロット識別子から対応する `Entity<TextInput>` を網羅的 `match` で引く。
     fn text_input_entity(&self, slot: TextInputSlotId) -> &Entity<TextInput> {
@@ -639,6 +682,29 @@ impl ShellView {
         }
 
         let mods = &ev.keystroke.modifiers;
+        if let Some(direction) = resolve_shell_tab_nav(
+            ShellTabNavGuard {
+                modal_open: self.is_modal_open(),
+                setup_open: self.setup_open,
+                overlay_open: self.context_menu.is_open()
+                    || self.feed.dropdown.is_some()
+                    || self.play_dropdown.is_some(),
+                has_ime_marked_text: self.has_any_text_input_marked_text(cx),
+                consumed_by_modal_action,
+            },
+            &ev.keystroke.key,
+            mods.control,
+            mods.alt,
+            mods.platform,
+            mods.shift,
+        ) {
+            match direction {
+                ShellTabNavDirection::Next => window.focus_next(cx),
+                ShellTabNavDirection::Prev => window.focus_prev(cx),
+            }
+            return;
+        }
+
         let Some(action) = resolve_shortcut(
             &ev.keystroke.key,
             mods.control,
@@ -1377,5 +1443,110 @@ mod tests {
             }
             other => panic!("expected fallback NeedsFetch after Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn shell_tab_nav_respects_modal_overlay_ime_and_modifiers() {
+        let open_guard = ShellTabNavGuard {
+            modal_open: false,
+            setup_open: false,
+            overlay_open: false,
+            has_ime_marked_text: false,
+            consumed_by_modal_action: false,
+        };
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", false, false, false, false),
+            Some(ShellTabNavDirection::Next)
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "Tab", false, false, false, true),
+            Some(ShellTabNavDirection::Prev)
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", true, false, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", false, true, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "tab", false, false, true, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(open_guard, "enter", false, false, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    modal_open: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    setup_open: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    overlay_open: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    has_ime_marked_text: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_shell_tab_nav(
+                ShellTabNavGuard {
+                    consumed_by_modal_action: true,
+                    ..open_guard
+                },
+                "tab",
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
     }
 }

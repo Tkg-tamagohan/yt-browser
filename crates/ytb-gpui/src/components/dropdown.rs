@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui::{
     canvas, div, prelude::*, px, AnyElement, App, ClickEvent, FocusHandle, IntoElement,
-    MouseButton, SharedString, Window,
+    MouseButton, ScrollHandle, SharedString, Window,
 };
 
 use crate::components::button::is_activate_key;
@@ -33,9 +33,15 @@ pub struct DropdownOption {
 /// プルダウンオーバーレイのキーボード操作（矢印・Home/End・Enter/Space）配線。
 pub struct DropdownKeyNav<'a> {
     pub focus_handle: &'a FocusHandle,
+    pub scroll_handle: Option<&'a ScrollHandle>,
     pub highlighted: Option<usize>,
     pub on_move: DropdownIndexCb,
     pub on_activate: DropdownIndexCb,
+}
+
+/// プルダウン一覧のスクロール位置を強調項目インデックスへ追従させる。
+pub fn sync_dropdown_scroll_to_index(scroll_handle: &ScrollHandle, index: usize) {
+    scroll_handle.scroll_to_item(index);
 }
 
 /// トリガー要素の測定済み境界 `(left, top, right, bottom)` から展開アンカー座標を算出する。
@@ -229,6 +235,7 @@ pub fn render_dropdown_overlay_with_nav(
     );
     let max_h = context_menu_max_height(pos.y, viewport_height).min(280.0);
     let highlighted = nav.as_ref().and_then(|n| n.highlighted);
+    let scroll_handle = nav.as_ref().and_then(|n| n.scroll_handle);
 
     let mut list = div()
         .id((id_prefix.clone(), 0usize))
@@ -236,7 +243,8 @@ pub fn render_dropdown_overlay_with_nav(
         .flex_col()
         .gap_0p5()
         .max_h(px(max_h))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .when_some(scroll_handle, |el, sh| el.track_scroll(sh));
 
     for (idx, opt) in options.into_iter().enumerate() {
         let selected = opt.selected;
@@ -349,5 +357,10 @@ mod tests {
         assert_eq!(move_dropdown_index(Some(2), 3, "Home"), Some(0));
         assert_eq!(move_dropdown_index(Some(0), 3, "End"), Some(2));
         assert_eq!(move_dropdown_index(Some(1), 3, "x"), None);
+
+        // 長い一覧で強調先へ ScrollHandle が追従要求できること（境界インデックス含めパニックなし）
+        let scroll = ScrollHandle::new();
+        sync_dropdown_scroll_to_index(&scroll, 25);
+        sync_dropdown_scroll_to_index(&scroll, 0);
     }
 }

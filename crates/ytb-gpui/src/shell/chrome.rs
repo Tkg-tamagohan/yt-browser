@@ -574,6 +574,24 @@ impl ShellView {
     // 描画ヘルパ
     // =========================================================================
 
+    fn dismiss_overlays_on_nav_mouse_down(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        capture_prev_focus: bool,
+    ) {
+        if capture_prev_focus {
+            self.capture_mouse_down_prev_focus(window, cx);
+        } else {
+            self.mouse_down_prev_focus = None;
+        }
+        // 競合オーバーレイ閉鎖より先に TextInput のフォーカス・IME 未確定状態を解除する
+        self.blur_any_focused_text_input(window, cx);
+        self.close_video_context_menu(cx);
+        self.close_feed_dropdown(cx);
+        self.close_play_dropdown(cx);
+    }
+
     pub(super) fn render_nav_bar(&self, vp_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let lang = self.lang;
@@ -624,12 +642,20 @@ impl ShellView {
                     .active(move |s| s.opacity(0.75))
                     .track_focus(&self.nav_tab_focus[tab as usize])
                     .focus(move |s| s.border_color(theme.accent_bright))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_overlays_on_nav_mouse_down(window, cx, true);
+                        }),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_overlays_on_nav_mouse_down(window, cx, false);
+                        }),
+                    )
                     .on_key_down(
                         cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
                             if crate::components::button::is_activate_key(ev.keystroke.key.as_str())

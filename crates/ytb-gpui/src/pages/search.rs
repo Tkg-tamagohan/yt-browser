@@ -267,14 +267,17 @@ impl SearchSessionState {
         true
     }
 
-    /// 現在の `/search` 画面表示状態（結果・検索中・エラー/再試行・空・初期ヒント）を判定する。
+    /// 現在の `/search` 画面表示状態（エラー/再試行・結果・検索中・空・初期ヒント）を判定する。
+    ///
+    /// 前回の結果が残っている状態で新しい初回検索が失敗した場合も、`last_error` と再試行導線を
+    /// 隠さないよう `Error` 状態を `!results.is_empty()` より優先する。
     pub fn view_state(&self) -> SearchViewState {
-        if !self.pagination.results.is_empty() {
+        if self.last_error.is_some() && !self.searching {
+            SearchViewState::Error
+        } else if !self.pagination.results.is_empty() {
             SearchViewState::Results
         } else if self.searching {
             SearchViewState::Searching
-        } else if self.last_error.is_some() {
-            SearchViewState::Error
         } else if self.searched_once || self.pagination.has_more {
             SearchViewState::Empty
         } else {
@@ -1187,5 +1190,16 @@ mod tests {
         ));
         assert_eq!(st.view_state(), SearchViewState::Results);
         assert!(st.last_error.is_none());
+
+        // 前回結果が残っている状態で別クエリの新規検索が失敗しても Error 状態と再試行クエリを隠さない
+        let seq5 = st.begin_initial_request_for("travel".to_string());
+        assert!(st.finish_err_with_message(seq5, "offline"));
+        assert_eq!(st.view_state(), SearchViewState::Error);
+        assert_eq!(st.last_error.as_deref(), Some("offline"));
+        assert_eq!(st.last_attempted_query, "travel");
+        // 再試行開始で searching 中は last_error をクリアして再表示を防ぐ
+        let _seq6 = st.begin_initial_request_for("travel".to_string());
+        assert!(st.last_error.is_none());
+        assert_eq!(st.view_state(), SearchViewState::Results);
     }
 }

@@ -496,8 +496,9 @@ pub struct ShellView {
     notice_history: NoticeHistoryStore,
     // ナビタブ 5 件（Play / Feed / Search / Library / Settings）の Opt-in Tab フォーカスハンドル
     nav_tab_focus: [FocusHandle; 5],
-    // 展開中プルダウンのキーボード操作（矢印・Enter/Space）用フォーカスハンドル
+    // 展開中プルダウンのキーボード操作（矢印・Enter/Space）用フォーカス・スクロールハンドル
     dropdown_focus: FocusHandle,
+    dropdown_scroll_handle: ScrollHandle,
 }
 
 async fn fetch_video_action_snapshot(

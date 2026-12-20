@@ -209,6 +209,7 @@ impl ShellView {
         if same {
             self.play_dropdown = None;
         } else {
+            self.dropdown_scroll_handle = gpui::ScrollHandle::new();
             self.play_dropdown = Some(PlayDropdownState {
                 instance_id,
                 kind,
@@ -513,11 +514,16 @@ impl ShellView {
         let e_move = entity.clone();
         let nav = crate::components::dropdown::DropdownKeyNav {
             focus_handle: &self.dropdown_focus,
+            scroll_handle: Some(&self.dropdown_scroll_handle),
             highlighted: dd.highlighted,
             on_move: Rc::new(move |idx, _, cx| {
                 e_move.update(cx, |this, cx| {
                     if let Some(d) = this.play_dropdown.as_mut() {
                         d.highlighted = Some(idx);
+                        crate::components::dropdown::sync_dropdown_scroll_to_index(
+                            &this.dropdown_scroll_handle,
+                            idx,
+                        );
                         cx.notify();
                     }
                 });

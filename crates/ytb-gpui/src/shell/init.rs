@@ -712,6 +712,7 @@ impl ShellView {
             notice_history: NoticeHistoryStore::default(),
             nav_tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             dropdown_focus: cx.focus_handle().tab_stop(false),
+            dropdown_scroll_handle: ScrollHandle::new(),
         };
 
         for state in initial_players {

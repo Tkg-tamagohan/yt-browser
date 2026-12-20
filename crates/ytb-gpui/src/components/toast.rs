@@ -424,6 +424,7 @@ pub fn toast_stack_with_options(
                 .items_center()
                 .justify_between()
                 .gap_2()
+                .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
                 .on_hover(move |hovered, _, cx| {
                     hover_cb(id, *hovered, cx);
                 })
