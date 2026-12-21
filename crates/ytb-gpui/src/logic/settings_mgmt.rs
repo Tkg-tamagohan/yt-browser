@@ -339,6 +339,46 @@ pub fn filter_add_ui_actions(
     }
 }
 
+/// `/settings` の入力欄無効化同期に使用する状態スナップショット。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsInputLockState {
+    pub initialized: bool,
+    pub loading: bool,
+    pub saving: bool,
+    pub discarding_secret_keys_empty: bool,
+    pub ops_busy: bool,
+    pub ops_dialog_open: bool,
+}
+
+/// `/settings` のフォーム入力欄と管理節（フィルタ／NG ユーザー）入力欄の無効化状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsInputsDisabled {
+    /// 一括保存対象フォーム入力 14 個（`set_form_inputs_disabled`）を無効化するか。
+    pub form_inputs_disabled: bool,
+    /// `filter_pattern_input` / `nguser_pattern_input` の 2 入力欄を無効化するか。
+    pub mgmt_inputs_disabled: bool,
+}
+
+/// `/settings` の状態からフォーム入力欄・管理節入力欄の無効化状態を算出する。
+///
+/// - 一括保存対象フォーム入力は未初期化・読込中・一括保存中・復号不能秘匿値の破棄中・
+///   運用操作中・運用ダイアログ表示中のいずれかで無効化する（未初期化の既定値誤編集を防止）。
+/// - フィルタ／NG ユーザー入力欄は `filters` テーブルが `settings` 一括読込対象外のため、
+///   未初期化・読込中のみでは無効化せず、一括保存中・秘匿値破棄中・運用操作中・
+///   運用ダイアログ表示中の排他状態（`can_start_settings_ops` および秘匿値破棄中）に
+///   同期して無効化する（既存の `sync_form_inputs_for_ops` と `pages/settings_mgmt.rs` の
+///   `mgmt_busy` 契約を維持）。
+pub fn resolve_settings_inputs_disabled(state: SettingsInputLockState) -> SettingsInputsDisabled {
+    let mgmt_inputs_disabled =
+        !can_start_settings_ops(state.ops_busy, state.ops_dialog_open, state.saving)
+            || !state.discarding_secret_keys_empty;
+    let form_inputs_disabled = !state.initialized || state.loading || mgmt_inputs_disabled;
+    SettingsInputsDisabled {
+        form_inputs_disabled,
+        mgmt_inputs_disabled,
+    }
+}
+
 /// `filter_add` 成功時に新規行を `id` 昇順で即時反映する（削除飛行中の ID は挿入しない）。
 pub fn upsert_filter_sorted(
     filters: &mut Vec<Filter>,
@@ -771,5 +811,254 @@ mod tests {
                 show_toast: true,
             }
         );
+    }
+
+    /// SM-12: `settings_add_nguser` と対称に `filter_add_ui_actions` を適用した際、
+    /// `import_gen` 世代不一致時の成功では `clear_input` / `show_toast` を抑止しつつ
+    /// `filters` テーブルへコミット済みの `chat_author` 行は削除飛行中除外を守って反映し、
+    /// 失敗時は全 UI 更新を抑止することを検証する。
+    #[test]
+    fn sm_12_nguser_add_ui_actions_on_import_gen_mismatch() {
+        let mut import_gen = RequestGeneration::new();
+        let captured_before_import = import_gen.current();
+
+        // 世代一致時の成功・失敗
+        assert_eq!(
+            filter_add_ui_actions(true, captured_before_import, import_gen),
+            FilterAddUiActions {
+                upsert_and_reload: true,
+                clear_input: true,
+                show_toast: true,
+            }
+        );
+        assert_eq!(
+            filter_add_ui_actions(false, captured_before_import, import_gen),
+            FilterAddUiActions {
+                upsert_and_reload: false,
+                clear_input: false,
+                show_toast: true,
+            }
+        );
+
+        // インポート開始による世代無効化
+        import_gen.invalidate();
+
+        let actions_on_stale_success =
+            filter_add_ui_actions(true, captured_before_import, import_gen);
+        assert_eq!(
+            actions_on_stale_success,
+            FilterAddUiActions {
+                upsert_and_reload: true,
+                clear_input: false,
+                show_toast: false,
+            }
+        );
+
+        let mut nguser_pattern = "bad_author".to_string();
+        let mut filters = vec![
+            mk_filter(1, "chat_author", "literal", "existing_user"),
+            mk_filter(5, "chat_text", "literal", "unrelated_text"),
+        ];
+        let mut removing: InFlightTracker<i64> = InFlightTracker::new();
+        let _rm3 = removing.try_acquire(3).expect("acquire 3");
+        let mut reloaded = false;
+        let mut toasted = false;
+
+        if actions_on_stale_success.clear_input {
+            nguser_pattern.clear();
+        }
+        if actions_on_stale_success.upsert_and_reload {
+            upsert_filter_sorted(
+                &mut filters,
+                mk_filter(2, "chat_author", "literal", "bad_author"),
+                &removing,
+            );
+            upsert_filter_sorted(
+                &mut filters,
+                mk_filter(3, "chat_author", "literal", "removing_user"),
+                &removing,
+            );
+            reloaded = true;
+        }
+        if actions_on_stale_success.show_toast {
+            toasted = true;
+        }
+
+        // 入力欄クリアとトーストは抑止され、削除飛行中 ID=3 を除いた NG ユーザー行のみ反映される
+        assert_eq!(nguser_pattern, "bad_author");
+        assert!(reloaded);
+        assert!(!toasted);
+        assert_eq!(
+            ng_author_rows(&filters)
+                .iter()
+                .map(|f| (f.id, f.pattern.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "existing_user"), (2, "bad_author")]
+        );
+
+        // 世代不一致時の失敗は入力欄クリア・一覧反映・再取得・トーストのすべてを抑止
+        let actions_on_stale_err = filter_add_ui_actions(false, captured_before_import, import_gen);
+        assert_eq!(
+            actions_on_stale_err,
+            FilterAddUiActions {
+                upsert_and_reload: false,
+                clear_input: false,
+                show_toast: false,
+            }
+        );
+
+        // 世代更新後の新規追加は通常通り全 UI 更新を実行
+        let next_gen = import_gen.current();
+        assert_eq!(
+            filter_add_ui_actions(true, next_gen, import_gen),
+            FilterAddUiActions {
+                upsert_and_reload: true,
+                clear_input: true,
+                show_toast: true,
+            }
+        );
+    }
+
+    /// SM-13: 読込・未初期化・一括保存・秘匿値破棄・運用操作・運用ダイアログ表示の各状態における
+    /// `form_inputs_disabled` と `mgmt_inputs_disabled` の同期マトリクスを検証する。
+    #[test]
+    fn sm_13_resolve_settings_inputs_disabled_matrix() {
+        let base = SettingsInputLockState {
+            initialized: true,
+            loading: false,
+            saving: false,
+            discarding_secret_keys_empty: true,
+            ops_busy: false,
+            ops_dialog_open: false,
+        };
+
+        let cases = [
+            ("idle", base, false, false),
+            (
+                "uninitialized",
+                SettingsInputLockState {
+                    initialized: false,
+                    ..base
+                },
+                true,
+                false,
+            ),
+            (
+                "initial_loading",
+                SettingsInputLockState {
+                    initialized: false,
+                    loading: true,
+                    ..base
+                },
+                true,
+                false,
+            ),
+            (
+                "reloading",
+                SettingsInputLockState {
+                    loading: true,
+                    ..base
+                },
+                true,
+                false,
+            ),
+            (
+                "bulk_saving",
+                SettingsInputLockState {
+                    saving: true,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "discarding_secret_only",
+                SettingsInputLockState {
+                    discarding_secret_keys_empty: false,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "discarding_secret_with_saving",
+                SettingsInputLockState {
+                    saving: true,
+                    discarding_secret_keys_empty: false,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "ops_busy",
+                SettingsInputLockState {
+                    ops_busy: true,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "ops_dialog_open",
+                SettingsInputLockState {
+                    ops_dialog_open: true,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "uninitialized_while_saving",
+                SettingsInputLockState {
+                    initialized: false,
+                    saving: true,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "uninitialized_while_discarding_secret",
+                SettingsInputLockState {
+                    initialized: false,
+                    discarding_secret_keys_empty: false,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "loading_while_discarding_secret",
+                SettingsInputLockState {
+                    loading: true,
+                    discarding_secret_keys_empty: false,
+                    ..base
+                },
+                true,
+                true,
+            ),
+            (
+                "ops_busy_remains_after_save",
+                SettingsInputLockState {
+                    saving: false,
+                    ops_busy: true,
+                    ..base
+                },
+                true,
+                true,
+            ),
+        ];
+
+        for (label, state, expected_form, expected_mgmt) in cases {
+            assert_eq!(
+                resolve_settings_inputs_disabled(state),
+                SettingsInputsDisabled {
+                    form_inputs_disabled: expected_form,
+                    mgmt_inputs_disabled: expected_mgmt,
+                },
+                "case={label}"
+            );
+        }
     }
 }
