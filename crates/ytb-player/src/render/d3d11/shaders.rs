@@ -505,6 +505,76 @@ impl GpuYuvRenderer {
                     }
                 }
             }
+            D3d11ZeroCopyInner::SharedD3d12Slot {
+                lease,
+                copy_fence_value,
+            } => {
+                if lease
+                    .pool
+                    .is_copy_fence_aborted_and_unsignaled(*copy_fence_value)
+                {
+                    return Err(YtbError::Render(format!(
+                        "{}: D3D12 共有コピーがアボート済みのためスキップ",
+                        super::STALE_GPU_FRAME_ERROR_PREFIX
+                    )));
+                }
+                use windows::core::Interface;
+                use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext4;
+                let ctx4: ID3D11DeviceContext4 = self.context.cast().map_err(|e| {
+                    YtbError::Render(format!(
+                        "D3D12 共有フレーム描画に必要な ID3D11DeviceContext4 を取得できません: {e}"
+                    ))
+                })?;
+                let slot = &lease.pool.slots[lease.slot_index];
+                // SAFETY: 呼び出し元で `device_lock` 獲得済みかつ世代一致検証済み。
+                // D3D12 側のコピー完了を GPU Wait してから描画する。
+                unsafe { ctx4.Wait(&lease.pool.d3d11_wait_fence, *copy_fence_value) }.map_err(
+                    |e| {
+                        self.invalidate_device();
+                        YtbError::Render(format!("D3D11 Context4::Wait(D3D12 copy) 失敗: {e}"))
+                    },
+                )?;
+                self.bind_viewport_if_changed_locked(vp);
+                self.bind_vs_if_changed_locked(BoundVertexShader::Yuv);
+                self.bind_ps_if_changed_locked(BoundPixelShader::Yuv(ps_kind, false));
+                // SAFETY: 呼び出し元で `device_lock` 獲得済みかつ世代一致検証済み。
+                // `rtv` と共有スロット SRV は同一デバイス上の有効な COM 参照であり、描画後に SRV 束縛を解除する。
+                unsafe {
+                    if needs_clear {
+                        self.context
+                            .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
+                    }
+                    self.context
+                        .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                    self.context.PSSetShaderResources(
+                        0,
+                        Some(&[Some(slot.y_srv.clone()), Some(slot.uv_srv.clone()), None]),
+                    );
+                    self.context.Draw(3, 0);
+                    self.context
+                        .PSSetShaderResources(0, Some(&[None, None, None]));
+                    if !keep_rtv_bound {
+                        self.context.OMSetRenderTargets(None, None);
+                    }
+                }
+                let release_val = lease
+                    .pool
+                    .next_release_value
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                // SAFETY: 呼び出し元で `device_lock` 獲得済み。描画・SRV 解除後に
+                // D3D12 スロット再利用許可フェンスを GPU Signal し、Flush でクロス API デッドロックを防ぐ。
+                unsafe { ctx4.Signal(&lease.pool.d3d11_release_fence, release_val) }.map_err(
+                    |e| {
+                        self.invalidate_device();
+                        YtbError::Render(format!("D3D11 Context4::Signal(D3D12 release) 失敗: {e}"))
+                    },
+                )?;
+                slot.last_release_value
+                    .fetch_max(release_val, std::sync::atomic::Ordering::Release);
+                // SAFETY: `device_lock` 獲得済み。オフスクリーン描画や Present 遅延時も
+                // D3D12 側の Wait が停止しないよう即時 Flush する。
+                unsafe { self.context.Flush() };
+            }
         }
         Ok(())
     }

@@ -51,16 +51,18 @@ use crate::hdr::{HdrTransfer, SurfaceCapabilitiesInfo, SurfaceFormatCapability};
 use crate::hdr::{RenderTargetFormat, SurfaceColorSpaceKind};
 use crate::model::{RgbaFrame, Yuv420Frame};
 
+mod d3d12_share;
 mod peak;
 mod shaders;
 mod swapchain;
 mod zero_copy;
 
+pub use d3d12_share::{D3d12CrossApiContext, D3D12_FENCE_WAIT_TIMEOUT_MS};
 pub use peak::AsyncPeakMeasurement;
 pub use swapchain::D3d11WindowSurface;
 pub use zero_copy::{
     D3d11DeviceProvider, D3d11SharedDeviceContext, D3d11ZeroCopyFrame, D3d11ZeroCopyRing,
-    DirectArraySrvs, ReentrantDeviceLock,
+    D3d12ZeroCopyRing, DirectArraySrvs, ReentrantDeviceLock,
 };
 
 static NEXT_D3D11_DEVICE_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -454,7 +456,9 @@ impl GpuYuvRenderer {
             .as_ref()
             .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())
         {
-            Some(gpu) => gpu.device_generation() == self.device_generation,
+            Some(gpu) => {
+                gpu.device_generation() == self.device_generation && !gpu.is_aborted_shared_d3d12()
+            }
             None => true,
         }
     }

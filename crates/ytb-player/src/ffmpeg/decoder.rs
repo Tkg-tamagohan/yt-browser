@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(windows)]
-use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 
@@ -21,7 +19,9 @@ use super::hdr::{
 };
 use super::hwdec::open_video_decoder;
 #[cfg(windows)]
-use super::hwdec::{open_d3d11_zero_copy_decoder, D3d11ZeroCopyState};
+use super::hwdec::{
+    open_d3d11_zero_copy_decoder, open_d3d12_zero_copy_decoder, D3d11ZeroCopyState, ZeroCopyState,
+};
 #[cfg(windows)]
 use crate::render::{D3d11DeviceProvider, ReentrantDeviceLock};
 
@@ -55,7 +55,7 @@ pub(super) struct PreparedVideoDecoder {
     pub(super) hardware_copy: bool,
     pub(super) hwdec_mode: HwDecodeMode,
     #[cfg(windows)]
-    pub(super) zero_copy: Option<D3d11ZeroCopyState>,
+    pub(super) zero_copy: Option<ZeroCopyState>,
     #[cfg(windows)]
     pub(super) device_provider: Option<D3d11DeviceProvider>,
     #[cfg(windows)]
@@ -69,6 +69,8 @@ pub(super) struct PreparedVideoDecoder {
 #[cfg(windows)]
 enum D3d11ReinitOutcome {
     ReinitializedD3d11 { new_generation: u64 },
+    ReinitializedD3d12 { new_generation: u64 },
+    SwitchedToCopyFallback,
     SwitchedToSoftware,
     Cancelled,
     Fatal(YtbError),
@@ -119,21 +121,42 @@ fn reinitialize_d3d11_zero_copy_or_fallback(
     }
 
     if let Some(new_ctx) = next_ctx.filter(|ctx| ctx.supports_zero_copy()) {
-        match open_d3d11_zero_copy_decoder(prepared.parameters.clone(), &new_ctx) {
-            Ok(new_decoder) => {
-                let new_generation = new_ctx.device_generation();
-                *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) =
-                    Some(Arc::clone(new_ctx.device_lock()));
-                prepared.decoder = Some(new_decoder);
-                prepared.zero_copy = Some(D3d11ZeroCopyState::new(new_ctx));
-                prepared.hardware_copy = true;
-                return D3d11ReinitOutcome::ReinitializedD3d11 { new_generation };
+        if prepared.hwdec_mode.prefers_d3d12_zero_copy() {
+            match open_d3d12_zero_copy_decoder(prepared.parameters.clone(), &new_ctx) {
+                Ok((new_decoder, d3d12_state)) => {
+                    let new_generation = new_ctx.device_generation();
+                    *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) =
+                        Some(Arc::clone(new_ctx.device_lock()));
+                    prepared.decoder = Some(new_decoder);
+                    prepared.zero_copy = Some(ZeroCopyState::D3d12(d3d12_state));
+                    prepared.hardware_copy = true;
+                    return D3d11ReinitOutcome::ReinitializedD3d12 { new_generation };
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "D3D12VA クロス API ゼロコピー再初期化に失敗したため d3d12va-copy/SW へフォールバックします"
+                    );
+                }
             }
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "D3D11VA 再初期化に失敗したためソフトウェアデコーダへフォールバックします"
-                );
+        } else {
+            match open_d3d11_zero_copy_decoder(prepared.parameters.clone(), &new_ctx) {
+                Ok(new_decoder) => {
+                    let new_generation = new_ctx.device_generation();
+                    *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) =
+                        Some(Arc::clone(new_ctx.device_lock()));
+                    prepared.decoder = Some(new_decoder);
+                    prepared.zero_copy =
+                        Some(ZeroCopyState::D3d11(D3d11ZeroCopyState::new(new_ctx)));
+                    prepared.hardware_copy = true;
+                    return D3d11ReinitOutcome::ReinitializedD3d11 { new_generation };
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "D3D11VA 再初期化に失敗したためソフトウェアデコーダへフォールバックします"
+                    );
+                }
             }
         }
     }
@@ -146,11 +169,20 @@ fn reinitialize_d3d11_zero_copy_or_fallback(
     }
     shared.wake_queue_waiters();
 
-    match open_video_decoder(prepared.parameters.clone(), HwDecodeMode::No) {
-        Ok((sw_decoder, hardware_copy)) => {
-            prepared.decoder = Some(sw_decoder);
+    let fallback_mode = if prepared.hwdec_mode.prefers_d3d12_zero_copy() {
+        prepared.hwdec_mode
+    } else {
+        HwDecodeMode::No
+    };
+    match open_video_decoder(prepared.parameters.clone(), fallback_mode) {
+        Ok((fallback_decoder, hardware_copy)) => {
+            prepared.decoder = Some(fallback_decoder);
             prepared.hardware_copy = hardware_copy;
-            D3d11ReinitOutcome::SwitchedToSoftware
+            if hardware_copy {
+                D3d11ReinitOutcome::SwitchedToCopyFallback
+            } else {
+                D3d11ReinitOutcome::SwitchedToSoftware
+            }
         }
         Err(fallback_error) => D3d11ReinitOutcome::Fatal(fallback_error),
     }
@@ -162,8 +194,8 @@ unsafe impl Send for PreparedVideoDecoder {}
 
 fn active_video_decoder_backend(prepared: &PreparedVideoDecoder) -> &'static str {
     #[cfg(windows)]
-    if prepared.zero_copy.is_some() {
-        return "d3d11va-zero-copy";
+    if let Some(zc) = prepared.zero_copy.as_ref() {
+        return zc.backend_name();
     }
     if prepared.hardware_copy {
         "hwdec-copy"
@@ -270,9 +302,32 @@ pub(super) fn run_video_decoder(
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
                         }
-                        D3d11ReinitOutcome::SwitchedToSoftware => {
+                        D3d11ReinitOutcome::ReinitializedD3d12 { new_generation } => {
+                            tracing::info!(
+                                new_generation,
+                                "D3D11 デバイスロスト復旧に伴い D3D12VA クロス API ゼロコピーデコーダを再初期化しました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                        }
+                        D3d11ReinitOutcome::SwitchedToCopyFallback => {
                             tracing::warn!(
-                                "D3D11 デバイスロスト後に D3D11VA 再初期化できないためソフトウェアデコーダへフォールバックしました"
+                                "D3D11 デバイスロスト後に D3D12VA ゼロコピー再初期化できないため d3d12va-copy へフォールバックしました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                        }
+                        D3d11ReinitOutcome::SwitchedToSoftware => {
+                            let label = if prepared.hwdec_mode.prefers_d3d12_zero_copy() {
+                                "D3D12VA"
+                            } else {
+                                "D3D11VA"
+                            };
+                            tracing::warn!(
+                                backend = label,
+                                "D3D11 デバイスロスト後に {label} 再初期化できないためソフトウェアデコーダへフォールバックしました"
                             );
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
@@ -367,6 +422,10 @@ pub(super) fn run_video_decoder(
                 if let Some(decoder) = prepared.decoder.as_mut() {
                     decoder.flush();
                 }
+                #[cfg(windows)]
+                if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                    zero_copy.retire_sources_on_flush();
+                }
                 timeline.start_seconds = target_seconds;
                 seek_edge = SeekEdgeFrame::default();
                 generation = next_generation;
@@ -393,6 +452,10 @@ pub(super) fn run_video_decoder(
                     if let Some(decoder) = prepared.decoder.as_mut() {
                         decoder.flush();
                     }
+                    #[cfg(windows)]
+                    if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                        zero_copy.retire_sources_on_flush();
+                    }
                     decoder_eof = false;
                     awaiting_keyframe = true;
                     keyframe_skip_count = 0;
@@ -415,6 +478,10 @@ pub(super) fn run_video_decoder(
             } => {
                 if let Some(decoder) = prepared.decoder.as_mut() {
                     decoder.flush();
+                }
+                #[cfg(windows)]
+                if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                    zero_copy.retire_sources_on_flush();
                 }
                 timeline.start_seconds = 0.0;
                 seek_edge = SeekEdgeFrame::default();
@@ -559,6 +626,25 @@ pub(super) fn run_video_decoder(
                             consecutive_invalid_data = 0;
                             break;
                         }
+                        D3d11ReinitOutcome::ReinitializedD3d12 { new_generation } => {
+                            tracing::info!(
+                                new_generation,
+                                "デコードエラー時の D3D11 デバイスロスト検知により D3D12VA ゼロコピーデコーダを再初期化しました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                            break;
+                        }
+                        D3d11ReinitOutcome::SwitchedToCopyFallback => {
+                            tracing::warn!(
+                                "デコードエラー時の D3D11 デバイスロスト検知後に d3d12va-copy へフォールバックしました"
+                            );
+                            awaiting_keyframe = true;
+                            keyframe_skip_count = 0;
+                            consecutive_invalid_data = 0;
+                            break;
+                        }
                         D3d11ReinitOutcome::SwitchedToSoftware => {
                             tracing::warn!(
                                 "デコードエラー時の D3D11 デバイスロスト検知後にソフトウェアデコーダへフォールバックしました"
@@ -602,6 +688,10 @@ pub(super) fn run_video_decoder(
                     if let Some(decoder) = prepared.decoder.as_mut() {
                         decoder.flush();
                     }
+                    #[cfg(windows)]
+                    if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                        zero_copy.retire_sources_on_flush();
+                    }
                     awaiting_keyframe = true;
                     keyframe_skip_count = 0;
                     if consecutive_invalid_data == 1 {
@@ -625,18 +715,28 @@ pub(super) fn run_video_decoder(
                     && !midstream_sw_fallback_used
                     && !decoder_eof
                 {
-                    midstream_sw_fallback_used = true;
                     #[cfg(windows)]
-                    let was_zero_copy = {
-                        let had = prepared.zero_copy.take().is_some();
+                    let (was_zero_copy, was_d3d12_zero_copy) = {
+                        let taken = prepared.zero_copy.take();
+                        let had = taken.is_some();
+                        let is_d3d12 = taken.as_ref().is_some_and(ZeroCopyState::is_d3d12);
                         if had {
                             *crate::sync::lock_or_recover(&prepared.zero_copy_device_lock) = None;
                         }
-                        had
+                        (had, is_d3d12)
                     };
                     #[cfg(not(windows))]
-                    let was_zero_copy = false;
+                    let (was_zero_copy, was_d3d12_zero_copy) = (false, false);
+                    let next_mode = if was_d3d12_zero_copy {
+                        // D3D12VA クロス API 共有・同期の途中失敗はまず d3d12va-copy へ退避し、
+                        // さらに失敗した場合に次ループで SW デコードへ退避できるようフラグを残す。
+                        prepared.hwdec_mode
+                    } else {
+                        midstream_sw_fallback_used = true;
+                        HwDecodeMode::No
+                    };
                     if was_zero_copy {
+                        shared.evict_gpu_frames_on_device_lost();
                         shared
                             .queue_capacity_frames
                             .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);
@@ -647,10 +747,31 @@ pub(super) fn run_video_decoder(
                     }
                     let sanitized_error =
                         redact_manifest_error_text(&decode_error.error.to_string());
-                    match open_video_decoder(prepared.parameters.clone(), HwDecodeMode::No) {
-                        Ok((sw_decoder, hardware_copy)) => {
-                            prepared.decoder = Some(sw_decoder);
+                    let fallback_open = match open_video_decoder(
+                        prepared.parameters.clone(),
+                        next_mode,
+                    ) {
+                        Err(copy_init_error) if next_mode != HwDecodeMode::No => {
+                            tracing::warn!(
+                                stage = "decode",
+                                was_zero_copy,
+                                was_d3d12_zero_copy,
+                                hwdec = prepared.hwdec_mode.as_mpv_name(),
+                                error = %redact_manifest_error_text(&copy_init_error.to_string()),
+                                "video hardware copy fallback failed midstream; retrying software decoder"
+                            );
+                            midstream_sw_fallback_used = true;
+                            open_video_decoder(prepared.parameters.clone(), HwDecodeMode::No)
+                        }
+                        other => other,
+                    };
+                    match fallback_open {
+                        Ok((fallback_decoder, hardware_copy)) => {
+                            prepared.decoder = Some(fallback_decoder);
                             prepared.hardware_copy = hardware_copy;
+                            if !hardware_copy {
+                                midstream_sw_fallback_used = true;
+                            }
                             scaler_state = None;
                             decoded_scratch = Video::empty();
                             hw_transfer_frame.reset();
@@ -663,9 +784,11 @@ pub(super) fn run_video_decoder(
                             tracing::warn!(
                                 stage = "decode",
                                 was_zero_copy,
+                                was_d3d12_zero_copy,
+                                fallback_hardware_copy = hardware_copy,
                                 hwdec = prepared.hwdec_mode.as_mpv_name(),
                                 error = %sanitized_error,
-                                "video hardware decoder failed midstream; switched to software decoder and awaiting next keyframe"
+                                "video hardware decoder failed midstream; switched fallback decoder and awaiting next keyframe"
                             );
                             break;
                         }
@@ -733,9 +856,15 @@ pub(super) fn run_video_decoder(
                         let _queue_barrier = crate::sync::lock_or_recover(&shared.queue);
                     }
                     shared.wake_queue_waiters();
+                    let label = if prepared.hwdec_mode.prefers_d3d12_zero_copy() {
+                        "d3d12va"
+                    } else {
+                        "d3d11va"
+                    };
                     tracing::warn!(
+                        backend = label,
                         error = %sanitized_error,
-                        "d3d11va zero-copy failed before first output; retrying with hwdec-copy/software"
+                        "{label} zero-copy failed before first output; retrying with hwdec-copy/software"
                     );
                     prepared.hwdec_mode
                 } else {
@@ -894,24 +1023,23 @@ fn convert_decoded_video_frame(
     scaler_state: &mut Option<VideoScalerState>,
     plane_pool: &Arc<PlaneBufferPool>,
     hw_transfer_frame: &mut HwTransferScratch,
-    #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
+    #[cfg(windows)] zero_copy: &mut Option<ZeroCopyState>,
     force_cpu: bool,
 ) -> Result<Option<Yuv420Frame>, YtbError> {
     let convert_started = crate::model::perf_stages::start();
     #[cfg(windows)]
-    if !force_cpu
-        && decoded.format() == Pixel::D3D11
-        && !shared.frame_cache_enabled.load(Ordering::Acquire)
-    {
+    if !force_cpu && !shared.frame_cache_enabled.load(Ordering::Acquire) {
         if let Some(zc) = zero_copy.as_mut() {
-            // B-2 ゼロコピーは AVFrame 所有権を DirectArraySlice 等へ引き渡すため、
-            // 再利用スクラッチから std::mem::replace で安全に切り出す。
-            let owned_decoded = std::mem::replace(decoded, Video::empty());
-            let res = zc.build_gpu_frame(owned_decoded, decoder_sar, cancel);
-            if matches!(res, Ok(Some(_))) {
-                crate::model::perf_stages::record_decode_convert(convert_started, true);
+            if zc.matches_frame(decoded) {
+                // ゼロコピーは AVFrame 所有権を DirectArraySlice 等または D3D12 コピー待機キューへ引き渡すため、
+                // 再利用スクラッチから std::mem::replace で安全に切り出す。
+                let owned_decoded = std::mem::replace(decoded, Video::empty());
+                let res = zc.build_gpu_frame(owned_decoded, decoder_sar, cancel);
+                if matches!(res, Ok(Some(_))) {
+                    crate::model::perf_stages::record_decode_convert(convert_started, true);
+                }
+                return res;
             }
-            return res;
         }
     }
     #[cfg(not(windows))]
@@ -1374,7 +1502,7 @@ fn drain_video_frames(
     plane_pool: &Arc<PlaneBufferPool>,
     decoded_scratch: &mut Video,
     hw_transfer_frame: &mut HwTransferScratch,
-    #[cfg(windows)] zero_copy: &mut Option<D3d11ZeroCopyState>,
+    #[cfg(windows)] zero_copy: &mut Option<ZeroCopyState>,
     seek_edge: &mut SeekEdgeFrame,
     cache_leading_frames: bool,
     generation: u64,
@@ -1460,8 +1588,9 @@ fn drain_video_frames(
                 let use_zero_copy_for_frame = {
                     #[cfg(windows)]
                     {
-                        zero_copy.is_some()
-                            && decoded.format() == Pixel::D3D11
+                        zero_copy
+                            .as_ref()
+                            .is_some_and(|zc| zc.matches_frame(decoded))
                             && !shared.frame_cache_enabled.load(Ordering::Acquire)
                             && !(will_skip_before_start && cache_leading_frames)
                     }
