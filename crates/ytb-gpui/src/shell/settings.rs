@@ -51,7 +51,7 @@ impl ShellView {
         self.settings.loading = true;
         self.settings.load_error = None;
         self.settings.invalidate_ytapi_test();
-        self.settings.set_form_inputs_disabled(true, cx);
+        self.sync_form_inputs_for_ops(cx);
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         let monitor_provider = self.monitor_provider.clone();
@@ -90,13 +90,7 @@ impl ShellView {
                         view.settings.saved_snapshot = parsed;
                         view.settings.diff_expanded = false;
                         view.settings.sync_inputs_from_form(cx);
-                        if !view.settings.saving
-                            && view.settings.discarding_secret_keys.is_empty()
-                            && !view.settings.mgmt.ops_busy.is_active()
-                            && !view.settings.mgmt.ops_dialog_open
-                        {
-                            view.settings.set_form_inputs_disabled(false, cx);
-                        }
+                        view.sync_form_inputs_for_ops(cx);
                         cx.notify();
                     });
                 }
@@ -106,14 +100,7 @@ impl ShellView {
                             view.settings.loading = false;
                             view.settings.load_error = Some(err_msg.clone());
                             // 未初期化のままなら既定値フォームの誤編集・誤保存を防ぐため無効状態を維持する
-                            if view.settings.initialized
-                                && !view.settings.saving
-                                && view.settings.discarding_secret_keys.is_empty()
-                                && !view.settings.mgmt.ops_busy.is_active()
-                                && !view.settings.mgmt.ops_dialog_open
-                            {
-                                view.settings.set_form_inputs_disabled(false, cx);
-                            }
+                            view.sync_form_inputs_for_ops(cx);
                             view.push_toast(
                                 t_fmt(view.lang, "settings.loadFailed", &[("message", &err_msg)]),
                                 ToastKind::Danger,
@@ -129,14 +116,7 @@ impl ShellView {
                         if view.settings.load_req.is_current(req) {
                             view.settings.loading = false;
                             view.settings.load_error = Some(err_msg.clone());
-                            if view.settings.initialized
-                                && !view.settings.saving
-                                && view.settings.discarding_secret_keys.is_empty()
-                                && !view.settings.mgmt.ops_busy.is_active()
-                                && !view.settings.mgmt.ops_dialog_open
-                            {
-                                view.settings.set_form_inputs_disabled(false, cx);
-                            }
+                            view.sync_form_inputs_for_ops(cx);
                             cx.notify();
                         }
                     });
@@ -400,7 +380,7 @@ impl ShellView {
 
         self.settings.saving = true;
         self.settings.invalidate_ytapi_test();
-        self.settings.set_form_inputs_disabled(true, cx);
+        self.sync_form_inputs_for_ops(cx);
         cx.notify();
 
         let db = self.db.clone();
@@ -605,14 +585,7 @@ impl ShellView {
             let _ = this.update(cx, |view, cx| {
                 view.settings.saving = false;
                 view.sync_settings_diff_expanded();
-                if view.settings.initialized
-                    && !view.settings.loading
-                    && view.settings.discarding_secret_keys.is_empty()
-                    && !view.settings.mgmt.ops_busy.is_active()
-                    && !view.settings.mgmt.ops_dialog_open
-                {
-                    view.settings.set_form_inputs_disabled(false, cx);
-                }
+                view.sync_form_inputs_for_ops(cx);
                 if aborted_by_import
                     || !should_continue_settings_save(
                         save_import_gen,
@@ -725,7 +698,7 @@ impl ShellView {
         if static_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
             self.settings.invalidate_ytapi_test();
         }
-        self.settings.set_form_inputs_disabled(true, cx);
+        self.sync_form_inputs_for_ops(cx);
         cx.notify();
 
         let db = self.db.clone();
@@ -760,15 +733,7 @@ impl ShellView {
             let _ = this.update(cx, |view, cx| {
                 view.settings.discarding_secret_keys.remove(static_key);
                 view.settings.saving = false;
-                if view.settings.initialized
-                    && !view.settings.loading
-                    && !view.settings.saving
-                    && view.settings.discarding_secret_keys.is_empty()
-                    && !view.settings.mgmt.ops_busy.is_active()
-                    && !view.settings.mgmt.ops_dialog_open
-                {
-                    view.settings.set_form_inputs_disabled(false, cx);
-                }
+                view.sync_form_inputs_for_ops(cx);
                 if !should_continue_settings_save(saved_import_gen, view.settings.mgmt.import_gen) {
                     cx.notify();
                     return;
