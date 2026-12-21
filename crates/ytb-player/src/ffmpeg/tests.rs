@@ -2801,3 +2801,64 @@ fn d3d12va_zero_copy_frame_cache_exclusion_and_device_lost_eviction() {
     assert!(shared.has_step_frame());
     assert_eq!(shared.presented_pts_seconds(), Some(2.0));
 }
+
+#[cfg(windows)]
+#[test]
+fn d3d12va_zero_copy_retire_on_flush_and_drop_marks_aborted() {
+    use std::time::{Duration, Instant};
+
+    let renderer = crate::render::GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!(
+            "skip d3d12va_zero_copy_retire_on_flush_and_drop_marks_aborted: hardware zero-copy unavailable"
+        );
+        return;
+    }
+    let Ok(d3d12_ctx) = crate::render::D3d12CrossApiContext::create_for_d3d11(
+        shared_ctx.adapter_luid(),
+        shared_ctx.device(),
+    ) else {
+        eprintln!(
+            "skip d3d12va_zero_copy_retire_on_flush_and_drop_marks_aborted: D3D12 cross-API init unavailable"
+        );
+        return;
+    };
+
+    let mut state = super::hwdec::D3d12ZeroCopyState::new(shared_ctx.clone(), d3d12_ctx);
+    let aborted = state.aborted_flag_for_test();
+    assert!(!aborted.load(Ordering::Acquire));
+
+    // 完了済み (copy_fence_value=0) と未完了 (copy_fence_value=u64::MAX-1) を投入。
+    state.push_in_flight_for_test(0, ffmpeg::frame::Video::empty());
+    state.push_in_flight_for_test(u64::MAX - 1, ffmpeg::frame::Video::empty());
+    assert_eq!(state.in_flight_len_for_test(), 2);
+
+    // flush 時の回収はブロックせず完了済みのみポップし、未完了は保持すること。
+    let started_flush = Instant::now();
+    state.retire_sources_on_flush();
+    assert!(
+        started_flush.elapsed() < Duration::from_millis(500),
+        "retire_sources_on_flush がブロックしないこと: {:?}",
+        started_flush.elapsed()
+    );
+    assert_eq!(state.in_flight_len_for_test(), 1);
+    assert!(
+        !aborted.load(Ordering::Acquire),
+        "通常時の flush 回収では aborted を立てないこと"
+    );
+
+    // invalidated 状態で未完了ソースが残ったまま Drop すると、待機スキップしつつ aborted=true を記録すること。
+    shared_ctx.mark_invalidated();
+    let started_drop = Instant::now();
+    drop(state);
+    assert!(
+        started_drop.elapsed() < Duration::from_millis(500),
+        "invalidated 時の Drop が未シグナルフェンスを待機しないこと: {:?}",
+        started_drop.elapsed()
+    );
+    assert!(
+        aborted.load(Ordering::Acquire),
+        "未完了ソースが残る Drop の待機スキップ時に aborted=true を記録すること"
+    );
+}

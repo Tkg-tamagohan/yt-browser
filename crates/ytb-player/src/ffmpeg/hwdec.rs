@@ -579,17 +579,24 @@ pub(super) struct D3d12ZeroCopyState {
 #[cfg(windows)]
 impl Drop for D3d12ZeroCopyState {
     fn drop(&mut self) {
-        if let Some((newest_copy_val, _)) = self.in_flight_sources.back() {
-            if !self.shared.is_invalidated()
-                && !self.ring.has_wait_failed()
-                && self.ring.device_removed_reason().is_ok()
-            {
-                let _ = self
-                    .ring
-                    .wait_copy_value(*newest_copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS);
-            }
+        let Some((newest_copy_val, _)) = self.in_flight_sources.back() else {
+            return;
+        };
+        let completed = !self.shared.is_invalidated()
+            && !self.ring.has_wait_failed()
+            && self.ring.device_removed_reason().is_ok()
+            && self
+                .ring
+                .wait_copy_value(*newest_copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS)
+                .is_ok();
+        if completed {
+            self.in_flight_sources.clear();
+        } else {
+            self.ring.mark_aborted();
+            // 未シグナルまたは待機不能時は `in_flight_sources` を clear しない。
+            // フィールド宣言順により `ring`（`copy_queue` を含む）が先に破棄された後で
+            // `OwnedVideoFrame` を解放する。
         }
-        self.in_flight_sources.clear();
     }
 }
 
@@ -614,6 +621,39 @@ impl D3d12ZeroCopyState {
 
     pub(super) fn shared(&self) -> &D3d11SharedDeviceContext {
         &self.shared
+    }
+
+    #[cfg(test)]
+    pub(super) fn aborted_flag_for_test(&self) -> Arc<AtomicBool> {
+        self.ring.aborted_flag_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_in_flight_for_test(&mut self, copy_fence_value: u64, frame: Video) {
+        self.in_flight_sources
+            .push_back((copy_fence_value, OwnedVideoFrame(frame)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_flight_len_for_test(&self) -> usize {
+        self.in_flight_sources.len()
+    }
+
+    pub(super) fn retire_sources_on_flush(&mut self) {
+        if self.in_flight_sources.is_empty() {
+            return;
+        }
+        // シーク / 再接続 / flush 時はブロックを避けるため完了済みソースのみ非ブロッキング回収する。
+        // デバイスロスト (`u64::MAX`) 時は `completed_copy_value()` 内で `aborted` / `fence_wait_failed` が記録される。
+        if let Ok(completed) = self.ring.completed_copy_value() {
+            while self
+                .in_flight_sources
+                .front()
+                .is_some_and(|(copy_val, _)| *copy_val <= completed)
+            {
+                self.in_flight_sources.pop_front();
+            }
+        }
     }
 
     fn retire_completed_sources(&mut self) -> Result<(), YtbError> {
@@ -809,6 +849,13 @@ impl ZeroCopyState {
         }
     }
 
+    pub(super) fn retire_sources_on_flush(&mut self) {
+        match self {
+            Self::D3d11(_) => {}
+            Self::D3d12(state) => state.retire_sources_on_flush(),
+        }
+    }
+
     pub(super) fn backend_name(&self) -> &'static str {
         match self {
             Self::D3d11(_) => "d3d11va-zero-copy",
@@ -894,7 +941,7 @@ pub(super) fn open_d3d12_zero_copy_decoder(
         }
         let context_ptr = context.as_mut_ptr();
         (*context_ptr).hw_device_ctx = device_ctx_buf;
-        (*context_ptr).extra_hw_frames = 3;
+        (*context_ptr).extra_hw_frames = 5;
         (*context_ptr).opaque = (pixel_format as i32 as usize + 1) as *mut std::ffi::c_void;
         (*context_ptr).get_format = Some(hardware_get_format);
     }

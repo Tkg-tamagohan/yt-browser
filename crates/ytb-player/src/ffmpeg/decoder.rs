@@ -422,6 +422,10 @@ pub(super) fn run_video_decoder(
                 if let Some(decoder) = prepared.decoder.as_mut() {
                     decoder.flush();
                 }
+                #[cfg(windows)]
+                if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                    zero_copy.retire_sources_on_flush();
+                }
                 timeline.start_seconds = target_seconds;
                 seek_edge = SeekEdgeFrame::default();
                 generation = next_generation;
@@ -448,6 +452,10 @@ pub(super) fn run_video_decoder(
                     if let Some(decoder) = prepared.decoder.as_mut() {
                         decoder.flush();
                     }
+                    #[cfg(windows)]
+                    if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                        zero_copy.retire_sources_on_flush();
+                    }
                     decoder_eof = false;
                     awaiting_keyframe = true;
                     keyframe_skip_count = 0;
@@ -470,6 +478,10 @@ pub(super) fn run_video_decoder(
             } => {
                 if let Some(decoder) = prepared.decoder.as_mut() {
                     decoder.flush();
+                }
+                #[cfg(windows)]
+                if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                    zero_copy.retire_sources_on_flush();
                 }
                 timeline.start_seconds = 0.0;
                 seek_edge = SeekEdgeFrame::default();
@@ -676,6 +688,10 @@ pub(super) fn run_video_decoder(
                     if let Some(decoder) = prepared.decoder.as_mut() {
                         decoder.flush();
                     }
+                    #[cfg(windows)]
+                    if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                        zero_copy.retire_sources_on_flush();
+                    }
                     awaiting_keyframe = true;
                     keyframe_skip_count = 0;
                     if consecutive_invalid_data == 1 {
@@ -720,6 +736,7 @@ pub(super) fn run_video_decoder(
                         HwDecodeMode::No
                     };
                     if was_zero_copy {
+                        shared.evict_gpu_frames_on_device_lost();
                         shared
                             .queue_capacity_frames
                             .store(cpu_video_queue_capacity(shared.params()), Ordering::Release);

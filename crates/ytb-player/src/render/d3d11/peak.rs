@@ -220,6 +220,12 @@ impl GpuYuvRenderer {
                 lease,
                 copy_fence_value,
             } => {
+                if lease
+                    .pool
+                    .is_copy_fence_aborted_and_unsignaled(*copy_fence_value)
+                {
+                    return None;
+                }
                 let slot = &lease.pool.slots[lease.slot_index];
                 (
                     slot.y_srv.clone(),
@@ -239,6 +245,12 @@ impl GpuYuvRenderer {
         )
         .ok()?;
         let ctx4_for_sync = if let Some((lease, copy_fence_value)) = shared_d3d12_sync {
+            if lease
+                .pool
+                .is_copy_fence_aborted_and_unsignaled(copy_fence_value)
+            {
+                return None;
+            }
             use windows::core::Interface;
             use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext4;
             let ctx4: ID3D11DeviceContext4 = self.context.cast().ok()?;

@@ -1110,4 +1110,318 @@ fn d3d12_share_07_wait_failed_aborts_copy_and_pool_switch_without_blocking() {
         "fence_wait_failed 後のプール切替は未シグナル値で 2 秒待機せず即失敗すること: {:?}",
         started_switch.elapsed()
     );
+
+    // 4. fence_wait_failed == true 状態での wait_copy_value も 2 秒待機せず即座に Err を返すこと。
+    let started_wait = Instant::now();
+    let res_wait = ring.wait_copy_value(unsignaled_val, D3D12_FENCE_WAIT_TIMEOUT_MS);
+    assert!(res_wait.is_err());
+    assert!(
+        started_wait.elapsed() < Duration::from_millis(500),
+        "fence_wait_failed 後の wait_copy_value は 2 秒待機せず即失敗すること: {:?}",
+        started_wait.elapsed()
+    );
+}
+
+#[test]
+fn d3d12_share_08_aborted_unsignaled_slot_skips_without_hang() {
+    use std::time::{Duration, Instant};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_08: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_08: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let cancel = AtomicBool::new(false);
+
+    // 正常 P010 コピーを 1 回行い、完了を待つ。
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, true);
+    let (ok_gpu_frame, ok_copy_val) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, true, &cancel)
+        .expect("P010 共有コピー成功")
+        .expect("フレーム");
+    ring.wait_copy_value(ok_copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS)
+        .expect("初回コピー完了待機");
+
+    // 未シグナルのコピーフェンス値と aborted=true をシミュレートする。
+    let unsignaled_val = ring.simulate_unsignaled_signal_failure_for_test();
+    assert!(ring.has_wait_failed());
+    assert!(
+        ring.completed_copy_value().expect("fence 読み取り") < unsignaled_val,
+        "シミュレートしたフェンス値は未シグナルであること"
+    );
+
+    // 既に完了済みのフレームは aborted=true でも互換のまま維持される。
+    let ok_frame = Yuv420Frame::new_gpu(
+        16,
+        16,
+        10,
+        1,
+        1,
+        true,
+        Arc::clone(&ok_gpu_frame) as Arc<dyn crate::model::GpuVideoFrameHandle>,
+    );
+    assert!(
+        renderer.is_frame_compatible(&ok_frame),
+        "完了済み copy_fence_value を持つフレームは互換であること"
+    );
+
+    // 未シグナル copy_fence_value を持つ SharedD3d12Slot を構築する。
+    let aborted_gpu_frame =
+        Arc::new(ok_gpu_frame.clone_with_copy_fence_value_for_test(unsignaled_val));
+    let aborted_frame = Yuv420Frame::new_gpu(16, 16, 10, 1, 1, true, aborted_gpu_frame);
+
+    assert!(
+        !renderer.is_frame_compatible(&aborted_frame),
+        "アボート済みかつ未シグナルの SharedD3d12Slot は非互換であること"
+    );
+
+    let started_render = Instant::now();
+    let render_res = renderer.render_offscreen(&aborted_frame);
+    assert!(
+        started_render.elapsed() < Duration::from_millis(500),
+        "render_offscreen が未シグナルフェンスでハングしないこと: {:?}",
+        started_render.elapsed()
+    );
+    match render_res {
+        Err(YtbError::Render(msg)) => assert!(
+            msg.starts_with(super::STALE_GPU_FRAME_ERROR_PREFIX),
+            "STALE_GPU_FRAME_ERROR_PREFIX で始まること: {msg}"
+        ),
+        other => panic!("期待した stale skip エラーではありません: {other:?}"),
+    }
+
+    let hdr_meta = crate::hdr::VideoColorMetadata {
+        transfer: HdrTransfer::Pq,
+        ..crate::hdr::VideoColorMetadata::default()
+    };
+    let started_peak = Instant::now();
+    let peak_res = renderer.measure_gpu_peak_nits(&aborted_frame, &hdr_meta);
+    assert!(
+        started_peak.elapsed() < Duration::from_millis(500),
+        "measure_gpu_peak_nits が未シグナルフェンスでハングしないこと: {:?}",
+        started_peak.elapsed()
+    );
+    assert!(
+        peak_res.is_none(),
+        "アボート済み未シグナルフレームのピーク輝度計測は None を返すこと"
+    );
+
+    let started_async_peak = Instant::now();
+    let async_peak =
+        renderer.measure_gpu_peak_nits_async(&aborted_frame, &hdr_meta, 1, (1, 1, 1), true);
+    assert!(
+        started_async_peak.elapsed() < Duration::from_millis(500),
+        "measure_gpu_peak_nits_async が未シグナルフェンスでハングしないこと: {:?}",
+        started_async_peak.elapsed()
+    );
+    assert!(async_peak.exact_for_frame.is_none());
+}
+
+#[test]
+fn d3d12_share_09_invalid_visible_dimensions_fail_closed() {
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_09: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_09: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, false);
+    let cancel = AtomicBool::new(false);
+
+    for (vis_w, vis_h, label) in [
+        (0, 16, "visible_width=0"),
+        (16, 0, "visible_height=0"),
+        (u32::MAX, 16, "visible_width=u32::MAX"),
+        (16, u32::MAX, "visible_height=u32::MAX"),
+        (32, 16, "visible_width > src_desc.Width"),
+        (16, 32, "visible_height > src_desc.Height"),
+        (17, 16, "aligned visible_width > src_desc.Width"),
+        (16, 17, "aligned visible_height > src_desc.Height"),
+    ] {
+        let res = ring.copy_from_d3d12_resource(&src, 0, None, 0, vis_w, vis_h, false, &cancel);
+        assert!(
+            res.is_err(),
+            "{label} ({vis_w}x{vis_h}) は切り詰めず Err で拒否すること: {res:?}"
+        );
+    }
+
+    // 拒否後にフェイルクローズフラグが誤って立っていないこと、正常寸法コピーが成功すること。
+    assert!(!ring.has_wait_failed());
+    let ok = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("正常寸法コピー成功")
+        .expect("フレーム");
+    ring.wait_copy_value(ok.1, D3D12_FENCE_WAIT_TIMEOUT_MS)
+        .expect("コピー完了待機");
+}
+
+#[test]
+fn d3d12_share_10_wait_fence_spurious_wakeup_no_duplicate_signal() {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, D3D12_FENCE_FLAG_NONE};
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_10: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_10: D3D12 cross-API init unavailable");
+        return;
+    };
+
+    // SAFETY: テスト用 `ID3D12Device` 上に初期値 0 のフェンスと自動リセットイベントを作成する。
+    let fence: ID3D12Fence = unsafe {
+        d3d12_ctx
+            .d3d12_device()
+            .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+    }
+    .expect("CreateFence");
+    // SAFETY: 既定属性の匿名自動リセットイベントを作成する（テスト末尾で `CloseHandle` により解放）。
+    let event =
+        unsafe { CreateEventW(None, false, false, windows::core::PCWSTR::null()) }.expect("event");
+    let fence_for_thread = fence.clone();
+    // timeout_ms=0 は未到達フェンスで即座に Err を返し、イベントへ不要な登録を残さないこと。
+    let started_zero = Instant::now();
+    let zero_res = d3d12_share::wait_fence_event_bounded_for_test(&fence, 2, event, 0);
+    assert!(zero_res.is_err());
+    assert!(
+        started_zero.elapsed() < Duration::from_millis(100),
+        "timeout_ms=0 は即座にタイムアウト Err を返すこと: {:?}",
+        started_zero.elapsed()
+    );
+
+    // 擬似起床（過去イベントの遅延到着）を再現するため先にイベントをシグナル状態にする。
+    // SAFETY: 直前で作成した有効なイベントハンドル。
+    unsafe { SetEvent(event) }.expect("SetEvent");
+
+    let signaller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        // SAFETY: フェンスは有効。
+        unsafe { fence_for_thread.Signal(2) }.expect("Signal(2)");
+    });
+
+    let started = Instant::now();
+    let res = d3d12_share::wait_fence_event_bounded_for_test(&fence, 2, event, 500);
+    signaller.join().expect("signaller join");
+    let elapsed = started.elapsed();
+
+    assert!(
+        res.is_ok(),
+        "擬似起床後も target=2 到達まで待機して Ok を返すこと: {res:?}"
+    );
+    // SAFETY: フェンスは有効。
+    let completed = unsafe { fence.GetCompletedValue() };
+    assert!(
+        completed >= 2,
+        "Ok 返却時は必ず GetCompletedValue() >= target_value であること: completed={completed}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(25),
+        "擬似起床で早期 return していないこと: {elapsed:?}"
+    );
+
+    // 擬似起床後の再待機で SetEventOnCompletion を二重登録すると、
+    // 到達後に余分なシグナルが自動リセットイベントへ残留する。
+    // SAFETY: イベントは有効。
+    let leftover = unsafe { WaitForSingleObject(event, 30) };
+    // SAFETY: テスト用イベントハンドルを必ず解放する。
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    assert_eq!(
+        leftover, WAIT_TIMEOUT,
+        "wait_fence_event_bounded 完了後に余分なシグナルがイベントへ残留しないこと (got={:?}, WAIT_OBJECT_0={:?})",
+        leftover, WAIT_OBJECT_0
+    );
+}
+
+#[test]
+fn d3d12_share_11_free_indices_fifo_order() {
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_11: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_11: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, false);
+    let cancel = AtomicBool::new(false);
+
+    let (f0, v0) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("copy 0")
+        .expect("frame 0");
+    let (f1, v1) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("copy 1")
+        .expect("frame 1");
+    let (f2, v2) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("copy 2")
+        .expect("frame 2");
+    assert_eq!(
+        [
+            f0.slot_index_for_test(),
+            f1.slot_index_for_test(),
+            f2.slot_index_for_test()
+        ],
+        [0, 1, 2],
+        "初期 free_indices は FIFO (0, 1, 2) で取得されること"
+    );
+    ring.wait_copy_value(v0.max(v1).max(v2), D3D12_FENCE_WAIT_TIMEOUT_MS)
+        .expect("initial copies completed");
+    drop(f0);
+    drop(f1);
+    drop(f2);
+
+    let (f3, v3) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("copy 3")
+        .expect("frame 3");
+    let (f4, v4) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("copy 4")
+        .expect("frame 4");
+    let (f5, v5) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("copy 5")
+        .expect("frame 5");
+    assert_eq!(
+        [
+            f3.slot_index_for_test(),
+            f4.slot_index_for_test(),
+            f5.slot_index_for_test()
+        ],
+        [3, 4, 0],
+        "返却後は LIFO (2, 1, 0) ではなく FIFO (3, 4, 0) で再利用されること"
+    );
+    ring.wait_copy_value(v3.max(v4).max(v5), D3D12_FENCE_WAIT_TIMEOUT_MS)
+        .expect("follow-up copies completed");
 }

@@ -1,7 +1,9 @@
+use std::collections::VecDeque;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, LUID, WAIT_OBJECT_0};
@@ -163,40 +165,80 @@ fn create_event_handle() -> Result<OwnedHandle, YtbError> {
 fn wait_fence_event_bounded(
     fence: &ID3D12Fence,
     target_value: u64,
-    event: &OwnedHandle,
+    event: HANDLE,
     timeout_ms: u32,
 ) -> Result<(), YtbError> {
     if target_value == 0 {
         return Ok(());
     }
     // SAFETY: `fence` は有効な `ID3D12Fence`。`u64::MAX` はデバイスロストを示すセンチネル値。
-    let completed = unsafe { fence.GetCompletedValue() };
-    if completed == u64::MAX {
+    let initial_completed = unsafe { fence.GetCompletedValue() };
+    if initial_completed == u64::MAX {
         return Err(YtbError::Render(
             "D3D12 フェンスがデバイスロスト状態 (u64::MAX) です".into(),
         ));
     }
-    if completed >= target_value {
+    if initial_completed >= target_value {
         return Ok(());
     }
-    // SAFETY: `fence` と `event` は有効。`SetEventOnCompletion` 失敗時はエラーを返す。
-    unsafe { fence.SetEventOnCompletion(target_value, event.raw()) }
-        .map_err(|e| YtbError::Render(format!("D3D12 SetEventOnCompletion 失敗: {e}")))?;
-    // SAFETY: `event` は有効な Win32 イベントハンドルであり、有界タイムアウトで待機する。
-    let wait_res = unsafe { WaitForSingleObject(event.raw(), timeout_ms) };
-    if wait_res != WAIT_OBJECT_0 {
+    if timeout_ms == 0 {
         return Err(YtbError::Render(format!(
-            "D3D12 フェンス待機が失敗またはタイムアウトしました (target={target_value}, wait_res={})",
-            wait_res.0
+            "D3D12 フェンス待機がタイムアウトしました (target={target_value}, completed={initial_completed})"
         )));
     }
-    // SAFETY: 待機完了後のデバイスロスト再確認。
-    if unsafe { fence.GetCompletedValue() } == u64::MAX {
-        return Err(YtbError::Render(
-            "D3D12 フェンス待機後にデバイスロストを検出しました".into(),
-        ));
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    // SAFETY: `fence` と `event` は有効。擬似起床（遅延到着した過去イベント等）時の再待機で
+    // 同じ `(target_value, event)` を二重登録すると到達時に余分なシグナルが自動リセットイベントへ
+    // 残留するため、1 回の待機につき 1 回だけ登録する（未到達の登録は擬似起床後も D3D12 側に維持される）。
+    unsafe { fence.SetEventOnCompletion(target_value, event) }
+        .map_err(|e| YtbError::Render(format!("D3D12 SetEventOnCompletion 失敗: {e}")))?;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // SAFETY: タイムアウト確定前の最終完了確認。
+            let completed = unsafe { fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                return Err(YtbError::Render(
+                    "D3D12 フェンスがデバイスロスト状態 (u64::MAX) です".into(),
+                ));
+            }
+            if completed >= target_value {
+                return Ok(());
+            }
+            return Err(YtbError::Render(format!(
+                "D3D12 フェンス待機がタイムアウトしました (target={target_value}, completed={completed})"
+            )));
+        }
+        let remaining_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
+        // SAFETY: `event` は有効な Win32 自動リセットイベントハンドルであり、有界タイムアウトで待機する。
+        let wait_res = unsafe { WaitForSingleObject(event, remaining_ms) };
+        if wait_res != WAIT_OBJECT_0 {
+            return Err(YtbError::Render(format!(
+                "D3D12 フェンス待機が失敗またはタイムアウトしました (target={target_value}, wait_res={})",
+                wait_res.0
+            )));
+        }
+        // SAFETY: `fence` は有効な `ID3D12Fence`。`WAIT_OBJECT_0` 起床後に到達を必ず検証する。
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return Err(YtbError::Render(
+                "D3D12 フェンスがデバイスロスト状態 (u64::MAX) です".into(),
+            ));
+        }
+        if completed >= target_value {
+            return Ok(());
+        }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn wait_fence_event_bounded_for_test(
+    fence: &ID3D12Fence,
+    target_value: u64,
+    event: HANDLE,
+    timeout_ms: u32,
+) -> Result<(), YtbError> {
+    wait_fence_event_bounded(fence, target_value, event, timeout_ms)
 }
 
 /// D3D12VA と D3D11 描画器の間で共有するクロス API 同期コンテキスト。
@@ -213,6 +255,8 @@ pub struct D3d12CrossApiContext {
     /// 同一 `D3d12CrossApiContext` が生成する全共有リングプール間で単調増加させるリリースフェンス値。
     /// 解像度・ビット深度切替で新プールを作っても値が巻き戻らないようにコンテキスト側で共有する。
     next_release_value: Arc<AtomicU64>,
+    /// D3D12 側でコピー失敗・デバイスロスト・途中退避が発生したことを D3D11 描画・計算経路へ伝える共有フラグ。
+    aborted: Arc<AtomicBool>,
     copy_event: OwnedHandle,
     adapter_luid: LUID,
 }
@@ -272,6 +316,7 @@ impl D3d12CrossApiContext {
             d3d11_to_d3d12_fence,
             d3d11_release_fence,
             next_release_value: Arc::new(AtomicU64::new(1)),
+            aborted: Arc::new(AtomicBool::new(false)),
             copy_event,
             adapter_luid: target_luid,
         })
@@ -309,8 +354,10 @@ pub(super) struct D3d12RingPoolInner {
     pub(super) slots: Vec<D3d12RingSlotEntry>,
     pub(super) d3d11_wait_fence: ID3D11Fence,
     pub(super) d3d11_release_fence: ID3D11Fence,
+    d3d12_to_d3d11_fence: ID3D12Fence,
     pub(super) next_release_value: Arc<AtomicU64>,
-    free_indices: Mutex<Vec<usize>>,
+    aborted: Arc<AtomicBool>,
+    free_indices: Mutex<VecDeque<usize>>,
     slot_available: Condvar,
     #[cfg(test)]
     waiters: AtomicUsize,
@@ -327,6 +374,15 @@ impl D3d12RingPoolInner {
         let _free = crate::sync::lock_or_recover(&self.free_indices);
         drop(_free);
         self.slot_available.notify_all();
+    }
+
+    pub(super) fn is_copy_fence_aborted_and_unsignaled(&self, copy_fence_value: u64) -> bool {
+        if !self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: `d3d12_to_d3d11_fence` は有効な `ID3D12Fence`。
+        let completed = unsafe { self.d3d12_to_d3d11_fence.GetCompletedValue() };
+        completed == u64::MAX || completed < copy_fence_value
     }
 
     #[cfg(test)]
@@ -348,7 +404,7 @@ impl Drop for D3d12RingSlotLease {
         // D3D12 側はそのスロットを再利用する前に `copy_queue.Wait(d3d11_to_d3d12_fence, last_release_value)`
         // を GPU 発行するため、即時返却しても GPU 上書きレースは起きない。
         let mut free = crate::sync::lock_or_recover(&self.pool.free_indices);
-        free.push(self.slot_index);
+        free.push_back(self.slot_index);
         self.pool.slot_available.notify_one();
     }
 }
@@ -363,7 +419,7 @@ impl Drop for SlotReturnGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut free = crate::sync::lock_or_recover(&self.pool.free_indices);
-            free.push(self.slot_index);
+            free.push_back(self.slot_index);
             self.pool.slot_available.notify_one();
         }
     }
@@ -401,6 +457,16 @@ impl D3d12CrossApiRingCore {
         self.fence_wait_failed.load(Ordering::Acquire)
     }
 
+    pub(super) fn mark_aborted(&self) {
+        self.fence_wait_failed.store(true, Ordering::Release);
+        self.ctx.aborted.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn aborted_flag_for_test(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ctx.aborted)
+    }
+
     #[cfg(test)]
     pub(super) fn completed_release_value(&self) -> Result<u64, YtbError> {
         // SAFETY: `d3d11_to_d3d12_fence` は有効な `ID3D12Fence`。
@@ -417,7 +483,7 @@ impl D3d12CrossApiRingCore {
     pub(super) fn simulate_unsignaled_signal_failure_for_test(&mut self) -> u64 {
         let unsignaled = self.next_copy_fence_value;
         self.next_copy_fence_value = unsignaled + 1;
-        self.fence_wait_failed.store(true, Ordering::Release);
+        self.mark_aborted();
         unsignaled
     }
 
@@ -429,7 +495,7 @@ impl D3d12CrossApiRingCore {
         // SAFETY: `d3d12_to_d3d11_fence` は有効な `ID3D12Fence`。
         let completed = unsafe { self.ctx.d3d12_to_d3d11_fence.GetCompletedValue() };
         if completed == u64::MAX {
-            self.fence_wait_failed.store(true, Ordering::Release);
+            self.mark_aborted();
             return Err(YtbError::Render(
                 "D3D12 コピー完了フェンスがデバイスロスト状態 (u64::MAX) です".into(),
             ));
@@ -442,14 +508,19 @@ impl D3d12CrossApiRingCore {
         target_value: u64,
         timeout_ms: u32,
     ) -> Result<(), YtbError> {
+        if self.has_wait_failed() {
+            return Err(YtbError::Render(
+                "D3D12 フェンスが既に失敗状態のため完了待機を中断しました".into(),
+            ));
+        }
         wait_fence_event_bounded(
             &self.ctx.d3d12_to_d3d11_fence,
             target_value,
-            &self.ctx.copy_event,
+            self.ctx.copy_event.raw(),
             timeout_ms,
         )
         .inspect_err(|_| {
-            self.fence_wait_failed.store(true, Ordering::Release);
+            self.mark_aborted();
         })
     }
 
@@ -479,12 +550,25 @@ impl D3d12CrossApiRingCore {
             ));
         }
         self.ctx.device_removed_reason().map_err(|hr| {
-            self.fence_wait_failed.store(true, Ordering::Release);
+            self.mark_aborted();
             YtbError::Render(format!("D3D12 デバイスがロストしています (0x{hr:08x})"))
         })?;
 
-        let aligned_w = visible_width.next_multiple_of(2).max(2);
-        let aligned_h = visible_height.next_multiple_of(2).max(2);
+        if visible_width == 0 || visible_height == 0 {
+            return Err(YtbError::Render(format!(
+                "D3D12VA ソース可視寸法 ({visible_width}x{visible_height}) が 0 です"
+            )));
+        }
+        let aligned_w = visible_width.checked_next_multiple_of(2).ok_or_else(|| {
+            YtbError::Render(format!(
+                "D3D12VA ソース可視幅 ({visible_width}) の 2 バイト整列がオーバーフローしました"
+            ))
+        })?;
+        let aligned_h = visible_height.checked_next_multiple_of(2).ok_or_else(|| {
+            YtbError::Render(format!(
+                "D3D12VA ソース可視高 ({visible_height}) の 2 バイト整列がオーバーフローしました"
+            ))
+        })?;
 
         // SAFETY: `src_texture` は有効な `ID3D12Resource` COM 参照（読み取り専用記述子取得）。
         let src_desc = unsafe { src_texture.GetDesc() };
@@ -510,13 +594,14 @@ impl D3d12CrossApiRingCore {
                 src_desc.Format
             )));
         }
-        let copy_w = aligned_w.min(src_desc.Width.min(u32::MAX as u64) as u32) & !1;
-        let copy_h = aligned_h.min(src_desc.Height) & !1;
-        if copy_w < 2 || copy_h < 2 {
+        if u64::from(aligned_w) > src_desc.Width || aligned_h > src_desc.Height {
             return Err(YtbError::Render(format!(
-                "D3D12VA ソース可視寸法 ({copy_w}x{copy_h}) が無効です"
+                "D3D12VA 可視寸法 ({aligned_w}x{aligned_h}) がソーステクスチャ寸法 ({}x{}) を超えています",
+                src_desc.Width, src_desc.Height
             )));
         }
+        let copy_w = aligned_w;
+        let copy_h = aligned_h;
 
         let pool = match self.pool.as_ref() {
             Some(existing)
@@ -649,7 +734,7 @@ impl D3d12CrossApiRingCore {
             // SAFETY: `d3d11_to_d3d12_fence` は有効な `ID3D12Fence`。
             let completed_release = unsafe { self.ctx.d3d11_to_d3d12_fence.GetCompletedValue() };
             if completed_release == u64::MAX {
-                self.fence_wait_failed.store(true, Ordering::Release);
+                self.mark_aborted();
                 return Err(YtbError::Render(
                     "D3D11→D3D12 共有フェンスがデバイスロスト状態です".into(),
                 ));
@@ -662,6 +747,7 @@ impl D3d12CrossApiRingCore {
                         .Wait(&self.ctx.d3d11_to_d3d12_fence, release_val)
                 }
                 .map_err(|e| {
+                    self.mark_aborted();
                     YtbError::Render(format!("D3D12 Queue Wait(D3D11 release) 失敗: {e}"))
                 })?;
             }
@@ -672,7 +758,10 @@ impl D3d12CrossApiRingCore {
             if src_sync_fence_value > 0 {
                 // SAFETY: `copy_queue` と FFmpeg 由来の `src_fence` は同一 `ID3D12Device` 上の有効な COM 参照。
                 unsafe { self.ctx.copy_queue.Wait(src_fence, src_sync_fence_value) }.map_err(
-                    |e| YtbError::Render(format!("D3D12 Queue Wait(AVD3D12VA) 失敗: {e}")),
+                    |e| {
+                        self.mark_aborted();
+                        YtbError::Render(format!("D3D12 Queue Wait(AVD3D12VA) 失敗: {e}"))
+                    },
                 )?;
             }
         }
@@ -697,7 +786,7 @@ impl D3d12CrossApiRingCore {
         .map_err(|e| {
             // `ExecuteCommandLists` 後に `Signal` が失敗した場合、`next_copy_fence_value - 1` は
             // 未シグナルのまま残るため、以降の Drop / プール再作成で 2 秒待機しないよう記録する。
-            self.fence_wait_failed.store(true, Ordering::Release);
+            self.mark_aborted();
             YtbError::Render(format!("D3D12 Queue Signal(copy done) 失敗: {e}"))
         })?;
         slot.copy_done_value
@@ -890,7 +979,7 @@ fn create_d3d12_shared_ring_pool(
         });
     }
 
-    let free_indices = (0..D3D12_ZERO_COPY_RING_SLOTS).rev().collect();
+    let free_indices: VecDeque<usize> = (0..D3D12_ZERO_COPY_RING_SLOTS).collect();
     Ok(D3d12RingPoolInner {
         width,
         height,
@@ -898,7 +987,9 @@ fn create_d3d12_shared_ring_pool(
         slots,
         d3d11_wait_fence: ctx.d3d11_wait_fence.clone(),
         d3d11_release_fence: ctx.d3d11_release_fence.clone(),
+        d3d12_to_d3d11_fence: ctx.d3d12_to_d3d11_fence.clone(),
         next_release_value: Arc::clone(&ctx.next_release_value),
+        aborted: Arc::clone(&ctx.aborted),
         free_indices: Mutex::new(free_indices),
         slot_available: Condvar::new(),
         #[cfg(test)]
@@ -916,7 +1007,7 @@ fn acquire_d3d12_slot(
         if cancel.load(Ordering::Acquire) || invalidated.load(Ordering::Acquire) {
             return None;
         }
-        if let Some(index) = free.pop() {
+        if let Some(index) = free.pop_front() {
             return Some(index);
         }
         #[cfg(test)]

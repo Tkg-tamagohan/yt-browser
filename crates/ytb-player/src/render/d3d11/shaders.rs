@@ -509,6 +509,15 @@ impl GpuYuvRenderer {
                 lease,
                 copy_fence_value,
             } => {
+                if lease
+                    .pool
+                    .is_copy_fence_aborted_and_unsignaled(*copy_fence_value)
+                {
+                    return Err(YtbError::Render(format!(
+                        "{}: D3D12 共有コピーがアボート済みのためスキップ",
+                        super::STALE_GPU_FRAME_ERROR_PREFIX
+                    )));
+                }
                 use windows::core::Interface;
                 use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext4;
                 let ctx4: ID3D11DeviceContext4 = self.context.cast().map_err(|e| {

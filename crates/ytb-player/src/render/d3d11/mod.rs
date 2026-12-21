@@ -456,7 +456,9 @@ impl GpuYuvRenderer {
             .as_ref()
             .and_then(|handle| handle.as_any().downcast_ref::<D3d11ZeroCopyFrame>())
         {
-            Some(gpu) => gpu.device_generation() == self.device_generation,
+            Some(gpu) => {
+                gpu.device_generation() == self.device_generation && !gpu.is_aborted_shared_d3d12()
+            }
             None => true,
         }
     }

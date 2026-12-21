@@ -455,6 +455,15 @@ impl D3d12ZeroCopyRing {
         self.core.has_wait_failed()
     }
 
+    pub fn mark_aborted(&self) {
+        self.core.mark_aborted();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aborted_flag_for_test(&self) -> Arc<AtomicBool> {
+        self.core.aborted_flag_for_test()
+    }
+
     #[cfg(test)]
     pub(super) fn completed_release_value(&self) -> Result<u64, YtbError> {
         self.core.completed_release_value()
@@ -588,6 +597,49 @@ impl D3d11ZeroCopyFrame {
 
     pub fn device_generation(&self) -> u64 {
         self.device_generation
+    }
+
+    pub(super) fn is_aborted_shared_d3d12(&self) -> bool {
+        match &self.inner {
+            D3d11ZeroCopyInner::SharedD3d12Slot {
+                lease,
+                copy_fence_value,
+            } => lease
+                .pool
+                .is_copy_fence_aborted_and_unsignaled(*copy_fence_value),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn slot_index_for_test(&self) -> usize {
+        match &self.inner {
+            D3d11ZeroCopyInner::SharedD3d12Slot { lease, .. } => lease.slot_index,
+            D3d11ZeroCopyInner::RingSlot { lease } => lease.slot_index,
+            D3d11ZeroCopyInner::DirectArraySlice { .. } => {
+                panic!("slot_index_for_test requires ring slot frame")
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn clone_with_copy_fence_value_for_test(&self, copy_fence_value: u64) -> Self {
+        let inner = match &self.inner {
+            D3d11ZeroCopyInner::SharedD3d12Slot { lease, .. } => {
+                D3d11ZeroCopyInner::SharedD3d12Slot {
+                    lease: Arc::clone(lease),
+                    copy_fence_value,
+                }
+            }
+            _ => panic!("clone_with_copy_fence_value_for_test requires SharedD3d12Slot"),
+        };
+        Self {
+            inner,
+            tex_width: self.tex_width,
+            tex_height: self.tex_height,
+            is_10bit: self.is_10bit,
+            device_generation: self.device_generation,
+        }
     }
 }
 
