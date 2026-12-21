@@ -1425,3 +1425,580 @@ fn d3d12_share_11_free_indices_fifo_order() {
     ring.wait_copy_value(v3.max(v4).max(v5), D3D12_FENCE_WAIT_TIMEOUT_MS)
         .expect("follow-up copies completed");
 }
+
+#[cfg(windows)]
+fn test_transition_barrier(
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    subresource: u32,
+    state_before: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+    state_after: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_TRANSITION_BARRIER,
+    };
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresource: subresource,
+                StateBefore: state_before,
+                StateAfter: state_after,
+            }),
+        },
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn upload_quadrants_via_direct_queue(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    array_slice: u32,
+    array_size: u32,
+    tex_width: u32,
+    tex_height: u32,
+    y_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    uv_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    y_pitch: u32,
+    uv_offset: u64,
+    uv_pitch: u32,
+    upload_buf: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64) {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Direct3D12::{
+        ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+        ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+        D3D12_FENCE_FLAG_NONE, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let dst_y_sub = array_slice;
+    let dst_uv_sub = array_slice + array_size;
+
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    // SAFETY: テスト用 `device` 上で DIRECT キュー・アロケータ・コマンドリストを作成する。
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }.unwrap();
+    // SAFETY: 同上、`DIRECT` 用アロケータを作成する。
+    let alloc: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    // SAFETY: 同上、作成したアロケータで `DIRECT` 用コマンドリストを作成する。
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }
+            .unwrap();
+
+    let mut pre_barriers = [
+        test_transition_barrier(
+            dst,
+            dst_y_sub,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ),
+        test_transition_barrier(
+            dst,
+            dst_uv_sub,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ),
+    ];
+    let mut post_barriers = [
+        test_transition_barrier(
+            dst,
+            dst_y_sub,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+        ),
+        test_transition_barrier(
+            dst,
+            dst_uv_sub,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON,
+        ),
+    ];
+    let mut dst_y = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: dst_y_sub,
+        },
+    };
+    let mut src_y = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(upload_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: y_format,
+                    Width: tex_width,
+                    Height: tex_height,
+                    Depth: 1,
+                    RowPitch: y_pitch,
+                },
+            },
+        },
+    };
+    let mut dst_uv = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: dst_uv_sub,
+        },
+    };
+    let mut src_uv = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(upload_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: uv_offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: uv_format,
+                    Width: tex_width / 2,
+                    Height: tex_height / 2,
+                    Depth: 1,
+                    RowPitch: uv_pitch,
+                },
+            },
+        },
+    };
+    // SAFETY: `upload_buf` と `dst` は同一テスト `device` 上の有効リソース。
+    // `DIRECT` キューで対象 2 サブリソースを `COMMON -> COPY_DEST -> COMMON` へ明示遷移し、
+    // 記録後に全 `ManuallyDrop` 参照を 1 回ずつ解放して Close・実行する。
+    unsafe {
+        list.ResourceBarrier(&pre_barriers);
+        list.CopyTextureRegion(&dst_y, 0, 0, 0, &src_y, None);
+        list.CopyTextureRegion(&dst_uv, 0, 0, 0, &src_uv, None);
+        list.ResourceBarrier(&post_barriers);
+        for barrier in pre_barriers.iter_mut().chain(post_barriers.iter_mut()) {
+            debug_assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+            std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+        }
+        std::mem::ManuallyDrop::drop(&mut dst_y.pResource);
+        std::mem::ManuallyDrop::drop(&mut src_y.pResource);
+        std::mem::ManuallyDrop::drop(&mut dst_uv.pResource);
+        std::mem::ManuallyDrop::drop(&mut src_uv.pResource);
+        list.Close().unwrap();
+        let base: ID3D12CommandList = list.cast().unwrap();
+        queue.ExecuteCommandLists(&[Some(base)]);
+    }
+    // SAFETY: テスト用 `device` 上に非共有フェンスを作成してアップロード完了を通知する。
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: `queue` と `fence` は同一テスト `device` 上の有効な COM 参照。
+    unsafe { queue.Signal(&fence, 1) }.unwrap();
+    // SAFETY: 匿名イベントを作成し、直後の待機完了後に `CloseHandle` で解放する。
+    let ev = unsafe { CreateEventW(None, false, false, windows::core::PCWSTR::null()) }.unwrap();
+    // SAFETY: `fence` と `ev` は有効であり、有界タイムアウト（2 秒）で完了待ちしてハンドルを閉じる。
+    unsafe {
+        fence.SetEventOnCompletion(1, ev).unwrap();
+        assert_eq!(WaitForSingleObject(ev, 2_000), WAIT_OBJECT_0);
+        let _ = CloseHandle(ev);
+    }
+    (fence, 1)
+}
+
+#[cfg(windows)]
+fn create_test_upload_buffer(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    total_size: u64,
+) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+    use windows::Win32::Graphics::Direct3D12::{
+        ID3D12Resource, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: total_size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut upload_buf: Option<ID3D12Resource> = None;
+    // SAFETY: テスト用 `device` 上に UPLOAD ヒープバッファを生成し、`Option` が所有権を管理する。
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload_buf,
+            )
+            .expect("upload buffer");
+    }
+    upload_buf.expect("upload buffer non-null")
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn upload_nv12_quadrants_to_d3d12_slice(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    array_slice: u32,
+    array_size: u32,
+    tex_width: u32,
+    tex_height: u32,
+    visible_width: u32,
+    visible_height: u32,
+    quadrants: [[u8; 3]; 4],
+) -> (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM};
+
+    let y_pitch = tex_width.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let y_size = u64::from(y_pitch) * u64::from(tex_height);
+    let uv_offset = y_size.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+    let uv_pitch = tex_width.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let uv_size = u64::from(uv_pitch) * u64::from(tex_height / 2);
+    let total_size = uv_offset + uv_size;
+    let upload_buf = create_test_upload_buffer(device, total_size);
+
+    let half_w = ((visible_width / 2) & !1) as usize;
+    let half_h = ((visible_height / 2) & !1) as usize;
+    let vis_w = visible_width as usize;
+    let vis_h = visible_height as usize;
+
+    // SAFETY: `upload_buf` は `total_size` バイトの UPLOAD ヒープバッファであり、Map 範囲内のみ書き込んで Unmap する。
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        upload_buf.Map(0, None, Some(&mut ptr)).expect("map upload");
+        let slice = std::slice::from_raw_parts_mut(ptr as *mut u8, total_size as usize);
+        for row in 0..tex_height as usize {
+            let start = row * y_pitch as usize;
+            for x in 0..tex_width as usize {
+                let y_val = if x >= vis_w || row >= vis_h {
+                    16
+                } else {
+                    let q = usize::from(row >= half_h) * 2 + usize::from(x >= half_w);
+                    quadrants[q][0]
+                };
+                slice[start + x] = y_val;
+            }
+        }
+        let uv_half_w = half_w / 2;
+        let uv_half_h = half_h / 2;
+        let uv_vis_w = vis_w / 2;
+        let uv_vis_h = vis_h / 2;
+        for row in 0..(tex_height / 2) as usize {
+            let start = uv_offset as usize + row * uv_pitch as usize;
+            for x in 0..(tex_width / 2) as usize {
+                let [_, u_val, v_val] = if x >= uv_vis_w || row >= uv_vis_h {
+                    [16, 128, 128]
+                } else {
+                    let q = usize::from(row >= uv_half_h) * 2 + usize::from(x >= uv_half_w);
+                    quadrants[q]
+                };
+                slice[start + x * 2] = u_val;
+                slice[start + x * 2 + 1] = v_val;
+            }
+        }
+        upload_buf.Unmap(0, None);
+    }
+
+    upload_quadrants_via_direct_queue(
+        device,
+        dst,
+        array_slice,
+        array_size,
+        tex_width,
+        tex_height,
+        DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_R8G8_UNORM,
+        y_pitch,
+        uv_offset,
+        uv_pitch,
+        &upload_buf,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn upload_p010_quadrants_to_d3d12_slice(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    dst: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    array_slice: u32,
+    array_size: u32,
+    tex_width: u32,
+    tex_height: u32,
+    visible_width: u32,
+    visible_height: u32,
+    quadrants: [[u16; 3]; 4],
+) -> (windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM};
+
+    let y_row_bytes = tex_width * 2;
+    let y_pitch = y_row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let y_size = u64::from(y_pitch) * u64::from(tex_height);
+    let uv_offset = y_size.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+    let uv_row_bytes = (tex_width / 2) * 4;
+    let uv_pitch = uv_row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    let uv_size = u64::from(uv_pitch) * u64::from(tex_height / 2);
+    let total_size = uv_offset + uv_size;
+    let upload_buf = create_test_upload_buffer(device, total_size);
+
+    let half_w = ((visible_width / 2) & !1) as usize;
+    let half_h = ((visible_height / 2) & !1) as usize;
+    let vis_w = visible_width as usize;
+    let vis_h = visible_height as usize;
+
+    // SAFETY: `upload_buf` は `total_size` バイトの UPLOAD ヒープバッファであり、Map 範囲内のみ書き込んで Unmap する。
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        upload_buf.Map(0, None, Some(&mut ptr)).expect("map upload");
+        let slice = std::slice::from_raw_parts_mut(ptr as *mut u8, total_size as usize);
+        for row in 0..tex_height as usize {
+            let start = row * y_pitch as usize;
+            for x in 0..tex_width as usize {
+                let y10 = if x >= vis_w || row >= vis_h {
+                    64
+                } else {
+                    let q = usize::from(row >= half_h) * 2 + usize::from(x >= half_w);
+                    quadrants[q][0]
+                };
+                let y_bytes = ((y10 & 0x03ff) << 6).to_le_bytes();
+                slice[start + x * 2..start + x * 2 + 2].copy_from_slice(&y_bytes);
+            }
+        }
+        let uv_half_w = half_w / 2;
+        let uv_half_h = half_h / 2;
+        let uv_vis_w = vis_w / 2;
+        let uv_vis_h = vis_h / 2;
+        for row in 0..(tex_height / 2) as usize {
+            let start = uv_offset as usize + row * uv_pitch as usize;
+            for x in 0..(tex_width / 2) as usize {
+                let [_, u10, v10] = if x >= uv_vis_w || row >= uv_vis_h {
+                    [64, 512, 512]
+                } else {
+                    let q = usize::from(row >= uv_half_h) * 2 + usize::from(x >= uv_half_w);
+                    quadrants[q]
+                };
+                let u_bytes = ((u10 & 0x03ff) << 6).to_le_bytes();
+                let v_bytes = ((v10 & 0x03ff) << 6).to_le_bytes();
+                slice[start + x * 4..start + x * 4 + 2].copy_from_slice(&u_bytes);
+                slice[start + x * 4 + 2..start + x * 4 + 4].copy_from_slice(&v_bytes);
+            }
+        }
+        upload_buf.Unmap(0, None);
+    }
+
+    upload_quadrants_via_direct_queue(
+        device,
+        dst,
+        array_slice,
+        array_size,
+        tex_width,
+        tex_height,
+        DXGI_FORMAT_R16_UNORM,
+        DXGI_FORMAT_R16G16_UNORM,
+        y_pitch,
+        uv_offset,
+        uv_pitch,
+        &upload_buf,
+    )
+}
+
+#[cfg(windows)]
+fn assert_quadrant_colors(
+    label: &str,
+    rgba: &crate::render::RgbaFrame,
+    expected: [[u8; 3]; 4],
+    tolerance: u8,
+) {
+    let w = rgba.width as usize;
+    let h = rgba.height as usize;
+    let half_w = (w / 2) & !1;
+    let half_h = (h / 2) & !1;
+    let margin = 4usize;
+    let px = rgba.pixels.as_slice();
+    assert_eq!(
+        px.len(),
+        w * h * 4,
+        "{label}: RGBA バッファ長が寸法と一致すること"
+    );
+
+    let mut bad_count = 0usize;
+    let mut first_bad: Option<String> = None;
+    let mut checked = [0usize; 4];
+
+    for y in 0..h {
+        let q_row = if y + margin < half_h && y >= margin {
+            0
+        } else if y >= half_h + margin && y + margin < h {
+            1
+        } else {
+            continue;
+        };
+        for x in 0..w {
+            let q_col = if x + margin < half_w && x >= margin {
+                0
+            } else if x >= half_w + margin && x + margin < w {
+                1
+            } else {
+                continue;
+            };
+            let q = q_row * 2 + q_col;
+            checked[q] += 1;
+            let idx = (y * w + x) * 4;
+            let got = [px[idx], px[idx + 1], px[idx + 2]];
+            let exp = expected[q];
+            if got[0].abs_diff(exp[0]) > tolerance
+                || got[1].abs_diff(exp[1]) > tolerance
+                || got[2].abs_diff(exp[2]) > tolerance
+            {
+                bad_count += 1;
+                if first_bad.is_none() {
+                    first_bad = Some(format!("q={q} ({x},{y}) got={got:?} exp={exp:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        checked.iter().all(|&n| n > 0),
+        "{label}: 全 4 象限が検証対象に含まれること: checked={checked:?}"
+    );
+    assert_eq!(
+        bad_count, 0,
+        "{label}: UV プレーン異常を検出 bad_count={bad_count}, first_bad={first_bad:?}"
+    );
+}
+
+#[test]
+fn d3d12_share_12_nv12_1080p_quadrants_preserve_chroma_plane() {
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_12: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_12: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    // UV 行バイト幅 = 1920（256 非倍数）かつパディング付き Texture2DArray (ArraySize=2, slice=1)。
+    // BT.601 limited-range の高彩度 4 色: TL=赤, TR=緑, BL=青, BR=黄。
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 1920, 1088, 2, false);
+    let quadrants_yuv = [
+        [81, 90, 240],  // 赤
+        [145, 54, 34],  // 緑
+        [41, 240, 110], // 青
+        [210, 16, 146], // 黄
+    ];
+    let expected_rgb = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    let (sync_fence, sync_val) = upload_nv12_quadrants_to_d3d12_slice(
+        ring.d3d12_device(),
+        &src,
+        1,
+        2,
+        1920,
+        1088,
+        1920,
+        1080,
+        quadrants_yuv,
+    );
+    let cancel = AtomicBool::new(false);
+    let (gpu_frame, _copy_val) = ring
+        .copy_from_d3d12_resource(
+            &src,
+            1,
+            Some(&sync_fence),
+            sync_val,
+            1920,
+            1080,
+            false,
+            &cancel,
+        )
+        .expect("D3D12 1080p NV12 共有コピーが成功すること")
+        .expect("フレームを返すこと");
+    let frame = Yuv420Frame::new_gpu(1920, 1080, 8, 1, 1, false, gpu_frame);
+    let rgba = renderer
+        .render_offscreen(&frame)
+        .expect("1080p NV12 4 象限描画が成功すること");
+    assert_quadrant_colors("d3d12_share_12 (1920x1080 NV12)", &rgba, expected_rgb, 16);
+}
+
+#[test]
+fn d3d12_share_13_p010_480p_quadrants_preserve_chroma_plane() {
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_13: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_13: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    // P010 854x480（可視 UV 行バイト幅 = 1708、256 非倍数）かつパディング付きソース 896x512。
+    // BT.601 limited-range の高彩度 4 色: TL=赤, TR=緑, BL=青, BR=黄。
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 896, 512, 1, true);
+    let quadrants_yuv = [
+        [324, 360, 960], // 赤
+        [580, 216, 136], // 緑
+        [164, 960, 440], // 青
+        [840, 64, 584],  // 黄
+    ];
+    let expected_rgb = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    let (sync_fence, sync_val) = upload_p010_quadrants_to_d3d12_slice(
+        ring.d3d12_device(),
+        &src,
+        0,
+        1,
+        896,
+        512,
+        854,
+        480,
+        quadrants_yuv,
+    );
+    let cancel = AtomicBool::new(false);
+    let (gpu_frame, _copy_val) = ring
+        .copy_from_d3d12_resource(
+            &src,
+            0,
+            Some(&sync_fence),
+            sync_val,
+            854,
+            480,
+            true,
+            &cancel,
+        )
+        .expect("D3D12 480p P010 共有コピーが成功すること")
+        .expect("フレームを返すこと");
+    let frame = Yuv420Frame::new_gpu(854, 480, 10, 1, 1, true, gpu_frame);
+    let rgba = renderer
+        .render_offscreen(&frame)
+        .expect("480p P010 4 象限描画が成功すること");
+    assert_quadrant_colors("d3d12_share_13 (854x480 P010)", &rgba, expected_rgb, 16);
+}

@@ -425,7 +425,7 @@ impl Drop for D3d11RingSlotLease {
 
 /// D3D12VA → D3D11 クロス API 共有リング（`K = 5`、Issue #598 案 A-2）。
 /// 同一アダプタ LUID 上の独立 `ID3D12Resource` 共有スロットと双方向共有フェンスで
-/// D3D12 COPY キューから D3D11 描画器へゼロコピー受け渡しを行う。
+/// D3D12 DIRECT キューから D3D11 描画器へゼロコピー受け渡しを行う。
 pub struct D3d12ZeroCopyRing {
     shared: D3d11SharedDeviceContext,
     core: D3d12CrossApiRingCore,

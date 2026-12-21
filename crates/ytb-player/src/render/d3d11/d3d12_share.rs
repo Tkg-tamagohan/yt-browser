@@ -17,11 +17,14 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D12::{
     D3D12CreateDevice, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device,
     ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource, D3D12_BOX,
-    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
     D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_TRANSITION_BARRIER,
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
@@ -294,14 +297,14 @@ impl D3d12CrossApiContext {
 
         let device = create_luid_matched_d3d12_device(target_luid)?;
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
             Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
             NodeMask: 0,
         };
-        // SAFETY: `device` は有効な `ID3D12Device`、`queue_desc` は有効な COPY キュー記述子。
+        // SAFETY: `device` は有効な `ID3D12Device`、`queue_desc` は有効な DIRECT キュー記述子。
         let copy_queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }
-            .map_err(|e| YtbError::Render(format!("D3D12 COPY CommandQueue 作成失敗: {e}")))?;
+            .map_err(|e| YtbError::Render(format!("D3D12 DIRECT CommandQueue 作成失敗: {e}")))?;
         let (d3d12_to_d3d11_fence, d3d11_wait_fence) =
             create_shared_fence_pair(&device, &d3d11_device5, "d3d12_to_d3d11")?;
         let (d3d11_to_d3d12_fence, d3d11_release_fence) =
@@ -632,7 +635,7 @@ impl D3d12CrossApiRingCore {
                     let list: ID3D12GraphicsCommandList = unsafe {
                         self.ctx.device.CreateCommandList(
                             0,
-                            D3D12_COMMAND_LIST_TYPE_COPY,
+                            D3D12_COMMAND_LIST_TYPE_DIRECT,
                             &new_pool.slots[0].cmd_allocator,
                             None,
                         )
@@ -713,13 +716,54 @@ impl D3d12CrossApiRingCore {
             bottom: copy_h / 2,
             back: 1,
         };
+        // 書き込み先の `slot._d3d12_resource`（サブリソース 0, 1）のみ明示 Transition バリアで遷移する。
+        // `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` は使わず、また読み取り専用の `src_texture` には
+        // 明示バリアを発行しない。非 `ALLOW_SIMULTANEOUS_ACCESS` の FFmpeg `AVD3D12VAFrame` に対して
+        // `DIRECT` キューで `COMMON` ⇔ `COPY_SOURCE` を明示遷移すると、非 `REFERENCE_ONLY` GPU 上で
+        // FFmpeg `VIDEO_DECODE` キューの `COMMON` ⇔ `VIDEO_DECODE_READ` と同時遷移競合し得るため、
+        // D3D12 仕様の暗黙昇格（`COMMON -> COPY_SOURCE`）と `ExecuteCommandLists` 完了時の
+        // 暗黙減衰（読み取り専用状態 → `COMMON`）へ委ねる。
+        let mut pre_barriers = [
+            transition_barrier(
+                &slot._d3d12_resource,
+                0,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+            transition_barrier(
+                &slot._d3d12_resource,
+                1,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ];
+        let mut post_barriers = [
+            transition_barrier(
+                &slot._d3d12_resource,
+                0,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            transition_barrier(
+                &slot._d3d12_resource,
+                1,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+        ];
         // SAFETY: `cmd_list` は開状態。`src_texture` と `slot._d3d12_resource` は同一 `ID3D12Device` 上の
         // 有効な NV12/P010 リソースであり、両プレーンのサブリソース番号と `D3D12_BOX` 範囲を事前検証済み。
-        // COPY キュー上では `COMMON` 状態から暗黙昇格し、`ExecuteCommandLists` 後に暗黙減衰する。
-        // `ManuallyDrop::drop` で `texture_copy_subresource` が加算した COM 参照カウントを確実に解放する。
+        // AMD Radeon SDMA (`COPY` キュー) での NV12/P010 Plane 1 破損を避けるため `DIRECT` キューを使い、
+        // `src_texture` は読み取り専用 `COPY_SOURCE` への暗黙昇格・完了時 `COMMON` 減衰に委ね、
+        // `slot._d3d12_resource` のサブリソース 0/1 のみ `COMMON` ⇔ `COPY_DEST` を明示遷移する。
+        // `drop_transition_barriers` と `ManuallyDrop::drop` で加算済み COM 参照カウントを確実に解放する。
         let close_res = unsafe {
+            cmd_list.ResourceBarrier(&pre_barriers);
             cmd_list.CopyTextureRegion(&dst_y_loc, 0, 0, 0, &src_y_loc, Some(&y_box));
             cmd_list.CopyTextureRegion(&dst_uv_loc, 0, 0, 0, &src_uv_loc, Some(&uv_box));
+            cmd_list.ResourceBarrier(&post_barriers);
+            drop_transition_barriers(&mut pre_barriers);
+            drop_transition_barriers(&mut post_barriers);
             std::mem::ManuallyDrop::drop(&mut dst_y_loc.pResource);
             std::mem::ManuallyDrop::drop(&mut src_y_loc.pResource);
             std::mem::ManuallyDrop::drop(&mut dst_uv_loc.pResource);
@@ -753,7 +797,7 @@ impl D3d12CrossApiRingCore {
             }
         }
 
-        // FFmpeg デコーダ → D3D12 COPY キュー: `AVD3D12VAFrame::sync_ctx` を GPU Wait する。
+        // FFmpeg デコーダ → D3D12 DIRECT キュー: `AVD3D12VAFrame::sync_ctx` を GPU Wait する。
         if let Some(src_fence) = src_sync_fence {
             if src_sync_fence_value > 0 {
                 // SAFETY: `copy_queue` と FFmpeg 由来の `src_fence` は同一 `ID3D12Device` 上の有効な COM 参照。
@@ -801,6 +845,42 @@ impl D3d12CrossApiRingCore {
             lease,
             copy_fence_value,
         }))
+    }
+}
+
+fn transition_barrier(
+    resource: &ID3D12Resource,
+    subresource: u32,
+    state_before: D3D12_RESOURCE_STATES,
+    state_after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresource: subresource,
+                StateBefore: state_before,
+                StateAfter: state_after,
+            }),
+        },
+    }
+}
+
+/// `transition_barrier` で生成した全 `Transition` バリアの `pResource` COM 参照を解放する。
+///
+/// # Safety
+/// `barriers` の全要素が `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION` であり、呼び出し後は
+/// 同要素を再利用しない（二重解放しない）こと。
+unsafe fn drop_transition_barriers(barriers: &mut [D3D12_RESOURCE_BARRIER]) {
+    for barrier in barriers {
+        debug_assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+        // SAFETY: 呼び出し元契約により `barrier.Anonymous.Transition` がアクティブバリアント。
+        // `transition_barrier` で `ManuallyDrop` に包んだ `pResource` をここで 1 回だけ解放する。
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+        }
     }
 }
 
@@ -955,10 +1035,10 @@ fn create_d3d12_shared_ring_pool(
         }
         .map_err(|e| YtbError::Render(format!("D3D12 共有リング UV SRV 作成失敗: {e}")))?;
 
-        // SAFETY: `ctx.device` は有効な `ID3D12Device`。スロットごとに独立した COPY 用アロケータを持つ。
+        // SAFETY: `ctx.device` は有効な `ID3D12Device`。スロットごとに独立した DIRECT 用アロケータを持つ。
         let cmd_allocator: ID3D12CommandAllocator = unsafe {
             ctx.device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
         }
         .map_err(|e| {
             YtbError::Render(format!(
