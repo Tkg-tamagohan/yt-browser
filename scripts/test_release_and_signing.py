@@ -78,11 +78,104 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                 )
             self.assertIn(b"\r\n", toml_path.read_bytes())
 
+            # プレリリース (-rc.1) は受理されること
+            with redirect_stdout(io.StringIO()):
+                bump_version.bump("0.20.0-rc.1", root=root, use_cargo=False)
+                self.assertEqual(
+                    bump_version.check_versions(expect_tag="v0.20.0-rc.1", root=root),
+                    "0.20.0-rc.1",
+                )
+            self.assertEqual(
+                bump_version._validate_semver(
+                    "v0.20.0-rc.1", label="バージョン", allow_v_prefix=True
+                ),
+                "0.20.0-rc.1",
+            )
+
+            # +build・末尾改行・二重 v の拒否と verify_release.SEMVER_VERSION との一致
+            for bad_meta in ("1.2.3+build.1", "v1.2.3+build.1", "1.2.3-alpha.1+001"):
+                with self.subTest(bad_meta=bad_meta):
+                    with self.assertRaises(SystemExit) as cm:
+                        bump_version.main([bad_meta])
+                    self.assertIn("ビルドメタデータ", str(cm.exception))
+                    with self.assertRaises(SystemExit) as cm_bump:
+                        bump_version.bump(bad_meta, root=root, use_cargo=False)
+                    expected_msg = "先頭 v" if bad_meta.startswith("v") else "ビルドメタデータ"
+                    self.assertIn(expected_msg, str(cm_bump.exception))
+
+            for bad_ver in ("1.2.3\n", "vv1.2.3"):
+                with self.subTest(bad_ver=bad_ver):
+                    with self.assertRaises(SystemExit):
+                        bump_version.main([bad_ver])
+                    with self.assertRaises(SystemExit):
+                        bump_version.bump(bad_ver, root=root, use_cargo=False)
+
+            with redirect_stdout(io.StringIO()):
+                for bad_tag in (
+                    "v1.2.3+build.1",
+                    "v1.2.3-alpha.1+001",
+                    "v0.20.0-rc.1\n",
+                    "vv0.20.0-rc.1",
+                ):
+                    with self.subTest(bad_tag=bad_tag):
+                        with self.assertRaises(SystemExit) as cm_tag:
+                            bump_version.check_versions(expect_tag=bad_tag, root=root)
+                        if "+" in bad_tag:
+                            self.assertIn("ビルドメタデータ", str(cm_tag.exception))
+
+            # verify_release.SEMVER_VERSION との受理/拒否一致（v なし厳格 SemVer / v 接頭辞 1 文字）
+            for candidate in (
+                "0.14.0",
+                "0.20.0-rc.1",
+                "1.2.3-alpha.1",
+                "1.2.3+build.1",
+                "1.2.3-alpha.1+001",
+                "1.2.3\n",
+                "1.2.3 ",
+                "01.2.3",
+                "1.2",
+                "vv1.2.3",
+                "１.２.３",
+                "",
+            ):
+                with self.subTest(candidate=candidate):
+                    expected_ok = verify_release.SEMVER_VERSION.fullmatch(candidate) is not None
+                    self.assertEqual(
+                        bump_version.SEMVER.fullmatch(candidate) is not None,
+                        expected_ok,
+                    )
+                    self.assertEqual(
+                        bump_version.SEMVER.fullmatch(f"v{candidate}") is not None,
+                        expected_ok,
+                    )
+
+            # ファイル内容自体が +build や先頭 v 付きの場合も check_versions(expect_tag=None) で拒否
+            for bad_actual in ("0.14.0+build.1", "v0.14.0"):
+                with self.subTest(bad_actual=bad_actual):
+                    bad_root = root / f"bad_actual_{abs(hash(bad_actual))}"
+                    _create_temp_version_repo(
+                        bad_root,
+                        {
+                            "core_toml": bad_actual,
+                            "gpui_toml": bad_actual,
+                            "player_toml": bad_actual,
+                            "core_lock": bad_actual,
+                            "gpui_lock": bad_actual,
+                            "player_lock": bad_actual,
+                            "ext": bad_actual,
+                        },
+                    )
+                    with redirect_stdout(io.StringIO()):
+                        with self.assertRaises(SystemExit) as cm_actual:
+                            bump_version.check_versions(root=bad_root)
+                        if "+" in bad_actual:
+                            self.assertIn("ビルドメタデータ", str(cm_actual.exception))
+
             # 途中ファイルに version 行が無い場合はロールバックされること
             _write_text(root / "extension/manifest.json", '{"manifest_version": 3}\n')
             with self.assertRaises(SystemExit):
                 bump_version.bump("0.16.0", root=root, use_cargo=False)
-            self.assertIn('version = "0.15.0"', toml_path.read_text(encoding="utf-8"))
+            self.assertIn('version = "0.20.0-rc.1"', toml_path.read_text(encoding="utf-8"))
 
     def test_sc04_make_latest_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -808,7 +901,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         ):
             self.assertIn(token, release_yml, f"release.yml に {token} がありません")
         self.assertNotIn("node --test extension/shared.test.js", release_yml)
-        self.assertNotIn("actions/setup-node@v7", release_yml)
+        self.assertNotIn("actions/setup-node@", release_yml)
         self.assertNotIn("msvc-dev-cmd", release_yml)
         verify_dry_run_sec = release_yml.split("verify-dry-run:", 1)[1]
         self.assertNotIn("gh release", verify_dry_run_sec)
@@ -902,7 +995,6 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "bump_check_mode:",
             'default: "always"',
             'if [ "$BUMP_CHECK_MODE" != "always" ] && [ "$BUMP_CHECK_MODE" != "skip" ]; then',
-            "uses: actions/setup-node@v7",
             'node-version: "24"',
             "python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py",
             'python3 -W error -m unittest discover -s scripts -p "test_*.py" -v',
@@ -918,11 +1010,15 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         ):
             self.assertIn(token, action_yml, f"run-script-checks/action.yml に {token} がありません")
 
+        self.assertRegex(
+            action_yml,
+            r"(?m)^\s*-\s*uses:\s*actions/setup-node@[0-9a-f]{40}\s+#\s+v7$",
+        )
         self.assertNotRegex(action_yml, r"(?i)using:\s*node\d*")
         self.assertNotIn("node20", action_yml.lower())
 
         ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertNotIn("actions/setup-node@v7", ci_yml)
+        self.assertNotIn("actions/setup-node@", ci_yml)
         self.assertNotIn("node --test extension/shared.test.js", ci_yml)
         self.assertNotIn("python3 scripts/bump_version.py --check", ci_yml)
         self.assertRegex(
@@ -931,13 +1027,57 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         )
 
         release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertNotIn("actions/setup-node@v7", release_yml)
+        self.assertNotIn("actions/setup-node@", release_yml)
         self.assertNotIn("node --test extension/shared.test.js", release_yml)
         self.assertRegex(
             release_yml,
             r"(?m)^\s*-\s*uses:\s*\./\.github/actions/run-script-checks\r?\n\s*with:\r?\n\s*bump_check_mode:\s*skip$",
         )
         self.assertIn('python3 scripts/bump_version.py --check --expect-tag "$TAG_NAME"', release_yml)
+
+    def test_sc10_third_party_actions_pinned_to_commit_sha(self) -> None:
+        """SC-10: .github/ 内の全外部 uses: が 40 桁コミット SHA と元参照コメントで固定されていること。"""
+        yaml_files = sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")) + sorted(
+            (REPO_ROOT / ".github" / "actions").glob("*/action.yml")
+        )
+        self.assertGreaterEqual(len(yaml_files), 4)
+        external_count = 0
+        pinned_re = re.compile(
+            r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}\s+#\s+\S+$"
+        )
+        for path in yaml_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                m = re.match(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$", line)
+                if not m:
+                    continue
+                value = m.group(1)
+                if value.startswith("./"):
+                    continue
+                external_count += 1
+                with self.subTest(file=rel, line=lineno, value=value):
+                    self.assertRegex(
+                        value,
+                        pinned_re,
+                        f"{rel}:{lineno} の外部 Action が SHA 固定 + '# <ref>' 形式ではありません: {value}",
+                    )
+        self.assertGreaterEqual(external_count, 27)
+
+    def test_sc10_win_sign_01_covers_all_root_ps1_scripts(self) -> None:
+        """SC-10: リポジトリ内の全 scripts/*.ps1 が WIN-SIGN-01 の $psScripts に漏れなく収録されていること。"""
+        test_ps1_path = REPO_ROOT / "scripts" / "test_windows_signing_ci.ps1"
+        raw = test_ps1_path.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "test_windows_signing_ci.ps1 に UTF-8 BOM が必要です")
+        text = raw.decode("utf-8-sig")
+        block_match = re.search(r"(?s)\$psScripts\s*=\s*@\((.*?)\)", text)
+        self.assertIsNotNone(block_match, "test_windows_signing_ci.ps1 に $psScripts 配列が見つかりません")
+        assert block_match is not None
+        listed = [p.replace("\\", "/") for p in re.findall(r"'([^']+)'", block_match.group(1))]
+        self.assertEqual(len(listed), len(set(listed)), "$psScripts に重複エントリがあります")
+        actual = sorted(p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "scripts").glob("*.ps1"))
+        self.assertEqual(sorted(listed), actual)
 
     def test_sc10_prepare_windows_licenses_bundle(self) -> None:
         """SC-10: prepare_windows_licenses.py が LGPLv3/GPLv3/Apache-2.0/Notice/Third-Party の 7 ファイル一式を生成し異常入力を拒否すること。"""

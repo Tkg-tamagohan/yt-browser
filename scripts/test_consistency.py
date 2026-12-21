@@ -11,6 +11,7 @@ import base64
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -249,6 +250,46 @@ jobs:
             self.assertIn("broken.json", joined)
             self.assertIn("broken.xml", joined)
             self.assertNotIn(".ffmpeg-cache", joined)
+
+    def test_sc06_iter_repo_text_files_prunes_skip_dirs(self) -> None:
+        """SC-06: iter_repo_text_files が通常ファイルのみ昇順で返し SKIP_DIR_NAMES 配下へ降下しないこと。"""
+        from _consistency import docs_and_syntax
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            expected = [
+                root / "a.md",
+                root / "dir" / "b.py",
+                root / "dir" / "sub" / "c.json",
+                root / "z.toml",
+            ]
+            for p in expected:
+                _write_text(p, "ok\n")
+            _write_text(root / "ignored.bin", "binary")
+            (root / "dir" / "fake.md").mkdir(parents=True)
+            for skip_name in sorted(docs_and_syntax.SKIP_DIR_NAMES):
+                _write_text(root / skip_name / "skipped.md", "skip\n")
+                _write_text(root / "dir" / skip_name / "nested.py", "skip\n")
+
+            visited_dirs: list[Path] = []
+            real_walk = os.walk
+
+            def spy_walk(top: Path | str, *args: object, **kwargs: object):
+                for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+                    visited_dirs.append(Path(dirpath))
+                    yield dirpath, dirnames, filenames
+
+            with mock.patch.object(docs_and_syntax.os, "walk", side_effect=spy_walk):
+                result = cdc.iter_repo_text_files(root=root)
+
+            self.assertEqual(result, sorted(expected))
+            self.assertTrue(all(p.is_file() for p in result))
+            for visited in visited_dirs:
+                rel_parts = visited.relative_to(root).parts
+                self.assertFalse(
+                    any(part in docs_and_syntax.SKIP_DIR_NAMES for part in rel_parts),
+                    f"SKIP_DIR_NAMES 配下へ降下した: {visited}",
+                )
 
     def test_sc06_test_ids_duplicates_and_placement(self) -> None:
         with tempfile.TemporaryDirectory() as td:

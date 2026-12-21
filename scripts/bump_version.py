@@ -9,6 +9,7 @@
   - extension/manifest.json      : Chrome 拡張のバージョン
 
 引数は semver。先頭に v が付いていてもよい（保存時は除去する）。
+ビルドメタデータ（`+...`）は `scripts/verify_release.py` と揃えて非対応。
 `latest.json` 側の v 除去は scripts/make_latest_json.py が行うため、
 このスクリプトで更新するのは素の semver だけ。
 
@@ -28,14 +29,16 @@ from typing import NoReturn, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# semver.org の正規表現（先頭の v だけ追加で許容）
+# semver.org の正規表現（先頭の v だけ追加で許容）。
+# scripts/verify_release.py と揃えてビルドメタデータ（+...）を除外し、
+# プレリリース（-...）まで許容する。
 SEMVER = re.compile(
-    r"^v?"
+    r"v?"
     # \d は Unicode 数字も拾うため ASCII の [0-9] で書く
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
-    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
-    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?",
+    re.ASCII,
 )
 
 # (ファイル相対パス, 書き換えパターン)。各ファイル先頭の 1 箇所だけを更新する
@@ -49,6 +52,33 @@ TARGET_PATTERNS = [
 
 def fail(msg: str) -> NoReturn:
     sys.exit(f"bump_version 失敗: {msg}")
+
+
+def _validate_semver(
+    raw: str,
+    *,
+    label: str,
+    require_v_prefix: bool = False,
+    allow_v_prefix: bool = False,
+) -> str:
+    """厳格 SemVer（+build 非対応）を検証し、先頭 v を除いたバージョン文字列を返す。"""
+    if not isinstance(raw, str):
+        fail(f"{label}形式が不正です: {raw!r}")
+    if require_v_prefix:
+        if not raw.startswith("v"):
+            fail(f"{label}形式が不正です（v<semver> を期待）: {raw!r}")
+        version = raw[1:]
+    elif allow_v_prefix:
+        version = raw[1:] if raw.startswith("v") else raw
+    else:
+        if raw.startswith("v"):
+            fail(f"{label}に先頭 v は付与できません: {raw!r}")
+        version = raw
+    if "+" in version:
+        fail(f"{label}のビルドメタデータ（+...）は非対応です: {raw!r}")
+    if version.startswith("v") or not SEMVER.fullmatch(version):
+        fail(f"{label}形式が厳格な SemVer ではありません: {raw!r}")
+    return version
 
 
 WORKSPACE_LOCK_PACKAGES = ("ytb-core", "ytb-gpui", "ytb-player")
@@ -149,6 +179,7 @@ def update_lock(version: str, root: Path = ROOT) -> None:
 
 
 def bump(version: str, root: Path = ROOT, use_cargo: bool = True) -> None:
+    version = _validate_semver(version, label="バージョン")
     # 途中失敗で不整合を残さないよう、先に全ファイルの原文を改行コードごと退避する
     targets = [(root / rel, pat) for rel, pat in TARGET_PATTERNS]
     originals: dict[Path, str] = {}
@@ -192,10 +223,9 @@ def check_versions(expect_tag: str | None = None, root: Path = ROOT) -> str:
         fail("バージョンが揃っていません")
     actual = versions["Cargo.lock (ytb-gpui)"]
     assert actual is not None
+    actual = _validate_semver(actual, label="ファイルバージョン")
     if expect_tag is not None:
-        if not expect_tag.startswith("v") or not SEMVER.match(expect_tag):
-            fail(f"タグ形式が不正です（v<semver> を期待）: {expect_tag!r}")
-        expected = expect_tag.removeprefix("v")
+        expected = _validate_semver(expect_tag, label="タグ", require_v_prefix=True)
         if actual != expected:
             fail(
                 f"タグ {expect_tag}（期待 {expected}）とファイルバージョン {actual} が一致しません"
@@ -230,9 +260,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.expect_tag is not None:
         fail("--expect-tag は --check と併用してください")
 
-    if args.version is None or not SEMVER.match(args.version):
+    if args.version is None:
         fail("usage: bump_version.py <X.Y.Z|vX.Y.Z> | --check [--expect-tag vX.Y.Z]")
-    version = args.version.removeprefix("v")
+    version = _validate_semver(args.version, label="バージョン", allow_v_prefix=True)
 
     bump(version)
     versions = current_versions()

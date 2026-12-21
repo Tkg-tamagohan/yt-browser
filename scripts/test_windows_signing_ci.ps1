@@ -74,6 +74,7 @@ $psScripts = @(
     'scripts\verify_windows_signature.ps1',
     'scripts\build_and_sign_windows.ps1',
     'scripts\cleanup_windows_signing.ps1',
+    'scripts\build_local_native.ps1',
     'scripts\test_windows_signing_ci.ps1'
 )
 foreach ($rel in $psScripts) {
