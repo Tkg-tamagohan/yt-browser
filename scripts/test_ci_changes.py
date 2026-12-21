@@ -62,6 +62,8 @@ class TestCiChanges(unittest.TestCase):
                     ".agents/invariants.json",
                     "scripts/check_consistency.py",
                     "scripts/test_ci_changes.py",
+                    "scripts/bump_version.py",
+                    "scripts/verify_release.py",
                     "scripts/_test_support/__init__.py",
                     "scripts/_test_support/helpers.py",
                     "scripts/_consistency/__init__.py",
@@ -75,16 +77,17 @@ class TestCiChanges(unittest.TestCase):
             all_false,
         )
 
-        # 2. Windows 署名 PowerShell スクリプト・NSIS インストーラ定義単独
-        for ps_path in (
+        # 2. Windows 署名 PowerShell スクリプト・同梱文書生成 Python・NSIS インストーラ定義単独
+        for win_sign_path in (
             "scripts/sign_windows.ps1",
             "scripts/sign_minisign.ps1",
             "scripts/test_windows_signing_ci.ps1",
+            "scripts/prepare_windows_licenses.py",
             "installer/yt-browser.nsi",
         ):
-            with self.subTest(path=ps_path):
+            with self.subTest(path=win_sign_path):
                 self.assertEqual(
-                    ci_changes.classify_paths([ps_path]),
+                    ci_changes.classify_paths([win_sign_path]),
                     self._flags(run_windows=True, run_windows_signing=True),
                 )
 
@@ -982,10 +985,17 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
                     self.assertNotIn("libwebkit2gtk", wf_text)
                     self.assertNotIn("pnpm", wf_text)
 
-        # 2. scripts/ci_changes.py の NON_CODE_FILES / NON_CODE_PREFIXES が実在すること
+        # 2. scripts/ci_changes.py の NON_CODE_FILES / NON_CODE_PREFIXES / WINDOWS_SIGNING_PYTHON_SCRIPTS が実在すること
         for rel in ci_changes.NON_CODE_FILES:
             with self.subTest(non_code_file=rel):
                 self.assertTrue((REPO_ROOT / rel).is_file(), f"NON_CODE_FILES に存在しないパス: {rel}")
+        self.assertGreaterEqual(len(ci_changes.WINDOWS_SIGNING_PYTHON_SCRIPTS), 1)
+        for rel in sorted(ci_changes.WINDOWS_SIGNING_PYTHON_SCRIPTS):
+            with self.subTest(windows_signing_python=rel):
+                self.assertTrue(
+                    (REPO_ROOT / rel).is_file(),
+                    f"WINDOWS_SIGNING_PYTHON_SCRIPTS に存在しないパス: {rel}",
+                )
         for prefix in ci_changes.NON_CODE_PREFIXES:
             with self.subTest(non_code_prefix=prefix):
                 d = REPO_ROOT / prefix.rstrip("/")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -70,13 +71,17 @@ SKIP_DIR_NAMES = {
 
 def iter_repo_text_files(root: Path = ROOT) -> list[Path]:
     out: list[Path] = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix not in TEXT_CHECK_SUFFIXES:
-            continue
-        rel_parts = p.relative_to(root).parts
-        if any(part in SKIP_DIR_NAMES for part in rel_parts):
-            continue
-        out.append(p)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIR_NAMES)
+        base = Path(dirpath)
+        for name in filenames:
+            p = base / name
+            if p.suffix not in TEXT_CHECK_SUFFIXES:
+                continue
+            if not p.is_file():
+                continue
+            out.append(p)
+    out.sort()
     return out
 
 

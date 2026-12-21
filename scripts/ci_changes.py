@@ -94,6 +94,14 @@ NON_CODE_PREFIXES = (
     ".agents/",
 )
 
+# build_and_sign_windows.ps1 が直接実行する Windows 署名・同梱文書生成 Python スクリプト。
+# SC-11 により全パスの実在が検証される。
+WINDOWS_SIGNING_PYTHON_SCRIPTS = frozenset(
+    {
+        "scripts/prepare_windows_licenses.py",
+    }
+)
+
 RUST_COMMON_FILES = {
     "Cargo.toml",
     "Cargo.lock",
@@ -169,7 +177,14 @@ def _classify_single_path(p: str) -> dict[str, bool]:
         flags["run_player"] = True
         return flags
 
-    # 3. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py 除く、consistency 常時実行で検証）
+    # 2c. Windows 署名・同梱文書生成 Python スクリプト（build_and_sign_windows.ps1 が直接実行）
+    if p in WINDOWS_SIGNING_PYTHON_SCRIPTS:
+        flags = all_false_flags()
+        flags["run_windows"] = True
+        flags["run_windows_signing"] = True
+        return flags
+
+    # 3. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py / WINDOWS_SIGNING_PYTHON_SCRIPTS 除く、consistency 常時実行で検証）
     if (
         _is_root_script_file(p, ".py")
         or _is_direct_file_in_dir(p, "scripts/_test_support/", ".py")
