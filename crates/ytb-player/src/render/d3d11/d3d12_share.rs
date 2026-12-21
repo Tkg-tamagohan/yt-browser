@@ -24,8 +24,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_TRANSITION_BARRIER,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -716,22 +716,14 @@ impl D3d12CrossApiRingCore {
             bottom: copy_h / 2,
             back: 1,
         };
-        // 対象 4 サブリソースのみ明示 Transition バリアで状態遷移させる。
-        // `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` は FFmpeg 側 Texture2DArray の他スライス
-        // （Video Decode キュー使用中）まで遷移してしまうため使わない。
+        // 書き込み先の `slot._d3d12_resource`（サブリソース 0, 1）のみ明示 Transition バリアで遷移する。
+        // `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` は使わず、また読み取り専用の `src_texture` には
+        // 明示バリアを発行しない。非 `ALLOW_SIMULTANEOUS_ACCESS` の FFmpeg `AVD3D12VAFrame` に対して
+        // `DIRECT` キューで `COMMON` ⇔ `COPY_SOURCE` を明示遷移すると、非 `REFERENCE_ONLY` GPU 上で
+        // FFmpeg `VIDEO_DECODE` キューの `COMMON` ⇔ `VIDEO_DECODE_READ` と同時遷移競合し得るため、
+        // D3D12 仕様の暗黙昇格（`COMMON -> COPY_SOURCE`）と `ExecuteCommandLists` 完了時の
+        // 暗黙減衰（読み取り専用状態 → `COMMON`）へ委ねる。
         let mut pre_barriers = [
-            transition_barrier(
-                src_texture,
-                src_y_sub,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            ),
-            transition_barrier(
-                src_texture,
-                src_uv_sub,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            ),
             transition_barrier(
                 &slot._d3d12_resource,
                 0,
@@ -746,18 +738,6 @@ impl D3d12CrossApiRingCore {
             ),
         ];
         let mut post_barriers = [
-            transition_barrier(
-                src_texture,
-                src_y_sub,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            ),
-            transition_barrier(
-                src_texture,
-                src_uv_sub,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            ),
             transition_barrier(
                 &slot._d3d12_resource,
                 0,
@@ -774,7 +754,8 @@ impl D3d12CrossApiRingCore {
         // SAFETY: `cmd_list` は開状態。`src_texture` と `slot._d3d12_resource` は同一 `ID3D12Device` 上の
         // 有効な NV12/P010 リソースであり、両プレーンのサブリソース番号と `D3D12_BOX` 範囲を事前検証済み。
         // AMD Radeon SDMA (`COPY` キュー) での NV12/P010 Plane 1 破損を避けるため `DIRECT` キューを使い、
-        // コピー前後で対象 4 サブリソースのみ `COMMON` ⇔ `COPY_SOURCE`/`COPY_DEST` を明示遷移する。
+        // `src_texture` は読み取り専用 `COPY_SOURCE` への暗黙昇格・完了時 `COMMON` 減衰に委ね、
+        // `slot._d3d12_resource` のサブリソース 0/1 のみ `COMMON` ⇔ `COPY_DEST` を明示遷移する。
         // `drop_transition_barriers` と `ManuallyDrop::drop` で加算済み COM 参照カウントを確実に解放する。
         let close_res = unsafe {
             cmd_list.ResourceBarrier(&pre_barriers);
