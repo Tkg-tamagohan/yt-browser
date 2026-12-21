@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -317,7 +317,7 @@ pub struct WindowPlaybackLink {
     session_notify: Mutex<Option<WindowWakeNotify>>,
     renderer_state: Mutex<RendererReadyState>,
     renderer_ready: Condvar,
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     renderer_waiters: AtomicUsize,
     render_failure: Mutex<Option<StreamFailure>>,
 }
@@ -367,7 +367,7 @@ impl WindowPlaybackLink {
             session_notify: Mutex::new(None),
             renderer_state: Mutex::new(RendererReadyState::Unavailable),
             renderer_ready: Condvar::new(),
-            #[cfg(all(test, windows))]
+            #[cfg(test)]
             renderer_waiters: AtomicUsize::new(0),
             render_failure: Mutex::new(None),
         }
@@ -464,8 +464,12 @@ impl WindowPlaybackLink {
                 return None;
             }
             let remaining = deadline.checked_duration_since(Instant::now())?;
+            #[cfg(test)]
+            let _waiter_guard = RendererWaiterGuard::enter(&self.renderer_waiters);
             let (next_state, wait_result) =
                 crate::sync::wait_timeout_or_recover(&self.renderer_ready, state, remaining);
+            #[cfg(test)]
+            drop(_waiter_guard);
             state = next_state;
             if wait_result.timed_out() {
                 if let RendererReadyState::Ready(renderer) = &*state {
@@ -522,7 +526,7 @@ impl WindowPlaybackLink {
         }
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(super) fn renderer_waiter_count(&self) -> usize {
         self.renderer_waiters.load(Ordering::Acquire)
     }
@@ -1368,46 +1372,81 @@ impl Default for WindowPlaybackLink {
 }
 
 #[cfg(test)]
+struct RendererWaiterGuard<'a>(&'a AtomicUsize);
+
+#[cfg(test)]
+impl<'a> RendererWaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Release);
+        Self(counter)
+    }
+}
+
+#[cfg(test)]
+impl Drop for RendererWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
 mod opt03_tests {
     use super::*;
     use std::thread;
 
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+    const WAKE_DEADLINE: Duration = Duration::from_secs(5);
+    const ENTER_WAIT_DEADLINE: Duration = Duration::from_secs(10);
+
+    fn wait_until_renderer_waiter_enters(link: &WindowPlaybackLink) {
+        let deadline = Instant::now() + ENTER_WAIT_DEADLINE;
+        while link.renderer_waiter_count() == 0 && Instant::now() < deadline {
+            // 高負荷時に waiter スレッドへ確実に CPU を譲り、状態到達を確定させる。
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            link.renderer_waiter_count() >= 1,
+            "waiter スレッドが Condvar 待機へ到達すること"
+        );
+    }
+
     #[test]
     fn player_opt_03_wait_for_renderer_wakes_immediately_on_cancel_and_shutdown() {
-        // 1) active_load_cancel + notify_renderer_waiters() で 20ms ポーリングなしに即起床する
+        // 1) active_load_cancel + notify_renderer_waiters() でタイムアウト上限を待たずに起床する
         let link = Arc::new(WindowPlaybackLink::new());
         link.set_window_mode(true);
         let cancel = Arc::new(AtomicBool::new(false));
         let waiter_link = Arc::clone(&link);
         let waiter_cancel = Arc::clone(&cancel);
-        let started = Instant::now();
         let waiter = thread::spawn(move || {
-            waiter_link.wait_for_renderer(Duration::from_secs(5), Some(&waiter_cancel))
+            waiter_link.wait_for_renderer(WAIT_TIMEOUT, Some(&waiter_cancel))
         });
-        thread::sleep(Duration::from_millis(15));
+        wait_until_renderer_waiter_enters(&link);
+        let notified = Instant::now();
         cancel.store(true, Ordering::Release);
         link.notify_renderer_waiters();
         assert!(waiter.join().unwrap().is_none());
+        let elapsed = notified.elapsed();
+        assert_eq!(link.renderer_waiter_count(), 0);
         assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "cancel + notify_renderer_waiters で即起床すること: {:?}",
-            started.elapsed()
+            elapsed < WAKE_DEADLINE,
+            "cancel + notify_renderer_waiters でタイムアウト上限 ({WAIT_TIMEOUT:?}) より十分早く起床すること: {elapsed:?}"
         );
 
-        // 2) request_shutdown() でも notify_renderer_waiters() 経由で即起床する
+        // 2) request_shutdown() でも notify_renderer_waiters() 経由でタイムアウト上限を待たずに起床する
         let link2 = Arc::new(WindowPlaybackLink::new());
         link2.set_window_mode(true);
         let waiter_link2 = Arc::clone(&link2);
-        let started2 = Instant::now();
-        let waiter2 =
-            thread::spawn(move || waiter_link2.wait_for_renderer(Duration::from_secs(5), None));
-        thread::sleep(Duration::from_millis(15));
+        let waiter2 = thread::spawn(move || waiter_link2.wait_for_renderer(WAIT_TIMEOUT, None));
+        wait_until_renderer_waiter_enters(&link2);
+        let notified2 = Instant::now();
         link2.request_shutdown();
         assert!(waiter2.join().unwrap().is_none());
+        let elapsed2 = notified2.elapsed();
+        assert_eq!(link2.renderer_waiter_count(), 0);
         assert!(
-            started2.elapsed() < Duration::from_millis(500),
-            "request_shutdown で即起床すること: {:?}",
-            started2.elapsed()
+            elapsed2 < WAKE_DEADLINE,
+            "request_shutdown でタイムアウト上限 ({WAIT_TIMEOUT:?}) より十分早く起床すること: {elapsed2:?}"
         );
     }
 }
