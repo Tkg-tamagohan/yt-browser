@@ -468,8 +468,11 @@ impl PlayerSession {
         }
         let volume = {
             let mut core = crate::sync::lock_or_recover(&self.core);
-            // ホイール操作上限 100.0 は既存契約（p9c_input_001）のため維持する。
-            let volume = (core.volume + core.wheel_volume_delta * ticks).clamp(0.0, 100.0);
+            // 既存契約（p9c_input_001）により通常時の上限は 100.0 とする。
+            // スライダーや IPC で既に 100.0 超へ設定されている場合は上限を現在値まで広げ、
+            // 上げ操作での急減（単調性逆転）および下げ操作での 100.0 への一括落下を防ぐ。
+            let upper = 100.0_f64.max(core.volume);
+            let volume = (core.volume + core.wheel_volume_delta * ticks).clamp(0.0, upper);
             core.volume = volume;
             if let Some(playback) = &core.playback {
                 playback.set_volume(volume);

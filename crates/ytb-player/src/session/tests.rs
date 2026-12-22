@@ -344,6 +344,55 @@ fn p9c_input_001_wheel_volume_event_updates_and_notifies_clamped_volume() {
     );
 }
 
+/// UX-B-03-VOL-01: 100% 超設定時に `AdjustVolumeTicks` が単調性を保ち、
+/// 100% 以下へ降りた後は既存の上限 100% 契約（p9c_input_001）を維持することを検証する。
+#[test]
+fn ux_b_03_adjust_volume_ticks_preserves_monotonicity_above_100() {
+    let session = session();
+    session.configure_cache_options(None, None, 5.0);
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::SetVolume(120.0));
+    session.process_window_input_events();
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(120.0))
+    );
+
+    // 上げ操作（+1.0 tick）で 100% へ急減せず 120% 据え置きとなること
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::AdjustVolumeTicks(1.0));
+    session.process_window_input_events();
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(120.0))
+    );
+    assert_eq!(session.window_link.overlay_snapshot().volume, 120.0);
+
+    // 下げ操作（-1.0 tick）で 100% へ一括落下せず 115% → 95% へ段階減衰すること
+    for expected in [115.0, 110.0, 105.0, 100.0, 95.0] {
+        session
+            .window_link
+            .push_input_event(crate::window::WindowInputEvent::AdjustVolumeTicks(-1.0));
+        session.process_window_input_events();
+        assert_eq!(
+            session.property_value("volume"),
+            Some(serde_json::json!(expected))
+        );
+    }
+
+    // 100% 以下へ降りた後の通常上げ操作は従来どおり 100% で上限クランプされること
+    session
+        .window_link
+        .push_input_event(crate::window::WindowInputEvent::AdjustVolumeTicks(100.0));
+    session.process_window_input_events();
+    assert_eq!(
+        session.property_value("volume"),
+        Some(serde_json::json!(100.0))
+    );
+}
+
 #[test]
 fn p9c_input_002_comma_and_dot_events_drive_silent_frame_steps() {
     let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
