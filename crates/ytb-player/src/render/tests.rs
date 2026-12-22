@@ -1,0 +1,1024 @@
+use std::sync::Mutex;
+
+use super::*;
+use crate::hdr::RenderTargetFormat;
+
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn rejects_invalid_yuv_frame() {
+    let frame = Yuv420Frame::new_planar(0, 0, 8, 1, 1, false, vec![], vec![], vec![]);
+    assert!(render_yuv420_offscreen(&frame).is_err());
+}
+
+#[test]
+fn p8_hw_010_gpu_uniform_carries_effective_bit_depth() {
+    let options = RenderColorOptions::default();
+    assert_eq!(
+        options.uniform_bytes(10, 1.0, Yuv420PlaneLayout::Planar3)[28..32],
+        10_u32.to_ne_bytes()
+    );
+}
+
+#[test]
+fn aspect_viewport_adds_letterbox_and_pillarbox() {
+    let (x, y, width, height) = aspect_viewport(1920, 1080, 16.0 / 9.0).unwrap();
+    assert!((x - 0.0).abs() < 0.5);
+    assert!((y - 0.0).abs() < 0.5);
+    assert!((width - 1920.0).abs() < 0.5);
+    assert!((height - 1080.0).abs() < 0.5);
+
+    let (x, y, width, height) = aspect_viewport(1000, 1000, 16.0 / 9.0).unwrap();
+    assert!((x - 0.0).abs() < 0.5);
+    assert!(y > 200.0);
+    assert!((width - 1000.0).abs() < 0.5);
+    assert!((height - 562.5).abs() < 1.0);
+
+    let (x, y, width, height) = aspect_viewport(1600, 900, 4.0 / 3.0).unwrap();
+    assert!(x > 199.0);
+    assert!((y - 0.0).abs() < 0.5);
+    assert!((width - 1200.0).abs() < 1.0);
+    assert!((height - 900.0).abs() < 0.5);
+}
+
+#[test]
+fn renders_primary_red_offscreen() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let frame = Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90], vec![240]);
+    let rgba = render_yuv420_offscreen(&frame).unwrap();
+    assert_eq!(rgba.width, 2);
+    assert_eq!(rgba.height, 2);
+    assert!(rgba.pixels[0] > 220, "R={}", rgba.pixels[0]);
+    assert!(rgba.pixels[1] < 35, "G={}", rgba.pixels[1]);
+    assert!(rgba.pixels[2] < 35, "B={}", rgba.pixels[2]);
+    assert_eq!(rgba.pixels[3], 255);
+}
+
+fn gray_bt601_frame(y_value: u8) -> Yuv420Frame {
+    Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![y_value; 4], vec![128], vec![128])
+}
+
+#[test]
+fn p9c_color_001_bt601_gray_is_achromatic_in_limited_and_full_range() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+
+    let limited = renderer
+        .render_offscreen_with_options(
+            &gray_bt601_frame(126),
+            &RenderColorOptions {
+                metadata: VideoColorMetadata {
+                    color_space: crate::hdr::YuvColorSpace::Bt601,
+                    range: crate::hdr::VideoColorRange::Limited,
+                    ..VideoColorMetadata::default()
+                },
+                ..RenderColorOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(limited.pixels[0], limited.pixels[1]);
+    assert_eq!(limited.pixels[1], limited.pixels[2]);
+    assert!((120..=135).contains(&limited.pixels[0]));
+
+    let full = renderer
+        .render_offscreen_with_options(
+            &gray_bt601_frame(128),
+            &RenderColorOptions {
+                metadata: VideoColorMetadata {
+                    color_space: crate::hdr::YuvColorSpace::Bt601,
+                    range: crate::hdr::VideoColorRange::Full,
+                    ..VideoColorMetadata::default()
+                },
+                ..RenderColorOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(full.pixels[0], full.pixels[1]);
+    assert_eq!(full.pixels[1], full.pixels[2]);
+    assert!((126..=130).contains(&full.pixels[0]));
+}
+
+#[test]
+fn p9c_color_002_srgb_output_correction_darkens_linearized_mid_gray() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let frame = gray_bt601_frame(126);
+    let unorm = renderer
+        .render_offscreen_with_options(
+            &frame,
+            &RenderColorOptions {
+                sdr_output_is_srgb: false,
+                ..RenderColorOptions::default()
+            },
+        )
+        .unwrap();
+    let srgb = renderer
+        .render_offscreen_with_options(
+            &frame,
+            &RenderColorOptions {
+                sdr_output_is_srgb: true,
+                ..RenderColorOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        srgb.pixels[0] < unorm.pixels[0] / 2,
+        "sRGB 出力面では線形化して渡すため値が下がること: unorm={}, srgb={}",
+        unorm.pixels[0],
+        srgb.pixels[0]
+    );
+}
+
+#[test]
+fn p9c_viewport_002_offscreen_render_applies_pillarbox_viewport() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let width = 90;
+    let height = 160;
+    let frame = Yuv420Frame::new_planar(
+        width,
+        height,
+        8,
+        1,
+        1,
+        false,
+        vec![235; (width * height) as usize],
+        vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
+        vec![128; (width.div_ceil(2) * height.div_ceil(2)) as usize],
+    );
+    let dar = frame.display_aspect_ratio();
+    let viewport = aspect_viewport(160, 90, dar);
+    let (_, _, pixels) = renderer
+        .render_offscreen_raw_viewport(
+            &frame,
+            &RenderColorOptions::default(),
+            RenderTargetFormat::Rgba8Unorm,
+            160,
+            90,
+            viewport,
+        )
+        .unwrap();
+    let pixel = |x, y| {
+        let index = (y as usize * 160 + x as usize) * 4;
+        [pixels[index], pixels[index + 1], pixels[index + 2]]
+    };
+    assert_eq!(pixel(20, 45), [0, 0, 0], "左黒帯が黒いこと");
+    assert!(
+        pixel(80, 45).iter().all(|value| *value > 240),
+        "中央に映像が描画されること: {:?}",
+        pixel(80, 45)
+    );
+    assert_eq!(pixel(140, 45), [0, 0, 0], "右黒帯が黒いこと");
+}
+
+fn half_to_f32(bytes: &[u8]) -> f32 {
+    let bits = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    let sign = if bits & 0x8000 != 0 { -1.0_f32 } else { 1.0 };
+    let exponent = (bits >> 10) & 0x1f;
+    let fraction = bits & 0x3ff;
+    if exponent == 0 {
+        return sign * f32::from(fraction) * 2f32.powi(-24);
+    }
+    if exponent == 0x1f {
+        return if fraction == 0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        };
+    }
+    sign * (1.0 + f32::from(fraction) / 1024.0) * 2f32.powi(i32::from(exponent) - 15)
+}
+
+fn neutral_hdr_frame(y_value: u8) -> Yuv420Frame {
+    Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![y_value; 4], vec![128], vec![128])
+}
+
+fn extended_srgb_options(measured_peak_nits: f64) -> RenderColorOptions {
+    RenderColorOptions {
+        metadata: VideoColorMetadata {
+            color_space: crate::hdr::YuvColorSpace::Bt2020,
+            transfer: crate::hdr::HdrTransfer::Pq,
+            ..VideoColorMetadata::default()
+        },
+        hdr_compute_peak: true,
+        measured_peak_nits: Some(measured_peak_nits),
+        surface_output: Some(HdrSurfaceOutput::ExtendedSrgbLinear),
+        ..RenderColorOptions::default()
+    }
+}
+
+#[test]
+fn p7_hdr_007_extended_srgb_linear_uses_absolute_luminance() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let dark_frame = neutral_hdr_frame(49);
+    let (_, _, dark) = renderer
+        .render_offscreen_raw(
+            &dark_frame,
+            &extended_srgb_options(1.014_580_497_862_563_4),
+            RenderTargetFormat::Rgba16Float,
+        )
+        .unwrap();
+    let dark_red = half_to_f32(&dark[0..2]);
+    assert!(
+        (0.008..0.012).contains(&dark_red),
+        "約 1 nit は scRGB 1.0 ではなく約 0.01 になること: {dark_red}"
+    );
+
+    let bright_frame = neutral_hdr_frame(235);
+    let (_, _, bright) = renderer
+        .render_offscreen_raw(
+            &bright_frame,
+            &extended_srgb_options(10_000.0),
+            RenderTargetFormat::Rgba16Float,
+        )
+        .unwrap();
+    let bright_red = half_to_f32(&bright[0..2]);
+    assert!(
+        (63.0..=64.0).contains(&bright_red),
+        "10000 nit は乗算後に 64 へクランプされること: {bright_red}"
+    );
+}
+
+#[test]
+fn p7_hdr_008_compute_peak_disabled_ignores_measured_peak() {
+    let metadata = VideoColorMetadata {
+        transfer: crate::hdr::HdrTransfer::Pq,
+        ..VideoColorMetadata::default()
+    };
+    let without_metadata = RenderColorOptions {
+        metadata,
+        hdr_compute_peak: false,
+        measured_peak_nits: Some(50.0),
+        ..RenderColorOptions::default()
+    };
+    assert_eq!(without_metadata.source_peak_nits(), 1000.0);
+
+    let with_metadata = RenderColorOptions {
+        metadata: VideoColorMetadata {
+            max_cll: Some(700),
+            ..metadata
+        },
+        hdr_compute_peak: false,
+        measured_peak_nits: Some(50.0),
+        ..RenderColorOptions::default()
+    };
+    assert_eq!(with_metadata.source_peak_nits(), 700.0);
+
+    let computed = RenderColorOptions {
+        metadata,
+        hdr_compute_peak: true,
+        measured_peak_nits: Some(50.0),
+        ..RenderColorOptions::default()
+    };
+    assert_eq!(computed.source_peak_nits(), 50.0);
+}
+
+#[test]
+fn p9d_gpu_001_semiplanar_and_planar_frames_render_same_color() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let planar = Yuv420Frame::new_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90], vec![240]);
+    let semi_planar =
+        Yuv420Frame::new_semi_planar(2, 2, 8, 1, 1, false, vec![81; 4], vec![90, 240]);
+    let options = RenderColorOptions::default();
+    let planar_render = renderer
+        .render_offscreen_with_options(&planar, &options)
+        .unwrap();
+    let semi_render = renderer
+        .render_offscreen_with_options(&semi_planar, &options)
+        .unwrap();
+    assert_eq!(planar_render.pixels, semi_render.pixels);
+}
+
+#[test]
+fn p9d_gpu_002_p010_semiplanar_matches_10bit_planar_conversion() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let y = 0x3c00_u16.to_le_bytes().repeat(4);
+    let u = 0x2000_u16.to_le_bytes().to_vec();
+    let v = 0x3c00_u16.to_le_bytes().to_vec();
+    let planar = Yuv420Frame::new_planar(2, 2, 10, 1, 1, true, y.clone(), u.clone(), v.clone());
+    let semi_planar = Yuv420Frame::new_semi_planar(2, 2, 10, 1, 1, true, y, [u, v].concat());
+    let options = RenderColorOptions::default();
+    let planar_render = renderer
+        .render_offscreen_with_options(&planar, &options)
+        .unwrap();
+    let semi_render = renderer
+        .render_offscreen_with_options(&semi_planar, &options)
+        .unwrap();
+    assert_eq!(planar_render.pixels, semi_render.pixels);
+}
+
+#[test]
+fn p9d_gpu_003_same_frame_id_skips_duplicate_texture_upload() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+    let frame = neutral_hdr_frame(128);
+    let options = RenderColorOptions::default();
+    renderer
+        .render_offscreen_with_options(&frame, &options)
+        .unwrap();
+    renderer
+        .render_offscreen_with_options(&frame.clone(), &options)
+        .unwrap();
+    assert_eq!(renderer.plane_cache_len(), 1);
+    assert_eq!(
+        renderer.total_texture_uploads(),
+        1,
+        "同一 frame_id の 2 回目描画ではテクスチャ転送をしないこと"
+    );
+}
+
+#[test]
+fn p9d_gpu_004_high_bit_fallback_supports_16bit_boundary() {
+    let input = 65535_u16.to_le_bytes();
+    assert_eq!(high_bit_plane_to8(&input, 16, false), vec![255]);
+}
+
+#[test]
+fn p11_ovl_002_overlay_composition_hdr_203_nits_and_offscreen_isolation() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+
+    // 1) SDR 映像上端への 1 パス合成（上帯のみ変化し下帯は変化しない）
+    let black_frame = Yuv420Frame::new_planar(
+        64,
+        64,
+        8,
+        1,
+        1,
+        false,
+        vec![16; 64 * 64],
+        vec![128; 32 * 32],
+        vec![128; 32 * 32],
+    );
+    let mut white_bar = vec![0_u8; 64 * 16 * 4];
+    for px in white_bar.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let quad = OverlayQuad {
+        slot: OverlaySlot::TopBar,
+        x: 0,
+        y: 0,
+        width: 64,
+        height: 16,
+        rgba: &white_bar,
+        revision: 1,
+    };
+    let sdr_opts = RenderColorOptions::default();
+    let (_, _, sdr_with_ovl) = renderer
+        .render_offscreen_with_overlay_for_test(
+            Some(&black_frame),
+            &sdr_opts,
+            RenderTargetFormat::Rgba8Unorm,
+            64,
+            64,
+            &[quad],
+            0,
+        )
+        .unwrap();
+    // 上帯内 (y = 4, x = 32) は白く合成されていること
+    let top_idx = (4 * 64 + 32) * 4;
+    assert!(
+        sdr_with_ovl[top_idx] >= 250
+            && sdr_with_ovl[top_idx + 1] >= 250
+            && sdr_with_ovl[top_idx + 2] >= 250,
+        "SDR オーバーレイ上帯が白く合成されること: {:?}",
+        &sdr_with_ovl[top_idx..top_idx + 4]
+    );
+    // 上帯外 (y = 40, x = 32) は黒のままであること
+    let bot_idx = (40 * 64 + 32) * 4;
+    assert!(
+        sdr_with_ovl[bot_idx] <= 5
+            && sdr_with_ovl[bot_idx + 1] <= 5
+            && sdr_with_ovl[bot_idx + 2] <= 5,
+        "SDR オーバーレイ下部は背景黒のまま維持されること: {:?}",
+        &sdr_with_ovl[bot_idx..bot_idx + 4]
+    );
+
+    // 2) video == None (clear_surface) 相当の黒背景上への合成
+    let (_, _, clear_with_ovl) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &sdr_opts,
+            RenderTargetFormat::Rgba8Unorm,
+            64,
+            64,
+            &[quad],
+            0,
+        )
+        .unwrap();
+    assert!(
+        clear_with_ovl[top_idx] >= 250 && clear_with_ovl[bot_idx] <= 5,
+        "video == None クリアパスでも上端オーバーレイが合成されること"
+    );
+
+    // 3) HDR PQ (output_kind = 2) での UI 基準白 203 nits 符号化検証
+    //    pq_encode(203 / 10000) ≈ 0.5807 -> 10-bit code ≈ 594 (許容誤差 ±6)
+    let pq_opts = RenderColorOptions {
+        surface_output: Some(HdrSurfaceOutput::Pq),
+        ..RenderColorOptions::default()
+    };
+    let (_, _, pq_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &pq_opts,
+            RenderTargetFormat::Rgb10a2Unorm,
+            64,
+            64,
+            &[quad],
+            HdrSurfaceOutput::Pq.shader_kind(),
+        )
+        .unwrap();
+    let packed = u32::from_le_bytes(pq_pixels[top_idx..top_idx + 4].try_into().unwrap());
+    let r10 = packed & 0x3ff;
+    let g10 = (packed >> 10) & 0x3ff;
+    let b10 = (packed >> 20) & 0x3ff;
+    assert!(
+        (588..=600).contains(&r10) && (588..=600).contains(&g10) && (588..=600).contains(&b10),
+        "HDR PQ の UI 基準白 203 nits は 10bit PQ 約 594 になること: r={r10}, g={g10}, b={b10}"
+    );
+
+    // 4) HDR scRGB (output_kind = 4) での UI 基準白 203 nits 符号化検証 (2.03 ± 0.05)
+    let scrgb_opts = extended_srgb_options(1000.0);
+    let (_, _, scrgb_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &scrgb_opts,
+            RenderTargetFormat::Rgba16Float,
+            64,
+            64,
+            &[quad],
+            HdrSurfaceOutput::ExtendedSrgbLinear.shader_kind(),
+        )
+        .unwrap();
+    let f16_top = (4 * 64 + 32) * 8;
+    let sr = half_to_f32(&scrgb_pixels[f16_top..f16_top + 2]);
+    let sg = half_to_f32(&scrgb_pixels[f16_top + 2..f16_top + 4]);
+    let sb = half_to_f32(&scrgb_pixels[f16_top + 4..f16_top + 6]);
+    assert!(
+        (1.98..=2.08).contains(&sr) && (1.98..=2.08).contains(&sg) && (1.98..=2.08).contains(&sb),
+        "HDR scRGB の UI 基準白 203 nits は約 2.03 になること: ({sr}, {sg}, {sb})"
+    );
+
+    // 4b) HDR HLG (output_kind = 3) での UI 基準白 203 nits 符号化検証
+    //     hlg_oetf(203 / 1000) ≈ 0.6969 -> 10-bit code ≈ 713 (許容誤差 ±8)
+    let hlg_opts = RenderColorOptions {
+        surface_output: Some(HdrSurfaceOutput::Hlg),
+        ..RenderColorOptions::default()
+    };
+    let (_, _, hlg_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &hlg_opts,
+            RenderTargetFormat::Rgb10a2Unorm,
+            64,
+            64,
+            &[quad],
+            HdrSurfaceOutput::Hlg.shader_kind(),
+        )
+        .unwrap();
+    let hlg_packed = u32::from_le_bytes(hlg_pixels[top_idx..top_idx + 4].try_into().unwrap());
+    let hr10 = hlg_packed & 0x3ff;
+    let hg10 = (hlg_packed >> 10) & 0x3ff;
+    let hb10 = (hlg_packed >> 20) & 0x3ff;
+    assert!(
+        (705..=721).contains(&hr10)
+            && (705..=721).contains(&hg10)
+            && (705..=721).contains(&hb10),
+        "HDR HLG の UI 基準白 203 nits は 10bit HLG 約 713 になること: r={hr10}, g={hg10}, b={hb10}"
+    );
+
+    // 4c) 半透明アルファブレンド検証: 白映像上に 50% 黒バーを合成 -> 上帯が中間灰 (~128)、下帯は白 (~255)
+    let white_frame = Yuv420Frame::new_planar(
+        64,
+        64,
+        8,
+        1,
+        1,
+        false,
+        vec![235; 64 * 64],
+        vec![128; 32 * 32],
+        vec![128; 32 * 32],
+    );
+    let mut half_black_bar = vec![0_u8; 64 * 16 * 4];
+    for px in half_black_bar.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[0, 0, 0, 128]);
+    }
+    let half_quad = OverlayQuad {
+        slot: OverlaySlot::TopBar,
+        x: 0,
+        y: 0,
+        width: 64,
+        height: 16,
+        rgba: &half_black_bar,
+        revision: 2,
+    };
+    let (_, _, blended) = renderer
+        .render_offscreen_with_overlay_for_test(
+            Some(&white_frame),
+            &sdr_opts,
+            RenderTargetFormat::Rgba8Unorm,
+            64,
+            64,
+            &[half_quad],
+            0,
+        )
+        .unwrap();
+    assert!(
+        (115..=140).contains(&blended[top_idx])
+            && (115..=140).contains(&blended[top_idx + 1])
+            && (115..=140).contains(&blended[top_idx + 2]),
+        "50% アルファの黒オーバーレイが白背景と中間値へ合成されること: {:?}",
+        &blended[top_idx..top_idx + 4]
+    );
+    assert!(
+        blended[bot_idx] >= 245 && blended[bot_idx + 1] >= 245 && blended[bot_idx + 2] >= 245,
+        "オーバーレイ下部は白映像のまま維持されること: {:?}",
+        &blended[bot_idx..bot_idx + 4]
+    );
+
+    // 5) screenshot-to-file が使う render_offscreen へはオーバーレイが一切混入しないこと
+    let offscreen = renderer.render_offscreen(&black_frame).unwrap();
+    assert!(
+        offscreen.pixels[top_idx] <= 5
+            && offscreen.pixels[top_idx + 1] <= 5
+            && offscreen.pixels[top_idx + 2] <= 5,
+        "render_offscreen にオーバーレイが混入しないこと: {:?}",
+        &offscreen.pixels[top_idx..top_idx + 4]
+    );
+}
+
+#[test]
+fn multi_quad_overlay_composition_top_and_bottom_sdr_and_hdr_203_nits() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+
+    let black_frame = Yuv420Frame::new_planar(
+        64,
+        64,
+        8,
+        1,
+        1,
+        false,
+        vec![16; 64 * 64],
+        vec![128; 32 * 32],
+        vec![128; 32 * 32],
+    );
+    let mut white_top = vec![0_u8; 64 * 12 * 4];
+    for px in white_top.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let mut white_bottom = vec![0_u8; 64 * 16 * 4];
+    for px in white_bottom.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let quads = [
+        OverlayQuad {
+            slot: OverlaySlot::TopBar,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 12,
+            rgba: &white_top,
+            revision: 10,
+        },
+        OverlayQuad {
+            slot: OverlaySlot::BottomBar,
+            x: 0,
+            y: 48,
+            width: 64,
+            height: 16,
+            rgba: &white_bottom,
+            revision: 11,
+        },
+    ];
+
+    let top_idx = (4 * 64 + 32) * 4;
+    let mid_idx = (32 * 64 + 32) * 4;
+    let bot_idx = (56 * 64 + 32) * 4;
+
+    // 1) SDR: 上帯・下帯のみ白く合成され、中央映像領域は黒のまま
+    let sdr_opts = RenderColorOptions::default();
+    let (_, _, sdr_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            Some(&black_frame),
+            &sdr_opts,
+            RenderTargetFormat::Rgba8Unorm,
+            64,
+            64,
+            &quads,
+            0,
+        )
+        .unwrap();
+    assert!(sdr_pixels[top_idx] >= 250 && sdr_pixels[top_idx + 1] >= 250);
+    assert!(sdr_pixels[mid_idx] <= 5 && sdr_pixels[mid_idx + 1] <= 5);
+    assert!(sdr_pixels[bot_idx] >= 250 && sdr_pixels[bot_idx + 1] >= 250);
+
+    // 2) HDR PQ (output_kind = 2): 下帯も 203 nits (10bit PQ 約 594) で合成されること
+    let pq_opts = RenderColorOptions {
+        surface_output: Some(HdrSurfaceOutput::Pq),
+        ..RenderColorOptions::default()
+    };
+    let (_, _, pq_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &pq_opts,
+            RenderTargetFormat::Rgb10a2Unorm,
+            64,
+            64,
+            &quads,
+            HdrSurfaceOutput::Pq.shader_kind(),
+        )
+        .unwrap();
+    for idx in [top_idx, bot_idx] {
+        let packed = u32::from_le_bytes(pq_pixels[idx..idx + 4].try_into().unwrap());
+        let r10 = packed & 0x3ff;
+        let g10 = (packed >> 10) & 0x3ff;
+        let b10 = (packed >> 20) & 0x3ff;
+        assert!(
+            (588..=600).contains(&r10) && (588..=600).contains(&g10) && (588..=600).contains(&b10),
+            "PQ 2クワッド合成で 203 nits になること: r={r10}, g={g10}, b={b10}"
+        );
+    }
+    let mid_packed = u32::from_le_bytes(pq_pixels[mid_idx..mid_idx + 4].try_into().unwrap());
+    assert_eq!(mid_packed & 0x3ff, 0);
+
+    // 3) HDR HLG (output_kind = 3): 上下帯とも 203 nits (10bit HLG 約 713)
+    let hlg_opts = RenderColorOptions {
+        surface_output: Some(HdrSurfaceOutput::Hlg),
+        ..RenderColorOptions::default()
+    };
+    let (_, _, hlg_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &hlg_opts,
+            RenderTargetFormat::Rgb10a2Unorm,
+            64,
+            64,
+            &quads,
+            HdrSurfaceOutput::Hlg.shader_kind(),
+        )
+        .unwrap();
+    for idx in [top_idx, bot_idx] {
+        let packed = u32::from_le_bytes(hlg_pixels[idx..idx + 4].try_into().unwrap());
+        let r10 = packed & 0x3ff;
+        let g10 = (packed >> 10) & 0x3ff;
+        let b10 = (packed >> 20) & 0x3ff;
+        assert!(
+            (705..=721).contains(&r10) && (705..=721).contains(&g10) && (705..=721).contains(&b10),
+            "HLG 2クワッド合成で 203 nits になること: r={r10}, g={g10}, b={b10}"
+        );
+    }
+
+    // 4) HDR scRGB (output_kind = 4): 上下帯とも 2.03 ± 0.05、中央 0.0
+    let scrgb_opts = extended_srgb_options(1000.0);
+    let (_, _, scrgb_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &scrgb_opts,
+            RenderTargetFormat::Rgba16Float,
+            64,
+            64,
+            &quads,
+            HdrSurfaceOutput::ExtendedSrgbLinear.shader_kind(),
+        )
+        .unwrap();
+    for row in [4_usize, 56_usize] {
+        let f16_idx = (row * 64 + 32) * 8;
+        let sr = half_to_f32(&scrgb_pixels[f16_idx..f16_idx + 2]);
+        let sg = half_to_f32(&scrgb_pixels[f16_idx + 2..f16_idx + 4]);
+        let sb = half_to_f32(&scrgb_pixels[f16_idx + 4..f16_idx + 6]);
+        assert!(
+            (1.98..=2.08).contains(&sr)
+                && (1.98..=2.08).contains(&sg)
+                && (1.98..=2.08).contains(&sb),
+            "scRGB 2クワッド合成で 2.03 になること: ({sr}, {sg}, {sb})"
+        );
+    }
+    let f16_mid = (32 * 64 + 32) * 8;
+    assert!(half_to_f32(&scrgb_pixels[f16_mid..f16_mid + 2]).abs() < 0.01);
+
+    // 5) screenshot 用 render_offscreen には下帯も含めて混入しない
+    let offscreen = renderer.render_offscreen(&black_frame).unwrap();
+    assert!(offscreen.pixels[top_idx] <= 5 && offscreen.pixels[bot_idx] <= 5);
+}
+
+#[test]
+fn p2_ren_001_three_quad_overlay_composition_z_order_sdr_and_hdr_203_nits() {
+    let _gpu = GPU_TEST_LOCK.lock().expect("gpu test lock poisoned");
+    let renderer = GpuYuvRenderer::new_headless().unwrap();
+
+    let black_frame = Yuv420Frame::new_planar(
+        64,
+        64,
+        8,
+        1,
+        1,
+        false,
+        vec![16; 64 * 64],
+        vec![128; 32 * 32],
+        vec![128; 32 * 32],
+    );
+    let mut white_top = vec![0_u8; 64 * 12 * 4];
+    for px in white_top.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let mut white_bottom = vec![0_u8; 64 * 16 * 4];
+    for px in white_bottom.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let mut red_popover = vec![0_u8; 32 * 32 * 4];
+    for px in red_popover.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 0, 0, 255]);
+    }
+    let mut white_popover = vec![0_u8; 32 * 32 * 4];
+    for px in white_popover.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[255, 255, 255, 255]);
+    }
+
+    // Popover (x=20..52, y=20..52) を BottomBar (y=48..64) と意図的に重ね、最前面描画順を検証する
+    let sdr_quads = [
+        OverlayQuad {
+            slot: OverlaySlot::TopBar,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 12,
+            rgba: &white_top,
+            revision: 20,
+        },
+        OverlayQuad {
+            slot: OverlaySlot::BottomBar,
+            x: 0,
+            y: 48,
+            width: 64,
+            height: 16,
+            rgba: &white_bottom,
+            revision: 21,
+        },
+        OverlayQuad {
+            slot: OverlaySlot::Popover,
+            x: 20,
+            y: 20,
+            width: 32,
+            height: 32,
+            rgba: &red_popover,
+            revision: 22,
+        },
+    ];
+
+    let top_idx = (4 * 64 + 32) * 4;
+    let video_idx = (32 * 64 + 8) * 4;
+    let bottom_only_idx = (56 * 64 + 8) * 4;
+    let popover_only_idx = (30 * 64 + 36) * 4;
+    let overlap_idx = (50 * 64 + 36) * 4;
+
+    // 1) SDR: 3 クワッド同時合成 + Popover 最前面（BottomBar との重複部で赤が勝つ）
+    let sdr_opts = RenderColorOptions::default();
+    let (_, _, sdr_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            Some(&black_frame),
+            &sdr_opts,
+            RenderTargetFormat::Rgba8Unorm,
+            64,
+            64,
+            &sdr_quads,
+            0,
+        )
+        .unwrap();
+    assert!(sdr_pixels[top_idx] >= 250 && sdr_pixels[top_idx + 1] >= 250);
+    assert!(sdr_pixels[video_idx] <= 5 && sdr_pixels[video_idx + 1] <= 5);
+    assert!(sdr_pixels[bottom_only_idx] >= 250 && sdr_pixels[bottom_only_idx + 1] >= 250);
+    assert!(
+        sdr_pixels[popover_only_idx] >= 250
+            && sdr_pixels[popover_only_idx + 1] <= 5
+            && sdr_pixels[popover_only_idx + 2] <= 5,
+        "Popover 単独領域が赤になること: {:?}",
+        &sdr_pixels[popover_only_idx..popover_only_idx + 4]
+    );
+    assert!(
+        sdr_pixels[overlap_idx] >= 250
+            && sdr_pixels[overlap_idx + 1] <= 5
+            && sdr_pixels[overlap_idx + 2] <= 5,
+        "BottomBar と重なる領域で Popover が最前面になること: {:?}",
+        &sdr_pixels[overlap_idx..overlap_idx + 4]
+    );
+
+    let hdr_quads = [
+        sdr_quads[0],
+        sdr_quads[1],
+        OverlayQuad {
+            slot: OverlaySlot::Popover,
+            x: 20,
+            y: 20,
+            width: 32,
+            height: 32,
+            rgba: &white_popover,
+            revision: 23,
+        },
+    ];
+
+    // 2) HDR PQ (output_kind = 2): 3 スロットとも 203 nits (10bit PQ 約 594)
+    let pq_opts = RenderColorOptions {
+        surface_output: Some(HdrSurfaceOutput::Pq),
+        ..RenderColorOptions::default()
+    };
+    let (_, _, pq_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &pq_opts,
+            RenderTargetFormat::Rgb10a2Unorm,
+            64,
+            64,
+            &hdr_quads,
+            HdrSurfaceOutput::Pq.shader_kind(),
+        )
+        .unwrap();
+    for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+        let packed = u32::from_le_bytes(pq_pixels[idx..idx + 4].try_into().unwrap());
+        let r10 = packed & 0x3ff;
+        let g10 = (packed >> 10) & 0x3ff;
+        let b10 = (packed >> 20) & 0x3ff;
+        assert!(
+            (588..=600).contains(&r10) && (588..=600).contains(&g10) && (588..=600).contains(&b10),
+            "PQ 3クワッド合成で 203 nits になること: r={r10}, g={g10}, b={b10}"
+        );
+    }
+    let pq_video = u32::from_le_bytes(pq_pixels[video_idx..video_idx + 4].try_into().unwrap());
+    assert_eq!(pq_video & 0x3ff, 0);
+
+    // 3) HDR HLG (output_kind = 3): 3 スロットとも 203 nits (10bit HLG 約 713)
+    let hlg_opts = RenderColorOptions {
+        surface_output: Some(HdrSurfaceOutput::Hlg),
+        ..RenderColorOptions::default()
+    };
+    let (_, _, hlg_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &hlg_opts,
+            RenderTargetFormat::Rgb10a2Unorm,
+            64,
+            64,
+            &hdr_quads,
+            HdrSurfaceOutput::Hlg.shader_kind(),
+        )
+        .unwrap();
+    for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+        let packed = u32::from_le_bytes(hlg_pixels[idx..idx + 4].try_into().unwrap());
+        let r10 = packed & 0x3ff;
+        let g10 = (packed >> 10) & 0x3ff;
+        let b10 = (packed >> 20) & 0x3ff;
+        assert!(
+            (705..=721).contains(&r10) && (705..=721).contains(&g10) && (705..=721).contains(&b10),
+            "HLG 3クワッド合成で 203 nits になること: r={r10}, g={g10}, b={b10}"
+        );
+    }
+
+    // 4) HDR scRGB (output_kind = 4): 3 スロットとも 2.03 ± 0.05、未覆領域は 0.0
+    let scrgb_opts = extended_srgb_options(1000.0);
+    let (_, _, scrgb_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            None,
+            &scrgb_opts,
+            RenderTargetFormat::Rgba16Float,
+            64,
+            64,
+            &hdr_quads,
+            HdrSurfaceOutput::ExtendedSrgbLinear.shader_kind(),
+        )
+        .unwrap();
+    for (row, col) in [(4_usize, 32_usize), (56, 8), (30, 36)] {
+        let f16_idx = (row * 64 + col) * 8;
+        let sr = half_to_f32(&scrgb_pixels[f16_idx..f16_idx + 2]);
+        let sg = half_to_f32(&scrgb_pixels[f16_idx + 2..f16_idx + 4]);
+        let sb = half_to_f32(&scrgb_pixels[f16_idx + 4..f16_idx + 6]);
+        assert!(
+            (1.98..=2.08).contains(&sr)
+                && (1.98..=2.08).contains(&sg)
+                && (1.98..=2.08).contains(&sb),
+            "scRGB 3クワッド合成で 2.03 になること: ({sr}, {sg}, {sb})"
+        );
+    }
+    let video_f16_idx = (32 * 64 + 8) * 8;
+    let vr = half_to_f32(&scrgb_pixels[video_f16_idx..video_f16_idx + 2]);
+    assert!(vr.abs() < 0.02, "未覆映像領域が 0.0 であること: {vr}");
+
+    // 5) オフスクリーン隔離: screenshot 用 render_offscreen にもオーバーレイ無し描画にも混入しないこと
+    let offscreen = renderer.render_offscreen(&black_frame).unwrap();
+    for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+        assert!(
+            offscreen.pixels[idx] <= 5
+                && offscreen.pixels[idx + 1] <= 5
+                && offscreen.pixels[idx + 2] <= 5,
+            "screenshot 用 render_offscreen に 3 クワッドが混入しないこと: {:?}",
+            &offscreen.pixels[idx..idx + 4]
+        );
+    }
+    let (_, _, clean_pixels) = renderer
+        .render_offscreen_with_overlay_for_test(
+            Some(&black_frame),
+            &sdr_opts,
+            RenderTargetFormat::Rgba8Unorm,
+            64,
+            64,
+            &[],
+            0,
+        )
+        .unwrap();
+    for idx in [top_idx, bottom_only_idx, popover_only_idx] {
+        assert!(
+            clean_pixels[idx] <= 5 && clean_pixels[idx + 1] <= 5 && clean_pixels[idx + 2] <= 5,
+            "オーバーレイ無し描画に前フレームの 3 クワッド残留がないこと: {:?}",
+            &clean_pixels[idx..idx + 4]
+        );
+    }
+}
+
+#[test]
+fn w2a_5_d3d11_color_params_layout_uv_limits_and_uniform_48b_preserved() {
+    let options = RenderColorOptions {
+        metadata: VideoColorMetadata {
+            color_space: crate::hdr::YuvColorSpace::Bt2020,
+            range: crate::hdr::VideoColorRange::Limited,
+            transfer: crate::hdr::HdrTransfer::Pq,
+            ..VideoColorMetadata::default()
+        },
+        tone_mapping: ToneMapping::Mobius,
+        hdr_compute_peak: true,
+        measured_peak_nits: Some(100.0),
+        ..RenderColorOptions::default()
+    };
+
+    // 既存 48 バイト uniform_bytes は完全無変更（Ubuntu CI / wgpu_backend / P8-HW-010 保護）
+    let legacy = options.uniform_bytes(10, 1.0, Yuv420PlaneLayout::SemiPlanar2);
+    assert_eq!(legacy.len(), 48);
+    assert_eq!(legacy[0..4], 2_u32.to_ne_bytes()); // BT.2020
+    assert_eq!(legacy[4..8], 1_u32.to_ne_bytes()); // PQ
+    assert_eq!(legacy[8..12], 1_u32.to_ne_bytes()); // Mobius
+    assert_eq!(legacy[20..24], 100.0_f32.to_ne_bytes());
+    assert_eq!(legacy[28..32], 10_u32.to_ne_bytes());
+
+    // D3D11 専用 cbuffer（128 バイト、16 バイトアライン）は D3D11VA 実テクスチャ寸法基準で UV 上限を事前計算する
+    let uv_max_x = 1.0_f32;
+    let uv_max_y = 1080.0_f32 / 1088.0_f32;
+    let params = options.d3d11_color_params(
+        10,
+        1.0,
+        Yuv420PlaneLayout::SemiPlanar2,
+        uv_max_x,
+        uv_max_y,
+        1920,
+        1088,
+    );
+    let bytes = options.d3d11_color_params_bytes(
+        10,
+        1.0,
+        Yuv420PlaneLayout::SemiPlanar2,
+        uv_max_x,
+        uv_max_y,
+        1920,
+        1088,
+    );
+    assert_eq!(bytes.len(), D3D11_COLOR_PARAMS_SIZE);
+    assert_eq!(params.uv_bounds[2], 1.0);
+    assert!(
+        (params.uv_bounds[3] - ((f64::from(uv_max_y) - 0.5 / 1088.0) as f32)).abs() < 1e-6,
+        "y_uv_limit_y はパディング込 1088 基準で 0.5 テクセル内側にクランプされること"
+    );
+    assert!(
+        (params.uv_chroma_and_hdr[1] - ((f64::from(uv_max_y) - 1.0 / 1088.0) as f32)).abs() < 1e-6,
+        "c_uv_limit_y はパディング込 1088 基準で 1.0 テクセル内側にクランプされること"
+    );
+    // normalized_peak <= 1.000001 の Mobius は恒等バイパスしきい値が設定されること
+    assert!(params.tm0[3] > 1e20);
+
+    // 全 9 方式で複数ピーク（50/100/1000/4000/10000 nits）の事前計算定数がすべて有限値であること
+    for tm in ToneMapping::ALL {
+        for peak in [50.0, 100.0, 1000.0, 4000.0, 10000.0] {
+            let opt = RenderColorOptions {
+                tone_mapping: tm,
+                measured_peak_nits: Some(peak),
+                ..options
+            };
+            let p =
+                opt.d3d11_color_params(10, 1.0, Yuv420PlaneLayout::Planar3, 1.0, 1.0, 1920, 1080);
+            for v in p
+                .yuv_quant
+                .into_iter()
+                .chain(p.yuv_matrix)
+                .chain(p.uv_bounds)
+                .chain(p.uv_chroma_and_hdr)
+                .chain(p.tm0)
+                .chain(p.tm1)
+                .chain(p.tm2)
+            {
+                assert!(
+                    v.is_finite(),
+                    "tm={tm:?} peak={peak} に非有限定数が含まれています: {p:?}"
+                );
+            }
+        }
+    }
+}
