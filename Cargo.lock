@@ -7578,7 +7578,7 @@ dependencies = [
 
 [[package]]
 name = "ytb-core"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "aho-corasick",
  "minisign-verify",
@@ -7606,7 +7606,7 @@ dependencies = [
 
 [[package]]
 name = "ytb-gpui"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -7628,7 +7628,7 @@ dependencies = [
 
 [[package]]
 name = "ytb-player"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "cc",
  "cpal",
