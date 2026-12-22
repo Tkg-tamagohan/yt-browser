@@ -819,9 +819,11 @@ impl QueueStore {
     }
 
     pub fn temp_queue(&self) -> &QueueState {
-        self.queues
-            .get(&None)
-            .expect("一時キューエントリは常に存在する")
+        self.queues.get(&None).unwrap_or_else(|| {
+            tracing::warn!("一時キューエントリが欠落しているため空の一時キューを返します");
+            static EMPTY: std::sync::OnceLock<QueueState> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| QueueState::new(None, ""))
+        })
     }
 
     /// 選択中タブの実効キー（実在キー検証込み。消滅済みなら一時キュー `None` を返す）。
@@ -1525,11 +1527,19 @@ impl QueueStore {
         }
         let mut fx = self.remember_meta(v);
         let entry = self.new_entry(&v.video_id);
-        let running_instance = if let Some(q) = self.queues.get_mut(&key) {
-            q.items.push(entry);
-            q.instance_id
+        let target_key = if self.queues.contains_key(&key) {
+            key
         } else {
-            let q = self.queues.get_mut(&None).expect("temp queue exists");
+            None
+        };
+        let running_instance = {
+            let q = self.queues.entry(target_key).or_insert_with(|| {
+                tracing::warn!(
+                    ?target_key,
+                    "一時キューエントリが欠落していたため再生成します"
+                );
+                QueueState::new(target_key, "")
+            });
             q.items.push(entry);
             q.instance_id
         };
@@ -1558,7 +1568,10 @@ impl QueueStore {
         let mut fx = self.remember_meta(v);
         let entry = self.new_entry(&v.video_id);
         let running_instance = {
-            let q = self.queues.get_mut(&None).expect("temp queue exists");
+            let q = self.queues.entry(None).or_insert_with(|| {
+                tracing::warn!("一時キューエントリが欠落していたため再生成します");
+                QueueState::new(None, "")
+            });
             let at = if q.instance_id.is_none() {
                 0
             } else {

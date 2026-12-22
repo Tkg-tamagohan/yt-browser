@@ -1147,15 +1147,44 @@ fn p9d_notify_001_position_notifier_is_inactive_when_paused_or_unloaded() {
 }
 
 #[tokio::test]
-async fn p9d_notify_002_notify_enable_prevents_lost_wakeup() {
-    let notify = Arc::new(tokio::sync::Notify::new());
-    let notified = notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    notify.notify_one();
-    tokio::time::timeout(Duration::from_millis(50), notified.as_mut())
+async fn p9d_notify_002_position_notifier_handles_pre_notification_without_lost_wakeup() {
+    let session = session();
+    {
+        let mut core = session.core.lock().expect("session core poisoned");
+        core.pause = true;
+    }
+    assert!(
+        !session.position_notifier_active(),
+        "一時停止・未ロード時は 100ms 周期タイマが無効で、通知経路のみで起床すること"
+    );
+    let _ = session.observe_property(1, 1, "ontop", Some(1));
+    let mut events = session.subscribe();
+
+    // 本番 position notifier 起動前に通知を積み、事前通知が Lost Wakeup せず配送されることを検証する。
+    session.window_link().set_ontop_from_ui(true);
+    session.start_position_notifier();
+
+    // 壁時計 sleep を使わずイベント受信駆動で待機し、timeout は退行時のハング防止上限としてのみ使う。
+    let cases = [true, false, true];
+    for (idx, expected) in cases.iter().copied().enumerate() {
+        let ontop_ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = events.recv().await.expect("session event channel open");
+                let (SessionEvent::Targeted { value, .. } | SessionEvent::Broadcast(value)) = ev;
+                if value.get("name").and_then(Value::as_str) == Some("ontop") {
+                    return value;
+                }
+            }
+        })
         .await
-        .expect("事前通知を Lost Wakeup 無しで受け取れること");
+        .expect("事前通知・連続通知を Lost Wakeup 無しで受け取れること");
+        assert_eq!(ontop_ev.get("data"), Some(&Value::Bool(expected)));
+        if let Some(&next) = cases.get(idx + 1) {
+            session.window_link().set_ontop_from_ui(next);
+        }
+    }
+
+    session.request_shutdown();
 }
 
 fn generate_av_video(path: &Path) {
