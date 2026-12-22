@@ -423,7 +423,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("livewait.playNow", "再生する"),
     ("livewait.ended", "終了済みのため待機登録しません"),
     ("livewait.notBroadcast", "放送予定ではないため待機登録しません"),
-    ("livewait.addFailed", "配信待機の登録に失敗: {message}"),
+    ("livewait.addFailed", "ライブ待機の登録に失敗: {message}"),
     ("livewait.removed", "待機を解除しました"),
     ("livewait.removeFailed", "待機の解除に失敗: {message}"),
     ("livewait.listFailed", "待機一覧の取得に失敗: {message}"),
@@ -1583,7 +1583,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("library.playlist.queue", "Play from here"),
     (
         "library.playlist.queueFailed",
-        "Failed to start continuous playback: {message}",
+        "Failed to start playlist playback: {message}",
     ),
     (
         "library.playlist.queueActive",
@@ -2270,8 +2270,16 @@ mod tests {
             "1 コマ進める（一時停止中に有効）"
         );
         assert_eq!(t(Language::Ja, "player.channel.subscribing"), "登録処理中…");
+        assert_eq!(
+            t(Language::Ja, "livewait.addFailed"),
+            "ライブ待機の登録に失敗: {message}"
+        );
         assert_eq!(t(Language::En, "library.playlist.queue"), "Play from here");
         assert_eq!(t(Language::En, "library.playlist.queueStop"), "Stop queue");
+        assert_eq!(
+            t(Language::En, "library.playlist.queueFailed"),
+            "Failed to start playlist playback: {message}"
+        );
         assert_eq!(
             t(Language::Ja, "shell.status.data_dir"),
             "shell.status.data_dir"
