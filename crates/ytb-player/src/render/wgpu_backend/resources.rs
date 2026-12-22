@@ -32,7 +32,7 @@ pub(super) struct PlaneResources {
     last_uniform_bytes: Option<[u8; 48]>,
     bind_group: wgpu::BindGroup,
     uploaded_frame_id: Option<u64>,
-    texture_uploads: u64,
+    pub(super) texture_uploads: u64,
 }
 
 impl GpuYuvRenderer {
