@@ -20,6 +20,8 @@ use super::RenderedOverlay;
 pub const CONTROL_BAR_BG_ALPHA_TOP: f32 = 0.68;
 /// 下部コントロールバー背景縦グラデーション下端アルファ。
 pub const CONTROL_BAR_BG_ALPHA_BOTTOM: f32 = 0.90;
+/// ライブ状態ドット（`LIVE` バッジおよび狭幅時の `JumpToLive`）の赤色。
+const LIVE_DOT_RGBA: [f32; 4] = [239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.98];
 /// 静的状態バッジ背景色 `rgba(18, 18, 22, 0.92)`。
 pub const STATUS_BADGE_BG_RGBA: [f32; 4] = [18.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, 0.92];
 /// 静的状態バッジ（エラー）前景色 `rgba(248, 113, 113, 1.0)`（白背景合成時 5.52:1）。
@@ -546,7 +548,7 @@ fn rasterize_control_bar_static(
                 bx + dot_r + 2.0 * s,
                 by + bh * 0.5,
                 dot_r,
-                [239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.98],
+                LIVE_DOT_RGBA,
             );
             if let Some(font) = font {
                 let font_size = (11.5 * s).clamp(9.5, 28.0);
@@ -588,6 +590,21 @@ fn rasterize_control_bar_static(
                     [1.0, 1.0, 1.0, 0.16]
                 };
                 draw_rounded_rect_sdf(buf, w, h, rx0, ry0, rw, rh, 4.0 * s, bg);
+                let (text_x, text_w) = if layout.jump_to_live_shows_dot {
+                    let dot_r = (3.0 * s).max(2.0);
+                    let dot_cx = rx0 + 6.0 * s + dot_r;
+                    let dot_cy = ry0 + rh * 0.5;
+                    let dot_color = if pressed || hovered {
+                        [1.0, 1.0, 1.0, 0.98]
+                    } else {
+                        LIVE_DOT_RGBA
+                    };
+                    draw_circle_sdf(buf, w, h, dot_cx, dot_cy, dot_r, dot_color);
+                    let tx = dot_cx + dot_r + 3.0 * s;
+                    (tx, (rx0 + rw - 3.0 * s - tx).max(0.0))
+                } else {
+                    (rx0 + 3.0 * s, (rw - 6.0 * s).max(0.0))
+                };
                 if let Some(font) = font {
                     let font_size = (11.0 * s).clamp(9.0, 26.0);
                     draw_text_in_box(
@@ -597,9 +614,9 @@ fn rasterize_control_bar_static(
                         font,
                         "ライブ先頭へ",
                         font_size,
-                        rx0 + 3.0 * s,
+                        text_x,
                         ry0,
-                        (rw - 6.0 * s).max(0.0),
+                        text_w,
                         rh,
                         TextAlign::Center,
                         [1.0, 1.0, 1.0, 0.98],
@@ -1260,6 +1277,106 @@ mod tests {
         assert!(
             unfixed_pill_bottom > actual_thumb_top_active,
             "expected pre-fix geometry ({unfixed_pill_bottom}) to overlap thumb top ({actual_thumb_top_active})"
+        );
+    }
+
+    fn live_bar_key(
+        width: u32,
+        hovered: Option<ControlWidget>,
+        pressed: Option<ControlWidget>,
+    ) -> ControlBarVisualKey {
+        ControlBarVisualKey {
+            surface_width: width,
+            surface_height: 200,
+            bar_height_px: 64,
+            scale_milli: 1000,
+            position_sec: 0,
+            duration_sec: None,
+            seek_fill_px: 0,
+            hover_preview_sec: None,
+            hover_x_px: None,
+            is_live: true,
+            paused: false,
+            muted: false,
+            volume_percent: 100,
+            speed_centi: 100,
+            fullscreen: false,
+            status_badge: PlaybackStatusBadge::None,
+            hovered_widget: hovered,
+            pressed_widget: pressed,
+            seeking: false,
+            open_popover: None,
+            subtitle_active: false,
+        }
+    }
+
+    fn sample_rgba(rendered: &RenderedOverlay<'_>, x: usize, y: usize) -> [u8; 4] {
+        let idx = (y * rendered.width as usize + x) * 4;
+        [
+            rendered.rgba[idx],
+            rendered.rgba[idx + 1],
+            rendered.rgba[idx + 2],
+            rendered.rgba[idx + 3],
+        ]
+    }
+
+    /// UX-B-11: 幅 < 280 px で `LIVE` バッジ非表示時は `JumpToLive` 内に赤ドットを描画し、
+    /// 幅 >= 280 px ではドットを描画しないこと、およびホバー/押下時は白ドットで視認性を保つこと。
+    #[test]
+    fn ux_b_11_jump_to_live_draws_red_dot_only_when_live_badge_is_hidden() {
+        let mut cache = ControlBarOverlayCache::new();
+
+        // 1) 狭幅 (240 px): LIVE バッジなし・赤ドットあり
+        let narrow_key = live_bar_key(240, None, None);
+        let narrow_layout =
+            compute_control_bar_layout((240.0, 200.0), true, false).expect("narrow live layout");
+        assert!(narrow_layout.live_badge_rect.is_none());
+        assert!(narrow_layout.jump_to_live_shows_dot);
+        let narrow_jump = narrow_layout
+            .widget_rect(ControlWidget::JumpToLive)
+            .expect("JumpToLive rect");
+        let dot_x = (narrow_jump.x + 9.0).round() as usize;
+        let dot_y =
+            (narrow_jump.y - narrow_layout.bar_rect.y + narrow_jump.height * 0.5).round() as usize;
+        let narrow_rendered = cache.ensure_rendered(narrow_key).expect("narrow render");
+        let dot_px = sample_rgba(&narrow_rendered, dot_x, dot_y);
+        assert!(
+            dot_px[0] > dot_px[1].saturating_add(80) && dot_px[0] > dot_px[2].saturating_add(80),
+            "expected red live dot at ({dot_x}, {dot_y}), got {dot_px:?}"
+        );
+
+        // 2) 境界幅 279 px → ドットあり / 280 px → LIVE バッジあり・ドットなし
+        let w279 = compute_control_bar_layout((279.0, 200.0), true, false).expect("279 layout");
+        assert!(w279.live_badge_rect.is_none());
+        assert!(w279.jump_to_live_shows_dot);
+
+        let w280_layout =
+            compute_control_bar_layout((280.0, 200.0), true, false).expect("280 layout");
+        assert!(w280_layout.live_badge_rect.is_some());
+        assert!(!w280_layout.jump_to_live_shows_dot);
+        let w280_jump = w280_layout
+            .widget_rect(ControlWidget::JumpToLive)
+            .expect("280 JumpToLive rect");
+        let w280_dot_x = (w280_jump.x + 9.0).round() as usize;
+        let w280_dot_y =
+            (w280_jump.y - w280_layout.bar_rect.y + w280_jump.height * 0.5).round() as usize;
+        let w280_rendered = cache
+            .ensure_rendered(live_bar_key(280, None, None))
+            .expect("280 render");
+        let no_dot_px = sample_rgba(&w280_rendered, w280_dot_x, w280_dot_y);
+        assert!(
+            no_dot_px[0].abs_diff(no_dot_px[1]) < 20 && no_dot_px[0].abs_diff(no_dot_px[2]) < 20,
+            "expected neutral button background without dot at 280px, got {no_dot_px:?}"
+        );
+
+        // 3) 狭幅ホバー時は背景が赤くなるため白ドットでコントラストを保つこと
+        let hover_rendered = cache
+            .ensure_rendered(live_bar_key(240, Some(ControlWidget::JumpToLive), None))
+            .expect("hover render");
+        let hover_dot_px = sample_rgba(&hover_rendered, dot_x, dot_y);
+        assert!(
+            hover_dot_px[0] > 230 && hover_dot_px[1] > 230 && hover_dot_px[2] > 230,
+            "expected white dot on hovered red button, got {hover_dot_px:?}"
         );
     }
 }

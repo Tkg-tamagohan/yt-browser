@@ -275,6 +275,8 @@ pub struct ControlBarLayout {
     pub show_duration: bool,
     /// ライブ時の `LIVE` バッジ矩形。
     pub live_badge_rect: Option<LogicalRect>,
+    /// 狭幅等で `LIVE` バッジを非表示にしたとき `JumpToLive` ボタン内に赤ドットを表示するか。
+    pub jump_to_live_shows_dot: bool,
     /// 音量数値ラベル矩形。
     pub volume_label_rect: Option<LogicalRect>,
     /// 操作可能ウィジェット一覧。
@@ -410,6 +412,7 @@ pub fn compute_control_bar_layout(
     let mut time_rect = None;
     let mut show_duration = false;
     let mut live_badge_rect = None;
+    let mut jump_to_live_shows_dot = false;
     let mut volume_label_rect = None;
 
     let is_normal = w >= CONTROL_BAR_NORMAL_MIN_WIDTH_LOGICAL;
@@ -449,6 +452,7 @@ pub fn compute_control_bar_layout(
                 rect: jump_rect,
             });
         } else if jump_w >= 40.0 {
+            jump_to_live_shows_dot = true;
             widgets.push(ControlWidgetLayout {
                 widget: ControlWidget::JumpToLive,
                 rect: LogicalRect {
@@ -685,6 +689,7 @@ pub fn compute_control_bar_layout(
         time_rect,
         show_duration,
         live_badge_rect,
+        jump_to_live_shows_dot,
         volume_label_rect,
         widgets,
     })

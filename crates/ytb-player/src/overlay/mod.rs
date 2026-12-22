@@ -567,7 +567,18 @@ mod tests {
         let small_live =
             compute_control_bar_layout((240.0, 200.0), true, false).expect("small live");
         assert!(small_live.live_badge_rect.is_none());
+        assert!(small_live.jump_to_live_shows_dot);
         assert!(has_widget(&small_live, ControlWidget::JumpToLive));
+
+        let tiny_live_60 =
+            compute_control_bar_layout((60.0, 200.0), true, false).expect("tiny live 60");
+        assert!(tiny_live_60.live_badge_rect.is_none());
+        assert!(!tiny_live_60.jump_to_live_shows_dot);
+        assert!(!has_widget(&tiny_live_60, ControlWidget::JumpToLive));
+
+        let normal_vod =
+            compute_control_bar_layout((240.0, 200.0), false, false).expect("small vod");
+        assert!(!normal_vod.jump_to_live_shows_dot);
 
         // 5) < 200 px (極小): シークのみ + 再生/一時停止最優先、余裕があればフルスクリーン
         let tiny_180 = compute_control_bar_layout((180.0, 180.0), false, false).expect("tiny 180");
