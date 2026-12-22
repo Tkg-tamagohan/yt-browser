@@ -1,0 +1,654 @@
+use std::time::Instant;
+
+use crate::model::{PlaybackStatusBadge, SidSelection};
+use crate::overlay::{
+    build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
+    compute_popover_layout_for_status_badge, control_bar_height_px, effective_overlay_scale,
+    hit_test_window_with_context, is_pos_in_window, quantize_duration_sec, quantize_position_sec,
+    quantize_scale_milli, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
+    seek_ratio_at_x, title_bar_height_px, ControlBarVisualKey, ControlWidget, HitTestContext,
+    HitZone, OverlayFrameVisualKeys, PopoverItemId, PopoverKind, TitleBarButton, TitleBarVisualKey,
+};
+
+use super::geometry::{sanitize_scale, OVERLAY_AUTO_HIDE_DELAY};
+use super::input::ActiveControlDrag;
+use super::link::{WindowControlFlags, WindowOverlaySnapshot};
+use super::should_hide_os_cursor;
+
+/// `OverlayFrameVisualKeys` の再構築要否を判定する全 `Copy` フィールドの入力スタンプ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OverlayKeyInputsStamp {
+    overlay_visible: bool,
+    surface_width: u32,
+    surface_height: u32,
+    scale_milli: u32,
+    ontop: bool,
+    fullscreen: bool,
+    media_title_revision: u64,
+    overlay_snapshot_revision: u64,
+    position_sec: u64,
+    seek_fill_px: u32,
+    hover_seek_preview: Option<(u64, u32)>,
+    hovered_button: Option<TitleBarButton>,
+    pressed_button: Option<TitleBarButton>,
+    hovered_control: Option<ControlWidget>,
+    pressed_control: Option<ControlWidget>,
+    open_popover: Option<PopoverKind>,
+    hovered_popover_item: Option<PopoverItemId>,
+    pressed_popover_item: Option<PopoverItemId>,
+    popover_scroll_offset: usize,
+    seeking: bool,
+    status_badge: PlaybackStatusBadge,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedOverlaySnapMeta {
+    revision: u64,
+    is_live: bool,
+    duration: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CachedSeekTrackWidth {
+    key: (u32, u32, u32, bool, bool),
+    width_px: f64,
+}
+
+impl super::PlayerWindowApp {
+    pub(super) fn refresh_hover_and_hide_deadline(
+        &mut self,
+        win_size_logical: (f64, f64),
+        scale: f64,
+        surface_width: u32,
+    ) -> Option<HitZone> {
+        let flags = self.link.window_control_flags();
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let in_window_pos = self
+            .last_cursor_logical
+            .filter(|&pos| is_pos_in_window(pos, win_size_logical));
+        let has_active_interaction = self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+            || self.pressed_popover_item.is_some()
+            || self.active_control_drag.is_some()
+            || self.open_popover.is_some();
+        let want_visible = in_window_pos.is_some() || has_active_interaction;
+        self.overlay_visible = want_visible;
+        let popover_layout = self.current_popover_layout(win_size_logical, &snap, has_hour);
+        let hit = in_window_pos.map(|pos| {
+            hit_test_window_with_context(
+                pos,
+                &HitTestContext {
+                    window_size_logical: win_size_logical,
+                    overlay_visible: want_visible,
+                    fullscreen: flags.fullscreen,
+                    maximized: flags.maximized,
+                    is_live: snap.is_live,
+                    has_hour,
+                    popover: popover_layout.as_ref(),
+                },
+            )
+        });
+        self.hovered_button = match hit {
+            Some(HitZone::TitleBarButton(button)) if want_visible => Some(button),
+            _ => None,
+        };
+        self.hovered_control = match hit {
+            Some(HitZone::ControlBarWidget(widget)) if want_visible => Some(widget),
+            _ => None,
+        };
+        self.hovered_popover_item = match hit {
+            Some(HitZone::PopoverItem(id)) if want_visible => Some(id),
+            _ => None,
+        };
+        self.hover_seek_preview = match (in_window_pos, hit) {
+            (Some(pos), Some(HitZone::ControlBarWidget(ControlWidget::SeekTrack)))
+                if want_visible && !snap.is_live =>
+            {
+                snap.duration
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .and_then(|dur| {
+                        compute_control_bar_layout(win_size_logical, false, has_hour)
+                            .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+                            .map(|track| {
+                                let ratio = seek_ratio_at_x(track, pos.0);
+                                let sec = quantize_position_sec(ratio * dur);
+                                let x_px =
+                                    (pos.0 * scale).round().clamp(0.0, f64::from(surface_width))
+                                        as u32;
+                                (sec, x_px)
+                            })
+                    })
+            }
+            _ => None,
+        };
+        self.overlay_hide_deadline = if !want_visible
+            || has_active_interaction
+            || hit.is_some_and(|h| h.suppresses_auto_hide())
+            || self.active_status_badge() != PlaybackStatusBadge::None
+        {
+            None
+        } else {
+            Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+        };
+        hit
+    }
+
+    /// ウィンドウ幅高の変化やトラック更新後にポップオーバーの維持可否を検証する。
+    /// アンカーボタン非表示または最小表示高さ（3 行）未満になったときは自動閉鎖し、
+    /// 閉鎖後の自動非表示タイマーを再評価する。
+    pub(super) fn validate_open_popover_for_size(
+        &mut self,
+        win_size_logical: (f64, f64),
+        scale: f64,
+        surface_width: u32,
+    ) {
+        if self.open_popover.is_none() {
+            return;
+        }
+        let snap = self.link.overlay_snapshot();
+        let position_sec = quantize_position_sec(self.current_playback_position_seconds());
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        match self.current_popover_layout(win_size_logical, &snap, has_hour) {
+            Some(layout) => {
+                self.popover_scroll_offset = layout.scroll_offset;
+            }
+            None => {
+                self.close_popover();
+                self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
+            }
+        }
+    }
+
+    pub(super) fn resolve_overlay_scale_and_milli(&self) -> (u32, f64) {
+        let raw_scale = self
+            .window
+            .as_ref()
+            .map(|w| sanitize_scale(w.scale_factor()))
+            .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
+        (
+            quantize_scale_milli(raw_scale),
+            effective_overlay_scale(raw_scale),
+        )
+    }
+
+    fn resolve_seek_track_width_px(
+        &mut self,
+        surface_width: u32,
+        surface_height: u32,
+        scale_milli: u32,
+        scale: f64,
+        is_live: bool,
+        has_hour: bool,
+    ) -> f64 {
+        let key = (
+            surface_width,
+            surface_height,
+            scale_milli,
+            is_live,
+            has_hour,
+        );
+        if let Some(cached) = self.cached_seek_track_width {
+            if cached.key == key {
+                return cached.width_px;
+            }
+        }
+        let logical_w = f64::from(surface_width) / scale;
+        let logical_h = f64::from(surface_height) / scale;
+        let width_px = compute_control_bar_layout((logical_w, logical_h), is_live, has_hour)
+            .and_then(|l| l.seek_track_rect)
+            .map(|r| r.width * scale)
+            .unwrap_or(0.0);
+        self.cached_seek_track_width = Some(CachedSeekTrackWidth { key, width_px });
+        width_px
+    }
+
+    fn clear_cached_overlay_keys(&mut self) {
+        if self.cached_overlay_keys_stamp.is_some()
+            || self.cached_overlay_keys != OverlayFrameVisualKeys::default()
+        {
+            self.cached_overlay_keys = OverlayFrameVisualKeys::default();
+            self.cached_overlay_keys_stamp = None;
+            self.cached_overlay_keys_gen = self.cached_overlay_keys_gen.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn ensure_overlay_visual_keys_for_dims(&mut self, dims: Option<(u32, u32)>) {
+        match dims {
+            Some((w, h)) => self.ensure_overlay_visual_keys(w, h),
+            None => self.clear_cached_overlay_keys(),
+        }
+    }
+
+    pub(super) fn ensure_overlay_visual_keys(&mut self, surface_width: u32, surface_height: u32) {
+        let status_badge = self.active_status_badge();
+        if (!self.overlay_visible && status_badge == PlaybackStatusBadge::None)
+            || surface_width == 0
+            || surface_height == 0
+        {
+            self.clear_cached_overlay_keys();
+            return;
+        }
+        let (scale_milli, scale) = self.resolve_overlay_scale_and_milli();
+        let flags = self.link.window_control_flags();
+        let media_title_revision = self.link.media_title_revision();
+        let snap_rev = self.link.overlay_snapshot_revision();
+        let mut fresh_snap: Option<WindowOverlaySnapshot> = None;
+        let mut snap_consistent = true;
+        let (is_live, duration) = match self.cached_overlay_snap_meta {
+            Some(meta) if meta.revision == snap_rev => (meta.is_live, meta.duration),
+            _ => {
+                let snap = self.link.overlay_snapshot();
+                let after_rev = self.link.overlay_snapshot_revision();
+                if after_rev == snap_rev {
+                    self.cached_overlay_snap_meta = Some(CachedOverlaySnapMeta {
+                        revision: snap_rev,
+                        is_live: snap.is_live,
+                        duration: snap.duration,
+                    });
+                } else {
+                    snap_consistent = false;
+                }
+                let pair = (snap.is_live, snap.duration);
+                fresh_snap = Some(snap);
+                pair
+            }
+        };
+        let position = self.current_playback_position_seconds();
+        let position_sec = quantize_position_sec(position);
+        let duration_sec = quantize_duration_sec(duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let seek_fill_px = if is_live {
+            0
+        } else {
+            let track_width_px = self.resolve_seek_track_width_px(
+                surface_width,
+                surface_height,
+                scale_milli,
+                scale,
+                is_live,
+                has_hour,
+            );
+            quantize_seek_fill_px(position, duration, track_width_px)
+        };
+        let hover_seek_preview = if is_live {
+            None
+        } else {
+            self.hover_seek_preview
+        };
+        let seeking = matches!(
+            self.active_control_drag,
+            Some(ActiveControlDrag::Seek { .. })
+        );
+        let stamp = OverlayKeyInputsStamp {
+            overlay_visible: self.overlay_visible,
+            surface_width,
+            surface_height,
+            scale_milli,
+            ontop: flags.ontop,
+            fullscreen: flags.fullscreen,
+            media_title_revision,
+            overlay_snapshot_revision: snap_rev,
+            position_sec,
+            seek_fill_px,
+            hover_seek_preview,
+            hovered_button: self.hovered_button,
+            pressed_button: self.pressed_button,
+            hovered_control: self.hovered_control,
+            pressed_control: self.pressed_control,
+            open_popover: self.open_popover,
+            hovered_popover_item: self.hovered_popover_item,
+            pressed_popover_item: self.pressed_popover_item,
+            popover_scroll_offset: self.popover_scroll_offset,
+            seeking,
+            status_badge,
+        };
+        if snap_consistent && self.cached_overlay_keys_stamp == Some(stamp) {
+            return;
+        }
+        let snap = fresh_snap.unwrap_or_else(|| self.link.overlay_snapshot());
+        let new_keys = self.build_overlay_visual_keys_with_inputs(
+            surface_width,
+            surface_height,
+            scale_milli,
+            scale,
+            flags,
+            &snap,
+            position,
+            status_badge,
+        );
+        #[cfg(test)]
+        {
+            self.overlay_key_build_count += 1;
+        }
+        if new_keys != self.cached_overlay_keys {
+            self.cached_overlay_keys = new_keys;
+            self.cached_overlay_keys_gen = self.cached_overlay_keys_gen.wrapping_add(1);
+        }
+        let title_consistent = self.link.media_title_revision() == media_title_revision;
+        let final_snap_consistent =
+            snap_consistent && self.link.overlay_snapshot_revision() == snap_rev;
+        if title_consistent && final_snap_consistent {
+            self.cached_overlay_keys_stamp = Some(stamp);
+        } else {
+            self.cached_overlay_keys_stamp = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_overlay_visual_keys(
+        &self,
+        surface_width: u32,
+        surface_height: u32,
+    ) -> OverlayFrameVisualKeys {
+        let status_badge = self.active_status_badge();
+        if (!self.overlay_visible && status_badge == PlaybackStatusBadge::None)
+            || surface_width == 0
+            || surface_height == 0
+        {
+            return OverlayFrameVisualKeys::default();
+        }
+        let (scale_milli, scale) = self.resolve_overlay_scale_and_milli();
+        let flags = self.link.window_control_flags();
+        let snap = self.link.overlay_snapshot();
+        let position = self.current_playback_position_seconds();
+        self.build_overlay_visual_keys_with_inputs(
+            surface_width,
+            surface_height,
+            scale_milli,
+            scale,
+            flags,
+            &snap,
+            position,
+            status_badge,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_overlay_visual_keys_with_inputs(
+        &self,
+        surface_width: u32,
+        surface_height: u32,
+        scale_milli: u32,
+        scale: f64,
+        flags: WindowControlFlags,
+        snap: &WindowOverlaySnapshot,
+        position: f64,
+        status_badge: PlaybackStatusBadge,
+    ) -> OverlayFrameVisualKeys {
+        let top_height_px = title_bar_height_px(scale, surface_height);
+        let title_bar = if self.overlay_visible && top_height_px > 0 {
+            Some(TitleBarVisualKey {
+                surface_width,
+                bar_height_px: top_height_px,
+                scale_milli,
+                title: self.effective_title(),
+                ontop: flags.ontop,
+                hovered_button: self.hovered_button,
+                pressed_button: self.pressed_button,
+            })
+        } else {
+            None
+        };
+
+        let logical_w = f64::from(surface_width) / scale;
+        let logical_h = f64::from(surface_height) / scale;
+        let position_sec = quantize_position_sec(position);
+        let duration_sec = quantize_duration_sec(snap.duration);
+        let has_hour = position_sec >= 3600 || duration_sec.unwrap_or(0) >= 3600;
+        let bottom_height_px = control_bar_height_px(scale, surface_height);
+        let control_layout =
+            compute_control_bar_layout((logical_w, logical_h), snap.is_live, has_hour);
+        let control_bar = if (self.overlay_visible || status_badge != PlaybackStatusBadge::None)
+            && bottom_height_px > 0
+            && control_layout.is_some()
+        {
+            let track_width_px = control_layout
+                .as_ref()
+                .and_then(|l| l.seek_track_rect)
+                .map(|r| r.width * scale)
+                .unwrap_or(0.0);
+            let seek_fill_px = if snap.is_live {
+                0
+            } else {
+                quantize_seek_fill_px(position, snap.duration, track_width_px)
+            };
+            let (hover_preview_sec, hover_x_px) = if snap.is_live {
+                (None, None)
+            } else if let Some((sec, x_px)) = self.hover_seek_preview {
+                (Some(sec), Some(x_px))
+            } else {
+                (None, None)
+            };
+            Some(ControlBarVisualKey {
+                surface_width,
+                surface_height,
+                bar_height_px: bottom_height_px,
+                scale_milli,
+                paused: snap.pause,
+                is_live: snap.is_live,
+                position_sec,
+                duration_sec,
+                seek_fill_px,
+                hover_preview_sec,
+                hover_x_px,
+                volume_percent: quantize_volume_percent(snap.volume),
+                muted: snap.mute,
+                speed_centi: quantize_speed_centi(snap.speed),
+                subtitle_active: snap.sid != SidSelection::No,
+                open_popover: self.open_popover,
+                fullscreen: flags.fullscreen,
+                hovered_widget: self.hovered_control,
+                pressed_widget: self.pressed_control,
+                seeking: matches!(
+                    self.active_control_drag,
+                    Some(ActiveControlDrag::Seek { .. })
+                ),
+                status_badge,
+            })
+        } else {
+            None
+        };
+
+        let popover = if self.overlay_visible {
+            self.open_popover.and_then(|kind| {
+                let ctrl = control_layout.as_ref()?;
+                let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
+                let layout = compute_popover_layout_for_status_badge(
+                    kind,
+                    (logical_w, logical_h),
+                    ctrl,
+                    &item_ids,
+                    self.popover_scroll_offset,
+                    status_badge != PlaybackStatusBadge::None,
+                )?;
+                build_popover_visual_key(
+                    &layout,
+                    surface_width,
+                    surface_height,
+                    scale,
+                    quantize_speed_centi(snap.speed),
+                    snap.sid,
+                    &snap.sub_tracks,
+                    self.hovered_popover_item,
+                    self.pressed_popover_item,
+                )
+            })
+        } else {
+            None
+        };
+
+        OverlayFrameVisualKeys {
+            title_bar,
+            control_bar,
+            popover,
+        }
+    }
+
+    /// OS カーソルの可視状態をキャッシュ付きで切り替える（変化時のみ winit へ伝播）。
+    pub(super) fn set_os_cursor_visible(&mut self, visible: bool) {
+        if self.cursor_visible == visible {
+            return;
+        }
+        self.cursor_visible = visible;
+        if let Some(window) = self.window.as_ref() {
+            window.set_cursor_visible(visible);
+        }
+    }
+
+    pub(super) fn has_active_overlay_interaction(&self) -> bool {
+        self.pressed_button.is_some()
+            || self.pressed_control.is_some()
+            || self.pressed_popover_item.is_some()
+            || self.active_control_drag.is_some()
+            || self.open_popover.is_some()
+    }
+
+    /// 現在の再生状態・リンク信号から静的状態バッジ（優先度 `Error > Reconnecting > Buffering > None`）を算出する。
+    pub(super) fn active_status_badge(&self) -> PlaybackStatusBadge {
+        let (video, audio, _generation) = self.link.playback();
+        let has_error = self.link.session_playback_error()
+            || self.link.has_render_failure()
+            || video.as_ref().is_some_and(|v| v.has_failure())
+            || audio.as_ref().is_some_and(|a| a.stream_failure().is_some());
+        PlaybackStatusBadge::resolve(
+            has_error,
+            self.link.session_reconnecting() || self.link.demux_reconnecting(),
+            self.link.session_paused_for_cache(),
+        )
+    }
+
+    /// 自動非表示期限満了時の専用処理。
+    /// `clear_overlay_state_without_repaint()` 自体はカーソルを非表示へ倒さず、ここでのみ判定して隠す。
+    pub(super) fn hide_overlay_on_deadline_expired(&mut self, hidden: bool) {
+        let can_hide_cursor = should_hide_os_cursor(
+            self.window_focused,
+            hidden,
+            false,
+            self.last_cursor_logical.is_some(),
+            self.is_dragging(),
+            self.has_active_overlay_interaction(),
+            self.active_status_badge() != PlaybackStatusBadge::None,
+        );
+        self.clear_overlay_state_without_repaint();
+        if can_hide_cursor {
+            self.set_os_cursor_visible(false);
+        }
+        self.request_overlay_repaint_if_changed();
+    }
+
+    pub(super) fn handle_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
+        self.set_os_cursor_visible(true);
+        if !focused {
+            self.end_active_drag(false);
+            self.release_button_capture();
+            self.right_click_tracker.cancel();
+            self.clear_overlay_state_without_repaint();
+            self.request_overlay_repaint_if_changed();
+        }
+    }
+
+    pub(super) fn handle_window_hidden_if_needed(&mut self, hidden: bool) {
+        if hidden
+            && (self.overlay_visible
+                || self.overlay_hide_deadline.is_some()
+                || !self.cursor_visible)
+        {
+            // 非表示（最小化・幅高 0）時は再描画要求を発行せずオーバーレイ状態だけ破棄し、カーソルは必ず復帰する。
+            self.set_os_cursor_visible(true);
+            self.release_button_capture();
+            self.clear_overlay_state_without_repaint();
+        }
+    }
+
+    pub(super) fn restore_cursor_and_release_interaction(&mut self) {
+        self.set_os_cursor_visible(true);
+        self.end_active_drag(false);
+        self.release_button_capture();
+    }
+
+    pub(super) fn handle_status_badge_cleared(
+        &mut self,
+        win_size_logical: (f64, f64),
+        scale: f64,
+        surface_width: u32,
+    ) {
+        if self.overlay_visible {
+            self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
+            return;
+        }
+        if !self.window_focused
+            || !self.cursor_visible
+            || self.is_dragging()
+            || self.has_active_overlay_interaction()
+        {
+            return;
+        }
+        let Some(pos) = self
+            .last_cursor_logical
+            .filter(|&pos| is_pos_in_window(pos, win_size_logical))
+        else {
+            return;
+        };
+        let flags = self.link.window_control_flags();
+        let hit = hit_test_window_with_context(
+            pos,
+            &HitTestContext {
+                window_size_logical: win_size_logical,
+                overlay_visible: false,
+                fullscreen: flags.fullscreen,
+                maximized: flags.maximized,
+                is_live: false,
+                has_hour: false,
+                popover: None,
+            },
+        );
+        if hit == HitZone::VideoCanvas {
+            // 通常の操作バーは再表示せず、カーソル自動非表示の待機期限だけを再開する。
+            self.overlay_hide_deadline = Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY);
+        }
+    }
+
+    /// 最小化・非表示・フォーカス喪失時にオーバーレイ状態をクリアする（再描画要求やカーソル非表示は発行しない）。
+    pub(super) fn clear_overlay_state_without_repaint(&mut self) {
+        self.overlay_visible = false;
+        self.overlay_hide_deadline = None;
+        self.close_popover();
+        self.hovered_button = None;
+        self.pressed_button = None;
+        self.hovered_control = None;
+        self.pressed_control = None;
+        self.active_control_drag = None;
+        self.pending_seek_preview = None;
+        self.hover_seek_preview = None;
+    }
+
+    /// 一時停止中を含む M5 アイドル起床率 0.0 回/分を保つため、
+    /// `overlay_visible` または `OverlayFrameVisualKeys` が前回描画から実際に変化したときのみ
+    /// `!self.is_window_hidden()` ガード付きで `request_redraw()` を発行する。
+    pub(super) fn request_overlay_repaint_if_changed(&mut self) {
+        let dims = self.surface_dimensions();
+        self.ensure_overlay_visual_keys_for_dims(dims);
+        let want_any_overlay = self.cached_overlay_keys.title_bar.is_some()
+            || self.cached_overlay_keys.control_bar.is_some()
+            || self.cached_overlay_keys.popover.is_some();
+        let changed = want_any_overlay != self.last_drawn_overlay_visible
+            || self.last_drawn_overlay_keys_gen != Some(self.cached_overlay_keys_gen);
+        if !changed {
+            return;
+        }
+        if !self.is_window_hidden() {
+            self.force_repaint = true;
+            if self.current_frame.is_none() {
+                self.surface_cleared = false;
+            }
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+        }
+    }
+}
