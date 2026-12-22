@@ -98,13 +98,6 @@ pub fn format_placeholders(template: &str, args: &[(&str, &str)]) -> String {
 }
 
 const JA_MESSAGES: &[(&str, &str)] = &[
-    ("app.title", "yt-browser (GPUI)"),
-    ("app.subtitle", "Phase 4-2 ネイティブシェル・共通 UI 基盤"),
-    ("nav.shell", "シェル"),
-    ("nav.components", "UI 部品"),
-    ("nav.virtual_list", "仮想リスト"),
-    ("nav.image_cache", "画像キャッシュ"),
-    ("nav.os_bridge", "OS 連携"),
     ("settings.ui.theme", "配色テーマ"),
     ("settings.ui.theme.dark", "ダーク"),
     ("settings.ui.theme.light", "ライト"),
@@ -121,57 +114,17 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.ui.language.en", "English"),
     ("common.close", "閉じる"),
     ("common.cancel", "キャンセル"),
-    ("common.confirm", "確定"),
-    ("common.open", "開く"),
-    ("common.enabled", "有効"),
-    ("common.disabled", "無効"),
+    ("common.ok", "OK"),
     ("common.loading", "読み込み中…"),
     ("toast.openFolderFailed", "フォルダを開けませんでした: {message}"),
     ("toast.close.tooltip", "通知を閉じる"),
-    ("shell.status.data_dir", "データ保存先: {path}"),
-    ("shell.status.mode.isolated", "隔離ベンチモード（IPC・レジストリ抑止）"),
-    ("shell.status.mode.custom", "開発分離モード（YB_DATA_DIR）"),
-    ("shell.status.mode.default", "標準モード（Tauri 版互換パス）"),
-    ("shell.status.db_ok", "SQLite 接続: 正常"),
-    ("shell.status.deep_link", "最新 deep link: {url}"),
-    ("shell.status.deep_link_none", "最新 deep link: 未受信"),
-    ("shell.input.placeholder", "日本語 IME 入力・Enter 確定をテスト…"),
-    ("shell.input.submitted", "確定テキスト: {text}"),
-    ("shell.toggle.disable_input", "入力欄を無効化"),
-    ("shell.modal.open", "モーダルを開く"),
-    ("shell.modal.title", "モーダル確認（ESC で閉じる）"),
-    ("shell.modal.body", "フォーカストラップと ESC キーによる閉鎖を確認できます。"),
-    ("shell.toast.show", "トースト表示"),
-    ("shell.toast.sample", "トースト通知 #{count}（× または自動消去）"),
-    ("shell.vlist.summary", "全 {total} 件（表示密度: {density} / 可視範囲＋オーバースキャンのみ描画）"),
-    ("shell.vlist.row", "行 #{index} — 仮想リスト項目（定数描画）"),
-    ("shell.cache.summary", "キャッシュ: {items}/{max_items} 枚 ・ {bytes}/{max_bytes} B ・ エビクション: {evictions} 回"),
-    ("shell.cache.load_demo", "デモ画像をキャッシュ投入 (+4 枚)"),
-    ("shell.cache.clear", "キャッシュ全消去"),
-    ("shell.os.copy_clip", "クリップボードへコピー"),
-    ("shell.os.read_clip", "クリップボード読取"),
-    ("shell.os.copied", "クリップボードへコピーしました"),
-    ("shell.os.clip_value", "クリップボード内容: {text}"),
-    ("shell.os.open_dialog", "ファイル選択ダイアログ"),
-    ("shell.os.save_dialog", "保存先ダイアログ"),
-    ("shell.os.dialog_result", "ダイアログ結果: {path}"),
-    ("shell.os.notify", "デスクトップ通知テスト"),
-    ("shell.os.notify_title", "yt-browser (GPUI)"),
-    ("shell.os.notify_body", "Windows デスクトップ通知のテストです"),
-    ("shell.os.open_data_dir", "データフォルダを開く"),
-    ("shell.os.monitors", "接続モニター数: {count}"),
-    // ---- Phase 4-3a ナビ 6 項目・準備中 ----
+    // ---- Phase 4-3a ナビ 6 項目 ----
     ("nav.play", "再生"),
     ("nav.feed", "フィード"),
     ("nav.search", "検索"),
     ("nav.library", "ライブラリ"),
     ("nav.settings", "設定"),
     ("nav.queue", "キュー"),
-    ("nav.comingSoon.title", "{name}（準備中）"),
-    (
-        "nav.comingSoon.body",
-        "この画面は後続フェーズ（Phase 4-3b〜4-8）で順次移植予定です。",
-    ),
     // ---- 初回セットアップウィザード・依存検出 ----
     ("setup.title", "初回セットアップ — 依存ツールの確認"),
     (
@@ -307,7 +260,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("player.noDuration", "--:--"),
     ("player.audioDevice", "音声出力"),
     ("player.audioDevice.auto", "既定 (auto)"),
-    ("player.audioDevice.refresh", "再読込"),
+    ("player.audioDevice.refresh", "再読み込み"),
     ("player.audioDevice.loading", "取得中…"),
     ("player.audioDevice.failed", "音声出力先の取得に失敗: {message}"),
     ("deps.loadFailed", "依存ツールの確認に失敗: {message}"),
@@ -335,7 +288,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("player.chatPopout", "チャットをポップアウト"),
     ("player.channel.subscribe", "購読"),
     ("player.channel.subscribed", "購読中"),
-    ("player.channel.subscribing", "購読中…"),
+    ("player.channel.subscribing", "登録処理中…"),
     ("player.channel.subscribeDone", "チャンネル「{title}」を購読しました"),
     ("player.desc.open", "概要欄"),
     ("player.desc.close", "概要欄を閉じる"),
@@ -470,7 +423,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("livewait.playNow", "再生する"),
     ("livewait.ended", "終了済みのため待機登録しません"),
     ("livewait.notBroadcast", "放送予定ではないため待機登録しません"),
-    ("livewait.addFailed", "配信待機の登録に失敗: {message}"),
+    ("livewait.addFailed", "ライブ待機の登録に失敗: {message}"),
     ("livewait.removed", "待機を解除しました"),
     ("livewait.removeFailed", "待機の解除に失敗: {message}"),
     ("livewait.listFailed", "待機一覧の取得に失敗: {message}"),
@@ -888,7 +841,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.filter.searchAll", "すべてで検索"),
     ("settings.category.all", "すべて"),
     ("settings.category.playback", "再生と画質"),
-    ("settings.category.feedAndLive", "フィードと配信待機"),
+    ("settings.category.feedAndLive", "フィードとライブ待機"),
     ("settings.category.displayAndControls", "表示と操作"),
     ("settings.category.filters", "フィルタと NG 管理"),
     ("settings.category.depsAndData", "依存ツールとデータ保守"),
@@ -929,7 +882,7 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.deps.youtubeApiKeyPlaceholder", "未設定（空欄で従来方式）"),
     (
         "settings.deps.youtubeApiKeyDesc",
-        "任意設定（OAuth 不要・無料枠）。設定するとキーワード検索、メタ遅延解決、ライブ待機巡回、概要欄、動画情報・チャンネル解決、@handle チャンネル購読、再生リスト取込・同期で公式 API を優先し、上限到達やエラー時は従来方式へ自動切替します",
+        "任意設定（OAuth 不要・無料枠）。設定するとキーワード検索、メタ遅延解決、ライブ待機巡回、概要欄、動画情報・チャンネル解決、@handle チャンネル購読、プレイリスト取り込み・同期で公式 API を優先し、上限到達やエラー時は従来方式へ自動切替します",
     ),
     ("settings.deps.youtubeApiKeyShow", "表示"),
     ("settings.deps.youtubeApiKeyHide", "隠す"),
@@ -1106,11 +1059,11 @@ const JA_MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "player.frameBack.tooltip",
-        "1 フレーム戻す（一時停止中に有効）",
+        "1 コマ戻す（一時停止中に有効）",
     ),
     (
         "player.frameForward.tooltip",
-        "1 フレーム進める（一時停止中に有効）",
+        "1 コマ進める（一時停止中に有効）",
     ),
     ("player.volumeDown.tooltip", "音量を 10% 下げる"),
     ("player.volumeUp.tooltip", "音量を 10% 上げる"),
@@ -1136,13 +1089,6 @@ const JA_MESSAGES: &[(&str, &str)] = &[
 ];
 
 const EN_MESSAGES: &[(&str, &str)] = &[
-    ("app.title", "yt-browser (GPUI)"),
-    ("app.subtitle", "Phase 4-2 Native Shell & UI Foundation"),
-    ("nav.shell", "Shell"),
-    ("nav.components", "Components"),
-    ("nav.virtual_list", "Virtual List"),
-    ("nav.image_cache", "Image Cache"),
-    ("nav.os_bridge", "OS Bridge"),
     ("settings.ui.theme", "Color theme"),
     ("settings.ui.theme.dark", "Dark"),
     ("settings.ui.theme.light", "Light"),
@@ -1159,98 +1105,31 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.ui.language.en", "English"),
     ("common.close", "Close"),
     ("common.cancel", "Cancel"),
-    ("common.confirm", "Confirm"),
-    ("common.open", "Open"),
-    ("common.enabled", "Enabled"),
-    ("common.disabled", "Disabled"),
+    ("common.ok", "OK"),
     ("common.loading", "Loading…"),
     ("toast.openFolderFailed", "Failed to open folder: {message}"),
     ("toast.close.tooltip", "Dismiss notification"),
-    ("shell.status.data_dir", "Data directory: {path}"),
-    (
-        "shell.status.mode.isolated",
-        "Isolated perf mode (IPC & registry suppressed)",
-    ),
-    (
-        "shell.status.mode.custom",
-        "Dev isolated mode (YB_DATA_DIR)",
-    ),
-    (
-        "shell.status.mode.default",
-        "Standard mode (Tauri-compatible path)",
-    ),
-    ("shell.status.db_ok", "SQLite connection: OK"),
-    ("shell.status.deep_link", "Latest deep link: {url}"),
-    ("shell.status.deep_link_none", "Latest deep link: none"),
-    (
-        "shell.input.placeholder",
-        "Test Japanese IME input and Enter submit…",
-    ),
-    ("shell.input.submitted", "Submitted text: {text}"),
-    ("shell.toggle.disable_input", "Disable text input"),
-    ("shell.modal.open", "Open modal"),
-    ("shell.modal.title", "Modal dialog (press ESC to close)"),
-    (
-        "shell.modal.body",
-        "Verify focus trap and ESC key dismissal.",
-    ),
-    ("shell.toast.show", "Show toast"),
-    (
-        "shell.toast.sample",
-        "Toast notification #{count} (dismiss or auto-hide)",
-    ),
-    (
-        "shell.vlist.summary",
-        "{total} items total (density: {density} / visible + overscan only)",
-    ),
-    (
-        "shell.vlist.row",
-        "Row #{index} — Virtual list item (constant-time render)",
-    ),
-    (
-        "shell.cache.summary",
-        "Cache: {items}/{max_items} items · {bytes}/{max_bytes} B · Evictions: {evictions}",
-    ),
-    ("shell.cache.load_demo", "Insert demo images (+4)"),
-    ("shell.cache.clear", "Clear cache"),
-    ("shell.os.copy_clip", "Copy to clipboard"),
-    ("shell.os.read_clip", "Read clipboard"),
-    ("shell.os.copied", "Copied to clipboard"),
-    ("shell.os.clip_value", "Clipboard value: {text}"),
-    ("shell.os.open_dialog", "Open file dialog"),
-    ("shell.os.save_dialog", "Save file dialog"),
-    ("shell.os.dialog_result", "Dialog result: {path}"),
-    ("shell.os.notify", "Test desktop notification"),
-    ("shell.os.notify_title", "yt-browser (GPUI)"),
-    ("shell.os.notify_body", "Windows desktop notification test"),
-    ("shell.os.open_data_dir", "Reveal data folder"),
-    ("shell.os.monitors", "Connected monitors: {count}"),
-    // ---- Phase 4-3a Nav 6 items & coming soon ----
+    // ---- Phase 4-3a Nav 6 items ----
     ("nav.play", "Play"),
     ("nav.feed", "Feed"),
     ("nav.search", "Search"),
     ("nav.library", "Library"),
     ("nav.settings", "Settings"),
     ("nav.queue", "Queue"),
-    ("nav.comingSoon.title", "{name} (Coming soon)"),
-    (
-        "nav.comingSoon.body",
-        "This screen will be migrated in subsequent phases (Phase 4-3b–4-8).",
-    ),
     // ---- SetupWizard & Deps ----
-    ("setup.title", "First-run Setup — Dependency Check"),
+    ("setup.title", "First-run setup — dependency check"),
     (
         "setup.desc",
         "yt-browser uses the playback backend (bundled ytb-player by default, switchable to mpv in Settings), yt-dlp, and deno for playback and metadata. Review their status below to get started.",
     ),
-    ("setup.ok", "Get Started"),
+    ("setup.ok", "Get started"),
     ("deps.loading", "Checking dependencies…"),
     ("deps.ok", "Available"),
     ("deps.missing", "Not found"),
     ("deps.recheck", "Recheck"),
     ("deps.managedBadge", "Managed"),
     ("deps.install.button", "Install"),
-    ("deps.install.reinstall", "Reinstall / Update"),
+    ("deps.install.reinstall", "Reinstall / update"),
     ("deps.install.cancel", "Cancel"),
     ("deps.install.cancelling", "Cancelling…"),
     ("deps.install.phase.checksum", "Fetching checksum…"),
@@ -1300,7 +1179,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
         "Auto-install is disabled while the bundled binary takes precedence.",
     ),
     // ---- Play screen `/` ----
-    ("play.title", "Play by URL / Video ID"),
+    ("play.title", "Play by URL / video ID"),
     (
         "play.input.placeholder",
         "Enter a YouTube URL or 11-char video ID and press Enter…",
@@ -1325,7 +1204,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("deeplink.queueFailed", "Failed to add to queue: {message}"),
     // ---- Playback error 7 categories ----
     ("player.failed", "Failed to play video {videoId}"),
-    ("player.failed.detailLine", "{base} (Detail: {detail})"),
+    ("player.failed.detailLine", "{base} (detail: {detail})"),
     ("player.failed.videoUnavailable", "Video unavailable ({reason})"),
     ("player.failed.reason.private", "Private video"),
     ("player.failed.reason.unavailable", "Unavailable or removed"),
@@ -1352,10 +1231,10 @@ const EN_MESSAGES: &[(&str, &str)] = &[
         "player.failed.network",
         "Network error while starting playback. Check your connection and retry",
     ),
-    ("player.failed.action.openDeps", "Open Settings"),
-    ("player.failed.action.openLogs", "Open Logs Folder"),
+    ("player.failed.action.openDeps", "Open settings"),
+    ("player.failed.action.openLogs", "Open logs folder"),
     // ---- Player card body ----
-    ("player.section.title", "Active Players"),
+    ("player.section.title", "Active players"),
     ("player.empty", "No active players. Start playback from a YouTube URL or video ID above."),
     ("player.resumeApplied", "Resumed from {position}"),
     ("player.error", "Playback error: {message}"),
@@ -1387,15 +1266,15 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("player.frameBack", "Prev frame"),
     ("player.frameForward", "Next frame"),
     ("player.quality", "Quality"),
-    ("player.quality.customConfigure", "Custom (Open settings)"),
+    ("player.quality.customConfigure", "Custom (open settings)"),
     ("player.subtitle", "Subtitles"),
     ("player.subtitle.off", "Off"),
     ("player.subtitle.auto", "Auto"),
     ("player.focus", "Focus"),
     ("player.screenshot", "Screenshot"),
     ("player.screenshot.saved", "Saved screenshot: {name}"),
-    ("player.screenshot.openFolder", "Open Folder"),
-    ("player.copyLink", "Copy Link"),
+    ("player.screenshot.openFolder", "Open folder"),
+    ("player.copyLink", "Copy link"),
     ("player.copyLink.done", "Copied title and link"),
     ("player.chatPopout", "Pop out chat"),
     ("player.channel.subscribe", "Subscribe"),
@@ -1403,7 +1282,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("player.channel.subscribing", "Subscribing…"),
     ("player.channel.subscribeDone", "Subscribed to \"{title}\""),
     ("player.desc.open", "Description"),
-    ("player.desc.close", "Hide Description"),
+    ("player.desc.close", "Hide description"),
     ("player.desc.loading", "Loading description…"),
     ("player.desc.empty", "No description."),
     ("player.desc.failed", "Failed to load description: {message}"),
@@ -1501,14 +1380,14 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("queue.restoreFailed", "Failed to restore queue: {message}"),
     ("queue.remove", "Remove"),
     ("queue.playingBadge", "Playing"),
-    ("queue.limitExceeded", "Queue reached the maximum limit ({max} items)"),
+    ("queue.limitExceeded", "Queue reached the limit ({max} items)"),
     ("library.playlist.added", "Added to \"{name}\""),
     ("library.playlist.addFailed", "Failed to add to playlist: {message}"),
     ("library.playlist.newPlaceholder", "Playlist name"),
     ("library.playlist.create", "Create"),
     ("library.playlist.moveUp", "Up"),
     ("library.playlist.moveDown", "Down"),
-    ("library.playlist.queueStop", "Stop continuous playback"),
+    ("library.playlist.queueStop", "Stop queue"),
     ("bookmark.add", "Bookmark"),
     ("bookmark.tab", "Bookmarks"),
     ("bookmark.empty", "No bookmarks"),
@@ -1530,31 +1409,31 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("livewait.waiting", "Waiting"),
     ("livewait.remove", "Stop waiting"),
     ("livewait.added", "Waiting for stream: {title}"),
-    ("livewait.duplicate", "This video is already being waited on"),
-    ("livewait.live", "Already live (not registered)"),
+    ("livewait.duplicate", "Already in wait list"),
+    ("livewait.live", "Already live (not added)"),
     ("livewait.playNow", "Play now"),
-    ("livewait.ended", "Stream ended (not registered)"),
-    ("livewait.notBroadcast", "Not a scheduled live or premiere (not registered)"),
-    ("livewait.addFailed", "Failed to register live wait: {message}"),
+    ("livewait.ended", "Stream ended (not added)"),
+    ("livewait.notBroadcast", "Not a scheduled live or premiere (not added)"),
+    ("livewait.addFailed", "Failed to add to wait list: {message}"),
     ("livewait.removed", "Stopped waiting"),
     ("livewait.removeFailed", "Failed to stop waiting: {message}"),
     ("livewait.listFailed", "Failed to fetch the wait list: {message}"),
     ("livewait.tab", "Waiting"),
-    ("livewait.empty", "No streams being waited on"),
+    ("livewait.empty", "No streams in wait list"),
     ("livewait.scheduledUnknown", "Scheduled start unknown"),
     ("livewait.status", "Live wait: {message}"),
     // ---- Tile player windows ----
-    ("player.pipTile", "Tile Windows"),
+    ("player.pipTile", "Tile windows"),
     ("player.pipTile.count", "Player windows: {count}"),
     ("player.pipTile.done", "Tiled {count} player windows"),
     ("player.pipTile.partial", "Tiled {ok}/{total} windows (failed: {message})"),
     ("player.pipTile.failed", "Failed to tile player windows: {message}"),
     ("player.pipTile.noMonitor", "No target monitor found"),
     // ---- Quality presets ----
-    ("settings.quality.preset.1080", "1080p or lower (Default)"),
+    ("settings.quality.preset.1080", "1080p or lower (default)"),
     ("settings.quality.preset.1080p60", "1080p 60fps preferred"),
     ("settings.quality.preset.av1", "1080p AV1 preferred"),
-    ("settings.quality.preset.best", "Best quality (No limit)"),
+    ("settings.quality.preset.best", "Best quality (no limit)"),
     // ---- Subscription feed `/feed` (Phase 4-4) ----
     ("feed.title", "Subscription feed"),
     ("feed.subscribe.title", "Subscribe to a channel"),
@@ -1666,7 +1545,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("library.playlist.deleteFailed", "Delete failed: {message}"),
     ("library.playlist.items", "{count} items"),
     ("library.playlist.loadMore", "Load more"),
-    ("library.playlist.empty", "No videos registered"),
+    ("library.playlist.empty", "No videos in this playlist"),
     ("library.playlist.selectHint", "No playlist selected"),
     ("library.playlists.empty", "No playlists"),
     (
@@ -1701,14 +1580,14 @@ const EN_MESSAGES: &[(&str, &str)] = &[
         "library.playlist.reorderFailed",
         "Failed to reorder: {message}",
     ),
-    ("library.playlist.queue", "Play continuously from here"),
+    ("library.playlist.queue", "Play from here"),
     (
         "library.playlist.queueFailed",
-        "Failed to start continuous playback: {message}",
+        "Failed to start playlist playback: {message}",
     ),
     (
         "library.playlist.queueActive",
-        "Playing continuously: {name} ({index}/{count})",
+        "Playing playlist: {name} ({index}/{count})",
     ),
     (
         "library.playlist.queueSaved",
@@ -1768,7 +1647,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.hdr.title", "HDR & mpv args"),
     (
         "settings.hdr.desc",
-        "Takes effect from the next playback (applies to HDR→SDR on SDR screens)",
+        "Takes effect on the next playback (applies to HDR→SDR on SDR screens)",
     ),
     ("settings.hdr.toneMapping", "Tone mapping"),
     ("settings.hdr.computePeak", "Peak brightness detection"),
@@ -1822,7 +1701,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.update.check", "Check now"),
     ("settings.update.checking", "Checking…"),
     ("settings.sponsor.title", "SponsorBlock"),
-    ("settings.sponsor.desc", "Takes effect from the next playback"),
+    ("settings.sponsor.desc", "Takes effect on the next playback"),
     ("settings.sponsor.action.skip", "Skip"),
     ("settings.sponsor.action.notify", "Notify only"),
     ("settings.sponsor.action.off", "Off"),
@@ -1841,15 +1720,15 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.wheel.title", "Wheel bindings"),
     (
         "settings.wheel.desc",
-        "Frame step while paused, volume while playing. Takes effect from the next playback",
+        "Frame step while paused, volume while playing. Takes effect on the next playback",
     ),
     ("settings.wheel.volumeDelta", "Volume change (per notch)"),
     ("settings.player.title", "Playback"),
-    ("settings.player.desc", "Takes effect from the next playback"),
+    ("settings.player.desc", "Takes effect on the next playback"),
     ("settings.player.backend", "Playback backend"),
     (
         "settings.player.backend.desc",
-        "Takes effect from the next playback (saving immediately refreshes dependency status and audio devices)",
+        "Takes effect on the next playback (saving immediately refreshes dependency status and audio devices)",
     ),
     ("settings.player.backend.mpv", "mpv (external)"),
     ("settings.player.backend.ytbPlayer", "ytb-player (default)"),
@@ -1869,7 +1748,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "settings.player.smtc",
-        "Enable Windows Media Controls (SMTC)",
+        "Enable Windows media controls (SMTC)",
     ),
     (
         "settings.player.smtc.desc",
@@ -1880,7 +1759,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
         "Playback settings changed while saving (save again)",
     ),
     ("settings.window.title", "Playback window"),
-    ("settings.window.desc", "Takes effect from the next playback"),
+    ("settings.window.desc", "Takes effect on the next playback"),
     ("settings.window.screen", "Startup display"),
     ("settings.window.geometry", "Initial position and size"),
     (
@@ -2006,11 +1885,11 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.filter.noMatch", "No matching sections"),
     ("settings.filter.searchAll", "Search all categories"),
     ("settings.category.all", "All"),
-    ("settings.category.playback", "Playback & Quality"),
-    ("settings.category.feedAndLive", "Feed & Live Wait"),
-    ("settings.category.displayAndControls", "Display & Controls"),
+    ("settings.category.playback", "Playback & quality"),
+    ("settings.category.feedAndLive", "Feed & live wait"),
+    ("settings.category.displayAndControls", "Display & controls"),
     ("settings.category.filters", "Filters & NG"),
-    ("settings.category.depsAndData", "Dependencies & Data"),
+    ("settings.category.depsAndData", "Dependencies & data"),
     ("settings.deps.title", "Dependencies"),
     ("settings.deps.ytdlpPath", "yt-dlp path"),
     ("settings.deps.ytdlpPath.placeholder", "Auto-detect (empty)"),
@@ -2229,7 +2108,7 @@ const EN_MESSAGES: &[(&str, &str)] = &[
     ("queue.panel.close.tooltip", "Close queue panel (Q)"),
     ("queue.moveUp.tooltip", "Move up"),
     ("queue.moveDown.tooltip", "Move down"),
-    ("play.diag.ready", "Env: Ready (yt-dlp {version})"),
+    ("play.diag.ready", "Env: ready (yt-dlp {version})"),
     (
         "play.diag.tooltipHint",
         "See Dependencies and Diagnostics in Settings for details",
@@ -2322,18 +2201,18 @@ mod tests {
         assert_eq!(
             t_fmt(
                 Language::Ja,
-                "shell.status.data_dir",
+                "settings.ops.exported",
                 &[("path", r"C:\data")]
             ),
-            r"データ保存先: C:\data"
+            r"エクスポートしました: C:\data"
         );
         assert_eq!(
             t_fmt(
                 Language::En,
-                "shell.status.data_dir",
+                "settings.ops.exported",
                 &[("path", r"C:\data")]
             ),
-            r"Data directory: C:\data"
+            r"Exported: C:\data"
         );
         assert_eq!(
             format_placeholders("{a}-{b}-{missing}", &[("a", "1"), ("b", "2")]),
@@ -2375,5 +2254,35 @@ mod tests {
     fn jtl_ui_02_jump_to_live_label_defined_for_ja_and_en() {
         assert_eq!(t(Language::Ja, "player.jumpToLive"), "ライブ先頭へ");
         assert_eq!(t(Language::En, "player.jumpToLive"), "Jump to Live");
+    }
+
+    #[test]
+    fn ux_c_i18n_terminology_and_narrow_labels() {
+        assert_eq!(t(Language::Ja, "common.ok"), "OK");
+        assert_eq!(t(Language::En, "common.ok"), "OK");
+        assert_eq!(t(Language::Ja, "player.audioDevice.refresh"), "再読み込み");
+        assert_eq!(
+            t(Language::Ja, "player.frameBack.tooltip"),
+            "1 コマ戻す（一時停止中に有効）"
+        );
+        assert_eq!(
+            t(Language::Ja, "player.frameForward.tooltip"),
+            "1 コマ進める（一時停止中に有効）"
+        );
+        assert_eq!(t(Language::Ja, "player.channel.subscribing"), "登録処理中…");
+        assert_eq!(
+            t(Language::Ja, "livewait.addFailed"),
+            "ライブ待機の登録に失敗: {message}"
+        );
+        assert_eq!(t(Language::En, "library.playlist.queue"), "Play from here");
+        assert_eq!(t(Language::En, "library.playlist.queueStop"), "Stop queue");
+        assert_eq!(
+            t(Language::En, "library.playlist.queueFailed"),
+            "Failed to start playlist playback: {message}"
+        );
+        assert_eq!(
+            t(Language::Ja, "shell.status.data_dir"),
+            "shell.status.data_dir"
+        );
     }
 }

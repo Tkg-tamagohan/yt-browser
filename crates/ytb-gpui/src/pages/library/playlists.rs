@@ -6,6 +6,7 @@ use gpui::{div, prelude::*, px, AnyElement, SharedString};
 use ytb_core::model::PlaylistEntry;
 
 use crate::components::scrollbar::{wrap_scroll_flex1, ScrollbarSource};
+use crate::components::tooltip::text_tooltip;
 use crate::components::video_actions::compact_action_chip;
 use crate::components::video_row::{
     video_row, ActionsPlacement, ThumbSize, VideoRowProps, VideoRowSlots,
@@ -132,27 +133,36 @@ pub fn render_library_playlist_item_row(
 
     let on_qadd = Rc::clone(&callbacks.on_queue_add);
     let vref_qadd = Rc::clone(&vref);
-    actions_row = actions_row.child(compact_action_chip(
-        SharedString::from(format!("lib-pl-qadd-{playlist_id}-{vid}")),
-        "Q＋",
-        false,
-        false,
-        false,
-        theme,
-        move |_, win, cx| on_qadd((*vref_qadd).clone(), win, cx),
-    ));
+    actions_row = actions_row.child(
+        compact_action_chip(
+            SharedString::from(format!("lib-pl-qadd-{playlist_id}-{vid}")),
+            "Q＋",
+            false,
+            false,
+            false,
+            theme,
+            move |_, win, cx| on_qadd((*vref_qadd).clone(), win, cx),
+        )
+        .tooltip(text_tooltip(
+            t(lang, "videoActions.queueAdd.tooltip"),
+            theme,
+        )),
+    );
 
     let on_qnext = Rc::clone(&callbacks.on_queue_play_next);
     let vref_qnext = Rc::clone(&vref);
-    actions_row = actions_row.child(compact_action_chip(
-        SharedString::from(format!("lib-pl-qnext-{playlist_id}-{vid}")),
-        "Q▶",
-        false,
-        false,
-        false,
-        theme,
-        move |_, win, cx| on_qnext((*vref_qnext).clone(), win, cx),
-    ));
+    actions_row = actions_row.child(
+        compact_action_chip(
+            SharedString::from(format!("lib-pl-qnext-{playlist_id}-{vid}")),
+            "Q▶",
+            false,
+            false,
+            false,
+            theme,
+            move |_, win, cx| on_qnext((*vref_qnext).clone(), win, cx),
+        )
+        .tooltip(text_tooltip(t(lang, "queue.playNext"), theme)),
+    );
 
     let on_play_row = Rc::clone(&callbacks.on_play);
     let vid_row = vid.clone();
@@ -369,7 +379,7 @@ pub(super) fn render_library_playlists_body(
                     )
                     .child(compact_action_chip(
                         SharedString::from(format!("lib-pl-rename-ok-{pl_id}")),
-                        "OK",
+                        t(lang, "common.ok"),
                         true,
                         false,
                         pl_state.renaming_submitting,
@@ -440,15 +450,18 @@ pub(super) fn render_library_playlists_body(
                         theme,
                         move |_, win, cx| on_move_down(index, 1, win, cx),
                     ))
-                    .child(compact_action_chip(
-                        SharedString::from(format!("lib-pl-list-rename-{pl_id}")),
-                        "✎",
-                        false,
-                        false,
-                        deleting || pl_state.renaming_submitting,
-                        theme,
-                        move |_, win, cx| on_begin_rename(pl_id, win, cx),
-                    ))
+                    .child(
+                        compact_action_chip(
+                            SharedString::from(format!("lib-pl-list-rename-{pl_id}")),
+                            "✎",
+                            false,
+                            false,
+                            deleting || pl_state.renaming_submitting,
+                            theme,
+                            move |_, win, cx| on_begin_rename(pl_id, win, cx),
+                        )
+                        .tooltip(text_tooltip(t(lang, "library.playlist.rename"), theme)),
+                    )
                     .child(compact_action_chip(
                         SharedString::from(format!("lib-pl-list-del-{pl_id}")),
                         "×",
