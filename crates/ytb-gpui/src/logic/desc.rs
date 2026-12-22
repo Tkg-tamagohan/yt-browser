@@ -174,7 +174,9 @@ pub fn parse_description(text: &str) -> Vec<DescSegment> {
         }
 
         // 次の文字へ進む
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         i += ch.len_utf8();
     }
 

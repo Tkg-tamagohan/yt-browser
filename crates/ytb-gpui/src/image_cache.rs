@@ -256,40 +256,54 @@ impl<V: Clone> LruStore<V> {
     /// 項目を挿入し、上限超過で追い出された値の一覧を返す。
     pub fn insert(&mut self, key: String, value: V, bytes: usize) -> Vec<V> {
         let mut evicted = Vec::new();
-        if let Some(&idx) = self.index.get(&key) {
-            let old_bytes;
-            let prev_val;
-            {
-                let slot = self.slots[idx].as_mut().expect("indexed LRU slot exists");
-                old_bytes = slot.bytes;
-                slot.bytes = bytes;
-                prev_val = std::mem::replace(&mut slot.value, value);
+        let existing_update = match self.index.get(&key).copied() {
+            Some(idx) => {
+                if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                    let old_bytes = slot.bytes;
+                    slot.bytes = bytes;
+                    let prev_val = std::mem::replace(&mut slot.value, value);
+                    Ok((idx, old_bytes, prev_val))
+                } else {
+                    tracing::warn!(
+                        key = %key,
+                        idx,
+                        "LRU インデックスが空きスロットを指していたため再登録します"
+                    );
+                    self.index.remove(&key);
+                    Err(value)
+                }
             }
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(bytes);
-            evicted.push(prev_val);
-            self.move_to_front(idx);
-        } else {
-            let slot = LruSlot {
-                key: key.clone(),
-                value,
-                bytes,
-                prev: None,
-                next: None,
-            };
-            let idx = if let Some(free_idx) = self.free_list.pop() {
-                self.slots[free_idx] = Some(slot);
-                free_idx
-            } else {
-                let next_idx = self.slots.len();
-                self.slots.push(Some(slot));
-                next_idx
-            };
-            self.index.insert(key, idx);
-            self.total_bytes = self.total_bytes.saturating_add(bytes);
-            self.push_front(idx);
+            None => Err(value),
+        };
+        match existing_update {
+            Ok((idx, old_bytes, prev_val)) => {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(bytes);
+                evicted.push(prev_val);
+                self.move_to_front(idx);
+            }
+            Err(value) => {
+                let slot = LruSlot {
+                    key: key.clone(),
+                    value,
+                    bytes,
+                    prev: None,
+                    next: None,
+                };
+                let idx = if let Some(free_idx) = self.free_list.pop() {
+                    self.slots[free_idx] = Some(slot);
+                    free_idx
+                } else {
+                    let next_idx = self.slots.len();
+                    self.slots.push(Some(slot));
+                    next_idx
+                };
+                self.index.insert(key, idx);
+                self.total_bytes = self.total_bytes.saturating_add(bytes);
+                self.push_front(idx);
+            }
         }
 
         while self.index.len() > self.max_items
@@ -298,7 +312,9 @@ impl<V: Clone> LruStore<V> {
             let Some(victim_idx) = self.select_eviction_victim() else {
                 break;
             };
-            let removed = self.remove_slot(victim_idx);
+            let Some(removed) = self.remove_slot(victim_idx) else {
+                break;
+            };
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             self.evictions = self.evictions.saturating_add(1);
             evicted.push(removed.value);
@@ -314,7 +330,13 @@ impl<V: Clone> LruStore<V> {
         }
         let mut cur = self.tail;
         while let Some(idx) = cur {
-            let slot = self.slots[idx].as_ref().expect("live LRU slot");
+            let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) else {
+                tracing::warn!(
+                    idx,
+                    "LRU リンクが空きスロットを指していたため tail へフォールバックします"
+                );
+                return self.tail;
+            };
             if !self.protected.contains(&slot.key) {
                 return Some(idx);
             }
@@ -349,13 +371,18 @@ impl<V: Clone> LruStore<V> {
     }
 
     fn unlink(&mut self, idx: usize) {
-        let (prev, next) = {
-            let slot = self.slots[idx].as_mut().expect("live LRU slot");
-            (slot.prev.take(), slot.next.take())
+        let Some((prev, next)) = self
+            .slots
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+            .map(|slot| (slot.prev.take(), slot.next.take()))
+        else {
+            tracing::warn!(idx, "LRU unlink 対象スロットが存在しません");
+            return;
         };
         match prev {
             Some(p) => {
-                if let Some(ps) = self.slots[p].as_mut() {
+                if let Some(ps) = self.slots.get_mut(p).and_then(Option::as_mut) {
                     ps.next = next;
                 }
             }
@@ -363,7 +390,7 @@ impl<V: Clone> LruStore<V> {
         }
         match next {
             Some(n) => {
-                if let Some(ns) = self.slots[n].as_mut() {
+                if let Some(ns) = self.slots.get_mut(n).and_then(Option::as_mut) {
                     ns.prev = prev;
                 }
             }
@@ -373,14 +400,15 @@ impl<V: Clone> LruStore<V> {
 
     fn push_front(&mut self, idx: usize) {
         let old_head = self.head;
-        {
-            let slot = self.slots[idx].as_mut().expect("live LRU slot");
-            slot.prev = None;
-            slot.next = old_head;
-        }
+        let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
+            tracing::warn!(idx, "LRU push_front 対象スロットが存在しません");
+            return;
+        };
+        slot.prev = None;
+        slot.next = old_head;
         match old_head {
             Some(h) => {
-                if let Some(hs) = self.slots[h].as_mut() {
+                if let Some(hs) = self.slots.get_mut(h).and_then(Option::as_mut) {
                     hs.prev = Some(idx);
                 }
             }
@@ -397,12 +425,15 @@ impl<V: Clone> LruStore<V> {
         self.push_front(idx);
     }
 
-    fn remove_slot(&mut self, idx: usize) -> LruSlot<V> {
+    fn remove_slot(&mut self, idx: usize) -> Option<LruSlot<V>> {
         self.unlink(idx);
-        let slot = self.slots[idx].take().expect("live LRU slot");
+        let Some(slot) = self.slots.get_mut(idx).and_then(Option::take) else {
+            tracing::warn!(idx, "LRU remove_slot 対象スロットが存在しません");
+            return None;
+        };
         self.index.remove(&slot.key);
         self.free_list.push(idx);
-        slot
+        Some(slot)
     }
 }
 

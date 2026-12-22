@@ -398,28 +398,30 @@ pub fn render_library_page(
                 .child(content)
                 .into_any_element()
         }
-        LibraryTab::Favorites => match library_collection_view_state(
-            list_element.is_some(),
-            state.session.favorites_loading,
+        LibraryTab::Favorites => match (
+            library_collection_view_state(list_element.is_some(), state.session.favorites_loading),
+            list_element,
         ) {
-            LibraryCollectionViewState::Items => div()
+            (LibraryCollectionViewState::Items, Some(list_el)) => div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(list_element.expect("checked is_some"))
+                .child(list_el)
                 .into_any_element(),
-            LibraryCollectionViewState::Loading => div()
+            (LibraryCollectionViewState::Loading, _) => div()
                 .p_4()
                 .text_xs()
                 .text_color(theme.fg_muted)
                 .child(t(lang, "common.loading").to_string())
                 .into_any_element(),
-            LibraryCollectionViewState::Empty => div()
-                .p_4()
-                .text_xs()
-                .text_color(theme.fg_muted)
-                .child(t(lang, "library.favorite.empty").to_string())
-                .into_any_element(),
+            (LibraryCollectionViewState::Empty, _) | (LibraryCollectionViewState::Items, None) => {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.favorite.empty").to_string())
+                    .into_any_element()
+            }
         },
         LibraryTab::Playlists => playlists::render_library_playlists_body(
             state,
@@ -434,28 +436,33 @@ pub fn render_library_page(
             callbacks.playlist,
             cx,
         ),
-        LibraryTab::WatchLater => match library_collection_view_state(
-            list_element.is_some(),
-            state.session.watch_later_loading,
+        LibraryTab::WatchLater => match (
+            library_collection_view_state(
+                list_element.is_some(),
+                state.session.watch_later_loading,
+            ),
+            list_element,
         ) {
-            LibraryCollectionViewState::Items => div()
+            (LibraryCollectionViewState::Items, Some(list_el)) => div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(list_element.expect("checked is_some"))
+                .child(list_el)
                 .into_any_element(),
-            LibraryCollectionViewState::Loading => div()
+            (LibraryCollectionViewState::Loading, _) => div()
                 .p_4()
                 .text_xs()
                 .text_color(theme.fg_muted)
                 .child(t(lang, "common.loading").to_string())
                 .into_any_element(),
-            LibraryCollectionViewState::Empty => div()
-                .p_4()
-                .text_xs()
-                .text_color(theme.fg_muted)
-                .child(t(lang, "library.watchLater.empty").to_string())
-                .into_any_element(),
+            (LibraryCollectionViewState::Empty, _) | (LibraryCollectionViewState::Items, None) => {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "library.watchLater.empty").to_string())
+                    .into_any_element()
+            }
         },
         LibraryTab::Search => {
             let search_bar = div()

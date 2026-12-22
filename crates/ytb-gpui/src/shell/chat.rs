@@ -210,54 +210,55 @@ impl ShellView {
         });
     }
 
-    fn ensure_chat_panel(
+    fn ensure_chat_panel_open(
         &mut self,
         instance_id: u32,
         video_id: &str,
         cx: &mut Context<Self>,
-    ) -> &mut ChatPanelState {
-        if !self.chat_panels.contains_key(&instance_id) {
-            let scrollbar = cx.new(|_| VerticalScrollbarView::new());
-            let autoscroll =
-                Some(self.autoscroll_bind(ScrollTargetKey::EmbeddedChat(instance_id), cx));
-            let e_popup = cx.entity().clone();
-            let on_open_popup: EmbeddedChatPopupCb = Rc::new(move |inst, vid, _, cx| {
-                e_popup.update(cx, |this, cx| {
-                    this.open_chat_popup(inst, vid, cx);
-                });
-            });
-            let theme = self.theme;
-            let lang = self.lang;
-            let tz = self.tz_offset_minutes;
-            let vid_owned = video_id.to_string();
-            let sb_for_view = scrollbar.clone();
-            let view = cx.new(|cx| {
-                EmbeddedChatView::new(
-                    instance_id,
-                    vid_owned,
-                    sb_for_view,
-                    theme,
-                    lang,
-                    tz,
-                    autoscroll,
-                    on_open_popup,
-                    cx,
-                )
-            });
-            self.chat_panels.insert(
-                instance_id,
-                ChatPanelState {
-                    video_id: video_id.to_string(),
-                    open: false,
-                    scrollbar,
-                    view,
-                    flush_task: None,
-                },
-            );
+    ) -> Entity<EmbeddedChatView> {
+        if let Some(panel) = self.chat_panels.get_mut(&instance_id) {
+            panel.flush_task = None;
+            panel.open = true;
+            return panel.view.clone();
         }
-        self.chat_panels
-            .get_mut(&instance_id)
-            .expect("chat panel inserted above")
+        let scrollbar = cx.new(|_| VerticalScrollbarView::new());
+        let autoscroll = Some(self.autoscroll_bind(ScrollTargetKey::EmbeddedChat(instance_id), cx));
+        let e_popup = cx.entity().clone();
+        let on_open_popup: EmbeddedChatPopupCb = Rc::new(move |inst, vid, _, cx| {
+            e_popup.update(cx, |this, cx| {
+                this.open_chat_popup(inst, vid, cx);
+            });
+        });
+        let theme = self.theme;
+        let lang = self.lang;
+        let tz = self.tz_offset_minutes;
+        let vid_owned = video_id.to_string();
+        let sb_for_view = scrollbar.clone();
+        let view = cx.new(|cx| {
+            EmbeddedChatView::new(
+                instance_id,
+                vid_owned,
+                sb_for_view,
+                theme,
+                lang,
+                tz,
+                autoscroll,
+                on_open_popup,
+                cx,
+            )
+        });
+        let view_clone = view.clone();
+        self.chat_panels.insert(
+            instance_id,
+            ChatPanelState {
+                video_id: video_id.to_string(),
+                open: true,
+                scrollbar,
+                view,
+                flush_task: None,
+            },
+        );
+        view_clone
     }
 
     pub(super) fn is_chat_panel_open(&self, instance_id: u32, video_id: &str) -> bool {
@@ -346,12 +347,7 @@ impl ShellView {
             return;
         }
 
-        let view = {
-            let panel = self.ensure_chat_panel(instance_id, &target_vid, cx);
-            panel.flush_task = None;
-            panel.open = true;
-            panel.view.clone()
-        };
+        let view = self.ensure_chat_panel_open(instance_id, &target_vid, cx);
         let theme = self.theme;
         let lang = self.lang;
         let tz = self.tz_offset_minutes;
@@ -917,12 +913,7 @@ impl ShellView {
         }
         self.cancel_embedded_chat_scroll_interaction(instance_id, None, cx);
 
-        let view = {
-            let panel = self.ensure_chat_panel(instance_id, &video_id, cx);
-            panel.flush_task = None;
-            panel.open = true;
-            panel.view.clone()
-        };
+        let view = self.ensure_chat_panel_open(instance_id, &video_id, cx);
         let theme = self.theme;
         let lang = self.lang;
         let tz = self.tz_offset_minutes;

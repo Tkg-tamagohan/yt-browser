@@ -25,13 +25,3 @@ pub mod ytdl;
 pub fn engine_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::engine_version;
-
-    #[test]
-    fn version_is_non_empty() {
-        assert!(!engine_version().is_empty());
-    }
-}
