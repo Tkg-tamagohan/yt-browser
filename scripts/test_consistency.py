@@ -1717,21 +1717,45 @@ fn db_bad_01_without_attr() {}
             ("a.multi", "Range: {min}-{max} (\\\"quote\\\")"),
         ),
         extra_files: dict[str, str] | None = None,
+        split: bool = True,
     ) -> None:
-        def fmt_table(name: str, entries: tuple[tuple[str, str], ...]) -> str:
+        def fmt_table(name: str, entries: tuple[tuple[str, str], ...], vis: str = "") -> str:
             rows = "\n".join(f'    ("{k}", "{v}"),' for k, v in entries)
-            return f"const {name}: &[(&str, &str)] = &[\n{rows}\n];\n"
+            prefix = f"{vis} " if vis else ""
+            return f"{prefix}const {name}: &[(&str, &str)] = &[\n{rows}\n];\n"
 
-        i18n_src = (
-            "pub enum Language { Ja, En }\n"
-            + fmt_table("JA_MESSAGES", ja_entries)
-            + fmt_table("EN_MESSAGES", en_entries)
-            + "#[cfg(test)]\n"
-            + "mod tests {\n"
-            + '    const DUMMY: &str = "missing.in.i18n.test";\n'
-            + "}\n"
-        )
-        _write_text(root / "crates/ytb-gpui/src/i18n.rs", i18n_src)
+        if split:
+            mod_src = (
+                "mod en;\n"
+                "mod ja;\n"
+                "use en::EN_MESSAGES;\n"
+                "use ja::JA_MESSAGES;\n"
+                "pub enum Language { Ja, En }\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                '    const DUMMY: &str = "missing.in.i18n.test";\n'
+                "}\n"
+            )
+            _write_text(root / "crates/ytb-gpui/src/i18n/mod.rs", mod_src)
+            _write_text(
+                root / "crates/ytb-gpui/src/i18n/ja.rs",
+                fmt_table("JA_MESSAGES", ja_entries, "pub(super)"),
+            )
+            _write_text(
+                root / "crates/ytb-gpui/src/i18n/en.rs",
+                fmt_table("EN_MESSAGES", en_entries, "pub(super)"),
+            )
+        else:
+            i18n_src = (
+                "pub enum Language { Ja, En }\n"
+                + fmt_table("JA_MESSAGES", ja_entries)
+                + fmt_table("EN_MESSAGES", en_entries)
+                + "#[cfg(test)]\n"
+                + "mod tests {\n"
+                + '    const DUMMY: &str = "missing.in.i18n.test";\n'
+                + "}\n"
+            )
+            _write_text(root / "crates/ytb-gpui/src/i18n.rs", i18n_src)
         for rel, body in (extra_files or {}).items():
             _write_text(root / "crates/ytb-gpui/src" / rel, body)
 
@@ -1953,11 +1977,117 @@ fn db_bad_01_without_attr() {}
                     joined = "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR)
                     self.assertIn(expected_substr, joined)
 
-        # i18n.rs 不在時は ERROR
+        # i18n ディレクトリ / i18n.rs 不在時は ERROR
         with tempfile.TemporaryDirectory() as td:
             res = cdc.check_gpui_i18n(Path(td))
             self.assertEqual(res.worst(), cdc.ERROR)
             self.assertIn("見つからない", "\n".join(msg for _, msg in res.items))
+
+    def test_sc06_gpui_i18n_split_and_legacy_layouts(self) -> None:
+        # 旧単一ファイル構成（i18n.rs）の後方互換: 正常系と未定義キー・不一致検出
+        with self.subTest(layout="legacy_valid"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._write_gpui_i18n_fixture(
+                    root,
+                    split=False,
+                    extra_files={
+                        "pages/sample.rs": 'fn f(lang: Language) { let _ = t(lang, "a.b"); }\n'
+                    },
+                )
+                res = cdc.check_gpui_i18n(root)
+                self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        with self.subTest(layout="legacy_missing_and_table_mismatch"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._write_gpui_i18n_fixture(
+                    root,
+                    split=False,
+                    ja_entries=(("a.b", "項目 B"), ("only.ja", "JA")),
+                    en_entries=(("a.b", "Item B"),),
+                    extra_files={
+                        "pages/sample.rs": 'fn f(lang: Language) { let _ = t(lang, "missing.legacy"); }\n'
+                    },
+                )
+                res = cdc.check_gpui_i18n(root)
+                self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                joined = "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR)
+                self.assertIn("only.ja", joined)
+                self.assertIn("`missing.legacy`", joined)
+
+        # 分割構成の参照走査スキップ対象（mod.rs / ja.rs / en.rs）がすべて除外される
+        with self.subTest(layout="split_skip_all_three_files"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._write_gpui_i18n_fixture(
+                    root,
+                    split=True,
+                    extra_files={
+                        "i18n/mod.rs": (
+                            "mod en;\nmod ja;\n"
+                            "pub enum Language { Ja, En }\n"
+                            'fn helper(lang: Language) { let _ = t(lang, "skip.in.mod"); }\n'
+                        ),
+                        "i18n/ja.rs": (
+                            'pub(super) const JA_MESSAGES: &[(&str, &str)] = &[("a.b", "B")];\n'
+                            'fn helper(lang: Language) { let _ = t(lang, "skip.in.ja"); }\n'
+                        ),
+                        "i18n/en.rs": (
+                            'pub(super) const EN_MESSAGES: &[(&str, &str)] = &[("a.b", "B")];\n'
+                            'fn helper(lang: Language) { let _ = t(lang, "skip.in.en"); }\n'
+                        ),
+                        "pages/sample.rs": 'fn f(lang: Language) { let _ = t(lang, "a.b"); }\n',
+                    },
+                )
+                res = cdc.check_gpui_i18n(root)
+                self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        # 分割構成で一部ファイルのみ欠落時は ERROR
+        for missing_name in ("mod.rs", "ja.rs", "en.rs"):
+            with self.subTest(layout=f"split_missing_{missing_name}"):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_gpui_i18n_fixture(root, split=True)
+                    (root / "crates/ytb-gpui/src/i18n" / missing_name).unlink()
+                    res = cdc.check_gpui_i18n(root)
+                    self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                    joined = "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR)
+                    self.assertIn("見つからない", joined)
+                    self.assertIn(missing_name, joined)
+
+        # 分割構成と単一ファイルの両方が同時に存在する場合は ERROR
+        with self.subTest(layout="conflict_both_split_and_legacy"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._write_gpui_i18n_fixture(root, split=True)
+                self._write_gpui_i18n_fixture(root, split=False)
+                res = cdc.check_gpui_i18n(root)
+                self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                self.assertIn(
+                    "両方に存在する",
+                    "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR),
+                )
+
+        # 分割構成のテーブル抽出失敗時は該当ファイルパスを報告する
+        for target_file, target_const in (("ja.rs", "JA_MESSAGES"), ("en.rs", "EN_MESSAGES")):
+            with self.subTest(layout=f"split_empty_{target_file}"):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_gpui_i18n_fixture(
+                        root,
+                        split=True,
+                        extra_files={
+                            f"i18n/{target_file}": (
+                                f"pub(super) const {target_const}: &[(&str, &str)] = &[];\n"
+                            )
+                        },
+                    )
+                    res = cdc.check_gpui_i18n(root)
+                    self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                    joined = "\n".join(msg for lvl, msg in res.items if lvl == cdc.ERROR)
+                    self.assertIn(f"crates/ytb-gpui/src/i18n/{target_file}", joined)
+                    self.assertIn(target_const, joined)
 
     def test_sc06_gpui_i18n_local_let_and_key_fn_and_stmt_tail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
