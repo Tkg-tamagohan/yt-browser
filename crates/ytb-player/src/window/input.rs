@@ -197,7 +197,7 @@ pub(super) fn resolve_player_key_action(
                 None
             } else {
                 duration
-                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .filter(|d| d.is_finite() && *d > 0.0)
                     .map(|d| WindowKeyAction::InputEvent(WindowInputEvent::SeekAbsolute(d)))
             }
         }
@@ -1382,7 +1382,13 @@ mod tests {
                 "live key should be ignored: {live_key:?}"
             );
         }
-        for invalid_dur in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-1.0)] {
+        for invalid_dur in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-1.0),
+            Some(0.0),
+        ] {
             assert_eq!(
                 resolve_player_key_action(
                     &Key::Named(NamedKey::End),
