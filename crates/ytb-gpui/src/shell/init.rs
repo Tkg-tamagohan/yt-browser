@@ -707,7 +707,7 @@ impl ShellView {
             custom_quality_format,
             custom_quality_req: 0,
             m6_bench: Self::init_m6_bench_state(isolated_perf),
-            ui_frame_perf: Self::init_ui_frame_perf(),
+            ui_frame_perf: init.ui_frame_perf,
             toast_overlay,
             notice_history: NoticeHistoryStore::default(),
             nav_tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),

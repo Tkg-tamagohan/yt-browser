@@ -39,7 +39,7 @@ use crate::platform::single_instance::{
     find_current_process_first_window, register_main_window_hwnd, resolve_default_pipe_name,
     run_pipe_server, SingleInstanceOutcome, DEFAULT_MUTEX_NAME,
 };
-use crate::shell::{ShellInit, ShellView};
+use crate::shell::{ShellInit, ShellView, UiFramePerfGuard, UiFramePerfHandle};
 use crate::theme::{
     Density, ThemeMode, UiFontFamily, MIN_WINDOW_HEIGHT_PX, MIN_WINDOW_WIDTH_PX,
     SETTING_UI_DENSITY, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME,
@@ -201,6 +201,7 @@ pub fn run() {
 
     let _log_guard = init_tracing(Some(paths.log_dir.clone()));
     util::perf::log_startup_phase("setup_start", setup_start_ms, None);
+    util::perf::log_startup_phase("tracing_ready", util::perf::elapsed_ms(), None);
 
     // DB 接続と TLS/HTTP クライアント初期化を並列重畳する（GPUI-OPT-01）
     let http_clients_handle = std::thread::spawn(util::http::HttpClients::new);
@@ -417,10 +418,20 @@ pub fn run() {
         Arc::clone(&innertube),
     );
 
+    let isolated_scenario = if paths.isolated_perf {
+        parse_isolated_perf_scenario(|key| std::env::var(key).ok())
+    } else {
+        None
+    };
+    let is_m2_refresh = matches!(isolated_scenario, Some(IsolatedPerfScenario::M2Refresh));
+
     // バックグラウンドポーラー起動（空 DB / 待機時はアイドル起床 0 回/分）
-    rt_handle.spawn(feed_poller.clone().run(shutdown.clone()));
-    rt_handle.spawn(Arc::clone(&meta_resolver).run(shutdown.clone()));
-    rt_handle.spawn(Arc::clone(&live_wait).run(shutdown.clone()));
+    // M2 ベンチ実行時は背景ポーリングの二重通信・非決定混入を防ぐ。
+    if !is_m2_refresh {
+        rt_handle.spawn(feed_poller.clone().run(shutdown.clone()));
+        rt_handle.spawn(Arc::clone(&meta_resolver).run(shutdown.clone()));
+        rt_handle.spawn(Arc::clone(&live_wait).run(shutdown.clone()));
+    }
 
     let pending_urls = Arc::new(deep_link::PendingOpenUrls::new());
 
@@ -487,17 +498,26 @@ pub fn run() {
     // cold start の argv deep link を取り込む
     deep_link::handle_argv(&pending_urls, event_sink.as_ref(), &argv);
 
+    let ui_frame_perf = UiFramePerfGuard::from_env();
+    let ui_frame_perf_handle = ui_frame_perf.as_ref().map(UiFramePerfGuard::handle);
+
     // isolated_perf 限定ベンチマークシナリオ起動フック（通常起動時は一切発火しない）
-    if paths.isolated_perf {
-        if let Some(scenario) = parse_isolated_perf_scenario(|key| std::env::var(key).ok()) {
-            let ytdl_format = db
-                .setting_get(yt::SETTING_QUALITY_FORMAT)
-                .ok()
-                .flatten()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            spawn_isolated_perf_scenario(Arc::clone(&players), &rt_handle, scenario, ytdl_format);
-        }
+    if let Some(scenario) = isolated_scenario {
+        let ytdl_format = db
+            .setting_get(yt::SETTING_QUALITY_FORMAT)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        spawn_isolated_perf_scenario(
+            Arc::clone(&players),
+            feed_poller.clone(),
+            Arc::clone(&innertube),
+            ui_frame_perf_handle,
+            &rt_handle,
+            scenario,
+            ytdl_format,
+        );
     }
 
     util::perf::log_startup_phase("setup_done", util::perf::elapsed_ms(), None);
@@ -529,6 +549,7 @@ pub fn run() {
         initial_density,
         initial_ui_font,
         initial_lang,
+        ui_frame_perf,
     };
 
     let init_slot = std::sync::Mutex::new(Some(shell_init));
@@ -646,6 +667,7 @@ pub fn run() {
 /// `isolated_perf` 限定で排他起動するベンチマークシナリオ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IsolatedPerfScenario {
+    M2Refresh,
     M4Single {
         video_id: String,
     },
@@ -674,6 +696,9 @@ where
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
+    if non_empty("YB_PERF_M2_REFRESH").as_deref() == Some("1") {
+        return Some(IsolatedPerfScenario::M2Refresh);
+    }
     if let Some(video_id) = non_empty("YB_PERF_M4_VIDEO_ID") {
         return Some(IsolatedPerfScenario::M4Single { video_id });
     }
@@ -768,11 +793,28 @@ async fn wait_for_prefetch_settled(
 
 fn spawn_isolated_perf_scenario(
     players: Arc<mpv::PlayerManager>,
+    feed_poller: Arc<feed::FeedPoller>,
+    innertube: Arc<innertube::InnerTube>,
+    ui_frame_perf: Option<UiFramePerfHandle>,
     rt_handle: &tokio::runtime::Handle,
     scenario: IsolatedPerfScenario,
     ytdl_format: Option<String>,
 ) {
     match scenario {
+        IsolatedPerfScenario::M2Refresh => {
+            rt_handle.spawn(async move {
+                feed_poller.poll_due().await;
+                match innertube.related("jNQXAC9IVRw").await {
+                    Ok(_) => {
+                        util::perf::log_startup_phase("m2_done", util::perf::elapsed_ms(), None);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "M2 ベンチの InnerTube 取得に失敗");
+                        util::perf::log_startup_phase("m2_error", util::perf::elapsed_ms(), None);
+                    }
+                }
+            });
+        }
         IsolatedPerfScenario::M4Single { video_id } => {
             rt_handle.spawn(async move {
                 if let Err(e) = players.play(&video_id, 0.0, ytdl_format).await {
@@ -1044,6 +1086,8 @@ fn spawn_isolated_perf_scenario(
                                 snap.frame_drop_count,
                                 snap.fps,
                                 snap.time_pos,
+                                snap.video_resolution.as_deref(),
+                                snap.codec.as_deref(),
                             );
                         }
                         Err(e) => {
@@ -1073,6 +1117,8 @@ fn spawn_isolated_perf_scenario(
                                 snap.frame_drop_count,
                                 snap.fps,
                                 snap.time_pos,
+                                snap.video_resolution.as_deref(),
+                                snap.codec.as_deref(),
                             );
                         }
                         Err(e) => {
@@ -1089,6 +1135,9 @@ fn spawn_isolated_perf_scenario(
                 }
                 // `_kill_perf_tree` 前に全ワーカーへ正常終了（quit IPC）を送り、`YB_PERF_PLAYER_STAGES=1` 等の終了時フラッシュを通過させる
                 players.close_all().await;
+                if let Some(perf) = ui_frame_perf {
+                    perf.flush("multi_play_done");
+                }
                 util::perf::log_startup_phase(
                     "multi_play_done",
                     util::perf::elapsed_ms(),
@@ -1150,6 +1199,13 @@ mod tests {
     fn v41_perf_003_parse_isolated_perf_scenario_handles_all_modes_and_exclusivity() {
         let none = parse_isolated_perf_scenario(|_| None);
         assert_eq!(none, None);
+
+        let m2 = parse_isolated_perf_scenario(|k| match k {
+            "YB_PERF_M2_REFRESH" => Some("1".to_string()),
+            "YB_PERF_M4_VIDEO_ID" => Some("ignored".to_string()),
+            _ => None,
+        });
+        assert_eq!(m2, Some(IsolatedPerfScenario::M2Refresh));
 
         let m4 = parse_isolated_perf_scenario(|k| match k {
             "YB_PERF_M4_VIDEO_ID" => Some(" dQw4w9WgXcQ ".to_string()),

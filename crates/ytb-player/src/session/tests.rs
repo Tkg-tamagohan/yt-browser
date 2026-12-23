@@ -2201,6 +2201,114 @@ fn observable_property_all_roundtrip_and_uniqueness() {
 }
 
 #[test]
+fn video_codec_emits_property_change_on_load_and_codec_switch() {
+    fn generate_video_with_encoder(path: &Path, encoder: &str, extra_args: &[&str]) {
+        let output = std::process::Command::new(ffmpeg_executable())
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=10:duration=0.2",
+                "-vf",
+                "format=yuv420p",
+                "-c:v",
+                encoder,
+            ])
+            .args(extra_args)
+            .arg(path)
+            .output()
+            .expect("ffmpeg を起動できること");
+        assert!(
+            output.status.success(),
+            "ffmpeg ({encoder}) failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn drain_video_codec_events(rx: &mut broadcast::Receiver<SessionEvent>) -> Vec<Value> {
+        let mut values = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let SessionEvent::Targeted {
+                client_id: 1,
+                value: Value::Object(map),
+            } = ev
+            {
+                if map.get("event").and_then(Value::as_str) == Some("property-change")
+                    && map.get("name").and_then(Value::as_str) == Some("video-codec")
+                {
+                    if let Some(data) = map.get("data") {
+                        values.push(data.clone());
+                    }
+                }
+            }
+        }
+        values
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let av1_path = temp.path().join("sample_av1.mkv");
+    let vp9_path = temp.path().join("sample_vp9.mkv");
+    generate_video_with_encoder(&av1_path, "libaom-av1", &["-cpu-used", "8"]);
+    generate_video_with_encoder(
+        &vp9_path,
+        "libvpx-vp9",
+        &["-deadline", "realtime", "-cpu-used", "8"],
+    );
+
+    let session = session();
+    let mut rx = session.subscribe();
+    let observe = session.handle_command(
+        1,
+        CommandRequest {
+            command: vec![
+                Value::from("observe_property"),
+                Value::from(91),
+                Value::from("video-codec"),
+            ],
+            request_id: Some(10),
+        },
+    );
+    assert_eq!(observe.response.error, "success");
+    // 未ロード時は None のため初期イベントは送出されない
+    assert!(observe.events.is_empty());
+
+    let av1_video = Arc::new(crate::ffmpeg::VideoPlaybackHandle::start(&av1_path, 0.0).unwrap());
+    let av1_media = LoadedMedia {
+        audio_track: None,
+        streaming_audio: None,
+        video: Some(av1_video),
+        duration: 0.2,
+        is_live: false,
+        live_pts_anchor: None,
+        demux_reconnect: None,
+        title: "av1-clip".to_string(),
+        subtitles: Vec::new(),
+    };
+    session.finish_media_load(0, av1_media, 0.0, false, Vec::new());
+    let first_events = drain_video_codec_events(&mut rx);
+    assert_eq!(first_events, vec![Value::String("av1".to_string())]);
+
+    let vp9_video = Arc::new(crate::ffmpeg::VideoPlaybackHandle::start(&vp9_path, 0.0).unwrap());
+    let vp9_media = LoadedMedia {
+        audio_track: None,
+        streaming_audio: None,
+        video: Some(vp9_video),
+        duration: 0.2,
+        is_live: false,
+        live_pts_anchor: None,
+        demux_reconnect: None,
+        title: "vp9-clip".to_string(),
+        subtitles: Vec::new(),
+    };
+    session.finish_media_load(0, vp9_media, 0.0, false, Vec::new());
+    let second_events = drain_video_codec_events(&mut rx);
+    assert_eq!(second_events, vec![Value::String("vp9".to_string())]);
+
+    session.stop_current_playback(false);
+}
+
+#[test]
 fn live_session_normalizes_nonzero_start_suppresses_seek_and_updates_anchor_master_clock() {
     let session = session();
     let anchor = Arc::new(crate::demux::LivePtsAnchor::new(0.0));

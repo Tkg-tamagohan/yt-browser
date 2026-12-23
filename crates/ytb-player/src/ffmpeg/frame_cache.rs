@@ -58,6 +58,7 @@ pub struct VideoPlaybackShared {
     queue_bytes: AtomicU64,
     pub(super) queue_capacity_frames: AtomicUsize,
     params: VideoParams,
+    codec_name: &'static str,
     eof_reached: AtomicBool,
     dropped_frames: AtomicU64,
     error: Mutex<Option<StreamFailure>>,
@@ -111,6 +112,7 @@ impl VideoPlaybackShared {
             queue_bytes: AtomicU64::new(0),
             queue_capacity_frames: AtomicUsize::new(queue_capacity_frames.max(1)),
             params,
+            codec_name: "",
             eof_reached: AtomicBool::new(false),
             dropped_frames: AtomicU64::new(0),
             error: Mutex::new(None),
@@ -131,6 +133,11 @@ impl VideoPlaybackShared {
             session_state_notify: Mutex::new(None),
             live_pts_anchor: None,
         }
+    }
+
+    pub(super) fn with_codec_name(mut self, codec_name: &'static str) -> Self {
+        self.codec_name = codec_name;
+        self
     }
 
     pub(super) fn with_live_pts_anchor(mut self, anchor: Option<Arc<LivePtsAnchor>>) -> Self {
@@ -650,6 +657,10 @@ impl VideoPlaybackShared {
 
     pub fn params(&self) -> VideoParams {
         self.params
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        self.codec_name
     }
 
     pub fn queue_len(&self) -> usize {

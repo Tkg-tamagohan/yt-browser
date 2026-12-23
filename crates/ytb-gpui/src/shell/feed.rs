@@ -107,6 +107,7 @@ impl ShellView {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
+                        view.mark_m6_feed_data_ready();
                         view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
                         changed = true;
                     }
@@ -195,6 +196,7 @@ impl ShellView {
                             view.close_video_context_menu(cx);
                         }
                         view.prune_shortcut_selection();
+                        view.mark_m6_feed_data_ready();
                         view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
                         cx.notify();
                     }
@@ -1269,6 +1271,21 @@ impl ShellView {
         }
     }
 
+    fn mark_m6_feed_data_ready(&mut self) {
+        let Some(m6) = self.m6_bench.as_mut() else {
+            return;
+        };
+        if let M6BenchPhase::FeedData {
+            started_at,
+            data_ready_ms,
+        } = &mut m6.phase
+        {
+            if data_ready_ms.is_none() && self.feed.items.len() >= m6.item_count {
+                *data_ready_ms = Some(started_at.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
     pub(super) fn advance_m6_benchmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m6) = self.m6_bench.as_mut() else {
             return;
@@ -1294,14 +1311,20 @@ impl ShellView {
                         m6.pending_next_frame = false;
                         m6.phase = M6BenchPhase::FeedData {
                             started_at: Instant::now(),
+                            data_ready_ms: None,
                         };
                         view.switch_tab(NavTab::Feed, cx);
                         cx.notify();
                     });
                 });
             }
-            M6BenchPhase::FeedData { started_at } => {
+            M6BenchPhase::FeedData {
+                started_at,
+                data_ready_ms,
+            } => {
                 if self.active_tab == NavTab::Feed && self.feed.items.len() >= m6.item_count {
+                    let feed_data_ready_ms = data_ready_ms
+                        .unwrap_or_else(|| started_at.elapsed().as_secs_f64() * 1000.0);
                     m6.phase = M6BenchPhase::FeedPainted;
                     m6.pending_next_frame = true;
                     let entity = cx.entity().clone();
@@ -1312,9 +1335,15 @@ impl ShellView {
                                 return;
                             };
                             let duration_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                            let now_ms = ytb_core::util::perf::elapsed_ms();
+                            ytb_core::util::perf::log_startup_phase(
+                                "m6_feed_data_ready",
+                                now_ms,
+                                Some(feed_data_ready_ms),
+                            );
                             ytb_core::util::perf::log_startup_phase(
                                 "m6_feed_render",
-                                ytb_core::util::perf::elapsed_ms(),
+                                now_ms,
                                 Some(duration_ms),
                             );
                             m6.completed_runs += 1;

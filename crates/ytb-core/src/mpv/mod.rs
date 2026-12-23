@@ -22,6 +22,8 @@ pub use backend::{
 pub(crate) use backend::{socket_timeout_error_for, spawn_error_for};
 pub use devices::{list_audio_devices, list_audio_devices_for};
 pub(crate) use ipc::IpcClient;
+#[doc(hidden)]
+pub use ipc::{decode_ipc_line, DecodedIpcLine};
 use ipc::{IpcError, IpcEvent, IpcPropData};
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
 pub(crate) use player::event_pump_boxed;

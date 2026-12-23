@@ -63,6 +63,7 @@ define_observable_properties! {
     MediaTitle => "media-title",
     VideoParams => "video-params",
     VideoOutParams => "video-out-params",
+    VideoCodec => "video-codec",
     TrackList => "track-list",
     Sid => "sid",
     YtdlFormat => "ytdl-format",
@@ -150,6 +151,10 @@ impl ObservableProperty {
                 .video
                 .as_ref()
                 .map(|video| serde_json::json!(video.shared().dropped_frames())),
+            Self::VideoCodec => core.video.as_ref().and_then(|video| {
+                let codec = video.shared().codec_name();
+                (!codec.is_empty()).then(|| Value::String(codec.to_string()))
+            }),
             Self::VideoParams | Self::VideoOutParams => core.video.as_ref().map(|video| {
                 let params = video.shared().params();
                 let metadata = video.shared().color_metadata();

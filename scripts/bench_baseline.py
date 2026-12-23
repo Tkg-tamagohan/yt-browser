@@ -108,6 +108,7 @@ from _bench.summary import (  # noqa: E402, F401
     summarize_m3_run,
     summarize_m4_run,
     summarize_m5_window,
+    summarize_m6_data_ready_records,
     summarize_m6_records,
     summarize_process_tree_samples,
     summarize_queue_switch_run,
