@@ -1,6 +1,6 @@
 [package]
 name = "ytb-player"
-version = "0.20.0"
+version = "0.20.1"
 description = "yt-browser 同梱の既定 Rust メディア再生ワーカー"
 edition = "2021"
 license = "MIT"
