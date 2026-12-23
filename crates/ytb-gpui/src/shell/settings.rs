@@ -179,8 +179,9 @@ impl ShellView {
             }
             TabSwitchDecision::Switch => {
                 self.blur_any_focused_text_input(window, cx);
-                self.switch_tab(tab, cx);
-                cx.notify();
+                if self.switch_tab(tab, cx) {
+                    cx.notify();
+                }
             }
         }
     }

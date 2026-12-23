@@ -12,7 +12,10 @@ use super::layout::{
     FeedDropdownState, FeedRowWidthBand, FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX,
 };
 use super::rows::feed_block_disabled;
-use super::state::{build_feed_row_displays, fill_visible_channel_indices, FeedRowDisplay};
+use super::state::{
+    build_feed_row_displays, feed_reload_is_unchanged, fill_visible_channel_indices,
+    FeedRowDisplay, FeedSnapshotCacheState,
+};
 
 fn sample_channel(id: &str, category_id: Option<i64>) -> Channel {
     Channel {
@@ -417,4 +420,173 @@ fn feed_block_disabled_helper_matches_in_flight_set() {
     assert!(!feed_block_disabled(&in_flight, "UC2"));
     in_flight.remove("UC1");
     assert!(!feed_block_disabled(&in_flight, "UC1"));
+}
+
+/// FP-10: `FeedSnapshotCacheState` の SWR 再利用・フィルタ不一致・無効化・進行中レース抑止を検証する。
+#[test]
+fn fp_10_snapshot_cache_reuse_invalidation_and_inflight_race() {
+    let mut cache = FeedSnapshotCacheState::default();
+    // コールド初期状態は再利用不可
+    assert!(!cache.can_reuse("", "u=1"));
+    assert!(!cache.can_reuse("u=1", "u=1"));
+
+    // 読込成功後は同一フィルタで再利用可（空フィードでもフィルタキー非空なら可）
+    cache.begin_reload();
+    cache.finish_reload_ok();
+    assert!(cache.can_reuse("u=1", "u=1"));
+    // フィルタ変更後は不一致のため再利用不可
+    assert!(!cache.can_reuse("u=1", "u=0"));
+    assert!(!cache.can_reuse("u=1", "u=1|cat=10"));
+    // フィルタキー空（リセット済み）は再利用不可
+    assert!(!cache.can_reuse("", "u=1"));
+
+    // 明示無効化（FeedUpdated・NG 更新・ブロック解除・show_shorts 変更・Lagged）後は再利用不可
+    cache.invalidate();
+    assert!(!cache.can_reuse("u=1", "u=1"));
+
+    // 進行中レース: begin_reload 後に invalidate が起きても、旧再取得完了で valid へ戻らないこと
+    cache.begin_reload();
+    cache.invalidate();
+    cache.finish_reload_ok();
+    assert!(!cache.can_reuse("u=1", "u=1"));
+
+    // 無効化後に開始した再取得が成功すれば再び有効化される
+    cache.begin_reload();
+    cache.finish_reload_ok();
+    assert!(cache.can_reuse("u=1", "u=1"));
+}
+
+/// FP-11: コールド `/feed` 遷移時の空フレーム通知遅延が追い越し・完了・タイムアウト・離脱で一貫すること。
+#[test]
+fn fp_11_pending_enter_notify_lifecycle() {
+    let mut cache = FeedSnapshotCacheState::default();
+    cache.set_pending_enter_notify(1);
+
+    // seq=2 に追い越された場合、seq=1 完了では通知消費せず seq=2 完了で消費する
+    assert!(!cache.take_pending_enter_notify_on_complete(1, 2));
+    assert!(cache.take_pending_enter_notify_on_complete(2, 2));
+    // 完了後は seq=1 の遅延タイマーが発火しても再通知しない
+    assert!(!cache.take_pending_enter_notify_on_timeout(1));
+
+    // タイムアウト発火は一致する seq のみ 1 回消費する
+    cache.set_pending_enter_notify(5);
+    assert!(!cache.take_pending_enter_notify_on_timeout(4));
+    assert!(cache.take_pending_enter_notify_on_timeout(5));
+    assert!(!cache.take_pending_enter_notify_on_timeout(5));
+
+    // タブ離脱やリセットで clear すると完了・タイムアウトとも通知しない
+    cache.set_pending_enter_notify(7);
+    cache.clear_pending_enter_notify();
+    assert!(!cache.take_pending_enter_notify_on_complete(7, 7));
+    assert!(!cache.take_pending_enter_notify_on_timeout(7));
+}
+
+/// FP-12: `feed_reload_is_unchanged` が一覧内容とページング状態・フィルタ一致を厳密判定すること。
+#[test]
+fn fp_12_feed_reload_unchanged_checks_items_and_pagination() {
+    let mk_item = |vid: &str, is_read: bool| FeedItem {
+        video_id: vid.to_string(),
+        channel_id: "UC1".to_string(),
+        channel_title: Some("Ch1".to_string()),
+        title: format!("Title {vid}"),
+        thumbnail_url: None,
+        published_at: Some("2025-01-01T00:00:00Z".to_string()),
+        kind: "video".to_string(),
+        is_read,
+        broadcast_state: None,
+        broadcast_start_ms: None,
+        description: None,
+    };
+    let cursor_a = ytb_core::model::FeedCursor {
+        published_at: Some("2025-01-01T00:00:00Z".to_string()),
+        video_id: "v1".to_string(),
+        is_live: false,
+    };
+    let cursor_b = ytb_core::model::FeedCursor {
+        published_at: Some("2025-01-01T00:00:00Z".to_string()),
+        video_id: "v2".to_string(),
+        is_live: false,
+    };
+    let items = vec![mk_item("v1", false)];
+    let items_read = vec![mk_item("v1", true)];
+
+    assert!(feed_reload_is_unchanged(
+        true,
+        &items,
+        &items,
+        Some(&cursor_a),
+        Some(&cursor_a),
+        true,
+        true,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+    ));
+    // フィルタ不一致
+    assert!(!feed_reload_is_unchanged(
+        false,
+        &items,
+        &items,
+        Some(&cursor_a),
+        Some(&cursor_a),
+        true,
+        true,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+    ));
+    // 既読状態変化
+    assert!(!feed_reload_is_unchanged(
+        true,
+        &items,
+        &items_read,
+        Some(&cursor_a),
+        Some(&cursor_a),
+        true,
+        true,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+    ));
+    // カーソル変化
+    assert!(!feed_reload_is_unchanged(
+        true,
+        &items,
+        &items,
+        Some(&cursor_a),
+        Some(&cursor_b),
+        true,
+        true,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+    ));
+    // has_more 変化
+    assert!(!feed_reload_is_unchanged(
+        true,
+        &items,
+        &items,
+        Some(&cursor_a),
+        Some(&cursor_a),
+        true,
+        false,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+    ));
 }

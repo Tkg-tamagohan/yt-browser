@@ -22,9 +22,12 @@ impl ShellView {
     // Phase 4-3c 共通動画行・関連動画パネル・コンテキストメニュー・一覧ショートカット
     // =========================================================================
 
-    pub(super) fn switch_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+    /// タブを切り替え、呼び出し側が直ちに `cx.notify()` すべきとき `true` を返す。
+    /// コールド `/feed` 遷移ではスナップショット到着（または上限タイマー）まで空フレーム通知を遅延するため `false`。
+    pub(super) fn switch_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) -> bool {
         let changed = self.active_tab != tab;
         self.active_tab = tab;
+        let mut should_notify_now = true;
         if tab != NavTab::Settings {
             // 非 /settings タブへ実際に遷移した際は離脱確認・運用確認モーダルの孤立残留を防ぐ
             self.settings_leave_target = None;
@@ -32,6 +35,9 @@ impl ShellView {
             self.settings_leave_modal_focus_index = 0;
             self.settings_ops_confirm_focus_index = 0;
             self.settings_leave_modal_focus_state.clear();
+        }
+        if tab != NavTab::Feed {
+            self.feed.clear_pending_enter_notify();
         }
         if changed {
             self.main_scroll_handle
@@ -50,8 +56,10 @@ impl ShellView {
                 self.refresh_all_open_related_video_actions(cx);
                 self.ensure_visible_related_thumbnails(cx);
             } else if tab == NavTab::Feed {
-                self.feed.initialized = true;
-                self.feed_enter_snapshot(cx);
+                let reused = self.feed.prepare_enter_feed();
+                let defer_empty_notify = !reused && self.feed.items.is_empty();
+                self.feed_enter_snapshot(defer_empty_notify, cx);
+                should_notify_now = !defer_empty_notify;
             } else if tab == NavTab::Search {
                 self.search.session.initialized = true;
                 self.search.session.prefetch_guard.clear();
@@ -62,6 +70,7 @@ impl ShellView {
                 self.settings_on_enter(cx);
             }
         }
+        should_notify_now
     }
 
     /// `RecvError::Lagged` 復帰時に `ShellView` が購読する全表示設定（`ui.theme`・`ui.density`・

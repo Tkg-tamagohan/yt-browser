@@ -163,6 +163,86 @@ pub struct FeedChannelDisplay {
     pub dd_kind: FeedDropdownKind,
 }
 
+/// `/feed` 再入場時の stale-while-revalidate スナップショット有効状態と
+/// コールド遷移時の空フレーム通知遅延を追跡する軽量状態機械。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FeedSnapshotCacheState {
+    epoch: u64,
+    pending_epoch: u64,
+    valid: bool,
+    pending_enter_notify_seq: Option<u64>,
+}
+
+impl FeedSnapshotCacheState {
+    pub(super) fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.valid = false;
+    }
+
+    pub(super) fn begin_reload(&mut self) {
+        self.pending_epoch = self.epoch;
+    }
+
+    pub(super) fn finish_reload_ok(&mut self) {
+        self.valid = self.pending_epoch == self.epoch;
+    }
+
+    pub(super) fn can_reuse(&self, items_filter_key: &str, current_filter_key: &str) -> bool {
+        self.valid && !items_filter_key.is_empty() && items_filter_key == current_filter_key
+    }
+
+    pub(super) fn set_pending_enter_notify(&mut self, seq: u64) {
+        self.pending_enter_notify_seq = Some(seq);
+    }
+
+    pub(super) fn take_pending_enter_notify_on_complete(
+        &mut self,
+        seq: u64,
+        latest_load_seq: u64,
+    ) -> bool {
+        seq == latest_load_seq && self.pending_enter_notify_seq.take().is_some()
+    }
+
+    pub(super) fn take_pending_enter_notify_on_timeout(&mut self, seq: u64) -> bool {
+        if self.pending_enter_notify_seq == Some(seq) {
+            self.pending_enter_notify_seq = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn clear_pending_enter_notify(&mut self) {
+        self.pending_enter_notify_seq = None;
+    }
+}
+
+/// 同一フィルタの再取得結果が現在表示中の一覧・ページング状態と完全一致するか判定する。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn feed_reload_is_unchanged(
+    same_filter: bool,
+    prev_items: &[FeedItem],
+    next_items: &[FeedItem],
+    prev_feed_cursor: Option<&FeedCursor>,
+    next_feed_cursor: Option<&FeedCursor>,
+    prev_feed_has_more: bool,
+    next_feed_has_more: bool,
+    prev_gap_boundary: Option<&FeedCursor>,
+    next_gap_boundary: Option<&FeedCursor>,
+    prev_deep_cursor: Option<&FeedCursor>,
+    next_deep_cursor: Option<&FeedCursor>,
+    prev_deep_has_more: bool,
+    next_deep_has_more: bool,
+) -> bool {
+    same_filter
+        && prev_items == next_items
+        && prev_feed_cursor == next_feed_cursor
+        && prev_feed_has_more == next_feed_has_more
+        && prev_gap_boundary == next_gap_boundary
+        && prev_deep_cursor == next_deep_cursor
+        && prev_deep_has_more == next_deep_has_more
+}
+
 /// `/feed` 画面の状態一式。
 pub struct FeedPageState {
     pub items: Vec<FeedItem>,
@@ -199,6 +279,8 @@ pub struct FeedPageState {
     /// チャンネル・カテゴリ一覧の再取得競合を防ぐ単調増加世代。
     pub meta_seq: u64,
     pub items_filter_key: String,
+    /// 直近スナップショットの SWR 再利用可否およびコールド遷移通知遅延状態。
+    snapshot_cache: FeedSnapshotCacheState,
     /// 初回データ読込を実行済みか。
     pub initialized: bool,
     /// 行アクション（お気に入り・プレイリスト・あとで見る）の状態。
@@ -277,6 +359,7 @@ impl FeedPageState {
             load_seq: 0,
             meta_seq: 0,
             items_filter_key: String::new(),
+            snapshot_cache: FeedSnapshotCacheState::default(),
             initialized: false,
             video_actions: VideoActionState::new(true),
             display_rows: Vec::new(),
@@ -417,11 +500,52 @@ impl FeedPageState {
         self.load_seq = self.load_seq.wrapping_add(1);
         self.reloading = true;
         self.loading_more = false;
+        self.snapshot_cache.begin_reload();
         (
             self.load_seq,
             self.build_filter(None),
             self.current_filter_key(),
         )
+    }
+
+    /// タブ外更新イベント・NG ルール変更・表示設定変更に伴い直近スナップショットキャッシュを無効化する。
+    pub fn invalidate_snapshot_cache(&mut self) {
+        self.snapshot_cache.invalidate();
+    }
+
+    /// `/feed` 再入場時に直近スナップショットを即時描画（SWR）へ再利用できるか判定する。
+    pub fn can_reuse_snapshot_on_enter(&self) -> bool {
+        self.snapshot_cache
+            .can_reuse(&self.items_filter_key, &self.current_filter_key())
+    }
+
+    /// `/feed` 遷移前の準備を行い、直近スナップショットを再利用できれば `true` を返す。
+    /// 無効化済みまたはフィルタ不一致時は古い一覧の誤表示を防ぐため表示中一覧キャッシュを消去する。
+    pub fn prepare_enter_feed(&mut self) -> bool {
+        self.initialized = true;
+        if self.can_reuse_snapshot_on_enter() {
+            return true;
+        }
+        self.clear_items_state();
+        false
+    }
+
+    pub fn set_pending_enter_notify(&mut self, seq: u64) {
+        self.snapshot_cache.set_pending_enter_notify(seq);
+    }
+
+    pub fn take_pending_enter_notify_on_complete(&mut self, seq: u64) -> bool {
+        self.snapshot_cache
+            .take_pending_enter_notify_on_complete(seq, self.load_seq)
+    }
+
+    pub fn take_pending_enter_notify_on_timeout(&mut self, seq: u64) -> bool {
+        self.snapshot_cache
+            .take_pending_enter_notify_on_timeout(seq)
+    }
+
+    pub fn clear_pending_enter_notify(&mut self) {
+        self.snapshot_cache.clear_pending_enter_notify();
     }
 
     /// 次ページ追記（「さらに読み込む」）を発火してよい状態か。
@@ -461,6 +585,7 @@ impl FeedPageState {
         if seq != self.meta_seq {
             return false;
         }
+        let old_filter_key = self.current_filter_key();
         if let Some(fc) = &self.filter_channel {
             if let Some(updated) = channels.iter().find(|c| c.channel_id == fc.channel_id) {
                 self.filter_channel = Some(updated.clone());
@@ -474,6 +599,16 @@ impl FeedPageState {
             &mut self.sub_category,
             &categories,
         );
+        let new_filter_key = self.current_filter_key();
+        if old_filter_key != new_filter_key {
+            self.invalidate_snapshot_cache();
+        }
+        if old_filter_key == new_filter_key
+            && self.channels == channels
+            && self.categories == categories
+        {
+            return false;
+        }
         self.channels = channels;
         self.categories = categories;
         self.rebuild_channel_cache();
@@ -491,6 +626,7 @@ impl FeedPageState {
             return FeedReloadApplyResult::Stale;
         }
         self.reloading = false;
+        self.snapshot_cache.finish_reload_ok();
         let same_filter = filter_key == self.items_filter_key;
         let merged = merge_feed_reload(FeedReloadParams {
             res,
@@ -503,6 +639,23 @@ impl FeedPageState {
             prev_deep_has_more: self.deep_has_more,
             page_size: None,
         });
+        if feed_reload_is_unchanged(
+            same_filter,
+            &self.items,
+            &merged.items,
+            self.feed_cursor.as_ref(),
+            merged.feed_cursor.as_ref(),
+            self.feed_has_more,
+            merged.feed_has_more,
+            self.gap_boundary.as_ref(),
+            merged.gap_boundary.as_ref(),
+            self.deep_cursor.as_ref(),
+            merged.deep_cursor.as_ref(),
+            self.deep_has_more,
+            merged.deep_has_more,
+        ) {
+            return FeedReloadApplyResult::Unchanged;
+        }
         self.items = merged.items;
         self.feed_cursor = merged.feed_cursor;
         self.feed_has_more = merged.feed_has_more;
@@ -653,8 +806,7 @@ impl FeedPageState {
             .update(cx, |inp, cx| inp.set_theme(theme, cx));
     }
 
-    /// M6 計測用に表示済みフィード一覧をクリアして再読込可能な状態へ戻す。
-    pub fn reset_for_m6_run(&mut self) {
+    fn clear_items_state(&mut self) {
         self.items.clear();
         self.display_rows.clear();
         self.row_displays.clear();
@@ -670,6 +822,13 @@ impl FeedPageState {
         self.items_filter_key.clear();
         self.prefetch_guard.clear();
         self.list_scroll_handle = UniformListScrollHandle::new();
+    }
+
+    /// M6 計測用に表示済みフィード一覧とスナップショットキャッシュをクリアして再読込可能な状態へ戻す。
+    pub fn reset_for_m6_run(&mut self) {
+        self.invalidate_snapshot_cache();
+        self.clear_pending_enter_notify();
+        self.clear_items_state();
     }
 
     /// `data_import` 後の全再同期向けに選択フィルタ・一覧・カーソルを初期化する。

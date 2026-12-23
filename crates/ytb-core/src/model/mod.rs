@@ -279,7 +279,7 @@ pub struct DepStatus {
 }
 
 /// `channels` テーブルの 1 行（設計書 §8）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
     pub channel_id: String,
@@ -293,7 +293,7 @@ pub struct Channel {
 /// `categories` テーブルの 1 行（設計書 §8）。
 /// エクスポート/インポートのダンプ形式でも使うため Deserialize も持つ
 /// （FR-62、仕様決定 CM）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Category {
     pub id: i64,
@@ -303,7 +303,7 @@ pub struct Category {
 
 /// `list_feed` のページングカーソル（FR-25、仕様決定 AR）。
 /// 前ページの末尾行を指し、この行の次（より古い側）から続きを返す。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedCursor {
     /// 末尾行の投稿日時。NULL 群（投稿日時なし、末尾側に並ぶ）の
@@ -354,7 +354,7 @@ pub struct BackfillOutcome {
 }
 
 /// `videos` テーブルの 1 行（設計書 §8）。`list_feed` の返却型。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedItem {
     pub video_id: String,
