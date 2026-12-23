@@ -43,6 +43,7 @@ from .summary import (
     summarize_m3_run,
     summarize_m4_run,
     summarize_m5_window,
+    summarize_m6_data_ready_records,
     summarize_m6_records,
     summarize_process_tree_samples,
     summarize_queue_switch_run,
@@ -486,6 +487,9 @@ def measure_m3(
         "status": "ok",
         "ready_phase": ready_phase,
         "runs": per_run,
+        "median_tracing_ready_ms": median_or_none(
+            [r["tracing_ready_ms"] for r in per_run if r["tracing_ready_ms"] is not None]
+        ),
         "median_setup_start_ms": median_or_none(
             [r["setup_start_ms"] for r in per_run if r["setup_start_ms"] is not None]
         ),
@@ -1092,12 +1096,32 @@ def _aggregate_multi_play_runs(
             if isinstance((r.get(section) or {}).get(key), (int, float))
         ]
 
+    resolutions = list(
+        dict.fromkeys(
+            res
+            for r in ok_runs
+            for res in ((r.get("drops") or {}).get("video_resolutions") or [])
+            if isinstance(res, str) and res
+        )
+    )
+    codecs = list(
+        dict.fromkeys(
+            c
+            for r in ok_runs
+            for c in ((r.get("drops") or {}).get("codecs") or [])
+            if isinstance(c, str) and c
+        )
+    )
     return {
         "status": "ok",
         "backend": backend,
         "videos": video_ids,
         "window_count": len(video_ids),
         "duration_sec": duration_sec,
+        "video_resolutions": resolutions,
+        "video_resolution": ",".join(resolutions) if resolutions else None,
+        "codecs": codecs,
+        "codec": ",".join(codecs) if codecs else None,
         "runs": per_run,
         "median_system_cpu_pct": median_or_none(_vals("tree", "median_system_cpu_pct")),
         "median_core_cpu_pct": median_or_none(_vals("tree", "median_core_cpu_pct")),
@@ -1314,6 +1338,7 @@ def measure_m6(
             _kill_perf_tree(proc)
 
         durations = summarize_m6_records(records)
+        data_ready_durations = summarize_m6_data_ready_records(records)
         had_error = any(
             r.get("event") == "startup" and (r.get("data") or {}).get("phase") == "m6_error"
             for r in records
@@ -1323,6 +1348,7 @@ def measure_m6(
                 "status": "error",
                 "item_count": item_count,
                 "runs_ms": durations,
+                "runs_data_ready_ms": data_ready_durations,
                 "error": (
                     f"M6 計測失敗 (reached={reached}, had_error={had_error}, "
                     f"samples={len(durations)}/{runs}, exit_code={exit_code})"
@@ -1333,6 +1359,8 @@ def measure_m6(
         "status": "ok",
         "item_count": item_count,
         "runs_ms": durations,
+        "runs_data_ready_ms": data_ready_durations,
+        "median_data_ready_ms": median_or_none(data_ready_durations),
         "median_render_ms": median_or_none(durations),
     }
 

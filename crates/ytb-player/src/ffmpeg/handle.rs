@@ -294,6 +294,7 @@ impl VideoPlaybackHandle {
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
             live_pts_anchor: live_pts_anchor.clone(),
         };
+        let codec_name = stream.parameters.id().name();
         let _ = forward_capacity_bytes;
         let shared = Arc::new(
             VideoPlaybackShared::with_frame_capacities(
@@ -302,6 +303,7 @@ impl VideoPlaybackHandle {
                 cache_capacity_bytes,
                 queue_capacity,
             )
+            .with_codec_name(codec_name)
             .with_live_pts_anchor(live_pts_anchor),
         );
         shared.set_pixel_format(initial_pixel_format);
@@ -365,6 +367,7 @@ impl VideoPlaybackHandle {
             pts_origin_seconds: pts_origin_seconds.unwrap_or_else(|| demuxer.origin_seconds()),
             live_pts_anchor: live_pts_anchor.clone(),
         };
+        let codec_name = stream.parameters.id().name();
         let _ = forward_capacity_bytes;
         let shared = Arc::new(
             VideoPlaybackShared::with_frame_capacities(
@@ -373,6 +376,7 @@ impl VideoPlaybackHandle {
                 cache_capacity_bytes,
                 cpu_video_queue_capacity(params),
             )
+            .with_codec_name(codec_name)
             .with_live_pts_anchor(live_pts_anchor),
         );
         shared.set_pixel_format(initial_pixel_format);

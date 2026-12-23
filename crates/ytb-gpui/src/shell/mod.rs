@@ -16,6 +16,7 @@ mod init;
 mod library;
 mod overlays;
 mod perf;
+pub(crate) use perf::{UiFramePerfGuard, UiFramePerfHandle};
 mod player;
 mod queue;
 mod scroll;
@@ -191,6 +192,7 @@ pub struct ShellInit {
     pub initial_density: Density,
     pub initial_ui_font: UiFontFamily,
     pub initial_lang: Language,
+    pub ui_frame_perf: Option<UiFramePerfGuard>,
 }
 
 struct ChatPanelState {
@@ -281,7 +283,10 @@ struct M6BenchState {
 
 enum M6BenchPhase {
     HomeFrame,
-    FeedData { started_at: Instant },
+    FeedData {
+        started_at: Instant,
+        data_ready_ms: Option<f64>,
+    },
     FeedPainted,
 }
 
@@ -928,13 +933,13 @@ impl Render for ShellView {
 
         if let (Some(perf), Some(frame_start)) = (&self.ui_frame_perf, ui_frame_start) {
             let render_us = frame_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            if let Ok(mut tracker) = perf.tracker.try_borrow_mut() {
+            if let Ok(mut tracker) = perf.tracker.try_lock() {
                 tracker.record_render(render_us);
             }
-            let tracker = Rc::clone(&perf.tracker);
+            let tracker = Arc::clone(&perf.tracker);
             window.on_next_frame(move |_window, _cx| {
                 let total_us = frame_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                if let Ok(mut guard) = tracker.try_borrow_mut() {
+                if let Ok(mut guard) = tracker.try_lock() {
                     guard.record_frame_complete(total_us);
                 }
             });

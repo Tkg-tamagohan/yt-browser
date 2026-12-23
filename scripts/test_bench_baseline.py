@@ -51,7 +51,12 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertEqual(m2["total_body_bytes"], 2000)
         self.assertEqual(m2["total_content_length_bytes"], 2000)
 
+        records.insert(
+            0,
+            {"event": "startup", "ts_ms": 5.2, "data": {"phase": "tracing_ready", "elapsed_ms": 5.2}},
+        )
         m3 = bench_baseline.summarize_m3_run(records)
+        self.assertEqual(m3["tracing_ready_ms"], 5.2)
         self.assertEqual(m3["setup_start_ms"], 10.0)
         self.assertEqual(m3["db_ready_ms"], 42.5)
         self.assertEqual(m3["setup_done_ms"], 95.0)
@@ -181,11 +186,14 @@ class TestBenchBaseline(unittest.TestCase):
 
         # 3. M6 レコード抽出と早期終了プロセスの fail-closed 検出
         m6_recs = [
+            {"event": "startup", "ts_ms": 90.0, "data": {"phase": "m6_feed_data_ready", "client_ms": 11.2}},
             {"event": "startup", "ts_ms": 100.0, "data": {"phase": "m6_feed_render", "client_ms": 120.5}},
+            {"event": "startup", "ts_ms": 190.0, "data": {"phase": "m6_feed_data_ready", "client_ms": 9.8}},
             {"event": "startup", "ts_ms": 200.0, "data": {"phase": "m6_feed_render", "client_ms": 110.0}},
             {"event": "startup", "ts_ms": 250.0, "data": {"phase": "m6_done", "client_ms": None}},
         ]
         self.assertEqual(bench_baseline.summarize_m6_records(m6_recs), [120.5, 110.0])
+        self.assertEqual(bench_baseline.summarize_m6_data_ready_records(m6_recs), [11.2, 9.8])
 
         with tempfile.TemporaryDirectory() as td:
             missing_log = Path(td) / "none.jsonl"
@@ -361,14 +369,18 @@ class TestBenchBaseline(unittest.TestCase):
         self.assertFalse(qs["had_error"])
 
         fd_records = [
-            {"event": "frame_drop_snapshot", "ts_ms": 1000.0, "data": {"instance_id": 1, "phase": "start", "frame_drop_count": 2, "fps": 60.0, "time_pos": 5.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 1000.0, "data": {"instance_id": 1, "phase": "start", "frame_drop_count": 2, "fps": 60.0, "time_pos": 5.0, "video_resolution": "3840x2160", "codec": "av1"}},
             {"event": "frame_drop_snapshot", "ts_ms": 1001.0, "data": {"instance_id": 2, "phase": "start", "frame_drop_count": 0, "fps": 60.0, "time_pos": 4.0}},
-            {"event": "frame_drop_snapshot", "ts_ms": 31000.0, "data": {"instance_id": 1, "phase": "end", "frame_drop_count": 8, "fps": 60.0, "time_pos": 35.0}},
-            {"event": "frame_drop_snapshot", "ts_ms": 31001.0, "data": {"instance_id": 2, "phase": "end", "frame_drop_count": 3, "fps": 60.0, "time_pos": 34.0}},
+            {"event": "frame_drop_snapshot", "ts_ms": 31000.0, "data": {"instance_id": 1, "phase": "end", "frame_drop_count": 8, "fps": 60.0, "time_pos": 35.0, "video_resolution": "3840x2160", "codec": "av1"}},
+            {"event": "frame_drop_snapshot", "ts_ms": 31001.0, "data": {"instance_id": 2, "phase": "end", "frame_drop_count": 3, "fps": 60.0, "time_pos": 34.0, "video_resolution": "1920x1080", "codec": "vp9"}},
         ]
         fd = bench_baseline.summarize_frame_drop_snapshots(fd_records)
         self.assertEqual(fd["valid_window_count"], 2)
         self.assertEqual(fd["total_delta_drops"], 9)
+        self.assertEqual(fd["video_resolutions"], ["3840x2160", "1920x1080"])
+        self.assertEqual(fd["video_resolution"], "3840x2160,1920x1080")
+        self.assertEqual(fd["codecs"], ["av1", "vp9"])
+        self.assertEqual(fd["codec"], "av1,vp9")
         # 9 / (60 * 30 * 2) * 100 = 0.25%
         self.assertAlmostEqual(fd["overall_drop_rate_pct"], 0.25, places=3)
         self.assertIsNone(bench_baseline.compute_frame_drop_rate_pct(0, 5, 60.0, 10.0, 10.0))

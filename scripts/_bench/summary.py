@@ -69,6 +69,7 @@ def summarize_m2_logs(records: list[dict[str, Any]]) -> dict[str, Any]:
 def summarize_m3_run(records: list[dict[str, Any]]) -> dict[str, float | None]:
     """1 回の起動ログから各起動フェーズの初回経過 ms を抽出する。"""
     phases: dict[str, float | None] = {
+        "tracing_ready_ms": None,
         "setup_start_ms": None,
         "db_ready_ms": None,
         "setup_done_ms": None,
@@ -77,6 +78,7 @@ def summarize_m3_run(records: list[dict[str, Any]]) -> dict[str, float | None]:
         "first_frame_ms": None,
     }
     key_map = {
+        "tracing_ready": "tracing_ready_ms",
         "setup_start": "setup_start_ms",
         "db_ready": "db_ready_ms",
         "setup_done": "setup_done_ms",
@@ -172,6 +174,20 @@ def summarize_m6_records(records: list[dict[str, Any]]) -> list[float]:
     return durations
 
 
+def summarize_m6_data_ready_records(records: list[dict[str, Any]]) -> list[float]:
+    """`m6_feed_data_ready` レコード群から VSync 非量子化のデータ到着時間（ms）を抽出する。"""
+    durations: list[float] = []
+    for rec in records:
+        if rec.get("event") != "startup":
+            continue
+        data = rec.get("data") or {}
+        if data.get("phase") == "m6_feed_data_ready":
+            cval = data.get("client_ms")
+            if isinstance(cval, (int, float)):
+                durations.append(round(float(cval), 3))
+    return durations
+
+
 def summarize_queue_switch_run(records: list[dict[str, Any]]) -> dict[str, Any]:
     """連続再生キュー次項目切替（`queue_switch_loaded`）レコードから TTFF を抽出する。"""
     ttff_ms: float | None = None
@@ -255,6 +271,14 @@ def summarize_frame_drop_snapshots(records: list[dict[str, Any]]) -> dict[str, A
         e_pos = e.get("time_pos")
         fps_candidates = [v for v in (e.get("fps"), s.get("fps")) if isinstance(v, (int, float)) and v > 0]
         fps = float(fps_candidates[0]) if fps_candidates else None
+        resolution = next(
+            (v.strip() for v in (e.get("video_resolution"), s.get("video_resolution")) if isinstance(v, str) and v.strip()),
+            None,
+        )
+        codec = next(
+            (v.strip() for v in (e.get("codec"), s.get("codec")) if isinstance(v, str) and v.strip()),
+            None,
+        )
         rate = compute_frame_drop_rate_pct(s_drops, e_drops, fps, s_pos, e_pos)
         delta_drops = (
             max(0, int(e_drops) - int(s_drops))
@@ -279,9 +303,19 @@ def summarize_frame_drop_snapshots(records: list[dict[str, Any]]) -> dict[str, A
                 "fps": round(fps, 3) if fps is not None else None,
                 "delta_time_pos_sec": delta_pos,
                 "drop_rate_pct": rate,
+                "video_resolution": resolution,
+                "codec": codec,
             }
         )
 
+    resolutions = list(
+        dict.fromkeys(
+            w["video_resolution"] for w in windows if isinstance(w.get("video_resolution"), str)
+        )
+    )
+    codecs = list(
+        dict.fromkeys(w["codec"] for w in windows if isinstance(w.get("codec"), str))
+    )
     overall_rate = (
         round((total_delta_drops / max(1.0, total_expected_frames)) * 100.0, 4)
         if valid_drop_rates and total_expected_frames > 0.0
@@ -291,6 +325,10 @@ def summarize_frame_drop_snapshots(records: list[dict[str, Any]]) -> dict[str, A
         "window_count": len(windows),
         "valid_window_count": len(valid_drop_rates),
         "windows": windows,
+        "video_resolutions": resolutions,
+        "video_resolution": ",".join(resolutions) if resolutions else None,
+        "codecs": codecs,
+        "codec": ",".join(codecs) if codecs else None,
         "total_delta_drops": total_delta_drops if valid_drop_rates else None,
         "total_expected_frames": round(total_expected_frames, 2) if valid_drop_rates else None,
         "overall_drop_rate_pct": overall_rate,

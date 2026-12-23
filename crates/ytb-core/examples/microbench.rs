@@ -11,12 +11,14 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use ytb_core::db::{Db, NewVideo, SubscribeArgs};
 use ytb_core::diag::Masker;
 use ytb_core::feed::parse_atom;
 use ytb_core::filter::Matcher;
 use ytb_core::model::{FeedFilter, Filter, VideoRef};
+use ytb_core::mpv::decode_ipc_line;
 
 struct BenchConfig {
     filter: Option<String>,
@@ -281,28 +283,90 @@ fn build_seeded_export_db() -> (TempDbGuard, Db) {
     (guard, db)
 }
 
-fn parse_ipc_line_baseline(line: &str) -> Option<(u64, String, Value)> {
-    let v = serde_json::from_str::<Value>(line).ok()?;
-    let Value::Object(mut map) = v else {
-        return None;
-    };
-    if let Some(req_id) = map.get("request_id").and_then(Value::as_u64) {
-        let data = map.remove("data").unwrap_or(Value::Null);
-        return Some((req_id, "response".to_string(), data));
-    }
-    match map.get("event").and_then(Value::as_str) {
-        Some("property-change") => {
-            let id = map.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let name = match map.remove("name") {
-                Some(Value::String(s)) => s,
-                _ => String::new(),
+fn build_seeded_search_db() -> (TempDbGuard, Db) {
+    let (guard, db) = build_seeded_db();
+    let pl = db
+        .playlist_create("Bench Search Playlist")
+        .expect("microbench 検索用プレイリスト作成に成功すること");
+    let conn = Connection::open(&guard.path).expect("microbench シード用 SQLite を開けること");
+    let tx = conn
+        .unchecked_transaction()
+        .expect("microbench シードトランザクション開始に成功すること");
+    {
+        let mut hist_stmt = tx
+            .prepare(
+                "INSERT INTO watch_history
+                 (video_id, title, channel_id, channel_title, position_sec, duration_sec, last_watched_at, completed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .expect("watch_history INSERT を準備できること");
+        for idx in 0..10_000usize {
+            let video_id = if idx < 500 {
+                format!("vidB{idx:07}")
+            } else {
+                format!("vidH{idx:07}")
             };
-            let data = map.remove("data").unwrap_or(Value::Null);
-            Some((id, name, data))
+            let title = if idx % 10 == 0 {
+                format!("Rust Optimization 解説 #{idx}")
+            } else if idx % 3 == 0 {
+                format!("Bench Video Title #{idx} Rust Optimization")
+            } else {
+                format!("General Archive Video #{idx}")
+            };
+            let ch_idx = idx % 20;
+            let ch_id = format!("UCbenchChannel{ch_idx:010}");
+            let ch_title = format!("Bench Channel {ch_idx}");
+            let day = (idx / 360) % 28 + 1;
+            let hour = (idx / 60) % 24;
+            let min = idx % 60;
+            let last_watched = format!("2026-11-{day:02}T{hour:02}:{min:02}:00Z");
+            hist_stmt
+                .execute(params![
+                    video_id,
+                    title,
+                    ch_id,
+                    ch_title,
+                    (idx % 600) as i64,
+                    600i64,
+                    last_watched,
+                    i64::from(idx % 4 == 0),
+                ])
+                .expect("watch_history 行を投入できること");
         }
-        Some(name) => Some((0, name.to_string(), Value::Object(map))),
-        None => None,
     }
+    {
+        let mut fav_stmt = tx
+            .prepare("INSERT OR IGNORE INTO favorites (video_id, added_at) VALUES (?1, ?2)")
+            .expect("favorites INSERT を準備できること");
+        let mut wl_stmt = tx
+            .prepare("INSERT OR IGNORE INTO watch_later (video_id, added_at) VALUES (?1, ?2)")
+            .expect("watch_later INSERT を準備できること");
+        let mut pl_stmt = tx
+            .prepare(
+                "INSERT OR IGNORE INTO playlist_items (playlist_id, video_id, position)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .expect("playlist_items INSERT を準備できること");
+        for idx in 0..500usize {
+            let vid = format!("vidB{idx:07}");
+            let ts = format!("2026-11-{:02}T12:{:02}:00Z", (idx % 28) + 1, idx % 60);
+            if idx < 250 {
+                fav_stmt
+                    .execute(params![vid, ts])
+                    .expect("favorites 行を投入できること");
+            } else {
+                wl_stmt
+                    .execute(params![vid, ts])
+                    .expect("watch_later 行を投入できること");
+            }
+            pl_stmt
+                .execute(params![pl.id, vid, idx as i64])
+                .expect("playlist_items 行を投入できること");
+        }
+    }
+    tx.commit()
+        .expect("microbench 10,000 件シードをコミットできること");
+    (guard, db)
 }
 
 fn main() {
@@ -334,8 +398,8 @@ fn main() {
         results.push(r);
     }
 
-    // 2. Db::feed_list_filtered (500 件フィード走査 + NG 述語評価)
-    if cfg.matches("db_feed_list_filtered") {
+    // 2. Db::feed_list_filtered / Db::feed_enter_snapshot (500 件フィード走査 + NG 述語評価)
+    if cfg.matches("db_feed_list_filtered") || cfg.matches("db_feed_enter_snapshot") {
         let (_guard, db) = build_seeded_db();
         let filter = FeedFilter::default();
         if let Some(r) = run_bench("db_feed_list_filtered", &cfg, 1, || {
@@ -350,6 +414,22 @@ fn main() {
                 })
                 .expect("feed_list_filtered に成功すること");
             black_box(items.len());
+        }) {
+            results.push(r);
+        }
+        // 本番経路: v.description 非取得（need_desc = false）で単一 WAL スナップショット取得
+        if let Some(r) = run_bench("db_feed_enter_snapshot", &cfg, 1, || {
+            let snap = db
+                .feed_enter_snapshot(black_box(&filter), true, 500, false, |item, desc| {
+                    !matcher.is_video_ng(
+                        &item.title,
+                        item.channel_title.as_deref(),
+                        Some(&item.channel_id),
+                        desc,
+                    )
+                })
+                .expect("feed_enter_snapshot に成功すること");
+            black_box(snap.items.len());
         }) {
             results.push(r);
         }
@@ -398,7 +478,7 @@ fn main() {
     ];
     if let Some(r) = run_bench("ipc_line_deserialize", &cfg, 100, || {
         for line in &ipc_lines {
-            black_box(parse_ipc_line_baseline(black_box(line)));
+            let _ = black_box(decode_ipc_line(black_box(line)));
         }
     }) {
         results.push(r);
@@ -410,6 +490,36 @@ fn main() {
         if let Some(r) = run_bench("db_export_dump_100pl", &cfg, 1, || {
             let dump = db.export_dump().expect("export_dump に成功すること");
             black_box(dump);
+        }) {
+            results.push(r);
+        }
+    }
+
+    // 7. 10,000 件規模の history_list(query) および library_search(query)（4 クエリ合算）
+    if cfg.matches("db_history_list_query_10k_4q") || cfg.matches("db_library_search_10k_4q") {
+        let (_guard, db) = build_seeded_search_db();
+        let queries = ["Rust", "Optimization", "解説", "zzznomatch"];
+        if let Some(r) = run_bench("db_history_list_query_10k_4q", &cfg, 1, || {
+            let mut total = 0usize;
+            for q in &queries {
+                let page = db
+                    .history_list(None, Some(black_box(*q)), 50)
+                    .expect("history_list(query) に成功すること");
+                total += page.items.len();
+            }
+            black_box(total);
+        }) {
+            results.push(r);
+        }
+        if let Some(r) = run_bench("db_library_search_10k_4q", &cfg, 1, || {
+            let mut total = 0usize;
+            for q in &queries {
+                let items = db
+                    .library_search(black_box(*q), 200)
+                    .expect("library_search に成功すること");
+                total += items.len();
+            }
+            black_box(total);
         }) {
             results.push(r);
         }

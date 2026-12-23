@@ -2,9 +2,7 @@
 //!
 //! 兄弟モジュールへの直接参照を避け、`ShellView` の実装メソッド経由で連携する。
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{M6BenchPhase, M6BenchState, ShellView};
 
@@ -175,26 +173,43 @@ fn append_ui_frames_perf_file(line: &str) {
     }
 }
 
-pub(super) struct UiFramePerfGuard {
-    pub(super) tracker: Rc<RefCell<UiFramePerfTracker>>,
+#[derive(Clone)]
+pub(crate) struct UiFramePerfHandle {
+    tracker: Arc<Mutex<UiFramePerfTracker>>,
+}
+
+impl UiFramePerfHandle {
+    pub(crate) fn flush(&self, reason: &'static str) {
+        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.flush(reason);
+    }
+}
+
+pub(crate) struct UiFramePerfGuard {
+    pub(super) tracker: Arc<Mutex<UiFramePerfTracker>>,
 }
 
 impl UiFramePerfGuard {
-    fn from_env() -> Option<Self> {
+    pub(crate) fn from_env() -> Option<Self> {
         if !ui_frames_perf_enabled() {
             return None;
         }
         Some(Self {
-            tracker: Rc::new(RefCell::new(UiFramePerfTracker::new())),
+            tracker: Arc::new(Mutex::new(UiFramePerfTracker::new())),
         })
+    }
+
+    pub(crate) fn handle(&self) -> UiFramePerfHandle {
+        UiFramePerfHandle {
+            tracker: Arc::clone(&self.tracker),
+        }
     }
 }
 
 impl Drop for UiFramePerfGuard {
     fn drop(&mut self) {
-        if let Ok(mut tracker) = self.tracker.try_borrow_mut() {
-            tracker.flush("shutdown");
-        }
+        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.flush("shutdown");
     }
 }
 
@@ -227,17 +242,11 @@ impl ShellView {
         init_m6_bench_state(isolated_perf)
     }
 
-    /// `YB_PERF_UI_FRAMES=1` 有効時に UI フレーム計測ガードを初期化する。
-    pub(super) fn init_ui_frame_perf() -> Option<UiFramePerfGuard> {
-        UiFramePerfGuard::from_env()
-    }
-
     /// `YB_PERF_UI_FRAMES=1` 有効時、ベンチマーク区切り等で UI フレーム集計を明示フラッシュする。
     pub(super) fn flush_ui_frame_perf(&self, reason: &'static str) {
         if let Some(perf) = &self.ui_frame_perf {
-            if let Ok(mut tracker) = perf.tracker.try_borrow_mut() {
-                tracker.flush(reason);
-            }
+            let mut tracker = perf.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.flush(reason);
         }
     }
 }
@@ -275,5 +284,29 @@ mod tests {
             parsed["frame_complete_ms"]["count"].as_u64(),
             Some(UI_FRAME_PERF_INLINE_FLUSH_INTERVAL)
         );
+    }
+
+    #[test]
+    fn ui_frame_perf_handle_flushes_from_worker_thread_and_dedups_shutdown() {
+        let guard = UiFramePerfGuard {
+            tracker: Arc::new(Mutex::new(UiFramePerfTracker::new())),
+        };
+        let handle = guard.handle();
+        {
+            let mut tracker = guard.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.record_render(1_500);
+            tracker.record_frame_complete(7_200);
+        }
+        std::thread::spawn(move || {
+            handle.flush("multi_play_done");
+        })
+        .join()
+        .expect("ワーカースレッドでの flush が成功すること");
+        {
+            let tracker = guard.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(tracker.last_flushed_render_count, 1);
+            assert_eq!(tracker.last_flushed_frame_count, 1);
+        }
+        drop(guard);
     }
 }

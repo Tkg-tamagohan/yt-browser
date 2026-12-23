@@ -56,14 +56,24 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
     m3 = metrics.get("m3")
     if m3:
         if m3.get("median_first_frame_ms") is not None:
+            tr_part = (
+                f"tracing_ready {m3.get('median_tracing_ready_ms')} ms / "
+                if m3.get("median_tracing_ready_ms") is not None
+                else ""
+            )
             val = (
                 f"first_frame {m3.get('median_first_frame_ms')} ms "
-                f"(db_ready {m3.get('median_db_ready_ms')} ms / setup_done {m3.get('median_setup_done_ms')} ms)"
+                f"({tr_part}db_ready {m3.get('median_db_ready_ms')} ms / setup_done {m3.get('median_setup_done_ms')} ms)"
             )
         elif m3.get("median_dom_content_loaded_ms") is not None:
+            tr_part = (
+                f"tracing_ready {m3.get('median_tracing_ready_ms')} ms / "
+                if m3.get("median_tracing_ready_ms") is not None
+                else ""
+            )
             val = (
                 f"DOMContentLoaded {m3.get('median_dom_content_loaded_ms')} ms "
-                f"(db_ready {m3.get('median_db_ready_ms')} ms / setup_done {m3.get('median_setup_done_ms')} ms)"
+                f"({tr_part}db_ready {m3.get('median_db_ready_ms')} ms / setup_done {m3.get('median_setup_done_ms')} ms)"
             )
         else:
             val = "-"
@@ -90,11 +100,15 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
 
     m6 = metrics.get("m6")
     if m6:
-        val = (
-            f"{m6.get('median_render_ms')} ms"
-            if m6.get("median_render_ms") is not None
-            else "-"
-        )
+        if m6.get("median_render_ms") is not None:
+            dr_part = (
+                f" (feed_data_ready {m6.get('median_data_ready_ms')} ms)"
+                if m6.get("median_data_ready_ms") is not None
+                else ""
+            )
+            val = f"{m6.get('median_render_ms')} ms{dr_part}"
+        else:
+            val = "-"
         row("M6", m6, val, m6.get("error") or f"items={m6.get('item_count')}, runs={len(m6.get('runs_ms') or [])}")
 
     m7 = metrics.get("m7")
@@ -159,7 +173,11 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
                     )
                 else:
                     val = "-"
-                row(f"{prefix}{label}", pm, val, pm.get("reason") or pm.get("error") or f"windows={pm.get('window_count')}")
+                fmt_parts = [p for p in (pm.get("video_resolution"), pm.get("codec")) if p]
+                default_note = f"windows={pm.get('window_count')}"
+                if fmt_parts:
+                    default_note += f", {' '.join(fmt_parts)}"
+                row(f"{prefix}{label}", pm, val, pm.get("reason") or pm.get("error") or default_note)
 
     _append_phase4b_rows(metrics)
 

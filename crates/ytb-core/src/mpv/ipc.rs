@@ -761,39 +761,50 @@ struct PropertyChangeLine<'a> {
     data: Option<IpcPropData>,
 }
 
-fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mutex<PendingMap>>) {
+#[derive(Debug)]
+pub enum DecodedIpcLine {
+    /// コマンド応答（`request_id` 付き）。
+    Response {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
+    /// イベント通知（`property-change` ゼロコピー高速経路または一般イベント）。
+    Event(IpcEvent),
+    /// 解釈対象外（非オブジェクト JSON や `event`/`request_id` 不在）。
+    Ignored,
+    /// JSON として解釈不能な行。
+    InvalidJson,
+}
+
+/// 本番 IPC リーダと同一のデコード経路（`PropertyChangeLine` 高速経路 + `Value` フォールバック）。
+pub fn decode_ipc_line(line: &str) -> DecodedIpcLine {
     if line.contains("\"property-change\"") {
         if let Ok(msg) = serde_json::from_str::<PropertyChangeLine<'_>>(line) {
             if msg.request_id.is_none() && msg.event.as_deref() == Some("property-change") {
-                let ev = IpcEvent::PropertyChange {
+                return DecodedIpcLine::Event(IpcEvent::PropertyChange {
                     id: msg.id.unwrap_or(0),
                     name: msg.name.map(Cow::into_owned).unwrap_or_default(),
                     data: msg.data.unwrap_or(IpcPropData::Null),
-                };
-                if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = events.try_send(ev) {
-                    tracing::warn!("mpv IPC イベントチャネルが満杯のためイベントを破棄");
-                }
-                return;
+                });
             }
         }
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else {
-        tracing::debug!(line_len = line.len(), "mpv IPC: 解釈不能な行をスキップ");
-        return;
+        return DecodedIpcLine::InvalidJson;
     };
     let Value::Object(mut map) = v else {
-        return;
+        return DecodedIpcLine::Ignored;
     };
     // コマンド応答は request_id を持つ
     if let Some(req_id) = map.get("request_id").and_then(Value::as_u64) {
-        if let Some(tx) = lock(pending).remove(&req_id) {
-            let result = match map.get("error").and_then(Value::as_str) {
-                Some("success") | None => Ok(map.remove("data").unwrap_or(Value::Null)),
-                Some(err) => Err(IpcError::Mpv(err.to_string())),
-            };
-            let _ = tx.send(result);
-        }
-        return;
+        let result = match map.get("error").and_then(Value::as_str) {
+            Some("success") | None => Ok(map.remove("data").unwrap_or(Value::Null)),
+            Some(err) => Err(err.to_string()),
+        };
+        return DecodedIpcLine::Response {
+            request_id: req_id,
+            result,
+        };
     }
     let ev = match map.get("event").and_then(Value::as_str) {
         Some("property-change") => IpcEvent::PropertyChange {
@@ -811,11 +822,28 @@ fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mute
             name: name.to_string(),
             data: Value::Object(map),
         },
-        None => return,
+        None => return DecodedIpcLine::Ignored,
     };
-    // try_send: 受信側が溢れていても読み取りを止めない（最新値で追いつく設計）
-    if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = events.try_send(ev) {
-        tracing::warn!("mpv IPC イベントチャネルが満杯のためイベントを破棄");
+    DecodedIpcLine::Event(ev)
+}
+
+fn dispatch_line(line: &str, events: &mpsc::Sender<IpcEvent>, pending: &Arc<Mutex<PendingMap>>) {
+    match decode_ipc_line(line) {
+        DecodedIpcLine::InvalidJson => {
+            tracing::debug!(line_len = line.len(), "mpv IPC: 解釈不能な行をスキップ");
+        }
+        DecodedIpcLine::Ignored => {}
+        DecodedIpcLine::Response { request_id, result } => {
+            if let Some(tx) = lock(pending).remove(&request_id) {
+                let _ = tx.send(result.map_err(IpcError::Mpv));
+            }
+        }
+        DecodedIpcLine::Event(ev) => {
+            // try_send: 受信側が溢れていても読み取りを止めない（最新値で追いつく設計）
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = events.try_send(ev) {
+                tracing::warn!("mpv IPC イベントチャネルが満杯のためイベントを破棄");
+            }
+        }
     }
 }
 

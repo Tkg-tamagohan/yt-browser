@@ -347,11 +347,28 @@ impl MpvPlayer {
             .and_then(|v| v.as_f64())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(snap.position);
+        let video_params = self.get_optional_property("video-params").await?;
+        let video_resolution = video_params.as_ref().and_then(|v| {
+            let w = v.get("w").and_then(|x| {
+                x.as_u64().or_else(|| {
+                    x.as_f64()
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .map(|f| f.round() as u64)
+                })
+            })?;
+            let h = v.get("h").and_then(|x| {
+                x.as_u64().or_else(|| {
+                    x.as_f64()
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .map(|f| f.round() as u64)
+                })
+            })?;
+            (w > 0 && h > 0).then(|| format!("{w}x{h}"))
+        });
         let mut fps = snap.fps;
         if !(fps.is_finite() && fps > 0.0) {
-            fps = self
-                .get_optional_property("video-params")
-                .await?
+            fps = video_params
+                .as_ref()
                 .and_then(|v| v.get("fps").and_then(|f| f.as_f64()))
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0);
@@ -364,10 +381,21 @@ impl MpvPlayer {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0);
         }
+        let codec = self
+            .get_optional_property("video-codec")
+            .await?
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
         Ok(FrameDropSnapshot {
             frame_drop_count,
             fps,
             time_pos,
+            video_resolution,
+            codec,
         })
     }
 

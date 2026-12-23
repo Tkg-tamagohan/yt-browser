@@ -171,6 +171,8 @@ pub fn log_frame_drop_snapshot(
     frame_drop_count: Option<u64>,
     fps: f64,
     time_pos: f64,
+    video_resolution: Option<&str>,
+    codec: Option<&str>,
 ) {
     if !enabled() {
         return;
@@ -184,6 +186,8 @@ pub fn log_frame_drop_snapshot(
             "frame_drop_count": frame_drop_count,
             "fps": round3(fps),
             "time_pos": round3(time_pos),
+            "video_resolution": video_resolution,
+            "codec": codec,
         }),
     );
 }

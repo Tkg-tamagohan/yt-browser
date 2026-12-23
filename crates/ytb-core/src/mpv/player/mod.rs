@@ -139,11 +139,13 @@ pub(super) enum LoadMeasureKind {
 }
 
 /// 単窓・4 窓再生のフレームドロップ率算出用スナップショット（Phase 4B-3）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrameDropSnapshot {
     pub frame_drop_count: Option<u64>,
     pub fps: f64,
     pub time_pos: f64,
+    pub video_resolution: Option<String>,
+    pub codec: Option<String>,
 }
 
 pub(crate) fn parse_frame_drop_count(value: &serde_json::Value) -> Option<u64> {
