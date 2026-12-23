@@ -7,11 +7,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
 use crate::error::YtbError;
-use crate::model::{due_frame_tolerance, PlaybackStatusBadge};
+use crate::model::due_frame_tolerance;
 use crate::overlay::effective_overlay_scale;
 
 use super::geometry::{
-    merge_overlay_hide_schedule, merge_resize_retry_schedule, sanitize_scale, WindowWakeSchedule,
+    merge_overlay_hide_schedule, merge_resize_retry_schedule, merge_status_badge_schedule,
+    sanitize_scale, WindowWakeSchedule,
 };
 use super::link::WindowPlaybackLink;
 #[cfg(any(windows, test))]
@@ -23,6 +24,19 @@ enum WindowUserEvent {
     Wake,
     FrameArrived,
     StateChanged,
+}
+
+pub(super) fn should_request_redraw_on_frame_arrived(
+    device_recovery_healthy: bool,
+    window_hidden: bool,
+    paused: bool,
+    has_current_frame: bool,
+    seek_frame_pending: bool,
+    step_pending: bool,
+) -> bool {
+    device_recovery_healthy
+        && !window_hidden
+        && (!has_current_frame || (paused && (seek_frame_pending || step_pending)))
 }
 
 pub(super) fn should_keep_display_awake(
@@ -102,12 +116,36 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             WindowUserEvent::FrameArrived => {
                 // 再生中は即時 request_redraw せず about_to_wait 側の起床スケジュールへ委ね、
                 // 期限未到達フレームに対する旧フレームの重複 Present を防ぐ。
-                // 一時停止中または新世代の第 1 フレーム未提示状態（current_frame.is_none）かつ
-                // 可視状態のときのみシーク後・初期フレーム到着を即時反映させる。
-                if self.is_device_recovery_healthy()
-                    && (self.link.playback_paused() || self.current_frame.is_none())
-                    && !self.is_window_hidden()
-                {
+                // 初回未提示（current_frame.is_none）または一時停止中のシーク後 1 枚・コマ送りのみ即時反映し、
+                // 通常の一時停止中に遅れて届いた映像フレームによる追いつき再描画を抑止する。
+                let device_recovery_healthy = self.is_device_recovery_healthy();
+                let window_hidden = self.is_window_hidden();
+                if !device_recovery_healthy || window_hidden {
+                    return;
+                }
+                let paused = self.link.playback_paused();
+                let has_current_frame = self.current_frame.is_some();
+                let (seek_frame_pending, step_pending) = if paused {
+                    let seek_pending =
+                        self.last_consumed_seek_revision != Some(self.link.seek_revision());
+                    let step = self
+                        .link
+                        .playback()
+                        .0
+                        .as_ref()
+                        .is_some_and(|v| v.has_step_frame());
+                    (seek_pending, step)
+                } else {
+                    (false, false)
+                };
+                if should_request_redraw_on_frame_arrived(
+                    device_recovery_healthy,
+                    window_hidden,
+                    paused,
+                    has_current_frame,
+                    seek_frame_pending,
+                    step_pending,
+                ) {
                     self.scheduled_frame_redraw = true;
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -214,28 +252,16 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             .unwrap_or_else(|| self.link.fallback_seconds());
         let hidden = self.is_window_hidden();
         self.handle_window_hidden_if_needed(hidden);
-        let status_badge = self.active_status_badge();
-        if status_badge != PlaybackStatusBadge::None {
-            self.overlay_hide_deadline = None;
-            self.set_os_cursor_visible(true);
-        }
-        if !hidden {
-            let badge_changed = status_badge != self.last_status_badge;
-            self.last_status_badge = status_badge;
-            if badge_changed {
-                if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
-                    let (_, scale) = self.resolve_overlay_scale_and_milli();
-                    let logical_size = (f64::from(w) / scale, f64::from(h) / scale);
-                    if self.open_popover.is_some() {
-                        self.validate_open_popover_for_size(logical_size, scale, w);
-                    }
-                    if status_badge == PlaybackStatusBadge::None {
-                        self.handle_status_badge_cleared(logical_size, scale, w);
-                    }
-                }
-                self.request_overlay_repaint_if_changed();
-            }
-        }
+        // clear_playback 後（session_reconnecting 中等）は media 不在で playback_paused() が true になるため、
+        // 再生対象メディアが存在するときの一時停止および EOF のみ一時バッジ（Buffering / Reconnecting）を抑止する。
+        // （メディア保持中の一時停止下での demux_reconnecting も設計上 Hidden へ抑止し、Error のみ即時表示する。）
+        let suppress_transient_badge = (has_media && paused) || eof_reached;
+        let mut status_badge_deadline = self.sync_and_apply_status_badge(
+            Instant::now(),
+            hidden,
+            suppress_transient_badge,
+            generation,
+        );
         if let Some((_, emitted_rev)) = self.pending_seek_preview {
             if self.link.seek_revision() != emitted_rev {
                 self.pending_seek_preview = None;
@@ -268,6 +294,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         if hidden && (playing || step_pending) {
             if let Some(video) = video.as_ref() {
                 self.sync_current_frame_generation(generation);
+                let seek_revision = self.link.seek_revision();
                 let drained = if playing {
                     video.take_latest_due_frame(master_seconds)
                 } else {
@@ -276,6 +303,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 if let Some(frame) = drained {
                     self.current_frame = Some(frame);
                     self.current_frame_presented = false;
+                    self.last_consumed_seek_revision = Some(seek_revision);
                 }
                 // 非表示ドレインで step_frame を消費済みなら最新の状態へ更新し、
                 // 一時停止中コマ送り後に不要な即時起床・request_redraw が残るのを防ぐ。
@@ -328,10 +356,14 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         }
         let frame_or_resize_schedule = merged.schedule;
         // 実際に次フレーム起床またはリトライ再描画が必要な間だけ 1ms タイマーを有効化し、
-        // 2.5 秒のオーバーレイ自動非表示待機では timeBeginPeriod(1) を有効化しない。
+        // 2.5 秒のオーバーレイ自動非表示待機や状態バッジのデバウンス／最小表示待機では timeBeginPeriod(1) を有効化しない。
         self.timer_resolution.set_playing(
             matches!(frame_or_resize_schedule, WindowWakeSchedule::WakeAt(_)) || redraw_requested,
         );
+        if status_badge_deadline.is_some_and(|d| d <= now) {
+            status_badge_deadline =
+                self.sync_and_apply_status_badge(now, hidden, suppress_transient_badge, generation);
+        }
         let hide_merge = merge_overlay_hide_schedule(
             now,
             hidden,
@@ -342,7 +374,14 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
         if hide_merge.expired {
             self.hide_overlay_on_deadline_expired(hidden);
         }
-        let final_schedule = hide_merge.schedule;
+        let badge_merge =
+            merge_status_badge_schedule(now, hidden, hide_merge.schedule, status_badge_deadline);
+        self.status_badge_deadline = badge_merge.remaining_deadline;
+        if badge_merge.expired {
+            self.status_badge_deadline =
+                self.sync_and_apply_status_badge(now, hidden, suppress_transient_badge, generation);
+        }
+        let final_schedule = badge_merge.schedule;
         match (frame_or_resize_schedule, final_schedule) {
             (_, WindowWakeSchedule::Wait) => event_loop.set_control_flow(ControlFlow::Wait),
             (WindowWakeSchedule::WakeAt(_), WindowWakeSchedule::WakeAt(deadline)) => {
@@ -365,14 +404,34 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
                 }
             }
-            (WindowWakeSchedule::Wait, WindowWakeSchedule::WakeAt(hide_at)) => {
+            (WindowWakeSchedule::Wait, WindowWakeSchedule::WakeAt(oneshot_at)) => {
                 let now = Instant::now();
-                if hide_at <= now {
-                    self.overlay_hide_deadline = None;
-                    self.hide_overlay_on_deadline_expired(hidden);
-                    event_loop.set_control_flow(ControlFlow::Wait);
+                if oneshot_at <= now {
+                    // 同時満了時は状態バッジの確定（表示ならカーソル非表示抑止）を先に行う。
+                    let mut next_wait = if self.status_badge_deadline.is_some_and(|d| d <= now) {
+                        self.sync_and_apply_status_badge(
+                            now,
+                            hidden,
+                            suppress_transient_badge,
+                            generation,
+                        )
+                    } else {
+                        self.status_badge_deadline
+                    };
+                    if self.overlay_hide_deadline.is_some_and(|d| d <= now) {
+                        self.overlay_hide_deadline = None;
+                        self.hide_overlay_on_deadline_expired(hidden);
+                    } else if let Some(hide_at) = self.overlay_hide_deadline {
+                        next_wait = Some(next_wait.map_or(hide_at, |cur| cur.min(hide_at)));
+                    }
+                    match next_wait {
+                        Some(deadline) => {
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                        }
+                        None => event_loop.set_control_flow(ControlFlow::Wait),
+                    }
                 } else {
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(hide_at));
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(oneshot_at));
                 }
             }
         }

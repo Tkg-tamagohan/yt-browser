@@ -50,19 +50,25 @@ use borderless_win32::ActiveWindowDrag;
 use borderless_win32::{PlaybackExecutionState, PlaybackTimerResolution};
 use event_loop::should_hide_os_cursor;
 #[cfg(test)]
-use event_loop::{should_keep_display_awake, window_wake_schedule};
+use event_loop::{
+    should_keep_display_awake, should_request_redraw_on_frame_arrived, window_wake_schedule,
+};
 #[cfg(windows)]
 use geometry::DragCoalescer;
+use geometry::StatusBadgeStabilizer;
 #[cfg(test)]
 use geometry::{
-    merge_overlay_hide_schedule, merge_resize_retry_schedule, WindowWakeSchedule,
-    OVERLAY_AUTO_HIDE_DELAY,
+    merge_overlay_hide_schedule, merge_resize_retry_schedule, merge_status_badge_schedule,
+    StatusBadgeContext, WindowWakeSchedule, OVERLAY_AUTO_HIDE_DELAY,
+    STATUS_BADGE_MIN_VISIBLE_DURATION, STATUS_BADGE_SHOW_DELAY,
 };
 use geometry::{sanitize_dar, sanitize_scale};
 use input::ActiveControlDrag;
 use overlay_sync::{CachedOverlaySnapMeta, CachedSeekTrackWidth, OverlayKeyInputsStamp};
 #[cfg(test)]
 use present::device_recovery_wake_override;
+#[cfg(test)]
+use present::should_consume_due_frame;
 #[cfg(any(windows, test))]
 use present::DeviceRecoveryState;
 #[cfg(test)]
@@ -129,6 +135,7 @@ struct PlayerWindowApp {
     current_frame: Option<TimedYuv420Frame>,
     current_frame_presented: bool,
     current_generation: Option<u64>,
+    last_consumed_seek_revision: Option<u64>,
     last_logged_video_error: Option<(u64, String)>,
     surface_cleared: bool,
     init_error: Option<String>,
@@ -159,6 +166,11 @@ struct PlayerWindowApp {
     overlay_hide_deadline: Option<Instant>,
     cursor_visible: bool,
     window_focused: bool,
+    status_badge_stabilizer: StatusBadgeStabilizer,
+    displayed_status_badge: PlaybackStatusBadge,
+    status_badge_deadline: Option<Instant>,
+    last_badge_seek_revision: Option<u64>,
+    last_badge_generation: Option<u64>,
     last_status_badge: PlaybackStatusBadge,
     open_popover: Option<PopoverKind>,
     hovered_popover_item: Option<PopoverItemId>,
@@ -236,6 +248,7 @@ impl PlayerWindowApp {
             current_frame: None,
             current_frame_presented: false,
             current_generation: None,
+            last_consumed_seek_revision: None,
             last_logged_video_error: None,
             surface_cleared: false,
             init_error: None,
@@ -262,6 +275,11 @@ impl PlayerWindowApp {
             overlay_hide_deadline: None,
             cursor_visible: true,
             window_focused: true,
+            status_badge_stabilizer: StatusBadgeStabilizer::default(),
+            displayed_status_badge: PlaybackStatusBadge::None,
+            status_badge_deadline: None,
+            last_badge_seek_revision: None,
+            last_badge_generation: None,
             last_status_badge: PlaybackStatusBadge::None,
             open_popover: None,
             hovered_popover_item: None,

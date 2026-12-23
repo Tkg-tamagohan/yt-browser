@@ -730,6 +730,31 @@ fn video_eof_reached(core: &SessionCore) -> bool {
     video.shared().is_eof() && video.shared().queue_len() == 0
 }
 
+/// 映像キュー枯渇（`video_starved`）を判定する純粋関数。
+/// EOF またはキューにフレームがあれば枯渇ではなく、提示済み PTS がある場合は
+/// 次フレーム期限に余裕幅（`max(2 * frame_interval, 0.15s)`）を加えた時刻を超えたときのみ枯渇とみなす。
+fn is_video_starved(
+    is_eof: bool,
+    queue_len: usize,
+    presented_pts: Option<f64>,
+    master_seconds: f64,
+    frame_interval: f64,
+) -> bool {
+    if is_eof || queue_len > 0 {
+        return false;
+    }
+    let Some(pts) = presented_pts else {
+        return true;
+    };
+    let safe_interval = if frame_interval.is_finite() && frame_interval > 0.0 {
+        frame_interval
+    } else {
+        0.0
+    };
+    let stall_margin = (safe_interval * 2.0).max(0.15);
+    master_seconds > pts + stall_margin
+}
+
 fn paused_for_cache(core: &SessionCore) -> bool {
     if core.pause || core.eof_reached || core.seek_in_progress {
         return false;
@@ -739,10 +764,28 @@ fn paused_for_cache(core: &SessionCore) -> bool {
         .as_ref()
         .and_then(|playback| playback.streaming_buffer())
         .is_some_and(|stream| !stream.is_eof() && stream.buffered_frames() == 0);
-    let video_starved = core
-        .video
-        .as_ref()
-        .is_some_and(|video| !video.shared().is_eof() && video.shared().queue_len() == 0);
+    let video_starved = core.video.as_ref().is_some_and(|video| {
+        let shared = video.shared();
+        let is_eof = shared.is_eof();
+        let queue_len = shared.queue_len();
+        if is_eof || queue_len > 0 {
+            return false;
+        }
+        let presented_pts = shared.presented_pts_seconds();
+        let frame_interval = shared.params().frame_interval();
+        let master_seconds = core
+            .playback
+            .as_ref()
+            .map(|playback| playback.pacing_position_seconds())
+            .unwrap_or_else(|| fallback_position_unclamped(core));
+        is_video_starved(
+            is_eof,
+            queue_len,
+            presented_pts,
+            master_seconds,
+            frame_interval,
+        )
+    });
     audio_starved || video_starved
 }
 

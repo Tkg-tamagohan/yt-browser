@@ -1923,6 +1923,7 @@ fn devlost_11_incompatible_gpu_frame_is_pruned_before_clear_surface_branch() {
     // 新規取得した旧世代 GPU フレームは拒否され、current_frame へ格納されない。
     assert!(!app.accept_due_frame(stale_frame.clone()));
     assert!(app.current_frame.is_none());
+    assert_eq!(app.last_consumed_seek_revision, None);
 
     // 既存 current_frame に旧世代 GPU フレームが残っていた場合は破棄され、
     // should_skip_redundant_present=false かつ current_frame=None で初回 clear_surface_once 経路へ合流する。
@@ -1942,6 +1943,10 @@ fn devlost_11_incompatible_gpu_frame_is_pruned_before_clear_surface_branch() {
     assert!(app.accept_due_frame(cpu_frame));
     assert!(app.current_frame.is_some());
     assert!(!app.current_frame_presented);
+    assert_eq!(
+        app.last_consumed_seek_revision,
+        Some(app.link.seek_revision())
+    );
 }
 
 #[test]
@@ -2361,25 +2366,52 @@ fn status_badge_01_priority_order_error_reconnecting_buffering_none() {
 #[test]
 fn status_badge_02_link_bridge_flags_and_single_static_raster() {
     let link = Arc::new(WindowPlaybackLink::new());
-    let app = PlayerWindowApp::new(Arc::clone(&link), "badge-test".to_string(), None);
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "badge-test".to_string(), None);
+    let t0 = Instant::now();
 
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0),
+        PlaybackStatusBadge::None
+    );
     link.set_session_paused_for_cache(true);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Buffering);
+    assert_eq!(app.raw_status_badge(), PlaybackStatusBadge::Buffering);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0),
+        PlaybackStatusBadge::None
+    );
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::Buffering
+    );
     link.set_session_reconnecting(true);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::Reconnecting
+    );
     link.set_session_playback_error(true);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::Error
+    );
 
     // clear_playback でセッション橋渡しフラグが一括クリアされること。
     link.clear_playback(1);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::None
+    );
 
     // render_failure も Error 優先へ反映され、set_playback でクリアされること。
     link.report_render_failure("render failed".to_string());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::Error
+    );
     link.set_playback(None, None, 0.0, 60.0, 2);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::None
+    );
 
     // 状態変化時のみ 1 回だけ静的ラスタライズし、同一状態ではキャッシュ命中すること。
     let mut cache = ControlBarOverlayCache::new();
@@ -2451,8 +2483,17 @@ fn status_badge_03_suppresses_auto_hide_and_keeps_wait_zero_hz() {
     let mut app = PlayerWindowApp::new(Arc::clone(&link), "badge-wait".to_string(), None);
     let size = (640.0, 360.0);
 
-    // オーバーレイ非表示中でも状態バッジがあれば control_bar のみ構築され title_bar は出ない。
+    // オーバーレイ非表示中でも状態バッジ確定後は control_bar のみ構築され title_bar は出ない。
+    let t0 = Instant::now();
     link.set_session_paused_for_cache(true);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0),
+        PlaybackStatusBadge::None
+    );
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::Buffering
+    );
     app.overlay_visible = false;
     app.ensure_overlay_visual_keys(640, 360);
     assert!(app.cached_overlay_keys.title_bar.is_none());
@@ -2483,8 +2524,14 @@ fn status_badge_03_suppresses_auto_hide_and_keeps_wait_zero_hz() {
     app.hide_overlay_on_deadline_expired(false);
     assert!(app.cursor_visible);
 
-    // バッジ解除後は VideoCanvas ホバー時に自動非表示タイマーが再設定される。
+    // バッジ解除後は最小表示時間満了で消灯し、VideoCanvas ホバー時に自動非表示タイマーが再設定される。
     link.set_session_paused_for_cache(false);
+    assert_eq!(
+        app.sync_status_badge_for_test(
+            t0 + STATUS_BADGE_SHOW_DELAY + STATUS_BADGE_MIN_VISIBLE_DURATION
+        ),
+        PlaybackStatusBadge::None
+    );
     app.overlay_visible = true;
     app.last_cursor_logical = Some((320.0, 180.0));
     app.refresh_hover_and_hide_deadline(size, 1.0, 640);
@@ -2572,7 +2619,16 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
 
     // 1) 360x360 狭幅 + バッファ待ち（AboveBar）: 描画とヒットテストが同一の回避配置になり交差しない。
     let size = (360.0, 360.0);
+    let t0 = Instant::now();
     link.set_session_paused_for_cache(true);
+    assert_eq!(
+        app.sync_status_badge_for_test(t0),
+        PlaybackStatusBadge::None
+    );
+    assert_eq!(
+        app.sync_status_badge_for_test(t0 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::Buffering
+    );
     let snap = link.overlay_snapshot();
     let ctrl = compute_control_bar_layout(size, false, false).expect("360 ctrl");
     let badge = compute_status_badge_placement(&ctrl).expect("badge");
@@ -2610,8 +2666,13 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
     );
     assert_eq!(hit, HitZone::PopoverItem(pop.items[0].id));
 
-    // 2) バッジ解除後は通常位置（バー上 6px）へ戻ること。
+    // 2) バッジ解除後（最小表示時間満了）は通常位置（バー上 6px）へ戻ること。
+    let t1 = t0 + STATUS_BADGE_SHOW_DELAY + STATUS_BADGE_MIN_VISIBLE_DURATION;
     link.set_session_paused_for_cache(false);
+    assert_eq!(
+        app.sync_status_badge_for_test(t1),
+        PlaybackStatusBadge::None
+    );
     let pop_normal = app
         .current_popover_layout(size, &snap, false)
         .expect("normal popover");
@@ -2619,6 +2680,14 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
 
     // 3) 通常幅（640x360, StaticRow2）では追加オフセット 0 であること。
     link.set_session_paused_for_cache(true);
+    assert_eq!(
+        app.sync_status_badge_for_test(t1),
+        PlaybackStatusBadge::None
+    );
+    assert_eq!(
+        app.sync_status_badge_for_test(t1 + STATUS_BADGE_SHOW_DELAY),
+        PlaybackStatusBadge::Buffering
+    );
     let wide_ctrl = compute_control_bar_layout((640.0, 360.0), false, false).expect("640 ctrl");
     let wide_pop = app
         .current_popover_layout((640.0, 360.0), &snap, false)
@@ -2675,7 +2744,8 @@ fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let link = Arc::new(WindowPlaybackLink::new());
-    let app = PlayerWindowApp::new(Arc::clone(&link), "demux-badge-test".to_string(), None);
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "demux-badge-test".to_string(), None);
+    let mut t = Instant::now();
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_count_cb = Arc::clone(&wake_count);
     link.set_state_wake_notify(Some(Arc::new(move || {
@@ -2702,7 +2772,13 @@ fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
 
     let g1_video = sig_g1.enter_episode();
     assert!(link.demux_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(app.raw_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
+    t += STATUS_BADGE_SHOW_DELAY;
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Reconnecting
+    );
     assert_eq!(wake_count.load(Ordering::Acquire), 1);
 
     let g1_audio = sig_g1.enter_episode();
@@ -2716,7 +2792,7 @@ fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
     // 旧世代 sig_g1 の通知・登録が新世代へ干渉しないこと。
     link.set_playback(None, None, 0.0, 60.0, 2);
     assert!(!link.demux_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
     let wake_after_g2 = wake_count.load(Ordering::Acquire);
 
     drop(g1_video);
@@ -2724,7 +2800,7 @@ fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
     let g1_late = sig_g1.enter_episode();
     link.set_demux_reconnect_signal(1, Some(Arc::clone(&sig_g1)));
     assert!(!link.demux_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
     assert_eq!(wake_count.load(Ordering::Acquire), wake_after_g2);
     drop(g1_late);
 
@@ -2732,31 +2808,59 @@ fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
     let sig_g2 = make_signal(2);
     link.set_demux_reconnect_signal(2, Some(Arc::clone(&sig_g2)));
     link.set_session_paused_for_cache(true);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Buffering);
+    assert_eq!(app.raw_status_badge(), PlaybackStatusBadge::Buffering);
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
+    t += STATUS_BADGE_SHOW_DELAY;
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Buffering
+    );
 
     let g2_scope = sig_g2.enter_episode();
     assert!(link.demux_reconnecting());
     assert!(!link.session_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Reconnecting
+    );
 
     link.set_session_reconnecting(true);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Reconnecting
+    );
     link.set_session_reconnecting(false);
     assert!(link.demux_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Reconnecting
+    );
 
     link.set_session_playback_error(true);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Error
+    );
     link.set_session_playback_error(false);
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(app.raw_status_badge(), PlaybackStatusBadge::Reconnecting);
+    // Error 解除直後は即座に下位状態（PendingShow）へ再評価されること。
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
+    t += STATUS_BADGE_SHOW_DELAY;
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Reconnecting
+    );
 
     link.report_render_failure("render failed".to_string());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Error);
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Error
+    );
 
     // clear_playback で原子的にクリアされ、旧ガード解放で再点灯・起床しないこと。
     link.clear_playback(2);
     assert!(!link.demux_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
     let wake_after_clear = wake_count.load(Ordering::Acquire);
     drop(g2_scope);
     assert!(!link.demux_reconnecting());
@@ -2770,12 +2874,270 @@ fn demux_recon_badge_03_window_link_generation_isolation_and_badge_priority() {
     let wake_before_reg = wake_count.load(Ordering::Acquire);
     link.set_demux_reconnect_signal(3, Some(Arc::clone(&sig_g3)));
     assert!(link.demux_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(app.raw_status_badge(), PlaybackStatusBadge::Reconnecting);
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
+    t += STATUS_BADGE_SHOW_DELAY;
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Reconnecting
+    );
     assert_eq!(wake_count.load(Ordering::Acquire), wake_before_reg + 1);
     drop(g3_scope);
     assert!(!link.demux_reconnecting());
-    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(app.raw_status_badge(), PlaybackStatusBadge::None);
+    // 最小表示時間中は維持し、満了後に Hidden へ遷移すること。
+    assert_eq!(
+        app.sync_status_badge_for_test(t),
+        PlaybackStatusBadge::Reconnecting
+    );
+    t += STATUS_BADGE_MIN_VISIBLE_DURATION;
+    assert_eq!(app.sync_status_badge_for_test(t), PlaybackStatusBadge::None);
     assert_eq!(wake_count.load(Ordering::Acquire), wake_before_reg + 2);
+}
+
+#[test]
+fn status_badge_04_stabilizer_debounce_min_visible_promotion_and_wait() {
+    let normal = StatusBadgeContext {
+        window_hidden: false,
+        suppress_transient: false,
+        boundary_reset: false,
+    };
+    let suppressed = StatusBadgeContext {
+        window_hidden: false,
+        suppress_transient: true,
+        boundary_reset: false,
+    };
+    let hidden = StatusBadgeContext {
+        window_hidden: true,
+        suppress_transient: false,
+        boundary_reset: false,
+    };
+    let boundary = StatusBadgeContext {
+        window_hidden: false,
+        suppress_transient: false,
+        boundary_reset: true,
+    };
+    let t0 = Instant::now();
+    let mut stab = StatusBadgeStabilizer::default();
+
+    // 1) 短時間ブリップ（< 400ms）は表示も起床も残さず Hidden へ戻る。
+    let u = stab.update(t0, PlaybackStatusBadge::Buffering, normal);
+    assert_eq!(u.displayed, PlaybackStatusBadge::None);
+    assert_eq!(u.next_deadline, Some(t0 + STATUS_BADGE_SHOW_DELAY));
+    let u = stab.update(
+        t0 + Duration::from_millis(250),
+        PlaybackStatusBadge::None,
+        normal,
+    );
+    assert_eq!(u.displayed, PlaybackStatusBadge::None);
+    assert_eq!(u.next_deadline, None);
+
+    // 2) PendingShow 中の Buffering -> Reconnecting 昇格では show_at を後ろ倒ししない。
+    let show_at = t0 + STATUS_BADGE_SHOW_DELAY;
+    assert_eq!(
+        stab.update(t0, PlaybackStatusBadge::Buffering, normal)
+            .next_deadline,
+        Some(show_at)
+    );
+    let promo = stab.update(
+        t0 + Duration::from_millis(200),
+        PlaybackStatusBadge::Reconnecting,
+        normal,
+    );
+    assert_eq!(promo.displayed, PlaybackStatusBadge::None);
+    assert_eq!(promo.next_deadline, Some(show_at));
+    let shown = stab.update(show_at, PlaybackStatusBadge::Reconnecting, normal);
+    assert_eq!(shown.displayed, PlaybackStatusBadge::Reconnecting);
+    // 継続中は next_deadline = None として ControlFlow::Wait (0.0 Hz) へ収束する。
+    assert_eq!(shown.next_deadline, None);
+
+    // 3) Visible 中の早期解除は hold_until（500ms）まで維持し、満了で 1 回だけ Hidden へ戻る。
+    let hold_until = show_at + STATUS_BADGE_MIN_VISIBLE_DURATION;
+    let holding = stab.update(
+        show_at + Duration::from_millis(50),
+        PlaybackStatusBadge::None,
+        normal,
+    );
+    assert_eq!(holding.displayed, PlaybackStatusBadge::Reconnecting);
+    assert_eq!(holding.next_deadline, Some(hold_until));
+    let cleared = stab.update(hold_until, PlaybackStatusBadge::None, normal);
+    assert_eq!(cleared.displayed, PlaybackStatusBadge::None);
+    assert_eq!(cleared.next_deadline, None);
+
+    // 4) 継続表示が min_visible を超えた後の解除は即座に Hidden へ戻る。
+    stab.update(t0, PlaybackStatusBadge::Buffering, normal);
+    let shown_buf = stab.update(show_at, PlaybackStatusBadge::Buffering, normal);
+    assert_eq!(shown_buf.displayed, PlaybackStatusBadge::Buffering);
+    assert_eq!(shown_buf.next_deadline, None);
+    let long_after = show_at + STATUS_BADGE_MIN_VISIBLE_DURATION + Duration::from_secs(2);
+    assert_eq!(
+        stab.update(long_after, PlaybackStatusBadge::Buffering, normal)
+            .next_deadline,
+        None
+    );
+    let immediate_clear = stab.update(long_after, PlaybackStatusBadge::None, normal);
+    assert_eq!(immediate_clear.displayed, PlaybackStatusBadge::None);
+    assert_eq!(immediate_clear.next_deadline, None);
+
+    // 5) Error はウィンドウ非表示時を除き 0ms 即表示、抑制中でも維持し、解除時は即再評価。
+    let err = stab.update(t0, PlaybackStatusBadge::Error, suppressed);
+    assert_eq!(err.displayed, PlaybackStatusBadge::Error);
+    assert_eq!(err.next_deadline, None);
+    let err_hidden = stab.update(t0, PlaybackStatusBadge::Error, hidden);
+    assert_eq!(err_hidden.displayed, PlaybackStatusBadge::None);
+    assert_eq!(err_hidden.next_deadline, None);
+    stab.update(t0, PlaybackStatusBadge::Error, normal);
+    let err_to_none = stab.update(
+        t0 + Duration::from_millis(10),
+        PlaybackStatusBadge::None,
+        normal,
+    );
+    assert_eq!(err_to_none.displayed, PlaybackStatusBadge::None);
+    assert_eq!(err_to_none.next_deadline, None);
+    stab.update(t0, PlaybackStatusBadge::Error, normal);
+    let err_to_buf = stab.update(
+        t0 + Duration::from_millis(10),
+        PlaybackStatusBadge::Buffering,
+        normal,
+    );
+    assert_eq!(err_to_buf.displayed, PlaybackStatusBadge::None);
+    assert_eq!(
+        err_to_buf.next_deadline,
+        Some(t0 + Duration::from_millis(10) + STATUS_BADGE_SHOW_DELAY)
+    );
+
+    // 6) 一時停止・EOF（suppress_transient）は Error を除き即 Hidden。
+    stab.update(t0, PlaybackStatusBadge::Buffering, normal);
+    stab.update(show_at, PlaybackStatusBadge::Buffering, normal);
+    let paused_reset = stab.update(
+        show_at + Duration::from_millis(10),
+        PlaybackStatusBadge::Buffering,
+        suppressed,
+    );
+    assert_eq!(paused_reset.displayed, PlaybackStatusBadge::None);
+    assert_eq!(paused_reset.next_deadline, None);
+
+    // 7) 境界リセット（シーク・世代変化）は旧表示を即クリアしつつ継続中なら新規 400ms で再武装。
+    stab.update(t0, PlaybackStatusBadge::Buffering, normal);
+    stab.update(show_at, PlaybackStatusBadge::Buffering, normal);
+    let t_seek = show_at + Duration::from_millis(20);
+    let after_seek = stab.update(t_seek, PlaybackStatusBadge::Buffering, boundary);
+    assert_eq!(after_seek.displayed, PlaybackStatusBadge::None);
+    assert_eq!(
+        after_seek.next_deadline,
+        Some(t_seek + STATUS_BADGE_SHOW_DELAY)
+    );
+
+    // 8) merge_status_badge_schedule の非表示破棄・満了・最小期限選択。
+    let d1 = t0 + Duration::from_millis(200);
+    let d2 = t0 + Duration::from_millis(400);
+    let m_hidden = merge_status_badge_schedule(t0, true, WindowWakeSchedule::Wait, Some(d1));
+    assert_eq!(m_hidden.schedule, WindowWakeSchedule::Wait);
+    assert_eq!(m_hidden.remaining_deadline, None);
+    assert!(!m_hidden.expired);
+    let m_min = merge_status_badge_schedule(t0, false, WindowWakeSchedule::WakeAt(d2), Some(d1));
+    assert_eq!(m_min.schedule, WindowWakeSchedule::WakeAt(d1));
+    assert_eq!(m_min.remaining_deadline, Some(d1));
+    assert!(!m_min.expired);
+    let m_exp = merge_status_badge_schedule(d1, false, WindowWakeSchedule::Wait, Some(d1));
+    assert_eq!(m_exp.schedule, WindowWakeSchedule::Wait);
+    assert_eq!(m_exp.remaining_deadline, None);
+    assert!(m_exp.expired);
+}
+
+#[test]
+fn pause_guard_01_blocks_stale_frames_and_allows_first_seek_and_step() {
+    // 1) 純粋判定関数の全真理値表検証。
+    for paused in [false, true] {
+        for has_current in [false, true] {
+            for seek_pending in [false, true] {
+                for step_pending in [false, true] {
+                    let expected = !paused || !has_current || seek_pending || step_pending;
+                    assert_eq!(
+                        should_consume_due_frame(paused, has_current, seek_pending, step_pending),
+                        expected,
+                        "consume paused={paused} has_current={has_current} seek={seek_pending} step={step_pending}"
+                    );
+                    for healthy in [false, true] {
+                        for hidden in [false, true] {
+                            let expected_redraw = healthy
+                                && !hidden
+                                && (!has_current || (paused && (seek_pending || step_pending)));
+                            assert_eq!(
+                                should_request_redraw_on_frame_arrived(
+                                    healthy,
+                                    hidden,
+                                    paused,
+                                    has_current,
+                                    seek_pending,
+                                    step_pending,
+                                ),
+                                expected_redraw,
+                                "redraw healthy={healthy} hidden={hidden} paused={paused} has_current={has_current} seek={seek_pending} step={step_pending}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) accept_due_frame_for_seek_revision / notify_seek / sync_current_frame_generation の連携検証。
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "pause-guard".to_string(), None);
+    link.set_playback(None, None, 0.0, 60.0, 1);
+    let make_frame = |pts: f64| {
+        TimedYuv420Frame::new(
+            pts,
+            crate::model::Yuv420Frame::new_planar(
+                16,
+                16,
+                8,
+                1,
+                1,
+                false,
+                vec![16; 256],
+                vec![128; 64],
+                vec![128; 64],
+            ),
+        )
+    };
+
+    let rev1 = link.seek_revision();
+    assert!(app.sync_current_frame_generation(1));
+    assert_eq!(app.last_consumed_seek_revision, None);
+
+    // 受理時のみ last_consumed_seek_revision が記録される。
+    assert!(app.accept_due_frame_for_seek_revision(make_frame(10.0), rev1));
+    assert_eq!(app.last_consumed_seek_revision, Some(rev1));
+    let seek_pending_after_accept = app.last_consumed_seek_revision != Some(link.seek_revision());
+    assert!(!seek_pending_after_accept);
+    assert!(!should_consume_due_frame(
+        true,
+        true,
+        seek_pending_after_accept,
+        false
+    ));
+
+    // notify_seek 後は seek_revision が進み、1 枚反映が許可される。
+    link.notify_seek(20.0, 1);
+    let rev2 = link.seek_revision();
+    assert_ne!(rev2, rev1);
+    let seek_pending_after_seek = app.last_consumed_seek_revision != Some(rev2);
+    assert!(seek_pending_after_seek);
+    assert!(should_consume_due_frame(
+        true,
+        true,
+        seek_pending_after_seek,
+        false
+    ));
+    assert!(app.accept_due_frame_for_seek_revision(make_frame(20.0), rev2));
+    assert_eq!(app.last_consumed_seek_revision, Some(rev2));
+
+    // 世代変化で current_frame と last_consumed_seek_revision がクリアされる。
+    assert!(app.sync_current_frame_generation(2));
+    assert!(app.current_frame.is_none());
+    assert_eq!(app.last_consumed_seek_revision, None);
 }
 
 /// PR-04: `PlayerWindowApp` のフィールド宣言順（`surface` → `renderer` → 非 Windows `instance` → `window`）

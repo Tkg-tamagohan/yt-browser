@@ -1386,6 +1386,35 @@ fn p9e_cache_001_paused_for_cache_transition_is_observable() {
 }
 
 #[test]
+fn cache_video_starved_01_suppresses_false_positive_within_frame_deadline() {
+    let fps30 = 1.0 / 30.0;
+    // EOF またはキューに 1 枚以上ある場合は枯渇ではない。
+    assert!(!is_video_starved(true, 0, None, 10.0, fps30));
+    assert!(!is_video_starved(true, 0, Some(0.0), 10.0, fps30));
+    assert!(!is_video_starved(false, 1, None, 10.0, fps30));
+    assert!(!is_video_starved(false, 2, Some(0.0), 10.0, fps30));
+
+    // 初回未提示・シーク直後（presented_pts == None）でキュー空なら枯渇扱い。
+    assert!(is_video_starved(false, 0, None, 0.0, fps30));
+
+    // 30fps では stall_margin = max(2/30, 0.15) = 0.15s。
+    assert!(!is_video_starved(false, 0, Some(10.0), 10.14, fps30));
+    assert!(!is_video_starved(false, 0, Some(10.0), 10.15, fps30));
+    assert!(is_video_starved(false, 0, Some(10.0), 10.151, fps30));
+
+    // 低 FPS（5fps）では stall_margin = max(0.4, 0.15) = 0.4s。
+    let fps5 = 0.2;
+    assert!(!is_video_starved(false, 0, Some(10.0), 10.39, fps5));
+    assert!(is_video_starved(false, 0, Some(10.0), 10.41, fps5));
+
+    // 不正・非有限の frame_interval は下限 0.15s へ安全にフォールバックする。
+    for invalid in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+        assert!(!is_video_starved(false, 0, Some(5.0), 5.14, invalid));
+        assert!(is_video_starved(false, 0, Some(5.0), 5.16, invalid));
+    }
+}
+
+#[test]
 fn p9e_eof_001_video_only_wall_clock_duration_alone_does_not_emit_eof() {
     let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
     let (temp, session) = session_with_sar_video();

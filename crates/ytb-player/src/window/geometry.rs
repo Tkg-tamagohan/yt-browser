@@ -8,6 +8,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
 use winit::window::{CursorIcon, Window};
 
+use crate::model::PlaybackStatusBadge;
 #[cfg(any(not(windows), test))]
 use crate::overlay::{is_pos_in_window, TITLE_BAR_HEIGHT_LOGICAL};
 use crate::overlay::{HitZone, ResizeEdge};
@@ -657,5 +658,195 @@ pub(super) fn merge_overlay_hide_schedule(
         schedule,
         remaining_deadline: Some(deadline),
         expired: false,
+    }
+}
+
+/// 一時的な状態バッジ（`Buffering` / `Reconnecting`）の表示開始遅延（デバウンス）。
+pub(super) const STATUS_BADGE_SHOW_DELAY: Duration = Duration::from_millis(400);
+
+/// 確定表示された一時的な状態バッジの最小表示時間。
+pub(super) const STATUS_BADGE_MIN_VISIBLE_DURATION: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StatusBadgeContext {
+    pub(super) window_hidden: bool,
+    pub(super) suppress_transient: bool,
+    pub(super) boundary_reset: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StatusBadgeUpdate {
+    pub(super) displayed: PlaybackStatusBadge,
+    pub(super) next_deadline: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StatusBadgeState {
+    #[default]
+    Hidden,
+    PendingShow {
+        badge: PlaybackStatusBadge,
+        show_at: Instant,
+    },
+    Visible {
+        badge: PlaybackStatusBadge,
+        hold_until: Instant,
+    },
+}
+
+/// 状態バッジの短周期明滅を抑止するデバウンス・最小表示時間の状態機械。
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StatusBadgeStabilizer {
+    state: StatusBadgeState,
+}
+
+impl StatusBadgeStabilizer {
+    pub(super) fn update(
+        &mut self,
+        now: Instant,
+        raw: PlaybackStatusBadge,
+        ctx: StatusBadgeContext,
+    ) -> StatusBadgeUpdate {
+        if ctx.window_hidden {
+            self.state = StatusBadgeState::Hidden;
+            return StatusBadgeUpdate {
+                displayed: PlaybackStatusBadge::None,
+                next_deadline: None,
+            };
+        }
+        if raw == PlaybackStatusBadge::Error {
+            self.state = StatusBadgeState::Visible {
+                badge: PlaybackStatusBadge::Error,
+                hold_until: now,
+            };
+            return StatusBadgeUpdate {
+                displayed: PlaybackStatusBadge::Error,
+                next_deadline: None,
+            };
+        }
+        if ctx.suppress_transient {
+            self.state = StatusBadgeState::Hidden;
+            return StatusBadgeUpdate {
+                displayed: PlaybackStatusBadge::None,
+                next_deadline: None,
+            };
+        }
+        if ctx.boundary_reset {
+            self.state = StatusBadgeState::Hidden;
+        }
+        match (self.state, raw) {
+            (StatusBadgeState::Hidden, PlaybackStatusBadge::None) => StatusBadgeUpdate {
+                displayed: PlaybackStatusBadge::None,
+                next_deadline: None,
+            },
+            (StatusBadgeState::Hidden, badge) => {
+                let show_at = now + STATUS_BADGE_SHOW_DELAY;
+                self.state = StatusBadgeState::PendingShow { badge, show_at };
+                StatusBadgeUpdate {
+                    displayed: PlaybackStatusBadge::None,
+                    next_deadline: Some(show_at),
+                }
+            }
+            (StatusBadgeState::PendingShow { .. }, PlaybackStatusBadge::None) => {
+                self.state = StatusBadgeState::Hidden;
+                StatusBadgeUpdate {
+                    displayed: PlaybackStatusBadge::None,
+                    next_deadline: None,
+                }
+            }
+            (
+                StatusBadgeState::PendingShow {
+                    badge: cur,
+                    show_at,
+                },
+                badge,
+            ) => {
+                if now >= show_at {
+                    let hold_until = now + STATUS_BADGE_MIN_VISIBLE_DURATION;
+                    self.state = StatusBadgeState::Visible { badge, hold_until };
+                    StatusBadgeUpdate {
+                        displayed: badge,
+                        next_deadline: None,
+                    }
+                } else {
+                    if cur != badge {
+                        // 昇格・変化しても show_at は後ろ倒ししない。
+                        self.state = StatusBadgeState::PendingShow { badge, show_at };
+                    }
+                    StatusBadgeUpdate {
+                        displayed: PlaybackStatusBadge::None,
+                        next_deadline: Some(show_at),
+                    }
+                }
+            }
+            (
+                StatusBadgeState::Visible {
+                    badge: cur,
+                    hold_until,
+                },
+                PlaybackStatusBadge::None,
+            ) => {
+                if cur == PlaybackStatusBadge::Error || now >= hold_until {
+                    self.state = StatusBadgeState::Hidden;
+                    StatusBadgeUpdate {
+                        displayed: PlaybackStatusBadge::None,
+                        next_deadline: None,
+                    }
+                } else {
+                    StatusBadgeUpdate {
+                        displayed: cur,
+                        next_deadline: Some(hold_until),
+                    }
+                }
+            }
+            (
+                StatusBadgeState::Visible {
+                    badge: cur,
+                    hold_until,
+                },
+                badge,
+            ) => {
+                if cur == PlaybackStatusBadge::Error {
+                    // Error 解除直後は下位状態へ即座に再評価する。
+                    let show_at = now + STATUS_BADGE_SHOW_DELAY;
+                    self.state = StatusBadgeState::PendingShow { badge, show_at };
+                    StatusBadgeUpdate {
+                        displayed: PlaybackStatusBadge::None,
+                        next_deadline: Some(show_at),
+                    }
+                } else {
+                    if cur != badge {
+                        self.state = StatusBadgeState::Visible { badge, hold_until };
+                    }
+                    // 継続中は next_deadline = None として ControlFlow::Wait (0.0 Hz) へ収束させる。
+                    StatusBadgeUpdate {
+                        displayed: badge,
+                        next_deadline: None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StatusBadgeScheduleMerge {
+    pub(super) schedule: WindowWakeSchedule,
+    pub(super) remaining_deadline: Option<Instant>,
+    pub(super) expired: bool,
+}
+
+/// 状態バッジのデバウンス／最小表示期限を 1ms タイマー対象外の最終 `ControlFlow` へワンショット合流する。
+pub(super) fn merge_status_badge_schedule(
+    now: Instant,
+    hidden: bool,
+    base_schedule: WindowWakeSchedule,
+    badge_deadline: Option<Instant>,
+) -> StatusBadgeScheduleMerge {
+    let merged = merge_overlay_hide_schedule(now, hidden, base_schedule, badge_deadline);
+    StatusBadgeScheduleMerge {
+        schedule: merged.schedule,
+        remaining_deadline: merged.remaining_deadline,
+        expired: merged.expired,
     }
 }
