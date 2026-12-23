@@ -583,7 +583,7 @@ impl super::PlayerWindowApp {
                         self.validate_open_popover_for_size(logical_size, scale, w);
                     }
                     if status_badge == PlaybackStatusBadge::None {
-                        self.handle_status_badge_cleared(logical_size, scale, w);
+                        self.handle_status_badge_cleared(now, logical_size, scale, w);
                     }
                 }
                 self.request_overlay_repaint_if_changed();
@@ -600,13 +600,13 @@ impl super::PlayerWindowApp {
         // 再生対象メディアが存在するときの一時停止および EOF のみ一時バッジ（Buffering / Reconnecting）を抑止する。
         let suppress_transient =
             (has_media && self.link.playback_paused()) || self.link.session_eof_reached();
-        let (displayed, _) = self.update_status_badge_at(
+        let _ = self.sync_and_apply_status_badge(
             now,
             self.is_window_hidden(),
             suppress_transient,
             generation,
         );
-        displayed
+        self.displayed_status_badge
     }
 
     /// 自動非表示期限満了時の専用処理。
@@ -661,6 +661,7 @@ impl super::PlayerWindowApp {
 
     pub(super) fn handle_status_badge_cleared(
         &mut self,
+        now: Instant,
         win_size_logical: (f64, f64),
         scale: f64,
         surface_width: u32,
@@ -697,7 +698,7 @@ impl super::PlayerWindowApp {
         );
         if hit == HitZone::VideoCanvas {
             // 通常の操作バーは再表示せず、カーソル自動非表示の待機期限だけを再開する。
-            self.overlay_hide_deadline = Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY);
+            self.overlay_hide_deadline = Some(now + OVERLAY_AUTO_HIDE_DELAY);
         }
     }
 

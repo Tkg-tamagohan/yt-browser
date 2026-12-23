@@ -2560,13 +2560,15 @@ fn cur_hide_04_rearms_cursor_hide_after_buffering_clears_without_showing_overlay
     assert!(app.cursor_visible);
 
     // 3) バッファ解除時に通常操作バーを再表示せずカーソル自動非表示期限だけ再開する。
+    let t_clear = Instant::now();
     link.set_session_paused_for_cache(false);
-    app.handle_status_badge_cleared(size, 1.0, 640);
+    app.handle_status_badge_cleared(t_clear, size, 1.0, 640);
     assert!(!app.overlay_visible);
     assert!(app.cursor_visible);
     let deadline = app
         .overlay_hide_deadline
         .expect("操作バー非表示中でもカーソル再非表示期限が再設定されること");
+    assert_eq!(deadline, t_clear + OVERLAY_AUTO_HIDE_DELAY);
 
     // 4) 再開後の期限満了で再びカーソルが非表示となり Wait (0.0 Hz) へ収束する。
     let merged = merge_overlay_hide_schedule(
@@ -2585,16 +2587,16 @@ fn cur_hide_04_rearms_cursor_hide_after_buffering_clears_without_showing_overlay
     // 5) 非フォーカス中・リサイズ帯上・窓離脱時は期限を再設定しない。
     app.set_os_cursor_visible(true);
     app.window_focused = false;
-    app.handle_status_badge_cleared(size, 1.0, 640);
+    app.handle_status_badge_cleared(t_clear, size, 1.0, 640);
     assert_eq!(app.overlay_hide_deadline, None);
 
     app.window_focused = true;
     app.last_cursor_logical = Some((2.0, 180.0)); // 左端リサイズ帯
-    app.handle_status_badge_cleared(size, 1.0, 640);
+    app.handle_status_badge_cleared(t_clear, size, 1.0, 640);
     assert_eq!(app.overlay_hide_deadline, None);
 
     app.last_cursor_logical = None; // 窓外
-    app.handle_status_badge_cleared(size, 1.0, 640);
+    app.handle_status_badge_cleared(t_clear, size, 1.0, 640);
     assert_eq!(app.overlay_hide_deadline, None);
 }
 
@@ -3043,6 +3045,82 @@ fn status_badge_04_stabilizer_debounce_min_visible_promotion_and_wait() {
     assert_eq!(m_exp.schedule, WindowWakeSchedule::Wait);
     assert_eq!(m_exp.remaining_deadline, None);
     assert!(m_exp.expired);
+}
+
+#[test]
+fn status_badge_05_sync_and_apply_no_churn_on_blip_and_injects_clear_deadline() {
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "badge-apply".to_string(), None);
+    app.pending_resize = Some((640, 360));
+    app.window_focused = true;
+    app.overlay_visible = false;
+    app.cursor_visible = false;
+    app.last_cursor_logical = Some((320.0, 180.0));
+    let t0 = Instant::now();
+
+    // 1) 400ms 未満の Buffering 往復ではカーソル復帰・再描画・視覚キー構築を起こさない。
+    link.set_session_paused_for_cache(true);
+    let d_pending = app.sync_and_apply_status_badge(t0, false, false, 0);
+    assert_eq!(d_pending, Some(t0 + STATUS_BADGE_SHOW_DELAY));
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert!(!app.cursor_visible);
+    assert!(!app.force_repaint);
+    assert_eq!(app.overlay_key_build_count, 0);
+
+    link.set_session_paused_for_cache(false);
+    let d_cancelled =
+        app.sync_and_apply_status_badge(t0 + Duration::from_millis(250), false, false, 0);
+    assert_eq!(d_cancelled, None);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert!(!app.cursor_visible);
+    assert!(!app.force_repaint);
+    assert_eq!(app.overlay_key_build_count, 0);
+
+    // 2) 400ms 経過で確定表示され、カーソル復帰・バッジ状態更新が行われる。
+    //    （ヘッドレス環境では surface_dimensions() が None のため force_repaint は実サーフェス有無に依存。）
+    link.set_session_paused_for_cache(true);
+    let t_start = t0 + Duration::from_secs(1);
+    let _ = app.sync_and_apply_status_badge(t_start, false, false, 0);
+    let t_show = t_start + STATUS_BADGE_SHOW_DELAY;
+    let d_visible = app.sync_and_apply_status_badge(t_show, false, false, 0);
+    assert_eq!(d_visible, None);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Buffering);
+    assert_eq!(app.last_status_badge, PlaybackStatusBadge::Buffering);
+    assert!(app.cursor_visible);
+    assert_eq!(app.overlay_hide_deadline, None);
+
+    // 3) 最小表示時間中の早期解除では再描画要求を出さず保持し、満了後の消灯で
+    //    キャッシュ破棄・force_repaint 発行・注入時刻 now + OVERLAY_AUTO_HIDE_DELAY 設定が行われる。
+    app.ensure_overlay_visual_keys(640, 360);
+    assert_eq!(app.overlay_key_build_count, 1);
+    assert_eq!(
+        app.cached_overlay_keys
+            .control_bar
+            .as_ref()
+            .map(|k| k.status_badge),
+        Some(PlaybackStatusBadge::Buffering)
+    );
+    app.force_repaint = false;
+    link.set_session_paused_for_cache(false);
+    let t_early = t_show + Duration::from_millis(100);
+    let d_hold = app.sync_and_apply_status_badge(t_early, false, false, 0);
+    assert_eq!(d_hold, Some(t_show + STATUS_BADGE_MIN_VISIBLE_DURATION));
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::Buffering);
+    assert_eq!(app.last_status_badge, PlaybackStatusBadge::Buffering);
+    assert!(!app.force_repaint);
+    assert!(app.cached_overlay_keys.control_bar.is_some());
+
+    let t_clear = t_show + STATUS_BADGE_MIN_VISIBLE_DURATION;
+    let d_cleared = app.sync_and_apply_status_badge(t_clear, false, false, 0);
+    assert_eq!(d_cleared, None);
+    assert_eq!(app.active_status_badge(), PlaybackStatusBadge::None);
+    assert_eq!(app.last_status_badge, PlaybackStatusBadge::None);
+    assert!(app.cached_overlay_keys.control_bar.is_none());
+    assert!(app.force_repaint);
+    assert_eq!(
+        app.overlay_hide_deadline,
+        Some(t_clear + OVERLAY_AUTO_HIDE_DELAY)
+    );
 }
 
 #[test]

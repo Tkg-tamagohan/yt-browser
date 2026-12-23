@@ -1387,30 +1387,216 @@ fn p9e_cache_001_paused_for_cache_transition_is_observable() {
 
 #[test]
 fn cache_video_starved_01_suppresses_false_positive_within_frame_deadline() {
+    use std::time::Duration;
+
     let fps30 = 1.0 / 30.0;
+    let fresh = Some(Duration::from_millis(20));
+    let stalled = Some(Duration::from_millis(160));
     // EOF またはキューに 1 枚以上ある場合は枯渇ではない。
-    assert!(!is_video_starved(true, 0, None, 10.0, fps30));
-    assert!(!is_video_starved(true, 0, Some(0.0), 10.0, fps30));
-    assert!(!is_video_starved(false, 1, None, 10.0, fps30));
-    assert!(!is_video_starved(false, 2, Some(0.0), 10.0, fps30));
+    assert!(!is_video_starved(true, 0, None, None, 10.0, fps30, 1.0));
+    assert!(!is_video_starved(
+        true,
+        0,
+        Some(0.0),
+        None,
+        10.0,
+        fps30,
+        1.0
+    ));
+    assert!(!is_video_starved(false, 1, None, None, 10.0, fps30, 1.0));
+    assert!(!is_video_starved(
+        false,
+        2,
+        Some(0.0),
+        None,
+        10.0,
+        fps30,
+        1.0
+    ));
 
     // 初回未提示・シーク直後（presented_pts == None）でキュー空なら枯渇扱い。
-    assert!(is_video_starved(false, 0, None, 0.0, fps30));
+    assert!(is_video_starved(false, 0, None, None, 0.0, fps30, 1.0));
 
     // 30fps では stall_margin = max(2/30, 0.15) = 0.15s。
-    assert!(!is_video_starved(false, 0, Some(10.0), 10.14, fps30));
-    assert!(!is_video_starved(false, 0, Some(10.0), 10.15, fps30));
-    assert!(is_video_starved(false, 0, Some(10.0), 10.151, fps30));
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        None,
+        10.14,
+        fps30,
+        1.0
+    ));
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        None,
+        10.15,
+        fps30,
+        1.0
+    ));
+    assert!(is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        None,
+        10.151,
+        fps30,
+        1.0
+    ));
 
-    // 低 FPS（5fps）では stall_margin = max(0.4, 0.15) = 0.4s。
+    // 映像遅延状態（#664: PTS 2 秒遅延）でも壁時計上で提示が進んでいれば枯渇扱いにしない。
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(98.0),
+        fresh,
+        100.0,
+        fps30,
+        1.0
+    ));
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(98.0),
+        Some(Duration::from_millis(150)),
+        100.0,
+        fps30,
+        1.0
+    ));
+    assert!(is_video_starved(
+        false,
+        0,
+        Some(98.0),
+        Some(Duration::from_millis(151)),
+        100.0,
+        fps30,
+        1.0
+    ));
+    assert!(is_video_starved(
+        false,
+        0,
+        Some(98.0),
+        stalled,
+        100.0,
+        fps30,
+        1.0
+    ));
+
+    // 低 FPS（5fps）および再生速度による壁時計上限の変化を確認する。
     let fps5 = 0.2;
-    assert!(!is_video_starved(false, 0, Some(10.0), 10.39, fps5));
-    assert!(is_video_starved(false, 0, Some(10.0), 10.41, fps5));
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        None,
+        10.39,
+        fps5,
+        1.0
+    ));
+    assert!(is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        None,
+        10.41,
+        fps5,
+        1.0
+    ));
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        Some(Duration::from_millis(390)),
+        12.0,
+        fps5,
+        1.0
+    ));
+    assert!(is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        Some(Duration::from_millis(410)),
+        12.0,
+        fps5,
+        1.0
+    ));
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        Some(Duration::from_millis(190)),
+        12.0,
+        fps5,
+        2.0
+    ));
+    assert!(is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        Some(Duration::from_millis(210)),
+        12.0,
+        fps5,
+        2.0
+    ));
+    assert!(!is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        Some(Duration::from_millis(250)),
+        12.0,
+        fps30,
+        0.25
+    ));
+    assert!(is_video_starved(
+        false,
+        0,
+        Some(10.0),
+        Some(Duration::from_millis(280)),
+        12.0,
+        fps30,
+        0.25
+    ));
 
-    // 不正・非有限の frame_interval は下限 0.15s へ安全にフォールバックする。
+    // 不正・非有限の frame_interval / speed は下限 0.15s / 1.0x へ安全にフォールバックする。
     for invalid in [0.0, -0.5, f64::NAN, f64::INFINITY] {
-        assert!(!is_video_starved(false, 0, Some(5.0), 5.14, invalid));
-        assert!(is_video_starved(false, 0, Some(5.0), 5.16, invalid));
+        assert!(!is_video_starved(
+            false,
+            0,
+            Some(5.0),
+            None,
+            5.14,
+            invalid,
+            invalid
+        ));
+        assert!(is_video_starved(
+            false,
+            0,
+            Some(5.0),
+            None,
+            5.16,
+            invalid,
+            invalid
+        ));
+        assert!(!is_video_starved(
+            false,
+            0,
+            Some(5.0),
+            Some(Duration::from_millis(140)),
+            7.0,
+            invalid,
+            invalid
+        ));
+        assert!(is_video_starved(
+            false,
+            0,
+            Some(5.0),
+            Some(Duration::from_millis(160)),
+            7.0,
+            invalid,
+            invalid
+        ));
     }
 }
 

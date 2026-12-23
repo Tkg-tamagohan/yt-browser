@@ -16,6 +16,14 @@ use super::{FRAME_CACHE_CAPACITY_BYTES, VIDEO_QUEUE_CAPACITY_CPU};
 
 type FrameArrivalNotify = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone)]
+struct PresentedFrame {
+    frame: TimedYuv420Frame,
+    /// 直近 `take_due_frame()` 提示の壁時計時刻。`clear_for_live_jump()` では暗転回避のため
+    /// `frame` を保持しつつ `None` へ戻し、再開直後の枯渇検知遅延を防ぐ。
+    presented_at: Option<Instant>,
+}
+
 /// decode 済み映像フレームの有界キューと EOF 状態。
 pub(super) struct VideoQueueState {
     pub(super) frames: VecDeque<TimedYuv420Frame>,
@@ -65,7 +73,7 @@ pub struct VideoPlaybackShared {
     frame_cache: Mutex<FrameCache>,
     pub(super) frame_cache_enabled: AtomicBool,
     step_frame: Mutex<Option<TimedYuv420Frame>>,
-    last_presented: Mutex<Option<TimedYuv420Frame>>,
+    last_presented: Mutex<Option<PresentedFrame>>,
     pub(super) color_metadata: Mutex<VideoColorMetadata>,
     decode_color_metadata: Mutex<VideoColorMetadata>,
     pub(super) pixel_format: Mutex<&'static str>,
@@ -226,7 +234,9 @@ impl VideoPlaybackShared {
         if let Some(frame) = step_frame {
             return self.ensure_measured_peak_nits(&frame);
         }
-        let last_presented = crate::sync::lock_or_recover(&self.last_presented).clone();
+        let last_presented = crate::sync::lock_or_recover(&self.last_presented)
+            .as_ref()
+            .map(|presented| presented.frame.clone());
         if let Some(frame) = last_presented {
             if let Some(peak) = self.ensure_measured_peak_nits(&frame) {
                 return Some(peak);
@@ -575,7 +585,9 @@ impl VideoPlaybackShared {
                 return Some(self.prepare_display_frame(frame));
             }
         }
-        let last_presented = crate::sync::lock_or_recover(&self.last_presented).clone();
+        let last_presented = crate::sync::lock_or_recover(&self.last_presented)
+            .as_ref()
+            .map(|presented| presented.frame.clone());
         last_presented.map(|frame| self.prepare_display_frame(frame))
     }
 
@@ -593,15 +605,22 @@ impl VideoPlaybackShared {
     /// 現在画面へ提示中（または差し込み済み `step_frame`）のフレーム PTS を返す。
     /// 複数ロックを同時に保持しないリーフロック規律を守る。
     pub fn presented_pts_seconds(&self) -> Option<f64> {
+        self.presented_pts_and_time().map(|(pts, _)| pts)
+    }
+
+    /// 現在画面へ提示中（または差し込み済み `step_frame`）のフレーム PTS と、
+    /// 直近 `take_due_frame()` 提示の壁時計時刻を単一ロックで返す。
+    /// `step_frame` は未消費のため壁時計時刻は `None` とする。
+    pub fn presented_pts_and_time(&self) -> Option<(f64, Option<Instant>)> {
         if let Some(pts) = crate::sync::lock_or_recover(&self.step_frame)
             .as_ref()
             .map(|frame| frame.pts_seconds)
         {
-            return Some(pts);
+            return Some((pts, None));
         }
         crate::sync::lock_or_recover(&self.last_presented)
             .as_ref()
-            .map(|frame| frame.pts_seconds)
+            .map(|presented| (presented.frame.pts_seconds, presented.presented_at))
     }
 
     /// `target + tolerance` 以下で最も現在位置に近いフレーム PTS を返す。
@@ -629,8 +648,8 @@ impl VideoPlaybackShared {
                 consider(frame.pts_seconds);
             }
         }
-        if let Some(frame) = crate::sync::lock_or_recover(&self.last_presented).as_ref() {
-            consider(frame.pts_seconds);
+        if let Some(presented) = crate::sync::lock_or_recover(&self.last_presented).as_ref() {
+            consider(presented.frame.pts_seconds);
         }
         best
     }
@@ -718,7 +737,10 @@ impl VideoPlaybackShared {
         let step_frame = crate::sync::lock_or_recover(&self.step_frame).take();
         if let Some(frame) = step_frame {
             let frame = self.prepare_display_frame(frame);
-            *crate::sync::lock_or_recover(&self.last_presented) = Some(frame.clone());
+            *crate::sync::lock_or_recover(&self.last_presented) = Some(PresentedFrame {
+                frame: frame.clone(),
+                presented_at: Some(Instant::now()),
+            });
             return Some(frame);
         }
         let (selection, popped_meta) = {
@@ -743,7 +765,10 @@ impl VideoPlaybackShared {
             self.apply_presented_frame_metadata(meta, selection.frame.transfer_epoch());
         }
         let frame = self.prepare_display_frame(selection.frame);
-        *crate::sync::lock_or_recover(&self.last_presented) = Some(frame.clone());
+        *crate::sync::lock_or_recover(&self.last_presented) = Some(PresentedFrame {
+            frame: frame.clone(),
+            presented_at: Some(Instant::now()),
+        });
         Some(frame)
     }
 
@@ -828,7 +853,7 @@ impl VideoPlaybackShared {
             let mut last = crate::sync::lock_or_recover(&self.last_presented);
             if last
                 .as_ref()
-                .is_some_and(|frame| frame.frame.is_gpu_zero_copy())
+                .is_some_and(|presented| presented.frame.frame.is_gpu_zero_copy())
             {
                 *last = None;
             }
@@ -917,6 +942,9 @@ impl VideoPlaybackShared {
         crate::sync::lock_or_recover(&self.frame_cache).clear();
         *crate::sync::lock_or_recover(&self.step_frame) = None;
         *crate::sync::lock_or_recover(&self.last_gpu_async_peak_nits) = None;
+        if let Some(last) = crate::sync::lock_or_recover(&self.last_presented).as_mut() {
+            last.presented_at = None;
+        }
         let presented_meta = self.color_metadata();
         *crate::sync::lock_or_recover(&self.decode_color_metadata) = presented_meta;
         self.decode_transfer_epoch

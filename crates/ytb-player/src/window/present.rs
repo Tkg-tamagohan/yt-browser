@@ -994,7 +994,7 @@ impl PlayerWindowApp {
         true
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn accept_due_frame(&mut self, frame: crate::model::TimedYuv420Frame) -> bool {
         let seek_revision = self.link.seek_revision();
         self.accept_due_frame_for_seek_revision(frame, seek_revision)
