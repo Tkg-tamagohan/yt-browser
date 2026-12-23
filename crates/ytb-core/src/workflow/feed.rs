@@ -110,6 +110,41 @@ pub async fn list_feed(
     .await
 }
 
+fn feed_enter_snapshot_with_matcher(
+    filter: &FeedFilter,
+    db: &Db,
+    matcher: &crate::filter::Matcher,
+) -> Result<FeedEnterSnapshot, WorkflowError> {
+    let need_desc = matcher.has_video_desc_rules();
+    let show_shorts = feed_show_shorts_enabled(db.setting_get(SETTING_FEED_SHOW_SHORTS)?)
+        || filter.kind.as_deref() == Some("short");
+    Ok(db.feed_enter_snapshot(
+        filter,
+        show_shorts,
+        FEED_LIST_LIMIT,
+        need_desc,
+        |i, desc| {
+            !matcher.is_video_ng(
+                &i.title,
+                i.channel_title.as_deref(),
+                Some(&i.channel_id),
+                desc,
+            )
+        },
+    )?)
+}
+
+/// ブロッキングスレッド上から直接呼べる同期版 `feed_enter_snapshot`。
+/// UI からのタブ遷移クリティカルパスで `rt.spawn` の中間ホップを省くために使う。
+pub fn feed_enter_snapshot_sync(
+    filter: &FeedFilter,
+    db: &Db,
+    ng: &NgMatcher,
+) -> Result<FeedEnterSnapshot, WorkflowError> {
+    let matcher = ng.get();
+    feed_enter_snapshot_with_matcher(filter, db, &matcher)
+}
+
 /// `/feed` 画面遷移時にフィード一覧・チャンネル/カテゴリメタ・ビデオ操作状態（お気に入り・
 /// プレイリスト・あとで見る）を単一 WAL スナップショット（`with_read_tx`）で一括取得する
 /// （CORE-OPT-02・GPUI-OPT-07）。
@@ -119,24 +154,8 @@ pub async fn feed_enter_snapshot(
     ng: &NgMatcher,
 ) -> Result<FeedEnterSnapshot, WorkflowError> {
     let matcher = ng.get();
-    let need_desc = matcher.has_video_desc_rules();
     run_db(db, move |db| {
-        let show_shorts = feed_show_shorts_enabled(db.setting_get(SETTING_FEED_SHOW_SHORTS)?)
-            || filter.kind.as_deref() == Some("short");
-        Ok(db.feed_enter_snapshot(
-            &filter,
-            show_shorts,
-            FEED_LIST_LIMIT,
-            need_desc,
-            |i, desc| {
-                !matcher.is_video_ng(
-                    &i.title,
-                    i.channel_title.as_deref(),
-                    Some(&i.channel_id),
-                    desc,
-                )
-            },
-        )?)
+        feed_enter_snapshot_with_matcher(&filter, db, &matcher)
     })
     .await
 }
@@ -994,6 +1013,15 @@ mod tests {
         assert_eq!(snap2.items.len(), 1);
         assert_eq!(snap2.items[0].video_id, "snapVid0001");
         assert!(snap2.items[0].description.is_none());
+
+        // 同期版 feed_enter_snapshot_sync も非同期版と同一結果を返すこと
+        let snap2_sync = feed_enter_snapshot_sync(&FeedFilter::default(), &db, &ng).unwrap();
+        assert_eq!(snap2_sync.items, snap2.items);
+        assert_eq!(snap2_sync.channels, snap2.channels);
+        assert_eq!(snap2_sync.categories, snap2.categories);
+        assert_eq!(snap2_sync.fav_ids, snap2.fav_ids);
+        assert_eq!(snap2_sync.watch_later_ids, snap2.watch_later_ids);
+        assert_eq!(snap2_sync.playlists, snap2.playlists);
 
         // list_feed も同じ UI 向け経路で一貫動作すること
         let items = list_feed(FeedFilter::default(), &db, &ng).await.unwrap();

@@ -179,8 +179,9 @@ impl ShellView {
             }
             TabSwitchDecision::Switch => {
                 self.blur_any_focused_text_input(window, cx);
-                self.switch_tab(tab, cx);
-                cx.notify();
+                if self.switch_tab(tab, cx) {
+                    cx.notify();
+                }
             }
         }
     }
@@ -279,8 +280,9 @@ impl ShellView {
         self.settings.diff_expanded = false;
         self.settings.invalidate_ytapi_test();
         self.settings.sync_inputs_from_form(cx);
-        self.switch_tab(target, cx);
-        cx.notify();
+        if self.switch_tab(target, cx) {
+            cx.notify();
+        }
     }
 
     /// 未保存変更をすべて保存し、全件成功時のみ保留先タブへ移動する。
@@ -360,14 +362,21 @@ impl ShellView {
                 } else {
                     t(self.lang, "settings.saved").to_string()
                 };
-                self.push_toast(msg, ToastKind::Info, cx);
-                if let Some(target) = after_leave {
+                // push_toast は active_tab == Settings 中に即時 cx.notify() するため、先に遷移を確定させる
+                let should_notify = if let Some(target) = after_leave {
                     self.settings_leave_target = None;
                     self.settings_leave_modal_focus_index = 0;
                     self.modal_prev_focus = None;
                     self.settings_leave_modal_focus_state.clear();
-                    self.switch_tab(target, cx);
+                    self.switch_tab(target, cx)
+                } else {
+                    true
+                };
+                self.push_toast(msg, ToastKind::Info, cx);
+                if should_notify {
+                    cx.notify();
                 }
+                return;
             } else if after_leave.is_some() {
                 self.settings_leave_target = None;
                 self.settings_leave_modal_focus_index = 0;
@@ -472,6 +481,9 @@ impl ShellView {
                                     view.settings
                                         .unreadable_secrets
                                         .remove(ytb_core::ytapi::SETTING_YOUTUBE_API_KEY);
+                                }
+                                CommittedField::FeedShowShorts(enabled) => {
+                                    view.feed.on_feed_show_shorts_changed(*enabled);
                                 }
                                 _ => {}
                             }
@@ -613,6 +625,19 @@ impl ShellView {
                     view.refresh_audio_devices(cx);
                 }
 
+                // push_toast は active_tab == Settings 中に即時 cx.notify() するため、先に遷移を確定させる
+                let mut should_notify = true;
+                if let Some(target) = after_leave {
+                    view.settings_leave_target = None;
+                    view.settings_leave_modal_focus_index = 0;
+                    view.modal_prev_focus = None;
+                    view.settings_leave_modal_focus_state.clear();
+                    if !had_error && apply_failed_count == 0 && !view.settings_has_unsaved_changes()
+                    {
+                        should_notify = view.switch_tab(target, cx);
+                    }
+                }
+
                 // 部分適用失敗の警告は同一バッチ内の別項目エラー（had_error）があっても必ず通知する
                 if apply_failed_count > 0 {
                     let cnt = apply_failed_count.to_string();
@@ -639,17 +664,9 @@ impl ShellView {
                     }
                 }
 
-                if let Some(target) = after_leave {
-                    view.settings_leave_target = None;
-                    view.settings_leave_modal_focus_index = 0;
-                    view.modal_prev_focus = None;
-                    view.settings_leave_modal_focus_state.clear();
-                    if !had_error && apply_failed_count == 0 && !view.settings_has_unsaved_changes()
-                    {
-                        view.switch_tab(target, cx);
-                    }
+                if should_notify {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();

@@ -167,6 +167,8 @@ pub fn should_close_feed_dropdown(
 pub enum FeedReloadApplyResult {
     /// 旧世代のため破棄した。
     Stale,
+    /// 最新世代だが同一フィルタで一覧・ページング状態に変化がなかった。
+    Unchanged,
     /// 最新世代として反映した（`same_filter` はフィルタ条件が変化していないか）。
     Applied { same_filter: bool },
 }

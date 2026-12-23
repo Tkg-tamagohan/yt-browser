@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, Context, IntoElement, Window};
 use ytb_core::model::{Channel, FeedItem};
@@ -29,6 +29,9 @@ use crate::pages::feed::{
 };
 
 use super::{push_protected_thumb_urls, M6BenchPhase, NavTab, ProtectedThumbScopeKey, ShellView};
+
+/// コールド `/feed` 遷移で空フレーム通知を遅延した際に、DB 応答が極端に遅れた場合の表示フォールバック上限。
+const COLD_FEED_ENTER_NOTIFY_FALLBACK_MS: u64 = 50;
 
 impl ShellView {
     // =========================================================================
@@ -78,9 +81,26 @@ impl ShellView {
 
     /// `/feed` タブ遷移時に一覧・チャンネル/カテゴリメタ・ビデオ操作状態を単一 WAL スナップショットで
     /// 一括取得し、`feed_seq` / `meta_seq` / `va_seq` の世代ガード付きで 1 回の `cx.notify()` で描画する
-    /// （`GPUI-OPT-07`）。
-    pub(super) fn feed_enter_snapshot(&mut self, cx: &mut Context<Self>) {
+    /// （`GPUI-OPT-07`）。`rt.spawn_blocking` へ直接投げて中間 `rt.spawn` ホップを省く。
+    /// `defer_empty_notify` が真のときは取得完了（または上限タイマー）まで空フレーム通知を遅延する。
+    pub(super) fn feed_enter_snapshot(&mut self, defer_empty_notify: bool, cx: &mut Context<Self>) {
         let (feed_seq, filter, filter_key) = self.feed.begin_reload();
+        if defer_empty_notify {
+            self.feed.set_pending_enter_notify(feed_seq);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(COLD_FEED_ENTER_NOTIFY_FALLBACK_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.active_tab == NavTab::Feed
+                        && view.feed.take_pending_enter_notify_on_timeout(feed_seq)
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         let meta_seq = self.feed.bump_meta_seq();
         let va_seq = self.feed.video_actions.begin_load();
         let db = self.db.clone();
@@ -88,28 +108,41 @@ impl ShellView {
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { workflow::feed::feed_enter_snapshot(filter, &db, &ng).await })
+                .spawn_blocking(move || workflow::feed::feed_enter_snapshot_sync(&filter, &db, &ng))
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(snap)) => {
                     let mut changed = false;
-                    if let FeedReloadApplyResult::Applied { same_filter } =
-                        view.feed.apply_reload(feed_seq, filter_key, snap.items)
-                    {
-                        if !same_filter {
-                            view.cancel_autoscroll(cx);
+                    let is_latest_feed = feed_seq == view.feed.load_seq;
+                    match view.feed.apply_reload(feed_seq, filter_key, snap.items) {
+                        FeedReloadApplyResult::Applied { same_filter } => {
+                            if !same_filter {
+                                view.cancel_autoscroll(cx);
+                            }
+                            if should_close_context_menu_on_feed_reload(
+                                view.context_menu.target(),
+                                same_filter,
+                                |vid| view.feed.items.iter().any(|it| it.video_id == vid),
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
+                            view.prune_shortcut_selection();
+                            view.mark_m6_feed_data_ready();
+                            view.ensure_feed_thumbnails_around(
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
+                            changed = true;
                         }
-                        if should_close_context_menu_on_feed_reload(
-                            view.context_menu.target(),
-                            same_filter,
-                            |vid| view.feed.items.iter().any(|it| it.video_id == vid),
-                        ) {
-                            view.close_video_context_menu(cx);
+                        FeedReloadApplyResult::Unchanged => {
+                            view.mark_m6_feed_data_ready();
+                            if view.feed.feed_has_more {
+                                // 「さらに読み込む」ボタンの reloading 無効状態を解除するため再描画する
+                                changed = true;
+                            }
                         }
-                        view.prune_shortcut_selection();
-                        view.mark_m6_feed_data_ready();
-                        view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
-                        changed = true;
+                        FeedReloadApplyResult::Stale => {}
                     }
                     if view
                         .feed
@@ -124,15 +157,23 @@ impl ShellView {
                         }
                         changed = true;
                     }
+                    let va_changed = view.feed.video_actions.current_load_seq() == va_seq
+                        && (view.feed.video_actions.fav_ids != snap.fav_ids
+                            || view.feed.video_actions.playlists != snap.playlists
+                            || view.feed.video_actions.watch_later_ids != snap.watch_later_ids);
                     if view.feed.video_actions.apply_load(
                         va_seq,
                         snap.fav_ids,
                         snap.playlists,
                         snap.watch_later_ids,
-                    ) {
+                    ) && va_changed
+                    {
                         changed = true;
                     }
-                    if changed {
+                    let force_notify = is_latest_feed
+                        && view.feed.take_pending_enter_notify_on_complete(feed_seq)
+                        && view.active_tab == NavTab::Feed;
+                    if changed || force_notify {
                         cx.notify();
                     }
                 }
@@ -140,6 +181,7 @@ impl ShellView {
                     if !view.feed.finish_reload_err(feed_seq) {
                         return;
                     }
+                    view.feed.clear_pending_enter_notify();
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
@@ -155,6 +197,7 @@ impl ShellView {
                     if !view.feed.finish_reload_err(feed_seq) {
                         return;
                     }
+                    view.feed.clear_pending_enter_notify();
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
@@ -182,22 +225,41 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok(items)) => {
-                    if let FeedReloadApplyResult::Applied { same_filter } =
-                        view.feed.apply_reload(seq, filter_key, items)
-                    {
-                        if !same_filter {
-                            view.cancel_autoscroll(cx);
+                    let is_latest_feed = seq == view.feed.load_seq;
+                    let mut should_notify = false;
+                    match view.feed.apply_reload(seq, filter_key, items) {
+                        FeedReloadApplyResult::Applied { same_filter } => {
+                            if !same_filter {
+                                view.cancel_autoscroll(cx);
+                            }
+                            if should_close_context_menu_on_feed_reload(
+                                view.context_menu.target(),
+                                same_filter,
+                                |vid| view.feed.items.iter().any(|it| it.video_id == vid),
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
+                            view.prune_shortcut_selection();
+                            view.mark_m6_feed_data_ready();
+                            view.ensure_feed_thumbnails_around(
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
+                            should_notify = true;
                         }
-                        if should_close_context_menu_on_feed_reload(
-                            view.context_menu.target(),
-                            same_filter,
-                            |vid| view.feed.items.iter().any(|it| it.video_id == vid),
-                        ) {
-                            view.close_video_context_menu(cx);
+                        FeedReloadApplyResult::Unchanged => {
+                            view.mark_m6_feed_data_ready();
+                            if view.feed.feed_has_more {
+                                should_notify = true;
+                            }
                         }
-                        view.prune_shortcut_selection();
-                        view.mark_m6_feed_data_ready();
-                        view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
+                        FeedReloadApplyResult::Stale => {}
+                    }
+                    let force_notify = is_latest_feed
+                        && view.feed.take_pending_enter_notify_on_complete(seq)
+                        && view.active_tab == NavTab::Feed;
+                    if should_notify || force_notify {
                         cx.notify();
                     }
                 }
@@ -205,6 +267,7 @@ impl ShellView {
                     if !view.feed.finish_reload_err(seq) {
                         return;
                     }
+                    view.feed.clear_pending_enter_notify();
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
@@ -220,6 +283,7 @@ impl ShellView {
                     if !view.feed.finish_reload_err(seq) {
                         return;
                     }
+                    view.feed.clear_pending_enter_notify();
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
@@ -1302,9 +1366,10 @@ impl ShellView {
                     self.feed.reset_for_m6_run();
                     self.cancel_autoscroll(cx);
                 }
-                let entity = cx.entity().clone();
-                window.on_next_frame(move |_, cx| {
-                    entity.update(cx, |view, cx| {
+                // `window.on_next_frame` は次フレーム描画直前に発火し描画自体を強制するため、
+                // 通常のユーザー操作と同じ非描画ターンでタブ切替を起動して空フレーム抑止を実測する。
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |view, cx| {
                         let Some(m6) = view.m6_bench.as_mut() else {
                             return;
                         };
@@ -1313,10 +1378,12 @@ impl ShellView {
                             started_at: Instant::now(),
                             data_ready_ms: None,
                         };
-                        view.switch_tab(NavTab::Feed, cx);
-                        cx.notify();
+                        if view.switch_tab(NavTab::Feed, cx) {
+                            cx.notify();
+                        }
                     });
-                });
+                })
+                .detach();
             }
             M6BenchPhase::FeedData {
                 started_at,

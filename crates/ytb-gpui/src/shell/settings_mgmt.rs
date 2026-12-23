@@ -233,6 +233,7 @@ impl ShellView {
                             .blocked
                             .retain(|b| b.channel_id != channel_id);
                         view.search.session.blocked_channels.remove(&channel_id);
+                        view.feed.invalidate_snapshot_cache();
                         // 世代更新＋最新一覧を再取得し、先行 WAL 読取失効による新規ブロック行欠落を防ぐ
                         view.settings_load_blocked(cx);
                         let display_title = if title.trim().is_empty() {
@@ -313,6 +314,7 @@ impl ShellView {
             return;
         };
         let target = self.settings.mgmt.filter_target.clone();
+        let affects_feed = target != "chat_author";
         let kind = self.settings.mgmt.filter_kind.clone();
         let captured_import_gen = self.settings.mgmt.import_gen.current();
         cx.notify();
@@ -335,6 +337,9 @@ impl ShellView {
                 );
                 match res {
                     Ok(Ok(added)) => {
+                        if affects_feed {
+                            view.feed.invalidate_snapshot_cache();
+                        }
                         if actions.clear_input {
                             view.settings.mgmt.filter_pattern.clear();
                             view.settings
@@ -518,6 +523,9 @@ impl ShellView {
                 permit.release();
                 match res {
                     Ok(Ok(())) => {
+                        if !from_ngusers {
+                            view.feed.invalidate_snapshot_cache();
+                        }
                         view.settings.mgmt.filters.retain(|f| f.id != id);
                         // 世代更新＋最新一覧を再取得し、並走した追加行や先行読取の欠落を防ぐ
                         view.settings_load_filters(cx);

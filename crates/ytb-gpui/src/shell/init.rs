@@ -876,6 +876,8 @@ impl ShellView {
         self.refresh_all_open_related_video_actions(cx);
         if self.active_tab == NavTab::Feed {
             self.feed_refresh_all(cx);
+        } else {
+            self.feed.reset_show_shorts_tracking_and_invalidate();
         }
         if self.active_tab == NavTab::Library {
             self.library_refresh_all(cx);
