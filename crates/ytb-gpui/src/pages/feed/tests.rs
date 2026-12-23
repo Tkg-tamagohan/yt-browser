@@ -590,3 +590,58 @@ fn fp_12_feed_reload_unchanged_checks_items_and_pagination() {
         false,
     ));
 }
+
+/// FP-13: `on_show_shorts_changed` が保存コミットとイベント到着の逆転で新スナップショットを失効させないこと。
+#[test]
+fn fp_13_show_shorts_changed_dedups_both_orders_and_resets() {
+    let mut cache = FeedSnapshotCacheState::default();
+    cache.begin_reload();
+    cache.finish_reload_ok();
+    assert!(cache.can_reuse("u=1", "u=1"));
+
+    // 経路 A: 保存コミット先着 -> 新再取得開始 -> 同一値の SettingsChanged 後着
+    assert!(cache.on_show_shorts_changed(true));
+    assert!(!cache.can_reuse("u=1", "u=1"));
+    cache.begin_reload();
+    assert!(!cache.on_show_shorts_changed(true));
+    cache.finish_reload_ok();
+    assert!(cache.can_reuse("u=1", "u=1"));
+
+    // 経路 B: SettingsChanged 先着 -> 保存コミット後着
+    assert!(cache.on_show_shorts_changed(false));
+    assert!(!cache.can_reuse("u=1", "u=1"));
+    cache.begin_reload();
+    assert!(!cache.on_show_shorts_changed(false));
+    cache.finish_reload_ok();
+    assert!(cache.can_reuse("u=1", "u=1"));
+
+    // 再切替（false -> true）は再び無効化する
+    assert!(cache.on_show_shorts_changed(true));
+    assert!(!cache.can_reuse("u=1", "u=1"));
+
+    // Lagged / import リセット後は同一値でも再無効化する
+    cache.begin_reload();
+    cache.finish_reload_ok();
+    cache.reset_show_shorts_tracking();
+    assert!(cache.on_show_shorts_changed(true));
+    assert!(!cache.can_reuse("u=1", "u=1"));
+}
+
+/// FP-14: ローカル既読化は飛行中再取得時のみキャッシュを無効化し、静止時の SWR 再利用は維持すること。
+#[test]
+fn fp_14_local_read_invalidates_only_while_reloading() {
+    let mut cache = FeedSnapshotCacheState::default();
+    cache.begin_reload();
+    cache.finish_reload_ok();
+    assert!(cache.can_reuse("u=1", "u=1"));
+
+    // 非リロード中のローカル既読化は通常 /play 往復の SWR とスクロール保持を壊さない
+    assert!(!cache.on_local_read(false));
+    assert!(cache.can_reuse("u=1", "u=1"));
+
+    // 飛行中再取得と交差した場合は既読前スナップショットの有効化を防ぐ
+    cache.begin_reload();
+    assert!(cache.on_local_read(true));
+    cache.finish_reload_ok();
+    assert!(!cache.can_reuse("u=1", "u=1"));
+}

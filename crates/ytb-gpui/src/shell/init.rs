@@ -877,7 +877,7 @@ impl ShellView {
         if self.active_tab == NavTab::Feed {
             self.feed_refresh_all(cx);
         } else {
-            self.feed.invalidate_snapshot_cache();
+            self.feed.reset_show_shorts_tracking_and_invalidate();
         }
         if self.active_tab == NavTab::Library {
             self.library_refresh_all(cx);

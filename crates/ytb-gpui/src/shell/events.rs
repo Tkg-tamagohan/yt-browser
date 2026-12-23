@@ -437,7 +437,9 @@ impl ShellView {
                         return true;
                     }
                 } else if ev.key == ytb_core::feed::SETTING_FEED_SHOW_SHORTS {
-                    self.feed.invalidate_snapshot_cache();
+                    self.feed.on_feed_show_shorts_changed(
+                        ytb_core::feed::feed_show_shorts_enabled(Some(ev.value.clone())),
+                    );
                 } else if should_refresh_deps_on_setting_changed(&ev.key) {
                     self.refresh_deps_status(cx);
                     if ev.key == ytb_core::yt::SETTING_YTDLP_PATH {

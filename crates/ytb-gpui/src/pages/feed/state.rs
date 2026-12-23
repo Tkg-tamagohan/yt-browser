@@ -171,12 +171,39 @@ pub(super) struct FeedSnapshotCacheState {
     pending_epoch: u64,
     valid: bool,
     pending_enter_notify_seq: Option<u64>,
+    last_seen_show_shorts: Option<bool>,
 }
 
 impl FeedSnapshotCacheState {
     pub(super) fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.valid = false;
+    }
+
+    /// `feed.show_shorts` の保存コミットと `SettingsChanged` イベント到着順が逆転しても、
+    /// 同一値への重複通知で進行中の新スナップショットを失効させないよう値変化時のみ無効化する。
+    pub(super) fn on_show_shorts_changed(&mut self, enabled: bool) -> bool {
+        if self.last_seen_show_shorts == Some(enabled) {
+            return false;
+        }
+        self.last_seen_show_shorts = Some(enabled);
+        self.invalidate();
+        true
+    }
+
+    /// `RecvError::Lagged` や `data_import` 後に `feed.show_shorts` の既知値をリセットする。
+    pub(super) fn reset_show_shorts_tracking(&mut self) {
+        self.last_seen_show_shorts = None;
+    }
+
+    /// ローカル既読化時に先頭再取得が飛行中なら、既読化前スナップショットによる有効化を防ぐ。
+    pub(super) fn on_local_read(&mut self, reloading: bool) -> bool {
+        if reloading {
+            self.invalidate();
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn begin_reload(&mut self) {
@@ -513,6 +540,17 @@ impl FeedPageState {
         self.snapshot_cache.invalidate();
     }
 
+    /// `feed.show_shorts` が前回認識値と異なるときのみスナップショットキャッシュを無効化する。
+    pub fn on_feed_show_shorts_changed(&mut self, enabled: bool) {
+        self.snapshot_cache.on_show_shorts_changed(enabled);
+    }
+
+    /// `RecvError::Lagged` 等でイベントが欠落した際に `feed.show_shorts` 認識値をリセットし無効化する。
+    pub fn reset_show_shorts_tracking_and_invalidate(&mut self) {
+        self.snapshot_cache.reset_show_shorts_tracking();
+        self.snapshot_cache.invalidate();
+    }
+
     /// `/feed` 再入場時に直近スナップショットを即時描画（SWR）へ再利用できるか判定する。
     pub fn can_reuse_snapshot_on_enter(&self) -> bool {
         self.snapshot_cache
@@ -696,13 +734,17 @@ impl FeedPageState {
     }
 
     /// 指定動画を一覧上で既読化する（未読のみ表示中は除去）。
+    /// 先頭再取得が飛行中の場合は、既読化前スナップショットの有効キャッシュ確定を防ぐ。
     pub fn mark_item_read_local(&mut self, video_id: &str) {
+        self.snapshot_cache.on_local_read(self.reloading);
         self.items = mark_feed_item_read(&self.items, video_id, self.unread_only);
         self.rebuild_display_rows();
     }
 
-    /// チャンネルブロック成功時に該当チャンネルの項目を一覧から即時除外する。
+    /// チャンネルブロック成功時に該当チャンネルの項目を一覧から即時除外し、
+    /// ブロック前 WAL スナップショットの復活や欠損キャッシュ再利用を防ぐため無効化する。
     pub fn remove_channel_items(&mut self, channel_id: &str) {
+        self.invalidate_snapshot_cache();
         self.items.retain(|x| x.channel_id != channel_id);
         self.rebuild_display_rows();
     }
@@ -839,6 +881,7 @@ impl FeedPageState {
         self.sub_category = None;
         self.filter_channel = None;
         self.dropdown = None;
+        self.snapshot_cache.reset_show_shorts_tracking();
         self.reset_for_m6_run();
     }
 }

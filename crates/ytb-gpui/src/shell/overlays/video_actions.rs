@@ -308,6 +308,9 @@ impl ShellView {
                             entry.related.remove_channel(&channel_id);
                         }
                         view.feed.remove_channel_items(&channel_id);
+                        if view.active_tab == NavTab::Feed {
+                            view.feed_load_items(cx);
+                        }
                         view.search.session.remove_blocked_channel(&channel_id);
                         if should_close_context_menu_on_channel_block(
                             view.context_menu.target(),

@@ -224,35 +224,50 @@ impl ShellView {
                 .spawn(async move { workflow::feed::list_feed(filter, &db, &ng).await })
                 .await;
             let _ = this.update(cx, |view, cx| match res {
-                Ok(Ok(items)) => match view.feed.apply_reload(seq, filter_key, items) {
-                    FeedReloadApplyResult::Applied { same_filter } => {
-                        if !same_filter {
-                            view.cancel_autoscroll(cx);
+                Ok(Ok(items)) => {
+                    let is_latest_feed = seq == view.feed.load_seq;
+                    let mut should_notify = false;
+                    match view.feed.apply_reload(seq, filter_key, items) {
+                        FeedReloadApplyResult::Applied { same_filter } => {
+                            if !same_filter {
+                                view.cancel_autoscroll(cx);
+                            }
+                            if should_close_context_menu_on_feed_reload(
+                                view.context_menu.target(),
+                                same_filter,
+                                |vid| view.feed.items.iter().any(|it| it.video_id == vid),
+                            ) {
+                                view.close_video_context_menu(cx);
+                            }
+                            view.prune_shortcut_selection();
+                            view.mark_m6_feed_data_ready();
+                            view.ensure_feed_thumbnails_around(
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
+                            should_notify = true;
                         }
-                        if should_close_context_menu_on_feed_reload(
-                            view.context_menu.target(),
-                            same_filter,
-                            |vid| view.feed.items.iter().any(|it| it.video_id == vid),
-                        ) {
-                            view.close_video_context_menu(cx);
+                        FeedReloadApplyResult::Unchanged => {
+                            view.mark_m6_feed_data_ready();
+                            if view.feed.feed_has_more {
+                                should_notify = true;
+                            }
                         }
-                        view.prune_shortcut_selection();
-                        view.mark_m6_feed_data_ready();
-                        view.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
+                        FeedReloadApplyResult::Stale => {}
+                    }
+                    let force_notify = is_latest_feed
+                        && view.feed.take_pending_enter_notify_on_complete(seq)
+                        && view.active_tab == NavTab::Feed;
+                    if should_notify || force_notify {
                         cx.notify();
                     }
-                    FeedReloadApplyResult::Unchanged => {
-                        view.mark_m6_feed_data_ready();
-                        if view.feed.feed_has_more {
-                            cx.notify();
-                        }
-                    }
-                    FeedReloadApplyResult::Stale => {}
-                },
+                }
                 Ok(Err(e)) => {
                     if !view.feed.finish_reload_err(seq) {
                         return;
                     }
+                    view.feed.clear_pending_enter_notify();
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
@@ -268,6 +283,7 @@ impl ShellView {
                     if !view.feed.finish_reload_err(seq) {
                         return;
                     }
+                    view.feed.clear_pending_enter_notify();
                     let msg = e.to_string();
                     if view.m6_bench.is_some() {
                         view.fail_m6_benchmark(&msg);
