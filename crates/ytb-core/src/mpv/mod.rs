@@ -25,8 +25,6 @@ pub(crate) use ipc::IpcClient;
 #[doc(hidden)]
 pub use ipc::{decode_ipc_line, DecodedIpcLine};
 use ipc::{IpcError, IpcEvent, IpcPropData};
-#[doc(hidden)]
-pub use ipc::{IpcEvent as BenchIpcEvent, IpcPropData as BenchIpcPropData};
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
 pub(crate) use player::event_pump_boxed;
 pub use player::{FrameDropSnapshot, SmtcMetaUpdate};

@@ -200,8 +200,8 @@ pub fn run() {
     }
 
     let _log_guard = init_tracing(Some(paths.log_dir.clone()));
-    util::perf::log_startup_phase("tracing_ready", util::perf::elapsed_ms(), None);
     util::perf::log_startup_phase("setup_start", setup_start_ms, None);
+    util::perf::log_startup_phase("tracing_ready", util::perf::elapsed_ms(), None);
 
     // DB 接続と TLS/HTTP クライアント初期化を並列重畳する（GPUI-OPT-01）
     let http_clients_handle = std::thread::spawn(util::http::HttpClients::new);

@@ -381,15 +381,25 @@ impl MpvPlayer {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0);
         }
-        let codec = self
-            .get_optional_property("video-codec")
+        // 外部 mpv は短縮識別子を `video-format`（`video-codec` は長文説明）で返すため、
+        // `video-format` を優先し、未提供時（`ytb-player` 等）は `video-codec` へフォールバックする。
+        let parse_non_empty_str = |v: serde_json::Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let codec = match self
+            .get_optional_property("video-format")
             .await?
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            });
+            .and_then(parse_non_empty_str)
+        {
+            Some(c) => Some(c),
+            None => self
+                .get_optional_property("video-codec")
+                .await?
+                .and_then(parse_non_empty_str),
+        };
         Ok(FrameDropSnapshot {
             frame_drop_count,
             fps,

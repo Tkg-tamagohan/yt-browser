@@ -96,6 +96,8 @@ pub(super) struct UiFramePerfTracker {
     render_self: UiFrameSeries,
     last_flushed_render_count: u64,
     last_flushed_frame_count: u64,
+    #[cfg(test)]
+    flushed_summaries: u64,
 }
 
 impl UiFramePerfTracker {
@@ -105,6 +107,8 @@ impl UiFramePerfTracker {
             render_self: UiFrameSeries::new(),
             last_flushed_render_count: 0,
             last_flushed_frame_count: 0,
+            #[cfg(test)]
+            flushed_summaries: 0,
         }
     }
 
@@ -147,6 +151,10 @@ impl UiFramePerfTracker {
         self.last_flushed_render_count = self.render_self.count;
         self.last_flushed_frame_count = self.frame_complete.count;
         if let Some(line) = self.build_summary_line(reason) {
+            #[cfg(test)]
+            {
+                self.flushed_summaries = self.flushed_summaries.saturating_add(1);
+            }
             tracing::info!(target: "yb_perf_ui_frames", "YB_PERF_UI_FRAMES {line}");
             append_ui_frames_perf_file(&line);
             eprintln!("YB_PERF_UI_FRAMES {line}");
@@ -291,6 +299,7 @@ mod tests {
         let guard = UiFramePerfGuard {
             tracker: Arc::new(Mutex::new(UiFramePerfTracker::new())),
         };
+        let observer = Arc::clone(&guard.tracker);
         let handle = guard.handle();
         {
             let mut tracker = guard.tracker.lock().unwrap_or_else(|e| e.into_inner());
@@ -303,10 +312,23 @@ mod tests {
         .join()
         .expect("ワーカースレッドでの flush が成功すること");
         {
-            let tracker = guard.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let tracker = observer.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(tracker.last_flushed_render_count, 1);
             assert_eq!(tracker.last_flushed_frame_count, 1);
+            assert_eq!(tracker.flushed_summaries, 1);
         }
         drop(guard);
+        // 既にフラッシュ済みの状態では Drop 時の "shutdown" が重複送出されないこと
+        {
+            let mut tracker = observer.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(tracker.flushed_summaries, 1);
+            // 新規フレーム到着後の "shutdown" では再送出されること
+            tracker.record_render(1_800);
+            tracker.record_frame_complete(8_100);
+            tracker.flush("shutdown");
+            assert_eq!(tracker.flushed_summaries, 2);
+            assert_eq!(tracker.last_flushed_render_count, 2);
+            assert_eq!(tracker.last_flushed_frame_count, 2);
+        }
     }
 }

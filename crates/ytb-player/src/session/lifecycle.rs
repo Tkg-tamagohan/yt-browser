@@ -421,6 +421,7 @@ impl PlayerSession {
             ObservableProperty::MediaTitle,
             ObservableProperty::VideoParams,
             ObservableProperty::VideoOutParams,
+            ObservableProperty::VideoCodec,
             ObservableProperty::FrameDropCount,
             ObservableProperty::TrackList,
             ObservableProperty::Sid,
