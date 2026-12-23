@@ -33,7 +33,7 @@ _GPUI_ACTION_LABEL_KEY_RE = re.compile(
 
 
 def _extract_gpui_placeholders(template: str) -> tuple[set[str], list[str]]:
-    """`i18n.rs::format_placeholders` と同じ走査規則で `{...}` を抽出・検証する。
+    """`i18n/mod.rs::format_placeholders`（旧 `i18n.rs`）と同じ走査規則で `{...}` を抽出・検証する。
 
     戻り値は `(有効なプレースホルダ名集合, 不正構文一覧)`。
     """
@@ -132,7 +132,7 @@ def _find_rust_matching_delim(
 def _parse_gpui_message_table(
     code: str, raw: str, const_name: str
 ) -> list[tuple[str, str]] | None:
-    """`i18n.rs` の空白化マスク `code` と原本 `raw` から `(key, value)` 一覧を抽出する。"""
+    """i18n 辞書ファイルの空白化マスク `code` と原本 `raw` から `(key, value)` 一覧を抽出する。"""
     m = re.search(rf"\bconst\s+{re.escape(const_name)}\b[^=]*=\s*&\s*\[", code)
     if not m:
         return None
@@ -337,20 +337,53 @@ def check_gpui_i18n(root: Path = ROOT) -> Findings:
     """GPUI 側 i18n 辞書整合と未定義キー・`t_fmt` プレースホルダ不整合を検査する。"""
     f = Findings([])
     gpui_src = root / "crates" / "ytb-gpui" / "src"
+    i18n_dir = gpui_src / "i18n"
+    i18n_mod = i18n_dir / "mod.rs"
+    i18n_ja = i18n_dir / "ja.rs"
+    i18n_en = i18n_dir / "en.rs"
     i18n_rs = gpui_src / "i18n.rs"
-    if not i18n_rs.is_file():
-        f.error(f"GPUI i18n 定義ファイルが見つからない: {i18n_rs}")
+
+    has_split_files = i18n_mod.is_file() or i18n_ja.is_file() or i18n_en.is_file()
+    if has_split_files and i18n_rs.is_file():
+        f.error(
+            f"GPUI i18n 定義が分割ディレクトリ ({i18n_dir}) と単一ファイル ({i18n_rs}) の両方に存在する"
+        )
         return f
 
-    i18n_raw = read_text(i18n_rs)
-    i18n_code = _strip_rust_tests_masked(i18n_raw)
-    ja_entries = _parse_gpui_message_table(i18n_code, i18n_raw, "JA_MESSAGES")
-    en_entries = _parse_gpui_message_table(i18n_code, i18n_raw, "EN_MESSAGES")
+    if has_split_files:
+        missing = [p for p in (i18n_mod, i18n_ja, i18n_en) if not p.is_file()]
+        if missing:
+            missing_list = ", ".join(str(p) for p in missing)
+            f.error(f"GPUI i18n 定義ファイルが見つからない: {missing_list}")
+            return f
+        ja_raw = read_text(i18n_ja)
+        ja_code = _strip_rust_tests_masked(ja_raw)
+        en_raw = read_text(i18n_en)
+        en_code = _strip_rust_tests_masked(en_raw)
+        ja_label = "crates/ytb-gpui/src/i18n/ja.rs"
+        en_label = "crates/ytb-gpui/src/i18n/en.rs"
+        i18n_skip_paths = {i18n_mod, i18n_ja, i18n_en}
+    elif i18n_rs.is_file():
+        i18n_raw = read_text(i18n_rs)
+        i18n_code = _strip_rust_tests_masked(i18n_raw)
+        ja_raw, ja_code = i18n_raw, i18n_code
+        en_raw, en_code = i18n_raw, i18n_code
+        ja_label = "crates/ytb-gpui/src/i18n.rs"
+        en_label = "crates/ytb-gpui/src/i18n.rs"
+        i18n_skip_paths = {i18n_rs}
+    else:
+        f.error(
+            f"GPUI i18n 定義ファイルが見つからない: {i18n_dir}/{{mod.rs, ja.rs, en.rs}} または {i18n_rs}"
+        )
+        return f
+
+    ja_entries = _parse_gpui_message_table(ja_code, ja_raw, "JA_MESSAGES")
+    en_entries = _parse_gpui_message_table(en_code, en_raw, "EN_MESSAGES")
     if not ja_entries:
-        f.error("crates/ytb-gpui/src/i18n.rs の JA_MESSAGES からキーを抽出できない")
+        f.error(f"{ja_label} の JA_MESSAGES からキーを抽出できない")
         return f
     if not en_entries:
-        f.error("crates/ytb-gpui/src/i18n.rs の EN_MESSAGES からキーを抽出できない")
+        f.error(f"{en_label} の EN_MESSAGES からキーを抽出できない")
         return f
 
     ja_map: dict[str, str] = {}
@@ -403,7 +436,7 @@ def check_gpui_i18n(root: Path = ROOT) -> Findings:
     checked_refs = 0
 
     for path in iter_files(gpui_src, (".rs",)):
-        if path == i18n_rs:
+        if path in i18n_skip_paths:
             continue
         rel = (
             path.relative_to(root).as_posix()
