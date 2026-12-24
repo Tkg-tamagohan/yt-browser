@@ -74,6 +74,17 @@ impl LivePtsAnchor {
         Some((state.epoch, normalized))
     }
 
+    /// アンカーを新規確定せずに raw PTS（秒）を現行エポックで正規化する。
+    /// 未確定または非有限値の場合は `None` を返す。
+    pub fn normalize_readonly(&self, raw_pts_seconds: f64) -> Option<f64> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
+        let state = crate::sync::lock_or_recover(&self.state);
+        let anchor = state.anchor_raw_pts?;
+        Some(state.base_master_seconds + (raw_pts_seconds - anchor))
+    }
+
     /// 再接続時など、次に到達する有効パケットの raw PTS を基準マスター位置へ再紐付けするため
     /// エポックを進めてアンカーを未確定へ戻す。
     pub fn begin_resync(&self, target_master_seconds: Option<f64>) -> u64 {

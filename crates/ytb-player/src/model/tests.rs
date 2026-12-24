@@ -39,6 +39,47 @@ fn p8_hw_011_zero_copy_experimental_value_roundtrips() {
 }
 
 #[test]
+fn avlog_01_rate_limiter_and_lag_tracker_enforce_five_second_interval() {
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut limiter = AvSyncLogRateLimiter::default();
+    assert_eq!(limiter.check(t0), Some(0));
+    assert_eq!(limiter.check(t0 + Duration::from_secs(4)), None);
+    assert_eq!(limiter.check(t0 + Duration::from_millis(4999)), None);
+    assert_eq!(limiter.check(t0 + Duration::from_secs(5)), Some(2));
+    assert_eq!(limiter.check(t0 + Duration::from_secs(6)), None);
+
+    let mut tracker = VideoLagLogTracker::default();
+    assert_eq!(tracker.observe(t0, f64::NAN, 1.0), None);
+    assert_eq!(tracker.observe(t0, 1.25, 1.0), None);
+    assert_eq!(
+        tracker.observe(t0, 1.26, 1.0),
+        Some(VideoLagLogEvent::Lag {
+            lag_seconds: 1.26 - 1.0,
+            suppressed: 0,
+        })
+    );
+    assert_eq!(tracker.observe(t0 + Duration::from_secs(1), 2.0, 1.0), None);
+    assert_eq!(
+        tracker.observe(t0 + Duration::from_secs(2), 1.1, 1.0),
+        Some(VideoLagLogEvent::Recovered {
+            lag_seconds: 1.1 - 1.0,
+            suppressed: 0,
+        })
+    );
+    // 回復直後の再遅延は 5 秒間隔で抑制され、経過後に suppressed=1 付きで出る。
+    assert_eq!(tracker.observe(t0 + Duration::from_secs(3), 1.8, 1.0), None);
+    assert_eq!(
+        tracker.observe(t0 + Duration::from_secs(5), 1.9, 1.0),
+        Some(VideoLagLogEvent::Lag {
+            lag_seconds: 1.9 - 1.0,
+            suppressed: 2,
+        })
+    );
+}
+
+#[test]
 fn p9_hw_001_auto_safe_value_roundtrips() {
     let mode = HwDecodeMode::parse("auto-safe").unwrap();
     assert_eq!(mode, HwDecodeMode::AutoSafe);
@@ -209,4 +250,36 @@ fn i474_p1_01_streaming_pcm_buffer_preserves_first_failure_stage_and_message() {
     );
     assert_eq!(StreamErrorStage::Demux.as_str(), "demux");
     assert_eq!(StreamErrorStage::Decode.as_str(), "decode");
+}
+
+#[test]
+fn audjump_01_spsc_clock_jump_queue_boundary_capacity_and_clear() {
+    let buffer = StreamingPcmBuffer::new(
+        AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        1.0,
+    );
+    assert_eq!(buffer.take_clock_jump_offset_ns(0), 0);
+    assert!(buffer.push_clock_jump(10, 500_000_000));
+    assert!(buffer.push_clock_jump(20, 250_000_000));
+
+    // boundary_frame == consumed_after ではまだ境界サンプルを消費していないため未適用
+    assert_eq!(buffer.take_clock_jump_offset_ns(10), 0);
+    assert_eq!(buffer.take_clock_jump_offset_ns(11), 500_000_000);
+    assert_eq!(buffer.take_clock_jump_offset_ns(20), 0);
+    assert_eq!(buffer.take_clock_jump_offset_ns(25), 250_000_000);
+
+    // 128 スロット上限を超える push は false を返す
+    for i in 0..128_u64 {
+        assert!(buffer.push_clock_jump(i, 1_000_000));
+    }
+    assert!(!buffer.push_clock_jump(128, 1_000_000));
+
+    // clear で未消費エントリが全破棄される
+    buffer.clear();
+    assert_eq!(buffer.take_clock_jump_offset_ns(u64::MAX), 0);
+    assert!(buffer.push_clock_jump(0, 123_000_000));
+    assert_eq!(buffer.take_clock_jump_offset_ns(1), 123_000_000);
 }

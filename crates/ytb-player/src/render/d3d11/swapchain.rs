@@ -93,7 +93,7 @@ impl D3d11WindowSurface {
     }
 
     /// `Present` 前に未取得なら `FRAME_LATENCY_WAITABLE_OBJECT` を待機して取得する。
-    pub(super) fn ensure_frame_latency_slot(&self) {
+    pub(crate) fn ensure_frame_latency_slot(&self) {
         ensure_waitable_handle(self.waitable_object, &self.frame_latency_acquired, 100);
     }
 

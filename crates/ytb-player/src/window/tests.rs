@@ -38,6 +38,47 @@ fn p6_win_005_window_id_initialization_is_queued_for_observers() {
 }
 
 #[test]
+fn slot_01_consume_due_frame_waits_before_take_and_refreshes_master_clock() {
+    use std::cell::RefCell;
+
+    let events = RefCell::new(Vec::new());
+    let (taken, refreshed) = present::consume_due_frame_with_slot_wait(
+        10.0,
+        true,
+        || events.borrow_mut().push("wait"),
+        || {
+            events.borrow_mut().push("refresh");
+            10.064
+        },
+        |master| {
+            events.borrow_mut().push("take");
+            Some(master)
+        },
+    );
+    assert_eq!(events.into_inner(), vec!["wait", "refresh", "take"]);
+    assert!((refreshed - 10.064).abs() < 1e-9);
+    assert_eq!(taken, Some(10.064));
+
+    let skipped_events = RefCell::new(Vec::new());
+    let (taken_skip, kept_master) = present::consume_due_frame_with_slot_wait(
+        12.0,
+        false,
+        || skipped_events.borrow_mut().push("wait"),
+        || {
+            skipped_events.borrow_mut().push("refresh");
+            99.0
+        },
+        |master| {
+            skipped_events.borrow_mut().push("take");
+            Some(master)
+        },
+    );
+    assert_eq!(skipped_events.into_inner(), vec!["take"]);
+    assert!((kept_master - 12.0).abs() < 1e-9);
+    assert_eq!(taken_skip, Some(12.0));
+}
+
+#[test]
 fn p6_win_007_ipc_update_discards_pending_os_mode_notification() {
     let link = WindowPlaybackLink::new();
     let revision = link.window_control_revision();

@@ -25,10 +25,17 @@ mod hw_transfer;
 mod reinit;
 
 use drain::{
-    convert_decoded_video_frame, drain_video_frames, wait_for_queue_space, VideoDecodeTimeline,
+    convert_decoded_video_frame, drain_video_frames, set_decoder_skip_nonref, wait_for_queue_space,
+    VideoDecodeTimeline,
 };
 #[cfg(test)]
-pub(super) use drain::{normalized_pts_seconds, record_skipped_seek_frame, LivePtsDecision};
+pub(super) use drain::{
+    normalized_pts_seconds, record_skipped_seek_frame, CatchupGuard, CatchupPacketDecision,
+    CatchupStage, LivePtsDecision, VideoCatchupController, CATCHUP_STAGE1_MAX_CONSECUTIVE_SKIPS,
+    CATCHUP_STAGE3_COOLDOWN, CATCHUP_STAGE3_MAX_PACKET_SKIPS,
+};
+#[cfg(not(test))]
+use drain::{CatchupGuard, CatchupPacketDecision, VideoCatchupController};
 pub(super) use drain::{LivePtsResyncTracker, SeekEdgeFrame};
 pub(super) use hw_transfer::HwTransferScratch;
 #[cfg(test)]
@@ -137,6 +144,8 @@ pub(super) fn run_video_decoder(
     let mut midstream_sw_fallback_used = false;
     let mut cache_leading_frames = false;
     let mut reconnect_discard_before_seconds = None;
+    let mut catchup = VideoCatchupController::new();
+    let mut applied_skip_nonref = false;
     loop {
         if cancel.load(Ordering::Acquire) {
             return;
@@ -182,6 +191,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "d3d11_reinit");
+                            applied_skip_nonref = false;
                         }
                         D3d11ReinitOutcome::ReinitializedD3d12 { new_generation } => {
                             tracing::info!(
@@ -191,6 +202,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "d3d12_reinit");
+                            applied_skip_nonref = false;
                         }
                         D3d11ReinitOutcome::SwitchedToCopyFallback => {
                             tracing::warn!(
@@ -199,6 +212,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "reinit_copy_fallback");
+                            applied_skip_nonref = false;
                         }
                         D3d11ReinitOutcome::SwitchedToSoftware => {
                             let label = if prepared.hwdec_mode.prefers_d3d12_zero_copy() {
@@ -213,6 +228,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "reinit_sw_fallback");
+                            applied_skip_nonref = false;
                         }
                         D3d11ReinitOutcome::Cancelled => return,
                         D3d11ReinitOutcome::Fatal(fallback_error) => {
@@ -246,6 +263,62 @@ pub(super) fn run_video_decoder(
                     } else {
                         keyframe_skip_count += 1;
                         continue;
+                    }
+                }
+                if catchup.is_skipping_to_keyframe() {
+                    let packet_pts_seconds =
+                        packet.pts().or_else(|| packet.dts()).and_then(|raw| {
+                            if let Some(tracker) = &timeline.live_resync {
+                                tracker
+                                    .normalize_readonly(raw as f64 * f64::from(timeline.time_base))
+                            } else {
+                                Some(drain::normalized_pts_seconds(
+                                    raw,
+                                    timeline.time_base,
+                                    timeline.pts_origin_seconds,
+                                ))
+                            }
+                        });
+                    let master_seconds = shared.master_clock_seconds();
+                    let guards = CatchupGuard {
+                        paused: shared.is_playback_paused(),
+                        cache_leading_frames,
+                        hardware_output_started,
+                        draining_eof: false,
+                        step_pending: shared.has_step_frame(),
+                    };
+                    match catchup.on_packet(
+                        std::time::Instant::now(),
+                        packet.is_key(),
+                        packet_pts_seconds,
+                        master_seconds,
+                        guards,
+                    ) {
+                        CatchupPacketDecision::SkipPacket => {
+                            shared.increment_dropped_frames(1);
+                            continue;
+                        }
+                        CatchupPacketDecision::DecodeNormal {
+                            flush_before_decode,
+                            set_discard_nonref,
+                        } => {
+                            if flush_before_decode {
+                                if let Some(decoder) = prepared.decoder.as_mut() {
+                                    decoder.flush();
+                                }
+                                #[cfg(windows)]
+                                if let Some(zero_copy) = prepared.zero_copy.as_mut() {
+                                    zero_copy.retire_sources_on_flush();
+                                }
+                            }
+                            if let Some(decoder) = prepared.decoder.as_mut() {
+                                set_decoder_skip_nonref(
+                                    decoder,
+                                    set_discard_nonref,
+                                    &mut applied_skip_nonref,
+                                );
+                            }
+                        }
                     }
                 }
                 let Some(decoder) = prepared.decoder.as_mut() else {
@@ -284,6 +357,9 @@ pub(super) fn run_video_decoder(
                             generation,
                             reconnect_discard_before_seconds,
                             &mut hardware_output_started,
+                            &mut catchup,
+                            &mut applied_skip_nonref,
+                            false,
                         )
                     });
                 if matches!(decode_result, Ok(true)) {
@@ -301,8 +377,10 @@ pub(super) fn run_video_decoder(
                 cache_leading_frames: next_cache_leading_frames,
             } => {
                 if let Some(decoder) = prepared.decoder.as_mut() {
+                    set_decoder_skip_nonref(decoder, false, &mut applied_skip_nonref);
                     decoder.flush();
                 }
+                catchup.reset(std::time::Instant::now(), "seek");
                 #[cfg(windows)]
                 if let Some(zero_copy) = prepared.zero_copy.as_mut() {
                     zero_copy.retire_sources_on_flush();
@@ -331,8 +409,10 @@ pub(super) fn run_video_decoder(
                     Ok(())
                 } else {
                     if let Some(decoder) = prepared.decoder.as_mut() {
+                        set_decoder_skip_nonref(decoder, false, &mut applied_skip_nonref);
                         decoder.flush();
                     }
+                    catchup.reset(std::time::Instant::now(), "reconnect");
                     #[cfg(windows)]
                     if let Some(zero_copy) = prepared.zero_copy.as_mut() {
                         zero_copy.retire_sources_on_flush();
@@ -358,8 +438,10 @@ pub(super) fn run_video_decoder(
                 target_master_seconds,
             } => {
                 if let Some(decoder) = prepared.decoder.as_mut() {
+                    set_decoder_skip_nonref(decoder, false, &mut applied_skip_nonref);
                     decoder.flush();
                 }
+                catchup.reset(std::time::Instant::now(), "live_jump");
                 #[cfg(windows)]
                 if let Some(zero_copy) = prepared.zero_copy.as_mut() {
                     zero_copy.retire_sources_on_flush();
@@ -389,10 +471,12 @@ pub(super) fn run_video_decoder(
                     Ok(())
                 } else {
                     decoder_eof = true;
+                    catchup.reset(std::time::Instant::now(), "eof");
                     let Some(decoder) = prepared.decoder.as_mut() else {
                         decode_failed = true;
                         continue;
                     };
+                    set_decoder_skip_nonref(decoder, false, &mut applied_skip_nonref);
                     decoder
                         .send_eof()
                         .map_err(VideoDecodeError::from_ffmpeg)
@@ -413,6 +497,9 @@ pub(super) fn run_video_decoder(
                                 generation,
                                 reconnect_discard_before_seconds,
                                 &mut hardware_output_started,
+                                &mut catchup,
+                                &mut applied_skip_nonref,
+                                true,
                             )
                         })
                         .and_then(|_| {
@@ -505,6 +592,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "err_d3d11_reinit");
+                            applied_skip_nonref = false;
                             break;
                         }
                         D3d11ReinitOutcome::ReinitializedD3d12 { new_generation } => {
@@ -515,6 +604,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "err_d3d12_reinit");
+                            applied_skip_nonref = false;
                             break;
                         }
                         D3d11ReinitOutcome::SwitchedToCopyFallback => {
@@ -524,6 +615,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "err_reinit_copy_fallback");
+                            applied_skip_nonref = false;
                             break;
                         }
                         D3d11ReinitOutcome::SwitchedToSoftware => {
@@ -533,6 +626,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "err_reinit_sw_fallback");
+                            applied_skip_nonref = false;
                             break;
                         }
                         D3d11ReinitOutcome::Cancelled => return,
@@ -567,8 +662,10 @@ pub(super) fn run_video_decoder(
                 {
                     consecutive_invalid_data += 1;
                     if let Some(decoder) = prepared.decoder.as_mut() {
+                        set_decoder_skip_nonref(decoder, false, &mut applied_skip_nonref);
                         decoder.flush();
                     }
+                    catchup.reset(std::time::Instant::now(), "invalid_data_flush");
                     #[cfg(windows)]
                     if let Some(zero_copy) = prepared.zero_copy.as_mut() {
                         zero_copy.retire_sources_on_flush();
@@ -662,6 +759,8 @@ pub(super) fn run_video_decoder(
                             awaiting_keyframe = true;
                             keyframe_skip_count = 0;
                             consecutive_invalid_data = 0;
+                            catchup.reset(std::time::Instant::now(), "midstream_fallback");
+                            applied_skip_nonref = false;
                             tracing::warn!(
                                 stage = "decode",
                                 was_zero_copy,
@@ -763,6 +862,8 @@ pub(super) fn run_video_decoder(
                         decoded_scratch = Video::empty();
                         hw_transfer_frame.reset();
                         hardware_output_started = false;
+                        catchup.reset(std::time::Instant::now(), "startup_fallback");
+                        applied_skip_nonref = false;
                         // hwdec-copy がさらに失敗した場合に software へ再リプレイできるよう、
                         // hardware_copy=true の間は pending_hardware_packets を保持して参照再生する。
                         let mut replay_failed: Option<VideoDecodeError> = None;
@@ -793,6 +894,9 @@ pub(super) fn run_video_decoder(
                                         generation,
                                         reconnect_discard_before_seconds,
                                         &mut hardware_output_started,
+                                        &mut catchup,
+                                        &mut applied_skip_nonref,
+                                        false,
                                     )
                                 });
                             if matches!(replay_result, Ok(true)) {
@@ -815,6 +919,11 @@ pub(super) fn run_video_decoder(
                             let Some(active_decoder) = prepared.decoder.as_mut() else {
                                 break;
                             };
+                            set_decoder_skip_nonref(
+                                active_decoder,
+                                false,
+                                &mut applied_skip_nonref,
+                            );
                             let eof_result = active_decoder
                                 .send_eof()
                                 .map_err(VideoDecodeError::from_ffmpeg)
@@ -835,6 +944,9 @@ pub(super) fn run_video_decoder(
                                         generation,
                                         reconnect_discard_before_seconds,
                                         &mut hardware_output_started,
+                                        &mut catchup,
+                                        &mut applied_skip_nonref,
+                                        true,
                                     )
                                 });
                             match eof_result {

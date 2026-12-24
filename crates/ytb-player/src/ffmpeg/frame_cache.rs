@@ -86,6 +86,8 @@ pub struct VideoPlaybackShared {
     pub(super) frame_arrival_notify: Mutex<Option<FrameArrivalNotify>>,
     pub(super) session_state_notify: Mutex<Option<FrameArrivalNotify>>,
     live_pts_anchor: Option<Arc<LivePtsAnchor>>,
+    master_clock_bits: AtomicU64,
+    playback_paused: AtomicBool,
 }
 
 impl VideoPlaybackShared {
@@ -140,6 +142,8 @@ impl VideoPlaybackShared {
             frame_arrival_notify: Mutex::new(None),
             session_state_notify: Mutex::new(None),
             live_pts_anchor: None,
+            master_clock_bits: AtomicU64::new(f64::NAN.to_bits()),
+            playback_paused: AtomicBool::new(false),
         }
     }
 
@@ -694,6 +698,38 @@ impl VideoPlaybackShared {
         self.dropped_frames.load(Ordering::Acquire)
     }
 
+    pub(super) fn increment_dropped_frames(&self, count: u64) {
+        if count > 0 {
+            self.dropped_frames.fetch_add(count, Ordering::AcqRel);
+        }
+    }
+
+    /// 映像デコーダの追いつき制御向けに最新の音声マスター時刻と一時停止状態をロックレス更新する。
+    /// 非有限値は `NaN` として格納し、追いつき制御を Stage 0（無効）へ倒す。
+    pub fn update_master_clock(&self, master_seconds: f64, paused: bool) {
+        let sanitized = if master_seconds.is_finite() {
+            master_seconds
+        } else {
+            f64::NAN
+        };
+        self.master_clock_bits
+            .store(sanitized.to_bits(), Ordering::Release);
+        self.playback_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn master_clock_seconds(&self) -> f64 {
+        f64::from_bits(self.master_clock_bits.load(Ordering::Acquire))
+    }
+
+    pub fn is_playback_paused(&self) -> bool {
+        self.playback_paused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn clear_master_clock(&self) {
+        self.master_clock_bits
+            .store(f64::NAN.to_bits(), Ordering::Release);
+    }
+
     pub fn pixel_format(&self) -> &'static str {
         *crate::sync::lock_or_recover(&self.pixel_format)
     }
@@ -725,6 +761,22 @@ impl VideoPlaybackShared {
     pub fn take_latest_due_frame(&self, master_seconds: f64) -> Option<TimedYuv420Frame> {
         let first = self.take_due_frame(master_seconds)?;
         Some(self.take_due_frame(master_seconds).unwrap_or(first))
+    }
+
+    /// 指定した `master_seconds` 時点で `take_due_frame()` が消費可能なフレームを持つかを
+    /// キューから取り出さずに判定する。DXGI スロット待機前の事前判定に使用する。
+    pub fn has_due_frame(&self, master_seconds: f64) -> bool {
+        if self.has_step_frame() {
+            return true;
+        }
+        if !master_seconds.is_finite() {
+            return false;
+        }
+        let tolerance = crate::model::due_frame_tolerance(self.params.frame_interval());
+        crate::sync::lock_or_recover(&self.queue)
+            .frames
+            .front()
+            .is_some_and(|frame| frame.pts_seconds <= master_seconds + tolerance)
     }
 
     /// 音声マスタークロックに追いついた最新フレームを取り出す。
@@ -924,6 +976,7 @@ impl VideoPlaybackShared {
             .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *crate::sync::lock_or_recover(&self.error) = None;
+        self.clear_master_clock();
     }
 
     /// ライブ最新位置復帰向けのキュー破棄。
@@ -951,6 +1004,7 @@ impl VideoPlaybackShared {
             .store(self.transfer_epoch(), Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *crate::sync::lock_or_recover(&self.error) = None;
+        self.clear_master_clock();
     }
 
     pub(super) fn set_eof(&self) {

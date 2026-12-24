@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
@@ -7,7 +8,7 @@ use ffmpeg_next as ffmpeg;
 use crate::demux::LivePtsAnchor;
 use crate::error::YtbError;
 use crate::hdr::VideoColorMetadata;
-use crate::model::{PlaneBufferPool, TimedYuv420Frame, Yuv420Frame};
+use crate::model::{AvSyncLogRateLimiter, PlaneBufferPool, TimedYuv420Frame, Yuv420Frame};
 
 use super::super::frame_cache::VideoPlaybackShared;
 use super::super::hdr::{
@@ -86,6 +87,373 @@ pub(super) fn convert_decoded_video_frame(
 
 pub(super) const LIVE_PTS_DISCONTINUITY_THRESHOLD_SECONDS: f64 = 5.0;
 pub(super) const LIVE_PTS_DISCONTINUITY_STREAK_LIMIT: usize = 3;
+pub(super) const LIVE_PTS_BACKWARD_JUMP_THRESHOLD_SECONDS: f64 = 1.0;
+const LIVE_PTS_BACKWARD_STABILITY_MAX_STEP_SECONDS: f64 = 5.0;
+
+pub(super) const CATCHUP_STAGE1_ENTER_LAG_SECONDS: f64 = 0.15;
+pub(super) const CATCHUP_STAGE1_EXIT_LAG_SECONDS: f64 = 0.05;
+pub(super) const CATCHUP_STAGE2_ENTER_LAG_SECONDS: f64 = 0.45;
+pub(super) const CATCHUP_STAGE2_EXIT_LAG_SECONDS: f64 = 0.10;
+pub(super) const CATCHUP_STAGE3_ENTER_LAG_SECONDS: f64 = 1.50;
+pub(super) const CATCHUP_STAGE3_STREAK_LIMIT: usize = 3;
+pub(in crate::ffmpeg) const CATCHUP_STAGE3_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_millis(1500);
+pub(super) const CATCHUP_STAGE3_TARGET_LEAD_SECONDS: f64 = 0.50;
+pub(in crate::ffmpeg) const CATCHUP_STAGE1_MAX_CONSECUTIVE_SKIPS: u32 = 8;
+pub(in crate::ffmpeg) const CATCHUP_STAGE3_MAX_PACKET_SKIPS: u32 = 180;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ffmpeg) enum CatchupStage {
+    Normal = 0,
+    SkipOutput = 1,
+    DiscardNonRef = 2,
+    SkipToKeyframe = 3,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::ffmpeg) struct CatchupGuard {
+    pub(in crate::ffmpeg) paused: bool,
+    pub(in crate::ffmpeg) cache_leading_frames: bool,
+    pub(in crate::ffmpeg) hardware_output_started: bool,
+    pub(in crate::ffmpeg) draining_eof: bool,
+    pub(in crate::ffmpeg) step_pending: bool,
+}
+
+impl CatchupGuard {
+    fn forces_normal(self) -> bool {
+        self.paused
+            || self.cache_leading_frames
+            || !self.hardware_output_started
+            || self.draining_eof
+            || self.step_pending
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ffmpeg) struct CatchupFrameDecision {
+    pub(in crate::ffmpeg) stage: CatchupStage,
+    pub(in crate::ffmpeg) skip_transfer_and_push: bool,
+    pub(in crate::ffmpeg) set_discard_nonref: bool,
+    pub(in crate::ffmpeg) enter_stage3: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ffmpeg) enum CatchupPacketDecision {
+    SkipPacket,
+    DecodeNormal {
+        flush_before_decode: bool,
+        set_discard_nonref: bool,
+    },
+}
+
+/// 映像デコーダの 3 段階追いつき制御を行う純粋状態機械。
+/// 遷移イベントは Track 0 の最短 5 秒間隔レート制限で診断ログへ記録する。
+pub(in crate::ffmpeg) struct VideoCatchupController {
+    stage: CatchupStage,
+    stage1_consecutive_skips: u32,
+    stage3_streak: usize,
+    stage3_skipped_packets: u32,
+    last_stage3_at: Option<Instant>,
+    log_limiter: AvSyncLogRateLimiter,
+}
+
+impl VideoCatchupController {
+    pub(in crate::ffmpeg) fn new() -> Self {
+        Self {
+            stage: CatchupStage::Normal,
+            stage1_consecutive_skips: 0,
+            stage3_streak: 0,
+            stage3_skipped_packets: 0,
+            last_stage3_at: None,
+            log_limiter: AvSyncLogRateLimiter::default(),
+        }
+    }
+
+    pub(in crate::ffmpeg) fn stage(&self) -> CatchupStage {
+        self.stage
+    }
+
+    pub(in crate::ffmpeg) fn is_skipping_to_keyframe(&self) -> bool {
+        self.stage == CatchupStage::SkipToKeyframe
+    }
+
+    pub(in crate::ffmpeg) fn reset(&mut self, now: Instant, reason: &'static str) {
+        let prev = self.stage;
+        self.stage = CatchupStage::Normal;
+        self.stage1_consecutive_skips = 0;
+        self.stage3_streak = 0;
+        self.stage3_skipped_packets = 0;
+        if prev != CatchupStage::Normal {
+            self.log_transition(now, prev, CatchupStage::Normal, f64::NAN, reason);
+        }
+    }
+
+    fn log_transition(
+        &mut self,
+        now: Instant,
+        from: CatchupStage,
+        to: CatchupStage,
+        lag_seconds: f64,
+        reason: &'static str,
+    ) {
+        if let Some(suppressed) = self.log_limiter.check(now) {
+            if to == CatchupStage::Normal {
+                tracing::info!(
+                    from_stage = from as u8,
+                    to_stage = to as u8,
+                    lag_ms = lag_seconds * 1000.0,
+                    reason,
+                    suppressed,
+                    "映像追いつき制御の段階が遷移"
+                );
+            } else {
+                tracing::warn!(
+                    from_stage = from as u8,
+                    to_stage = to as u8,
+                    lag_ms = lag_seconds * 1000.0,
+                    reason,
+                    suppressed,
+                    "映像追いつき制御の段階が遷移"
+                );
+            }
+        }
+    }
+
+    fn transition_to(
+        &mut self,
+        now: Instant,
+        next: CatchupStage,
+        lag_seconds: f64,
+        reason: &'static str,
+    ) {
+        let prev = self.stage;
+        if prev != next {
+            self.stage = next;
+            self.log_transition(now, prev, next, lag_seconds, reason);
+        }
+    }
+
+    pub(in crate::ffmpeg) fn observe_frame(
+        &mut self,
+        now: Instant,
+        master_seconds: f64,
+        frame_pts_seconds: f64,
+        guards: CatchupGuard,
+    ) -> CatchupFrameDecision {
+        if guards.forces_normal() || !master_seconds.is_finite() || !frame_pts_seconds.is_finite() {
+            self.stage1_consecutive_skips = 0;
+            self.stage3_streak = 0;
+            self.stage3_skipped_packets = 0;
+            let reason = if guards.paused {
+                "paused"
+            } else if guards.cache_leading_frames {
+                "cache_leading_frames"
+            } else if guards.draining_eof {
+                "draining_eof"
+            } else if guards.step_pending {
+                "step_pending"
+            } else if !guards.hardware_output_started {
+                "awaiting_first_output"
+            } else {
+                "non_finite_clock"
+            };
+            self.transition_to(now, CatchupStage::Normal, f64::NAN, reason);
+            return CatchupFrameDecision {
+                stage: CatchupStage::Normal,
+                skip_transfer_and_push: false,
+                set_discard_nonref: false,
+                enter_stage3: false,
+            };
+        }
+
+        let lag = master_seconds - frame_pts_seconds;
+        if lag > CATCHUP_STAGE3_ENTER_LAG_SECONDS {
+            let cooldown_ok = self
+                .last_stage3_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= CATCHUP_STAGE3_COOLDOWN);
+            if cooldown_ok {
+                self.stage3_streak = self.stage3_streak.saturating_add(1);
+                if self.stage3_streak >= CATCHUP_STAGE3_STREAK_LIMIT {
+                    self.stage3_streak = 0;
+                    self.stage1_consecutive_skips = 0;
+                    self.stage3_skipped_packets = 0;
+                    self.last_stage3_at = Some(now);
+                    self.transition_to(
+                        now,
+                        CatchupStage::SkipToKeyframe,
+                        lag,
+                        "sustained_high_lag",
+                    );
+                    return CatchupFrameDecision {
+                        stage: CatchupStage::SkipToKeyframe,
+                        skip_transfer_and_push: true,
+                        set_discard_nonref: false,
+                        enter_stage3: true,
+                    };
+                }
+            } else {
+                // クールダウン中のフレームは連続カウントへ含めず、解除後の 3 フレーム継続を確認する。
+                self.stage3_streak = 0;
+            }
+        } else {
+            self.stage3_streak = 0;
+        }
+
+        match self.stage {
+            CatchupStage::Normal => {
+                if lag > CATCHUP_STAGE2_ENTER_LAG_SECONDS {
+                    self.transition_to(now, CatchupStage::DiscardNonRef, lag, "lag_above_stage2");
+                } else if lag > CATCHUP_STAGE1_ENTER_LAG_SECONDS {
+                    self.transition_to(now, CatchupStage::SkipOutput, lag, "lag_above_stage1");
+                }
+            }
+            CatchupStage::SkipOutput => {
+                if lag > CATCHUP_STAGE2_ENTER_LAG_SECONDS {
+                    self.transition_to(now, CatchupStage::DiscardNonRef, lag, "lag_above_stage2");
+                } else if lag <= CATCHUP_STAGE1_EXIT_LAG_SECONDS {
+                    self.stage1_consecutive_skips = 0;
+                    self.transition_to(now, CatchupStage::Normal, lag, "lag_recovered_stage1");
+                }
+            }
+            CatchupStage::DiscardNonRef => {
+                if lag <= CATCHUP_STAGE1_EXIT_LAG_SECONDS {
+                    self.stage1_consecutive_skips = 0;
+                    self.transition_to(now, CatchupStage::Normal, lag, "lag_recovered_stage2");
+                } else if lag <= CATCHUP_STAGE2_EXIT_LAG_SECONDS {
+                    self.transition_to(now, CatchupStage::SkipOutput, lag, "lag_below_stage2_exit");
+                }
+            }
+            CatchupStage::SkipToKeyframe => {
+                // `on_packet` 以外でこの状態のままフレーム受信が来た場合は Stage 2 へ戻す。
+                self.transition_to(
+                    now,
+                    CatchupStage::DiscardNonRef,
+                    lag,
+                    "unexpected_frame_in_stage3",
+                );
+            }
+        }
+
+        let (skip_transfer_and_push, set_discard_nonref) = match self.stage {
+            CatchupStage::Normal => (false, false),
+            CatchupStage::SkipOutput => {
+                let skip = self.consume_skip_budget();
+                (skip, false)
+            }
+            CatchupStage::DiscardNonRef => {
+                let skip = self.consume_skip_budget();
+                (skip, true)
+            }
+            CatchupStage::SkipToKeyframe => (true, false),
+        };
+        CatchupFrameDecision {
+            stage: self.stage,
+            skip_transfer_and_push,
+            set_discard_nonref,
+            enter_stage3: false,
+        }
+    }
+
+    fn consume_skip_budget(&mut self) -> bool {
+        if self.stage1_consecutive_skips >= CATCHUP_STAGE1_MAX_CONSECUTIVE_SKIPS {
+            self.stage1_consecutive_skips = 0;
+            false
+        } else {
+            self.stage1_consecutive_skips = self.stage1_consecutive_skips.saturating_add(1);
+            true
+        }
+    }
+
+    pub(in crate::ffmpeg) fn on_packet(
+        &mut self,
+        now: Instant,
+        is_key: bool,
+        packet_pts_seconds: Option<f64>,
+        master_seconds: f64,
+        guards: CatchupGuard,
+    ) -> CatchupPacketDecision {
+        if self.stage != CatchupStage::SkipToKeyframe {
+            return CatchupPacketDecision::DecodeNormal {
+                flush_before_decode: false,
+                set_discard_nonref: self.stage == CatchupStage::DiscardNonRef,
+            };
+        }
+        if guards.forces_normal() || !master_seconds.is_finite() {
+            self.stage3_skipped_packets = 0;
+            self.stage1_consecutive_skips = 0;
+            self.stage3_streak = 0;
+            self.transition_to(now, CatchupStage::Normal, f64::NAN, "stage3_guard_reset");
+            return CatchupPacketDecision::DecodeNormal {
+                flush_before_decode: false,
+                set_discard_nonref: false,
+            };
+        }
+        let target_pts = master_seconds - CATCHUP_STAGE3_TARGET_LEAD_SECONDS;
+        let keyframe_ready =
+            is_key && packet_pts_seconds.is_none_or(|pts| pts.is_finite() && pts >= target_pts);
+        if keyframe_ready {
+            let lag = packet_pts_seconds.map_or(f64::NAN, |pts| master_seconds - pts);
+            self.stage3_skipped_packets = 0;
+            self.stage1_consecutive_skips = 0;
+            self.stage3_streak = 0;
+            self.transition_to(now, CatchupStage::Normal, lag, "stage3_keyframe_resume");
+            return CatchupPacketDecision::DecodeNormal {
+                flush_before_decode: true,
+                set_discard_nonref: false,
+            };
+        }
+        if self.stage3_skipped_packets >= CATCHUP_STAGE3_MAX_PACKET_SKIPS {
+            self.stage3_skipped_packets = 0;
+            self.last_stage3_at = Some(now);
+            let lag = packet_pts_seconds.map_or(f64::NAN, |pts| master_seconds - pts);
+            self.transition_to(
+                now,
+                CatchupStage::DiscardNonRef,
+                lag,
+                "stage3_keyframe_timeout",
+            );
+            return CatchupPacketDecision::DecodeNormal {
+                flush_before_decode: is_key,
+                set_discard_nonref: true,
+            };
+        }
+        self.stage3_skipped_packets = self.stage3_skipped_packets.saturating_add(1);
+        CatchupPacketDecision::SkipPacket
+    }
+}
+
+pub(super) fn set_decoder_skip_nonref(
+    decoder: &mut ffmpeg::decoder::Video,
+    skip_nonref: bool,
+    applied_skip_nonref: &mut bool,
+) {
+    if *applied_skip_nonref == skip_nonref {
+        return;
+    }
+    let discard = if skip_nonref {
+        ffmpeg::ffi::AVDiscard::AVDISCARD_NONREF
+    } else {
+        ffmpeg::ffi::AVDiscard::AVDISCARD_DEFAULT
+    };
+    // SAFETY: `decoder.as_mut_ptr()` は有効な独占所有 `AVCodecContext*` であり、
+    // `skip_frame` の更新は単一デコーダスレッド上でのみ行う。
+    unsafe {
+        (*decoder.as_mut_ptr()).skip_frame = discard;
+    }
+    *applied_skip_nonref = skip_nonref;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LivePtsDiscontinuityState {
+    None,
+    Forward {
+        streak: usize,
+    },
+    Backward {
+        streak: usize,
+        last_candidate_raw: f64,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::ffmpeg) enum LivePtsDecision {
@@ -96,7 +464,11 @@ pub(in crate::ffmpeg) enum LivePtsDecision {
 pub(in crate::ffmpeg) struct LivePtsResyncTracker {
     anchor: Arc<LivePtsAnchor>,
     last_epoch: u64,
-    discontinuity_streak: usize,
+    last_raw_pts: Option<f64>,
+    discontinuity: LivePtsDiscontinuityState,
+    drop_log: AvSyncLogRateLimiter,
+    lag_suppress_log: AvSyncLogRateLimiter,
+    resync_log: AvSyncLogRateLimiter,
 }
 
 impl LivePtsResyncTracker {
@@ -105,7 +477,11 @@ impl LivePtsResyncTracker {
         Self {
             anchor,
             last_epoch,
-            discontinuity_streak: 0,
+            last_raw_pts: None,
+            discontinuity: LivePtsDiscontinuityState::None,
+            drop_log: AvSyncLogRateLimiter::default(),
+            lag_suppress_log: AvSyncLogRateLimiter::default(),
+            resync_log: AvSyncLogRateLimiter::default(),
         }
     }
 
@@ -113,7 +489,8 @@ impl LivePtsResyncTracker {
     /// 次フレームの raw PTS を現在の `master_seconds` へ再紐付けする。
     pub(in crate::ffmpeg) fn begin_resync(&mut self) {
         self.last_epoch = self.anchor.begin_resync(None);
-        self.discontinuity_streak = 0;
+        self.last_raw_pts = None;
+        self.discontinuity = LivePtsDiscontinuityState::None;
     }
 
     /// 明示的なライブ最新位置復帰（`DemuxEvent::LiveJump`）を受信した時点で、
@@ -127,45 +504,173 @@ impl LivePtsResyncTracker {
             .anchor
             .begin_resync_for_jump(jump_id, Some(target_master_seconds));
         self.last_epoch = epoch;
-        self.discontinuity_streak = 0;
+        self.last_raw_pts = None;
+        self.discontinuity = LivePtsDiscontinuityState::None;
+    }
+
+    pub(in crate::ffmpeg) fn normalize_readonly(&self, raw_pts_seconds: f64) -> Option<f64> {
+        self.anchor.normalize_readonly(raw_pts_seconds)
+    }
+
+    fn resync_and_log(
+        &mut self,
+        epoch: u64,
+        raw_pts_seconds: f64,
+        normalized: f64,
+        master: f64,
+        direction: &'static str,
+    ) -> LivePtsDecision {
+        let Some((next_epoch, resynced_pts, resynced)) =
+            self.anchor.resync_if_epoch(epoch, raw_pts_seconds)
+        else {
+            if let Some(suppressed) = self.drop_log.check(Instant::now()) {
+                tracing::info!(
+                    direction,
+                    raw_pts_seconds,
+                    normalized,
+                    master,
+                    suppressed,
+                    "ライブ PTS 再同期失敗のためフレームを破棄"
+                );
+            }
+            return LivePtsDecision::DropOutlier;
+        };
+        self.last_epoch = next_epoch;
+        self.last_raw_pts = Some(raw_pts_seconds);
+        self.discontinuity = LivePtsDiscontinuityState::None;
+        if let Some(suppressed) = self.resync_log.check(Instant::now()) {
+            tracing::warn!(
+                direction,
+                raw_pts_seconds,
+                normalized,
+                master,
+                resynced_pts,
+                resynced,
+                suppressed,
+                "ライブ PTS 不連続を再同期"
+            );
+        }
+        LivePtsDecision::Accept {
+            pts_seconds: resynced_pts,
+            flush_queue: resynced,
+        }
     }
 
     /// ライブフレームの raw PTS（秒）を正規化し、採用・破棄・再同期フラッシュを判定する。
     /// - 非有限値は `DropOutlier` として破棄し、アンカーを汚染しない。
-    /// - 正規化後 PTS と現在の `master_seconds` の乖離が許容閾値（5.0 秒）を超えた
-    ///   1〜2 フレーム目の未確定スパイクは FIFO キュー先頭を塞がないよう `DropOutlier` で破棄する。
-    /// - 連続 3 フレーム乖離が持続した場合は共有アンカーのエポックを進めて現在の `master_seconds`
-    ///   基準へ再アンカーし、`Accept { pts_seconds, flush_queue: true }` を返す。
+    /// - 負方向乖離（`normalized < master - 5.0`）でも `raw_pts >= last_raw_pts - 1.0` の単調増加時は
+    ///   デコード遅延とみなし、再アンカーを抑止して呼び出し側の追いつき制御へ委ねる。
+    /// - 真の不連続逆行（`raw_pts - last_raw_pts < -1.0` かつ 3 フレーム安定）および
+    ///   正方向飛び（`normalized > master + 5.0` が 3 フレーム継続）のみ共有アンカーを再同期し、
+    ///   `Accept { pts_seconds, flush_queue: true }` を返す。
     pub(in crate::ffmpeg) fn normalize_and_check_resync(
         &mut self,
         raw_pts_seconds: f64,
     ) -> LivePtsDecision {
         let Some((epoch, normalized)) = self.anchor.normalize(raw_pts_seconds) else {
+            if let Some(suppressed) = self.drop_log.check(Instant::now()) {
+                tracing::info!(
+                    reason = "non_finite_raw_pts",
+                    suppressed,
+                    "非有限ライブ PTS を破棄"
+                );
+            }
             return LivePtsDecision::DropOutlier;
         };
         if epoch != self.last_epoch {
             self.last_epoch = epoch;
-            self.discontinuity_streak = 0;
+            self.last_raw_pts = None;
+            self.discontinuity = LivePtsDiscontinuityState::None;
         }
         let master = self.anchor.master_seconds();
-        if (normalized - master).abs() > LIVE_PTS_DISCONTINUITY_THRESHOLD_SECONDS {
-            self.discontinuity_streak += 1;
-            if self.discontinuity_streak >= LIVE_PTS_DISCONTINUITY_STREAK_LIMIT {
-                let Some((next_epoch, resynced_pts, resynced)) =
-                    self.anchor.resync_if_epoch(epoch, raw_pts_seconds)
-                else {
+        let delta = normalized - master;
+        if delta < -LIVE_PTS_DISCONTINUITY_THRESHOLD_SECONDS {
+            if let Some(last_raw) = self.last_raw_pts {
+                if raw_pts_seconds - last_raw < -LIVE_PTS_BACKWARD_JUMP_THRESHOLD_SECONDS {
+                    let streak = match self.discontinuity {
+                        LivePtsDiscontinuityState::Backward {
+                            streak,
+                            last_candidate_raw,
+                        } if raw_pts_seconds
+                            >= last_candidate_raw - LIVE_PTS_BACKWARD_JUMP_THRESHOLD_SECONDS
+                            && raw_pts_seconds - last_candidate_raw
+                                <= LIVE_PTS_BACKWARD_STABILITY_MAX_STEP_SECONDS =>
+                        {
+                            streak + 1
+                        }
+                        _ => 1,
+                    };
+                    if streak >= LIVE_PTS_DISCONTINUITY_STREAK_LIMIT {
+                        return self.resync_and_log(
+                            epoch,
+                            raw_pts_seconds,
+                            normalized,
+                            master,
+                            "backward",
+                        );
+                    }
+                    self.discontinuity = LivePtsDiscontinuityState::Backward {
+                        streak,
+                        last_candidate_raw: raw_pts_seconds,
+                    };
+                    if let Some(suppressed) = self.drop_log.check(Instant::now()) {
+                        tracing::info!(
+                            reason = "backward_discontinuity_candidate",
+                            streak,
+                            raw_pts_seconds,
+                            last_raw,
+                            normalized,
+                            master,
+                            suppressed,
+                            "ライブ PTS 逆行候補を破棄"
+                        );
+                    }
                     return LivePtsDecision::DropOutlier;
-                };
-                self.last_epoch = next_epoch;
-                self.discontinuity_streak = 0;
-                return LivePtsDecision::Accept {
-                    pts_seconds: resynced_pts,
-                    flush_queue: resynced,
-                };
+                }
+            }
+            // 単調増加中の負方向乖離はデコード遅延として再同期を抑止し、Track 1 の追いつき制御へ委譲する。
+            self.discontinuity = LivePtsDiscontinuityState::None;
+            self.last_raw_pts = Some(raw_pts_seconds);
+            if let Some(suppressed) = self.lag_suppress_log.check(Instant::now()) {
+                tracing::info!(
+                    reason = "suppress_resync_decode_lag",
+                    raw_pts_seconds,
+                    normalized,
+                    master,
+                    lag_seconds = master - normalized,
+                    suppressed,
+                    "単調増加中の負方向乖離をデコード遅延と判定し再同期を抑止"
+                );
+            }
+            return LivePtsDecision::Accept {
+                pts_seconds: normalized,
+                flush_queue: false,
+            };
+        }
+        if delta > LIVE_PTS_DISCONTINUITY_THRESHOLD_SECONDS {
+            let streak = match self.discontinuity {
+                LivePtsDiscontinuityState::Forward { streak } => streak + 1,
+                _ => 1,
+            };
+            if streak >= LIVE_PTS_DISCONTINUITY_STREAK_LIMIT {
+                return self.resync_and_log(epoch, raw_pts_seconds, normalized, master, "forward");
+            }
+            self.discontinuity = LivePtsDiscontinuityState::Forward { streak };
+            if let Some(suppressed) = self.drop_log.check(Instant::now()) {
+                tracing::info!(
+                    reason = "forward_discontinuity_candidate",
+                    streak,
+                    raw_pts_seconds,
+                    normalized,
+                    master,
+                    suppressed,
+                    "ライブ PTS 前方飛び候補を破棄"
+                );
             }
             return LivePtsDecision::DropOutlier;
         }
-        self.discontinuity_streak = 0;
+        self.discontinuity = LivePtsDiscontinuityState::None;
+        self.last_raw_pts = Some(raw_pts_seconds);
         LivePtsDecision::Accept {
             pts_seconds: normalized,
             flush_queue: false,
@@ -230,6 +735,9 @@ pub(super) fn drain_video_frames(
     generation: u64,
     reconnect_discard_before_seconds: Option<f64>,
     hardware_output_started: &mut bool,
+    catchup: &mut VideoCatchupController,
+    applied_skip_nonref: &mut bool,
+    draining_eof: bool,
 ) -> Result<bool, VideoDecodeError> {
     let mut produced_frame = false;
     loop {
@@ -261,6 +769,8 @@ pub(super) fn drain_video_frames(
                                 shared.flush_pending_queue_for_generation(generation);
                                 *seek_edge = SeekEdgeFrame::default();
                                 timeline.start_seconds = normalized;
+                                catchup.reset(Instant::now(), "live_resync");
+                                set_decoder_skip_nonref(decoder, false, applied_skip_nonref);
                             }
                             normalized
                         }
@@ -306,6 +816,46 @@ pub(super) fn drain_video_frames(
                         );
                     }
                     continue;
+                }
+                if !draining_eof {
+                    let master_seconds = shared.master_clock_seconds();
+                    let paused = shared.is_playback_paused();
+                    let mut guards = CatchupGuard {
+                        paused,
+                        cache_leading_frames,
+                        hardware_output_started: *hardware_output_started,
+                        draining_eof: false,
+                        step_pending: false,
+                    };
+                    let might_need_catchup = !paused
+                        && !cache_leading_frames
+                        && *hardware_output_started
+                        && master_seconds.is_finite()
+                        && (catchup.stage() != CatchupStage::Normal
+                            || master_seconds - pts_seconds > CATCHUP_STAGE1_ENTER_LAG_SECONDS);
+                    if might_need_catchup {
+                        guards.step_pending = shared.has_step_frame();
+                    }
+                    let catchup_decision =
+                        catchup.observe_frame(Instant::now(), master_seconds, pts_seconds, guards);
+                    set_decoder_skip_nonref(
+                        decoder,
+                        catchup_decision.set_discard_nonref,
+                        applied_skip_nonref,
+                    );
+                    if catchup_decision.skip_transfer_and_push {
+                        if frame_metadata != prior_metadata && !cancel.load(Ordering::Acquire) {
+                            shared.update_color_metadata_for_generation(frame_metadata, generation);
+                        }
+                        shared.increment_dropped_frames(1);
+                        if catchup_decision.enter_stage3 {
+                            return Ok(produced_frame);
+                        }
+                        continue;
+                    }
+                } else if catchup.stage() != CatchupStage::Normal || *applied_skip_nonref {
+                    catchup.reset(Instant::now(), "draining_eof");
+                    set_decoder_skip_nonref(decoder, false, applied_skip_nonref);
                 }
                 let use_zero_copy_for_frame = {
                     #[cfg(windows)]

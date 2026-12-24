@@ -1,8 +1,116 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::media::{StreamErrorStage, StreamFailure};
 use crate::ringbuf::SpscPcmRingBuffer;
+
+const CLOCK_JUMP_QUEUE_CAPACITY: usize = 128;
+
+struct ClockJumpSlot {
+    boundary_frame: AtomicU64,
+    delta_ns: AtomicI64,
+}
+
+/// 音声前方ギャップの時刻補正を消費境界サンプルまで遅延適用する固定長無ロック SPSC キュー。
+/// RT 消費側は `head_state` と `tail` のみで判定し、ロック・ヒープ確保を行わない。
+struct SpscClockJumpQueue {
+    slots: Box<[ClockJumpSlot]>,
+    /// 上位 32 bit が `clear()` 世代 `epoch`、下位 32 bit が消費者 `head`。
+    head_state: AtomicU64,
+    tail: AtomicU32,
+    /// `push()` と `clear()`（制御スレッドからの事前破棄を含む）を直列化する生産者専用ゲート。
+    producer_gate: Mutex<()>,
+}
+
+impl SpscClockJumpQueue {
+    fn new() -> Self {
+        let slots = (0..CLOCK_JUMP_QUEUE_CAPACITY)
+            .map(|_| ClockJumpSlot {
+                boundary_frame: AtomicU64::new(0),
+                delta_ns: AtomicI64::new(0),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            head_state: AtomicU64::new(0),
+            tail: AtomicU32::new(0),
+            producer_gate: Mutex::new(()),
+        }
+    }
+
+    fn push(&self, boundary_frame: u64, delta_ns: i64) -> bool {
+        if delta_ns == 0 {
+            return true;
+        }
+        let _gate = crate::sync::lock_or_recover(&self.producer_gate);
+        let head = self.head_state.load(Ordering::Acquire) as u32;
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail.wrapping_sub(head) >= CLOCK_JUMP_QUEUE_CAPACITY as u32 {
+            return false;
+        }
+        let slot = &self.slots[(tail as usize) & (CLOCK_JUMP_QUEUE_CAPACITY - 1)];
+        slot.boundary_frame.store(boundary_frame, Ordering::Relaxed);
+        slot.delta_ns.store(delta_ns, Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// `consumed_after` までに消費済みの境界サンプル（`boundary_frame < consumed_after`）に
+    /// 対応する補正ナノ秒を合算して取り出す。空の高速経路は 2 ロード 1 比較のみ。
+    fn pop_up_to(&self, consumed_after: u64) -> i64 {
+        let mut hs = self.head_state.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        let mut head = hs as u32;
+        if head == tail {
+            return 0;
+        }
+        let mut total_delta_ns = 0_i64;
+        while head != tail {
+            let epoch = (hs >> 32) as u32;
+            let slot = &self.slots[(head as usize) & (CLOCK_JUMP_QUEUE_CAPACITY - 1)];
+            let boundary = slot.boundary_frame.load(Ordering::Acquire);
+            if boundary >= consumed_after {
+                break;
+            }
+            let delta = slot.delta_ns.load(Ordering::Acquire);
+            let next_head = head.wrapping_add(1);
+            let next_hs = (u64::from(epoch) << 32) | u64::from(next_head);
+            match self
+                .head_state
+                .compare_exchange(hs, next_hs, Ordering::SeqCst, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    total_delta_ns = total_delta_ns.saturating_add(delta);
+                    hs = next_hs;
+                    head = next_head;
+                }
+                Err(_) => {
+                    // `clear()` と競合したため旧世代の補正値を破棄する。
+                    return 0;
+                }
+            }
+        }
+        total_delta_ns
+    }
+
+    fn clear(&self) {
+        let _gate = crate::sync::lock_or_recover(&self.producer_gate);
+        let tail = self.tail.load(Ordering::Acquire);
+        loop {
+            let hs = self.head_state.load(Ordering::Acquire);
+            let next_epoch = ((hs >> 32) as u32).wrapping_add(1);
+            let next_hs = (u64::from(next_epoch) << 32) | u64::from(tail);
+            if self
+                .head_state
+                .compare_exchange(hs, next_hs, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+}
 
 /// PCM キューへの追加がキャンセルまたは形式不正で中断されたことを示す。
 pub type StreamingPcmPushError = crate::ringbuf::SpscPcmWriteError;
@@ -13,6 +121,7 @@ pub type StreamingPcmPushError = crate::ringbuf::SpscPcmWriteError;
 pub struct StreamingPcmBuffer {
     spec: AudioSpec,
     ring: SpscPcmRingBuffer,
+    clock_jumps: SpscClockJumpQueue,
     eof: AtomicBool,
     error: Mutex<Option<StreamFailure>>,
 }
@@ -26,6 +135,7 @@ impl StreamingPcmBuffer {
         Self {
             spec,
             ring: SpscPcmRingBuffer::new(capacity_values, usize::from(spec.channels)),
+            clock_jumps: SpscClockJumpQueue::new(),
             eof: AtomicBool::new(false),
             error: Mutex::new(None),
         }
@@ -81,7 +191,16 @@ impl StreamingPcmBuffer {
         self.ring.discard_frames(max_frames)
     }
 
+    pub fn push_clock_jump(&self, boundary_frame: u64, delta_ns: i64) -> bool {
+        self.clock_jumps.push(boundary_frame, delta_ns)
+    }
+
+    pub fn take_clock_jump_offset_ns(&self, consumed_after: u64) -> i64 {
+        self.clock_jumps.pop_up_to(consumed_after)
+    }
+
     pub fn clear(&self) {
+        self.clock_jumps.clear();
         self.ring.clear();
         self.eof.store(false, Ordering::Release);
         *crate::sync::lock_or_recover(&self.error) = None;

@@ -96,7 +96,11 @@ fn run_null_sink(
         if let Some(stream) = playback.streaming_buffer() {
             let requested = usize::try_from(frames).unwrap_or(usize::MAX);
             let consumed = stream.discard_frames(requested as u64);
-            playback.clock.advance(consumed);
+            if consumed > 0 {
+                let consumed_after = stream.consumed_frames();
+                let offset_ns = stream.take_clock_jump_offset_ns(consumed_after);
+                playback.clock.advance_with_offset(consumed, offset_ns);
+            }
         } else {
             playback
                 .clock

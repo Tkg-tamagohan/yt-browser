@@ -1155,6 +1155,12 @@ impl PlayerSession {
             if let Some(anchor) = &core.live_pts_anchor {
                 anchor.update_master_seconds(position);
             }
+            if let Some(video) = &core.video {
+                let paused_for_catchup = core.pause || paused_for_cache(&core) || core.eof_reached;
+                video
+                    .shared()
+                    .update_master_clock(position, paused_for_catchup);
+            }
             // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
             // 達した映像 only 入力でも終了せず A へ戻るため。
             // pause 中およびライブ配信中は発火させない（ライブは seek が no-op のため
