@@ -1110,27 +1110,31 @@ impl PlayerWindowApp {
                 .map(|playback| playback.pacing_position_seconds())
                 .unwrap_or_else(|| self.link.fallback_seconds())
         };
-        let mut master_seconds = read_master();
+        let initial_master_seconds = read_master();
         let paused = self.link.playback_paused();
-        video.update_master_clock(master_seconds, paused);
+        let audio_starved = audio
+            .as_ref()
+            .and_then(|playback| playback.streaming_buffer())
+            .is_some_and(|stream| stream.is_starved());
+        let clock_paused = paused || audio_starved || self.link.session_eof_reached();
+        video.update_master_clock(initial_master_seconds, clock_paused);
         let seek_revision = self.link.seek_revision();
         let seek_frame_pending = self.last_consumed_seek_revision != Some(seek_revision);
         let step_pending = video.has_step_frame();
-        let mut has_new_frame = false;
-        if should_consume_due_frame(
+        let (has_new_frame, master_seconds) = if should_consume_due_frame(
             paused,
             self.current_frame.is_some(),
             seek_frame_pending,
             step_pending,
         ) {
             #[cfg(windows)]
-            let frame = {
+            let (frame, refreshed_master) = {
                 let wait_for_slot = !paused
                     && !resized
                     && self.surface.is_some()
-                    && video.has_due_frame(master_seconds);
+                    && video.has_due_frame(initial_master_seconds);
                 let (frame, refreshed_master) = consume_due_frame_with_slot_wait(
-                    master_seconds,
+                    initial_master_seconds,
                     wait_for_slot,
                     || {
                         if let Some(surface) = self.surface.as_ref() {
@@ -1141,17 +1145,21 @@ impl PlayerWindowApp {
                     |master| video.take_due_frame(master),
                 );
                 if wait_for_slot {
-                    video.update_master_clock(refreshed_master, paused);
+                    video.update_master_clock(refreshed_master, clock_paused);
                 }
-                master_seconds = refreshed_master;
-                frame
+                (frame, refreshed_master)
             };
             #[cfg(not(windows))]
-            let frame = video.take_due_frame(master_seconds);
-            if let Some(frame) = frame {
-                has_new_frame = self.accept_due_frame_for_seek_revision(frame, seek_revision);
-            }
-        }
+            let (frame, refreshed_master) = (
+                video.take_due_frame(initial_master_seconds),
+                initial_master_seconds,
+            );
+            let accepted =
+                frame.is_some_and(|f| self.accept_due_frame_for_seek_revision(f, seek_revision));
+            (accepted, refreshed_master)
+        } else {
+            (false, initial_master_seconds)
+        };
         if !paused {
             if let Some(frame) = self.current_frame.as_ref() {
                 if let Some(event) =
@@ -1164,6 +1172,7 @@ impl PlayerWindowApp {
                             suppressed,
                         } => {
                             tracing::warn!(
+                                target: "yb_av_sync",
                                 master_seconds,
                                 frame_pts_seconds = frame.pts_seconds,
                                 lag_ms = lag_seconds * 1000.0,
@@ -1177,6 +1186,7 @@ impl PlayerWindowApp {
                             suppressed,
                         } => {
                             tracing::info!(
+                                target: "yb_av_sync",
                                 master_seconds,
                                 frame_pts_seconds = frame.pts_seconds,
                                 lag_ms = lag_seconds * 1000.0,

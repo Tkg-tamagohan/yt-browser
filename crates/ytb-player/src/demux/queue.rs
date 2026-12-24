@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(test)]
 use std::time::Duration;
@@ -25,6 +25,7 @@ struct LivePtsAnchorState {
     base_master_seconds: f64,
     anchor_raw_pts: Option<f64>,
     last_master_seconds: f64,
+    pending_audio_jump_ns: Option<Arc<AtomicI64>>,
 }
 
 impl LivePtsAnchor {
@@ -41,8 +42,24 @@ impl LivePtsAnchor {
                 base_master_seconds: base,
                 anchor_raw_pts: None,
                 last_master_seconds: base,
+                pending_audio_jump_ns: None,
             }),
         }
+    }
+
+    /// 音声側 `SpscClockJumpQueue` の未適用前方ギャップ残高カウンタを共有する。
+    /// 同一の前方スキップに対する `AudioClock` 加算と映像側再アンカーの二重補正を抑止する。
+    pub fn attach_pending_audio_jump_ns(&self, pending_ns: Arc<AtomicI64>) {
+        let mut state = crate::sync::lock_or_recover(&self.state);
+        state.pending_audio_jump_ns = Some(pending_ns);
+    }
+
+    pub fn pending_audio_jump_seconds(&self) -> f64 {
+        let state = crate::sync::lock_or_recover(&self.state);
+        state
+            .pending_audio_jump_ns
+            .as_ref()
+            .map_or(0.0, |ns| ns.load(Ordering::Acquire).max(0) as f64 * 1e-9)
     }
 
     pub fn update_master_seconds(&self, master_seconds: f64) {

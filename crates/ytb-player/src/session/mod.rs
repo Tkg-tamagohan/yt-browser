@@ -771,15 +771,18 @@ fn is_video_starved(
     }
 }
 
+fn audio_starved(core: &SessionCore) -> bool {
+    core.playback
+        .as_ref()
+        .and_then(|playback| playback.streaming_buffer())
+        .is_some_and(|stream| stream.is_starved())
+}
+
 fn paused_for_cache(core: &SessionCore) -> bool {
     if core.pause || core.eof_reached || core.seek_in_progress {
         return false;
     }
-    let audio_starved = core
-        .playback
-        .as_ref()
-        .and_then(|playback| playback.streaming_buffer())
-        .is_some_and(|stream| !stream.is_eof() && stream.buffered_frames() == 0);
+    let audio_starved = audio_starved(core);
     let video_starved = core.video.as_ref().is_some_and(|video| {
         let shared = video.shared();
         let is_eof = shared.is_eof();

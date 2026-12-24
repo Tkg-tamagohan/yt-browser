@@ -43,10 +43,12 @@ fn audcb_01_clock_jump_applies_at_consumed_boundary_in_fast_and_speed_paths() {
 
     // 1. 等速高速経路: 境界サンプル消費前（consumed_after == 8）は未適用、消費後（== 12）で適用
     let fast_buffer = Arc::new(StreamingPcmBuffer::new(spec, 1.0));
+    let fast_pending = fast_buffer.pending_clock_jump_ns_handle();
     fast_buffer
         .push_samples(&[0.25_f32; 8 * 2], || false)
         .unwrap();
     assert!(fast_buffer.push_clock_jump(8, 500_000_000));
+    assert_eq!(fast_pending.load(Ordering::Acquire), 500_000_000);
     fast_buffer
         .push_samples(&[0.5_f32; 8 * 2], || false)
         .unwrap();
@@ -71,13 +73,16 @@ fn audcb_01_clock_jump_applies_at_consumed_boundary_in_fast_and_speed_paths() {
     fill_test_output(&mut second, &fast_playback);
     assert_eq!(fast_playback.clock.consumed_frames(), 12);
     assert_eq!(fast_playback.clock.discontinuity_offset_ns(), 500_000_000);
+    assert_eq!(fast_pending.load(Ordering::Acquire), 0);
 
     // 2. 倍速経路: scratch 先読みが境界を越えていても実消費フレームが境界を越えるまで適用しない
     let speed_buffer = Arc::new(StreamingPcmBuffer::new(spec, 1.0));
+    let speed_pending = speed_buffer.pending_clock_jump_ns_handle();
     speed_buffer
         .push_samples(&[0.25_f32; 20 * 2], || false)
         .unwrap();
     assert!(speed_buffer.push_clock_jump(20, 300_000_000));
+    assert_eq!(speed_pending.load(Ordering::Acquire), 300_000_000);
     speed_buffer
         .push_samples(&[0.5_f32; 44 * 2], || false)
         .unwrap();
@@ -103,6 +108,7 @@ fn audcb_01_clock_jump_applies_at_consumed_boundary_in_fast_and_speed_paths() {
     fill_test_output(&mut chunk_b, &speed_playback);
     assert_eq!(speed_playback.clock.consumed_frames(), 24);
     assert_eq!(speed_playback.clock.discontinuity_offset_ns(), 300_000_000);
+    assert_eq!(speed_pending.load(Ordering::Acquire), 0);
 }
 
 #[test]

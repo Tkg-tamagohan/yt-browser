@@ -181,10 +181,12 @@ fn build_default_env_filter_spec(
     let av_directive = av_log_level.tracing_directive();
     if perf_enabled {
         format!(
-            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log={av_directive},yb_perf_player_stages=info"
+            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log={av_directive},yb_av_sync=info,yb_perf_player_stages=info"
         )
     } else {
-        format!("warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log={av_directive}")
+        format!(
+            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log={av_directive},yb_av_sync=info"
+        )
     }
 }
 
@@ -309,15 +311,32 @@ mod tests {
         let warn_spec = build_default_env_filter_spec(false, FfmpegLogLevel::WARNING);
         assert_eq!(
             warn_spec,
-            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=warn"
+            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=warn,yb_av_sync=info"
         );
         let perf_spec = build_default_env_filter_spec(true, FfmpegLogLevel::WARNING);
         assert_eq!(
             perf_spec,
-            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=warn,yb_perf_player_stages=info"
+            "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=warn,yb_av_sync=info,yb_perf_player_stages=info"
         );
         assert_eq!(count_av_log_events_for_filter(&warn_spec), 2);
         assert_eq!(count_av_log_events_for_filter(&perf_spec), 2);
+        {
+            let count = Arc::new(AtomicUsize::new(0));
+            let filter = tracing_subscriber::EnvFilter::try_new(&warn_spec).unwrap();
+            let subscriber = tracing_subscriber::registry()
+                .with(CountLayer(Arc::clone(&count)).with_filter(filter));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!(target: "yb_av_sync", "debug");
+                tracing::info!(target: "yb_av_sync", "info");
+                tracing::warn!(target: "yb_av_sync", "warn");
+                tracing::error!(target: "yb_av_sync", "error");
+            });
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                3,
+                "yb_av_sync は既定ログフィルタで info 以上が出力されること"
+            );
+        }
         assert_eq!(
             count_av_log_events_for_filter(
                 "warn,ytb_player::ffmpeg=info,ytb_player::ffmpeg::av_log=debug"

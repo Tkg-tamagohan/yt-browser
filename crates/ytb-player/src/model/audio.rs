@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::media::{StreamErrorStage, StreamFailure};
 use crate::ringbuf::SpscPcmRingBuffer;
@@ -18,6 +18,8 @@ struct SpscClockJumpQueue {
     /// 上位 32 bit が `clear()` 世代 `epoch`、下位 32 bit が消費者 `head`。
     head_state: AtomicU64,
     tail: AtomicU32,
+    /// キュー内に積み済みかつ `AudioClock` 適用未完了の前方ギャップ補正合計ナノ秒。
+    pending_delta_ns: Arc<AtomicI64>,
     /// `push()` と `clear()`（制御スレッドからの事前破棄を含む）を直列化する生産者専用ゲート。
     producer_gate: Mutex<()>,
 }
@@ -35,8 +37,13 @@ impl SpscClockJumpQueue {
             slots,
             head_state: AtomicU64::new(0),
             tail: AtomicU32::new(0),
+            pending_delta_ns: Arc::new(AtomicI64::new(0)),
             producer_gate: Mutex::new(()),
         }
+    }
+
+    fn pending_delta_ns_handle(&self) -> Arc<AtomicI64> {
+        Arc::clone(&self.pending_delta_ns)
     }
 
     fn push(&self, boundary_frame: u64, delta_ns: i64) -> bool {
@@ -52,22 +59,26 @@ impl SpscClockJumpQueue {
         let slot = &self.slots[(tail as usize) & (CLOCK_JUMP_QUEUE_CAPACITY - 1)];
         slot.boundary_frame.store(boundary_frame, Ordering::Relaxed);
         slot.delta_ns.store(delta_ns, Ordering::Relaxed);
+        if delta_ns > 0 {
+            self.pending_delta_ns.fetch_add(delta_ns, Ordering::Release);
+        }
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
     /// `consumed_after` までに消費済みの境界サンプル（`boundary_frame < consumed_after`）に
-    /// 対応する補正ナノ秒を合算して取り出す。空の高速経路は 2 ロード 1 比較のみ。
-    fn pop_up_to(&self, consumed_after: u64) -> i64 {
+    /// 対応する補正ナノ秒と確認済み `clear()` 世代を返す。空の高速経路は 2 ロード 1 比較のみ。
+    fn pop_up_to(&self, consumed_after: u64) -> (i64, u32) {
         let mut hs = self.head_state.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Acquire);
         let mut head = hs as u32;
+        let mut epoch = (hs >> 32) as u32;
         if head == tail {
-            return 0;
+            return (0, epoch);
         }
         let mut total_delta_ns = 0_i64;
         while head != tail {
-            let epoch = (hs >> 32) as u32;
+            epoch = (hs >> 32) as u32;
             let slot = &self.slots[(head as usize) & (CLOCK_JUMP_QUEUE_CAPACITY - 1)];
             let boundary = slot.boundary_frame.load(Ordering::Acquire);
             if boundary >= consumed_after {
@@ -87,11 +98,34 @@ impl SpscClockJumpQueue {
                 }
                 Err(_) => {
                     // `clear()` と競合したため旧世代の補正値を破棄する。
-                    return 0;
+                    return (0, 0);
                 }
             }
         }
-        total_delta_ns
+        (total_delta_ns, epoch)
+    }
+
+    /// `AudioClock::advance_with_offset()` 適用後に同一世代のみ未適用残高を減算する。
+    fn release_pending_delta_ns(&self, delta_ns: i64, epoch: u32) {
+        if delta_ns <= 0 {
+            return;
+        }
+        let mut current = self.pending_delta_ns.load(Ordering::Acquire);
+        loop {
+            if (self.head_state.load(Ordering::Acquire) >> 32) as u32 != epoch {
+                return;
+            }
+            let next = current.saturating_sub(delta_ns);
+            match self.pending_delta_ns.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     fn clear(&self) {
@@ -109,6 +143,7 @@ impl SpscClockJumpQueue {
                 break;
             }
         }
+        self.pending_delta_ns.store(0, Ordering::Release);
     }
 }
 
@@ -191,12 +226,31 @@ impl StreamingPcmBuffer {
         self.ring.discard_frames(max_frames)
     }
 
+    pub fn pending_clock_jump_ns_handle(&self) -> Arc<AtomicI64> {
+        self.clock_jumps.pending_delta_ns_handle()
+    }
+
     pub fn push_clock_jump(&self, boundary_frame: u64, delta_ns: i64) -> bool {
         self.clock_jumps.push(boundary_frame, delta_ns)
     }
 
     pub fn take_clock_jump_offset_ns(&self, consumed_after: u64) -> i64 {
+        let (offset_ns, epoch) = self.clock_jumps.pop_up_to(consumed_after);
+        self.clock_jumps.release_pending_delta_ns(offset_ns, epoch);
+        offset_ns
+    }
+
+    pub fn take_clock_jump_offset_with_epoch(&self, consumed_after: u64) -> (i64, u32) {
         self.clock_jumps.pop_up_to(consumed_after)
+    }
+
+    pub fn release_pending_clock_jump_ns(&self, delta_ns: i64, epoch: u32) {
+        self.clock_jumps.release_pending_delta_ns(delta_ns, epoch);
+    }
+
+    /// 音声マスタークロック進行が枯渇により停止中かを返す（EOF 後の自然終端は除外）。
+    pub fn is_starved(&self) -> bool {
+        !self.is_eof() && self.buffered_frames() == 0
     }
 
     pub fn clear(&self) {

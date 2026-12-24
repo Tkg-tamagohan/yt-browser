@@ -12,7 +12,7 @@ use crate::subtitle::SubtitleRenderer;
 use super::media_load::should_resolve_with_ytdl;
 use super::properties::{selected_subtitle_lines, track_list_json};
 use super::{
-    clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
+    audio_starved, clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
     paused_for_cache, video_eof_reached, ActiveStreamFailure, CommandOutcome, ObservableProperty,
     PlayerSession, MAX_STREAM_RETRIES_PER_MEDIA,
 };
@@ -1156,10 +1156,9 @@ impl PlayerSession {
                 anchor.update_master_seconds(position);
             }
             if let Some(video) = &core.video {
-                let paused_for_catchup = core.pause || paused_for_cache(&core) || core.eof_reached;
-                video
-                    .shared()
-                    .update_master_clock(position, paused_for_catchup);
+                // 映像枯渇中は音声マスタークロックが進行し続けるため追いつき制御を停止しない。
+                let clock_paused = core.pause || audio_starved(&core) || core.eof_reached;
+                video.shared().update_master_clock(position, clock_paused);
             }
             // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
             // 達した映像 only 入力でも終了せず A へ戻るため。

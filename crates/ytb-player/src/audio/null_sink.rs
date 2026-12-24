@@ -98,8 +98,12 @@ fn run_null_sink(
             let consumed = stream.discard_frames(requested as u64);
             if consumed > 0 {
                 let consumed_after = stream.consumed_frames();
-                let offset_ns = stream.take_clock_jump_offset_ns(consumed_after);
+                let (offset_ns, jump_epoch) =
+                    stream.take_clock_jump_offset_with_epoch(consumed_after);
                 playback.clock.advance_with_offset(consumed, offset_ns);
+                if offset_ns != 0 {
+                    stream.release_pending_clock_jump_ns(offset_ns, jump_epoch);
+                }
             }
         } else {
             playback

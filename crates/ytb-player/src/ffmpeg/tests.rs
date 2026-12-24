@@ -1448,6 +1448,7 @@ fn catchup_02_stage3_requires_streak_cooldown_and_resumes_or_demotes() {
         CatchupPacketDecision::DecodeNormal {
             flush_before_decode: true,
             set_discard_nonref: false,
+            await_keyframe: false,
         }
     );
     assert_eq!(ctrl.stage(), CatchupStage::Normal);
@@ -1462,25 +1463,105 @@ fn catchup_02_stage3_requires_streak_cooldown_and_resumes_or_demotes() {
     }
     assert_eq!(ctrl.stage(), CatchupStage::DiscardNonRef);
 
-    // クールダウン経過後は再進入でき、キーフレーム不在上限で Stage 2 へ降格する
+    // クールダウン経過後は再進入でき、360 パケット超過でも非キーフレームでは再開しない
     let t1 = t0 + CATCHUP_STAGE3_COOLDOWN;
     assert!(!ctrl.observe_frame(t1, 15.0, 10.0, active).enter_stage3);
     assert!(!ctrl.observe_frame(t1, 15.0, 10.0, active).enter_stage3);
     assert!(ctrl.observe_frame(t1, 15.0, 10.0, active).enter_stage3);
-    for _ in 0..CATCHUP_STAGE3_MAX_PACKET_SKIPS {
+    assert_eq!(CATCHUP_STAGE3_MAX_PACKET_SKIPS, 360);
+    for _ in 0..=CATCHUP_STAGE3_MAX_PACKET_SKIPS {
         assert_eq!(
             ctrl.on_packet(t1, false, Some(14.0), 15.0, active),
             CatchupPacketDecision::SkipPacket
         );
     }
+    // タイムアウト緩和後は古いキーフレーム（pts < master - 0.50）で flush して Stage 2 へ降格する
     assert_eq!(
-        ctrl.on_packet(t1, false, Some(14.0), 15.0, active),
+        ctrl.on_packet(t1, true, Some(12.0), 15.0, active),
         CatchupPacketDecision::DecodeNormal {
-            flush_before_decode: false,
+            flush_before_decode: true,
             set_discard_nonref: true,
+            await_keyframe: false,
         }
     );
     assert_eq!(ctrl.stage(), CatchupStage::DiscardNonRef);
+
+    // Stage 3 途中でガード（一時停止など）により復帰する場合も、非キーフレームなら flush + await_keyframe とする
+    let t2 = t1 + CATCHUP_STAGE3_COOLDOWN;
+    assert!(!ctrl.observe_frame(t2, 20.0, 10.0, active).enter_stage3);
+    assert!(!ctrl.observe_frame(t2, 20.0, 10.0, active).enter_stage3);
+    assert!(ctrl.observe_frame(t2, 20.0, 10.0, active).enter_stage3);
+    assert_eq!(
+        ctrl.on_packet(
+            t2,
+            false,
+            Some(19.0),
+            20.0,
+            CatchupGuard {
+                paused: true,
+                ..active
+            },
+        ),
+        CatchupPacketDecision::DecodeNormal {
+            flush_before_decode: true,
+            set_discard_nonref: false,
+            await_keyframe: true,
+        }
+    );
+    assert_eq!(ctrl.stage(), CatchupStage::Normal);
+}
+
+#[test]
+fn lpts_02_pending_audio_forward_gap_prevents_double_resync_on_shared_anchor() {
+    use super::decoder::{LivePtsDecision, LivePtsResyncTracker};
+    use crate::demux::LivePtsAnchor;
+    use crate::model::{AudioSpec, StreamingPcmBuffer};
+
+    let anchor = Arc::new(LivePtsAnchor::new(100.0));
+    let buffer = StreamingPcmBuffer::new(
+        AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        2.0,
+    );
+    anchor.attach_pending_audio_jump_ns(buffer.pending_clock_jump_ns_handle());
+    let mut tracker = LivePtsResyncTracker::new(Arc::clone(&anchor));
+
+    // 初期アンカー: raw = 7300.0 -> norm = 100.0
+    assert_eq!(
+        tracker.normalize_and_check_resync(7300.0),
+        LivePtsDecision::Accept {
+            pts_seconds: 100.0,
+            flush_queue: false,
+        }
+    );
+    // 音声デコーダが +8.0s 前方スキップを SpscClockJumpQueue へ予約済み（未消費）
+    assert!(buffer.push_clock_jump(0, 8_000_000_000));
+    assert!((anchor.pending_audio_jump_seconds() - 8.0).abs() < 1e-6);
+
+    // 音声消費完了前（master = 100.05s）に映像がスキップ後 3 フレームを受信しても二重再同期しない
+    anchor.update_master_seconds(100.05);
+    for raw in [7308.0, 7308.033, 7308.066] {
+        let decision = tracker.normalize_and_check_resync(raw);
+        assert!(
+            matches!(
+                decision,
+                LivePtsDecision::Accept {
+                    flush_queue: false,
+                    ..
+                }
+            ),
+            "音声前方ギャップ予約中に二重再同期が発生した: {decision:?}"
+        );
+    }
+    assert_eq!(anchor.epoch(), 0);
+
+    // 境界サンプル消費完了で未適用残高が 0 に戻る
+    let (delta, epoch) = buffer.take_clock_jump_offset_with_epoch(1);
+    assert_eq!(delta, 8_000_000_000);
+    buffer.release_pending_clock_jump_ns(delta, epoch);
+    assert_eq!(anchor.pending_audio_jump_seconds(), 0.0);
 }
 
 #[test]

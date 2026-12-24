@@ -301,6 +301,7 @@ pub(super) fn run_video_decoder(
                         CatchupPacketDecision::DecodeNormal {
                             flush_before_decode,
                             set_discard_nonref,
+                            await_keyframe,
                         } => {
                             if flush_before_decode {
                                 if let Some(decoder) = prepared.decoder.as_mut() {
@@ -317,6 +318,11 @@ pub(super) fn run_video_decoder(
                                     set_discard_nonref,
                                     &mut applied_skip_nonref,
                                 );
+                            }
+                            if await_keyframe {
+                                awaiting_keyframe = true;
+                                keyframe_skip_count = 0;
+                                continue;
                             }
                         }
                     }

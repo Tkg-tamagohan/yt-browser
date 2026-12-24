@@ -330,8 +330,12 @@ where
             });
             if copied > 0 {
                 let consumed_after = stream.consumed_frames();
-                let offset_ns = stream.take_clock_jump_offset_ns(consumed_after);
+                let (offset_ns, jump_epoch) =
+                    stream.take_clock_jump_offset_with_epoch(consumed_after);
                 playback.clock.advance_with_offset(copied as u64, offset_ns);
+                if offset_ns != 0 {
+                    stream.release_pending_clock_jump_ns(offset_ns, jump_epoch);
+                }
             }
             copied
         } else {
@@ -557,10 +561,13 @@ where
             let played_frames = stream
                 .consumed_frames()
                 .saturating_sub(remaining_scratch_frames);
-            let offset_ns = stream.take_clock_jump_offset_ns(played_frames);
+            let (offset_ns, jump_epoch) = stream.take_clock_jump_offset_with_epoch(played_frames);
             playback
                 .clock
                 .advance_with_offset(drop_frames as u64, offset_ns);
+            if offset_ns != 0 {
+                stream.release_pending_clock_jump_ns(offset_ns, jump_epoch);
+            }
         }
     }
     // speed_state ロック保持下で同期更新し、RT 側 fast path と is_eof() からロックレス参照させる。
