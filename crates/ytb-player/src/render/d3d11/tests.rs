@@ -2002,3 +2002,545 @@ fn d3d12_share_13_p010_480p_quadrants_preserve_chroma_plane() {
         .expect("480p P010 4 象限描画が成功すること");
     assert_quadrant_colors("d3d12_share_13 (854x480 P010)", &rgba, expected_rgb, 16);
 }
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn assert_nv12_readback_quadrants_exact(
+    label: &str,
+    y_plane: &[u8],
+    y_pitch: usize,
+    uv_plane: &[u8],
+    uv_pitch: usize,
+    visible_width: u32,
+    visible_height: u32,
+    expected_yuv: [[u8; 3]; 4],
+    sentinel: u8,
+) {
+    let w = visible_width as usize;
+    let h = visible_height as usize;
+    let half_w = (w / 2) & !1;
+    let half_h = (h / 2) & !1;
+    for row in 0..h {
+        let start = row * y_pitch;
+        for x in 0..w {
+            let q = usize::from(row >= half_h) * 2 + usize::from(x >= half_w);
+            assert_eq!(
+                y_plane[start + x],
+                expected_yuv[q][0],
+                "{label}: Y 不一致 at ({x},{row}) q={q}"
+            );
+        }
+        for x in w..y_pitch {
+            assert_eq!(
+                y_plane[start + x],
+                sentinel,
+                "{label}: Y パディング破壊 at ({x},{row})"
+            );
+        }
+    }
+    let uv_half_w = half_w / 2;
+    let uv_half_h = half_h / 2;
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    for row in 0..uv_h {
+        let start = row * uv_pitch;
+        for x in 0..uv_w {
+            let q = usize::from(row >= uv_half_h) * 2 + usize::from(x >= uv_half_w);
+            assert_eq!(
+                uv_plane[start + x * 2],
+                expected_yuv[q][1],
+                "{label}: U 不一致 at ({x},{row}) q={q}"
+            );
+            assert_eq!(
+                uv_plane[start + x * 2 + 1],
+                expected_yuv[q][2],
+                "{label}: V 不一致 at ({x},{row}) q={q}"
+            );
+        }
+        for x in (uv_w * 2)..uv_pitch {
+            assert_eq!(
+                uv_plane[start + x],
+                sentinel,
+                "{label}: UV パディング破壊 at ({x},{row})"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn assert_p010_readback_quadrants_exact(
+    label: &str,
+    y_plane: &[u8],
+    y_pitch: usize,
+    uv_plane: &[u8],
+    uv_pitch: usize,
+    visible_width: u32,
+    visible_height: u32,
+    expected_yuv10: [[u16; 3]; 4],
+    sentinel: u8,
+) {
+    let w = visible_width as usize;
+    let h = visible_height as usize;
+    let half_w = (w / 2) & !1;
+    let half_h = (h / 2) & !1;
+    for row in 0..h {
+        let start = row * y_pitch;
+        for x in 0..w {
+            let q = usize::from(row >= half_h) * 2 + usize::from(x >= half_w);
+            let exp_le = ((expected_yuv10[q][0] & 0x03ff) << 6).to_le_bytes();
+            assert_eq!(
+                &y_plane[start + x * 2..start + x * 2 + 2],
+                &exp_le,
+                "{label}: P010 Y 不一致 at ({x},{row}) q={q}"
+            );
+        }
+        for x in (w * 2)..y_pitch {
+            assert_eq!(
+                y_plane[start + x],
+                sentinel,
+                "{label}: P010 Y パディング破壊 at ({x},{row})"
+            );
+        }
+    }
+    let uv_half_w = half_w / 2;
+    let uv_half_h = half_h / 2;
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    for row in 0..uv_h {
+        let start = row * uv_pitch;
+        for x in 0..uv_w {
+            let q = usize::from(row >= uv_half_h) * 2 + usize::from(x >= uv_half_w);
+            let exp_u = ((expected_yuv10[q][1] & 0x03ff) << 6).to_le_bytes();
+            let exp_v = ((expected_yuv10[q][2] & 0x03ff) << 6).to_le_bytes();
+            assert_eq!(
+                &uv_plane[start + x * 4..start + x * 4 + 2],
+                &exp_u,
+                "{label}: P010 U 不一致 at ({x},{row}) q={q}"
+            );
+            assert_eq!(
+                &uv_plane[start + x * 4 + 2..start + x * 4 + 4],
+                &exp_v,
+                "{label}: P010 V 不一致 at ({x},{row}) q={q}"
+            );
+        }
+        for x in (uv_w * 4)..uv_pitch {
+            assert_eq!(
+                uv_plane[start + x],
+                sentinel,
+                "{label}: P010 UV パディング破壊 at ({x},{row})"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn collect_d3d12_info_queue_issues(
+    info_queue: &windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue,
+) -> Vec<String> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_MESSAGE, D3D12_MESSAGE_ID_INCOMPATIBLE_BARRIER_LAYOUT,
+        D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR,
+        D3D12_MESSAGE_SEVERITY_WARNING,
+    };
+    let mut issues = Vec::new();
+    // SAFETY: `info_queue` は有効な `ID3D12InfoQueue`。メッセージ長を照会して確保済みバッファへ受ける。
+    unsafe {
+        let count = info_queue.GetNumStoredMessages();
+        for i in 0..count {
+            let mut msg_len = 0usize;
+            if info_queue.GetMessage(i, None, &mut msg_len).is_err() || msg_len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u64; msg_len.div_ceil(std::mem::size_of::<u64>())];
+            let msg_ptr = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+            if info_queue
+                .GetMessage(i, Some(msg_ptr), &mut msg_len)
+                .is_err()
+            {
+                continue;
+            }
+            let msg = &*msg_ptr;
+            let is_target_id = msg.ID == D3D12_MESSAGE_ID_INCOMPATIBLE_BARRIER_LAYOUT;
+            let is_severe = msg.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
+                || msg.Severity == D3D12_MESSAGE_SEVERITY_ERROR
+                || msg.Severity == D3D12_MESSAGE_SEVERITY_WARNING;
+            if is_target_id || is_severe {
+                let desc = if !msg.pDescription.is_null() && msg.DescriptionByteLength > 0 {
+                    let bytes = std::slice::from_raw_parts(
+                        msg.pDescription,
+                        msg.DescriptionByteLength.saturating_sub(1),
+                    );
+                    String::from_utf8_lossy(bytes).into_owned()
+                } else {
+                    String::new()
+                };
+                issues.push(format!(
+                    "severity={} id={} desc={desc}",
+                    msg.Severity.0, msg.ID.0
+                ));
+            }
+        }
+    }
+    issues
+}
+
+#[test]
+fn d3d12_readback_01_nv12_1080p_array_slice_preserves_quadrants() {
+    use crate::render::{D3d12DirectReadback, D3d12ReadbackFormat, D3d12ReadbackSource};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_readback_01: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_readback_01: D3D12 cross-API init unavailable");
+        return;
+    };
+    let ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let device = ring.d3d12_device();
+    // 1920x1088 パディング付き Texture2DArray（slice=1）で配列スライス誤読とストライド不整合を検証する。
+    let src = create_test_d3d12_nv12_p010_source(device, 1920, 1088, 2, false);
+    let quadrants_yuv = [
+        [81, 90, 240],  // 赤
+        [145, 54, 34],  // 緑
+        [41, 240, 110], // 青
+        [210, 16, 146], // 黄
+    ];
+    let (sync_fence, sync_val) = upload_nv12_quadrants_to_d3d12_slice(
+        device,
+        &src,
+        1,
+        2,
+        1920,
+        1088,
+        1920,
+        1080,
+        quadrants_yuv,
+    );
+
+    let y_pitch = 1920 + 64;
+    let uv_pitch = 1920 + 32;
+    let sentinel = 0xA5u8;
+    let mut readback = D3d12DirectReadback::new();
+    for pass in 0..2 {
+        let mut dst_y = vec![sentinel; y_pitch * 1080];
+        let mut dst_uv = vec![sentinel; uv_pitch * 540];
+        readback
+            .readback_to_planes(
+                D3d12ReadbackSource {
+                    texture: &src,
+                    array_slice: 1,
+                    sync_fence: Some(&sync_fence),
+                    sync_fence_value: sync_val,
+                    display_w: 1920,
+                    display_h: 1080,
+                    format: D3d12ReadbackFormat::Nv12,
+                },
+                &mut dst_y,
+                y_pitch,
+                &mut dst_uv,
+                uv_pitch,
+            )
+            .expect("D3D12 DIRECT NV12 読み戻しが成功すること");
+        assert!(!readback.is_aborted());
+        assert_nv12_readback_quadrants_exact(
+            &format!("d3d12_readback_01 pass={pass}"),
+            &dst_y,
+            y_pitch,
+            &dst_uv,
+            uv_pitch,
+            1920,
+            1080,
+            quadrants_yuv,
+            sentinel,
+        );
+    }
+}
+
+#[test]
+fn d3d12_readback_02_p010_480p_preserves_quadrants() {
+    use crate::render::{D3d12DirectReadback, D3d12ReadbackFormat, D3d12ReadbackSource};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_readback_02: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_readback_02: D3D12 cross-API init unavailable");
+        return;
+    };
+    let ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let device = ring.d3d12_device();
+    // P010 854x480（UV 行バイト幅 = 1708、256 非倍数）かつパディング付きソース 896x512。
+    let src = create_test_d3d12_nv12_p010_source(device, 896, 512, 1, true);
+    let quadrants_yuv10 = [
+        [324, 360, 960], // 赤
+        [580, 216, 136], // 緑
+        [164, 960, 440], // 青
+        [840, 64, 584],  // 黄
+    ];
+    let (sync_fence, sync_val) = upload_p010_quadrants_to_d3d12_slice(
+        device,
+        &src,
+        0,
+        1,
+        896,
+        512,
+        854,
+        480,
+        quadrants_yuv10,
+    );
+
+    let y_pitch = 854 * 2 + 48;
+    let uv_pitch = 854 * 2 + 16;
+    let sentinel = 0x5Au8;
+    let mut dst_y = vec![sentinel; y_pitch * 480];
+    let mut dst_uv = vec![sentinel; uv_pitch * 240];
+    let mut readback = D3d12DirectReadback::new();
+    readback
+        .readback_to_planes(
+            D3d12ReadbackSource {
+                texture: &src,
+                array_slice: 0,
+                sync_fence: Some(&sync_fence),
+                sync_fence_value: sync_val,
+                display_w: 854,
+                display_h: 480,
+                format: D3d12ReadbackFormat::P010,
+            },
+            &mut dst_y,
+            y_pitch,
+            &mut dst_uv,
+            uv_pitch,
+        )
+        .expect("D3D12 DIRECT P010 読み戻しが成功すること");
+    assert!(!readback.is_aborted());
+    assert_p010_readback_quadrants_exact(
+        "d3d12_readback_02 (854x480 P010)",
+        &dst_y,
+        y_pitch,
+        &dst_uv,
+        uv_pitch,
+        854,
+        480,
+        quadrants_yuv10,
+        sentinel,
+    );
+}
+
+#[test]
+fn d3d12_readback_03_debug_layer_zero_errors() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12CreateDevice, D3D12GetDebugInterface, ID3D12Debug, ID3D12Device, ID3D12InfoQueue,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
+
+    use crate::render::{D3d12DirectReadback, D3d12ReadbackFormat, D3d12ReadbackSource};
+
+    // `EnableDebugLayer()` は同一プロセス内の既存 ID3D12Device を強制 DEVICE_REMOVED するため、
+    // 並列実行中の他テストに影響しないよう子プロセスに隔離して実行する。
+    const CHILD_ENV: &str = "YTB_D3D12_READBACK_DEBUG_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "render::d3d11::tests::d3d12_readback_03_debug_layer_zero_errors",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn debug layer child test");
+        assert!(
+            output.status.success(),
+            "d3d12_readback_03 子プロセス失敗: status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let mut debug_opt: Option<ID3D12Debug> = None;
+    // SAFETY: 隔離子プロセス上で D3D12 Debug Layer 取得可否のみを検査する。
+    let debug_res = unsafe { D3D12GetDebugInterface(&mut debug_opt) };
+    let Some(debug) = debug_res.ok().and(debug_opt) else {
+        eprintln!("skip d3d12_readback_03: D3D12 Debug Layer unavailable (Graphics Tools 未導入)");
+        return;
+    };
+    // SAFETY: 子プロセス内でまだ `ID3D12Device` を生成していないため安全に有効化できる。
+    unsafe { debug.EnableDebugLayer() };
+
+    // ハードウェア DXGI アダプタを選択して Debug Layer 付き `ID3D12Device` を生成する。
+    // SAFETY: DXGI ファクトリとアダプタ列挙は読み取り専用で安全。
+    let factory: IDXGIFactory4 = match unsafe { CreateDXGIFactory1() } {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("skip d3d12_readback_03: DXGIFactory4 unavailable: {e}");
+            return;
+        }
+    };
+    let mut hw_adapter: Option<IDXGIAdapter1> = None;
+    for idx in 0.. {
+        // SAFETY: インデックス範囲外でエラー返却されるまで列挙する。
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
+            break;
+        };
+        // SAFETY: 読み取り専用記述子取得。
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0 && desc.VendorId != 0x1414 {
+            hw_adapter = Some(adapter);
+            break;
+        }
+    }
+    let Some(adapter) = hw_adapter else {
+        eprintln!("skip d3d12_readback_03: hardware DXGI adapter unavailable");
+        return;
+    };
+    let mut device_opt: Option<ID3D12Device> = None;
+    // SAFETY: 有効なハードウェアアダプタからテスト用 `ID3D12Device` を生成する。
+    if let Err(e) = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device_opt) }
+    {
+        eprintln!("skip d3d12_readback_03: D3D12CreateDevice failed: {e}");
+        return;
+    }
+    let Some(device) = device_opt else {
+        eprintln!("skip d3d12_readback_03: D3D12CreateDevice returned null");
+        return;
+    };
+    let Ok(info_queue) = device.cast::<ID3D12InfoQueue>() else {
+        eprintln!("skip d3d12_readback_03: ID3D12InfoQueue unavailable");
+        return;
+    };
+
+    // 1. NV12 1920x1088 (array_size=2, slice=1) を 2 回読み戻し（再利用含む）。
+    let nv12_src = create_test_d3d12_nv12_p010_source(&device, 1920, 1088, 2, false);
+    let nv12_quads = [[81, 90, 240], [145, 54, 34], [41, 240, 110], [210, 16, 146]];
+    let (nv12_fence, nv12_val) = upload_nv12_quadrants_to_d3d12_slice(
+        &device, &nv12_src, 1, 2, 1920, 1088, 1920, 1080, nv12_quads,
+    );
+    // 2. P010 896x512 (表示 854x480) を同一 readback インスタンスで読み戻し。
+    let p010_src = create_test_d3d12_nv12_p010_source(&device, 896, 512, 1, true);
+    let p010_quads = [
+        [324, 360, 960],
+        [580, 216, 136],
+        [164, 960, 440],
+        [840, 64, 584],
+    ];
+    let (p010_fence, p010_val) = upload_p010_quadrants_to_d3d12_slice(
+        &device, &p010_src, 0, 1, 896, 512, 854, 480, p010_quads,
+    );
+
+    // SAFETY: アップロードヘルパ完了後にキューをクリアし、読み戻し経路単体のメッセージを厳密検証する。
+    unsafe { info_queue.ClearStoredMessages() };
+
+    let mut readback = D3d12DirectReadback::new();
+    let mut nv12_y = vec![0u8; 1920 * 1080];
+    let mut nv12_uv = vec![0u8; 1920 * 540];
+    for _ in 0..2 {
+        readback
+            .readback_to_planes(
+                D3d12ReadbackSource {
+                    texture: &nv12_src,
+                    array_slice: 1,
+                    sync_fence: Some(&nv12_fence),
+                    sync_fence_value: nv12_val,
+                    display_w: 1920,
+                    display_h: 1080,
+                    format: D3d12ReadbackFormat::Nv12,
+                },
+                &mut nv12_y,
+                1920,
+                &mut nv12_uv,
+                1920,
+            )
+            .expect("Debug Layer 下 NV12 読み戻しが成功すること");
+    }
+    let mut p010_y = vec![0u8; 854 * 2 * 480];
+    let mut p010_uv = vec![0u8; 854 * 2 * 240];
+    readback
+        .readback_to_planes(
+            D3d12ReadbackSource {
+                texture: &p010_src,
+                array_slice: 0,
+                sync_fence: Some(&p010_fence),
+                sync_fence_value: p010_val,
+                display_w: 854,
+                display_h: 480,
+                format: D3d12ReadbackFormat::P010,
+            },
+            &mut p010_y,
+            854 * 2,
+            &mut p010_uv,
+            854 * 2,
+        )
+        .expect("Debug Layer 下 P010 読み戻しが成功すること");
+    readback.reset();
+
+    let issues = collect_d3d12_info_queue_issues(&info_queue);
+    assert!(
+        issues.is_empty(),
+        "D3D12 Debug Layer で Error/Corruption/Warning/id=1334 が 0 件であること: {issues:#?}"
+    );
+}
+
+#[test]
+fn d3d12_readback_04_rejects_missing_sync_fence_with_positive_value() {
+    use crate::render::{D3d12DirectReadback, D3d12ReadbackFormat, D3d12ReadbackSource};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_readback_04: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_readback_04: D3D12 cross-API init unavailable");
+        return;
+    };
+    let ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 256, 128, 1, false);
+    let mut dst_y = vec![0u8; 256 * 128];
+    let mut dst_uv = vec![0u8; 256 * 64];
+    let mut readback = D3d12DirectReadback::new();
+    let err = readback.readback_to_planes(
+        D3d12ReadbackSource {
+            texture: &src,
+            array_slice: 0,
+            sync_fence: None,
+            sync_fence_value: 1,
+            display_w: 256,
+            display_h: 128,
+            format: D3d12ReadbackFormat::Nv12,
+        },
+        &mut dst_y,
+        256,
+        &mut dst_uv,
+        256,
+    );
+    assert!(
+        err.is_err(),
+        "sync_fence が None かつ sync_fence_value > 0 のときは無同期読み取りせず Err を返すこと"
+    );
+    assert!(
+        !readback.is_aborted(),
+        "コマンド未発行の事前入力検証拒否では aborted を立てないこと"
+    );
+}

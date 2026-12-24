@@ -3285,3 +3285,338 @@ fn d3d12va_zero_copy_retire_on_flush_and_drop_marks_aborted() {
         "未完了ソースが残る Drop の待機スキップ時に aborted=true を記録すること"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn d3d12_readback_hw_transfer_01_format_classification_and_fallback() {
+    use crate::render::D3d12ReadbackFormat;
+
+    assert_eq!(
+        d3d12_readback_format_from_sw_format(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32),
+        Some(D3d12ReadbackFormat::Nv12)
+    );
+    assert_eq!(
+        d3d12_readback_format_from_sw_format(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE as i32),
+        Some(D3d12ReadbackFormat::P010)
+    );
+    assert_eq!(
+        d3d12_readback_format_from_sw_format(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32),
+        None
+    );
+    assert_eq!(
+        d3d12_readback_format_from_sw_format(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010BE as i32),
+        None
+    );
+    assert_eq!(d3d12_readback_format_from_sw_format(-1), None);
+
+    let mut dst = HwTransferScratch::empty();
+    let nv12_shape = HwFrameShape {
+        width: 1920,
+        height: 1088,
+        sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+    };
+
+    // 1. 非 D3D12 フォーマットは FallbackToFfmpeg。
+    let sw_src = Video::new(Pixel::NV12, 16, 16);
+    // SAFETY: `sw_src` は有効な `Video`。
+    let outcome = unsafe { try_transfer_d3d12_direct(&mut dst, sw_src.as_ptr(), Some(nv12_shape)) };
+    assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
+
+    // 2. sw_format 非対応（YUV420P 等）の D3D12 フレームのみ FallbackToFfmpeg。
+    let mut d3d12_src = Video::empty();
+    // SAFETY: 有効な `AVFrame*` へ最小フィールドを設定し、data[0] は null のまま扱う。
+    unsafe {
+        let ptr = d3d12_src.as_mut_ptr();
+        (*ptr).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12 as i32;
+        (*ptr).width = 1920;
+        (*ptr).height = 1080;
+    }
+    let unsupported_shape = HwFrameShape {
+        width: 1920,
+        height: 1088,
+        sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32,
+    };
+    // SAFETY: `d3d12_src` は有効な `Video`（非対応 `sw_format` のため即 FallbackToFfmpeg）。
+    let outcome =
+        unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(unsupported_shape)) };
+    assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
+
+    // 3. AV_PIX_FMT_D3D12 で hw_frames_ctx 形状が None の場合は Fatal（transfer_hardware_frame_reused 経由も Err）。
+    // SAFETY: `d3d12_src` は有効な `Video`（形状 None のため data[0] は参照されない）。
+    let outcome = unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), None) };
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    dst.set_allocated_hw_shape_for_test(Some(nv12_shape));
+    assert!(
+        transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err(),
+        "形状欠落の D3D12 フレームは FFmpeg へ落とさず Err で返ること"
+    );
+    assert_eq!(dst.allocated_hw_shape(), None);
+
+    // 4. 表示寸法が 0 以下の AV_PIX_FMT_D3D12 フレームも Fatal。
+    // SAFETY: `d3d12_src` は有効な `Video`。
+    unsafe {
+        (*d3d12_src.as_mut_ptr()).width = 0;
+    }
+    // SAFETY: 寸法 0 で data[0] 参照前に Fatal を返す。
+    let outcome =
+        unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    // SAFETY: 元の寸法へ戻す。
+    unsafe {
+        (*d3d12_src.as_mut_ptr()).width = 1920;
+    }
+
+    // 5. AVD3D12VAFrame ポインタ null の場合は Fatal（transfer_hardware_frame_reused でもクラッシュせず Err）。
+    // SAFETY: `d3d12_src` は有効な `Video` で `data[0]` は null。
+    let outcome =
+        unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    assert!(
+        transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err(),
+        "data[0]==null の D3D12 フレームは FFmpeg の NULL 逆参照へ落とさず Err で返ること"
+    );
+
+    // 6. texture null / subresource_index 負値の AVD3D12VAFrame も Fatal。
+    // SAFETY: `AVD3D12VAFrame` は C 構造体で全ビット 0 初期化が有効。
+    let mut raw_frame: ffmpeg::ffi::AVD3D12VAFrame = unsafe { std::mem::zeroed() };
+    raw_frame.subresource_index = 0;
+    // SAFETY: `d3d12_src` 生存中かつ関数末尾で `data[0]` を null へ戻すため安全。
+    unsafe {
+        (*d3d12_src.as_mut_ptr()).data[0] =
+            (&mut raw_frame as *mut ffmpeg::ffi::AVD3D12VAFrame).cast();
+    }
+    // SAFETY: `raw_frame.texture` は null のため参照されない。
+    let outcome =
+        unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    assert!(transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err());
+
+    // SAFETY: `AVD3D12VAFrame` は C 構造体で全ビット 0 初期化が有効。
+    let mut neg_frame: ffmpeg::ffi::AVD3D12VAFrame = unsafe { std::mem::zeroed() };
+    neg_frame.texture = 0x1000 as *mut _;
+    neg_frame.subresource_index = -1;
+    // SAFETY: `d3d12_src` 生存中かつ関数末尾で `data[0]` を null へ戻すため安全。
+    unsafe {
+        (*d3d12_src.as_mut_ptr()).data[0] =
+            (&mut neg_frame as *mut ffmpeg::ffi::AVD3D12VAFrame).cast();
+    }
+    // SAFETY: `subresource_index < 0` で `texture` を逆参照する前に Fatal を返す。
+    let outcome =
+        unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    assert!(transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err());
+
+    // SAFETY: Drop 時にスタックポインタが残らないようクリアする。
+    unsafe {
+        (*d3d12_src.as_mut_ptr()).data[0] = std::ptr::null_mut();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12_readback_hw_transfer_03_direct_display_buffer_released_before_fallback() {
+    let mut dst = HwTransferScratch::empty();
+    let coded_shape = HwFrameShape {
+        width: 896,
+        height: 512,
+        sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+    };
+    *dst.frame_mut() = Video::new(Pixel::NV12, 854, 480);
+    dst.set_allocated_hw_shape_for_test(Some(coded_shape));
+    dst.set_direct_display_allocated_for_test(true);
+
+    // SAFETY: `dst` は独占所有する有効な `HwTransferScratch`。
+    unsafe { release_direct_display_buffer_if_needed(&mut dst) };
+    assert_eq!(dst.allocated_hw_shape(), None);
+    assert!(!dst.direct_display_allocated());
+    // SAFETY: `dst.frame()` は有効な `AVFrame`。
+    assert!(unsafe { (*dst.frame().as_ptr()).buf[0].is_null() });
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12_readback_hw_transfer_02_e2e_reuse_and_fatal_format_mismatch() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12CreateDevice, ID3D12Device, ID3D12Resource, D3D12_HEAP_FLAG_NONE,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
+
+    // ハードウェアアダプタでテスト用 D3D12 NV12 テクスチャを作成（未取得環境ではスキップ）。
+    // SAFETY: DXGI ファクトリの生成はスレッド安全で COM 所有権を返す。
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }) else {
+        eprintln!("skip d3d12_readback_hw_transfer_02: DXGIFactory4 unavailable");
+        return;
+    };
+    let mut hw_adapter: Option<IDXGIAdapter1> = None;
+    for idx in 0.. {
+        // SAFETY: インデックス範囲外でエラーが返るまで列挙する。
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
+            break;
+        };
+        // SAFETY: 読み取り専用のアダプタ記述子取得。
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0 && desc.VendorId != 0x1414 {
+            hw_adapter = Some(adapter);
+            break;
+        }
+    }
+    let Some(adapter) = hw_adapter else {
+        eprintln!("skip d3d12_readback_hw_transfer_02: hardware adapter unavailable");
+        return;
+    };
+    let mut device_opt: Option<ID3D12Device> = None;
+    // SAFETY: 有効なハードウェアアダプタからテスト用 `ID3D12Device` を生成する。
+    if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device_opt) }.is_err() {
+        eprintln!("skip d3d12_readback_hw_transfer_02: D3D12CreateDevice failed");
+        return;
+    }
+    let Some(device) = device_opt else {
+        return;
+    };
+    let heap_props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let tex_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 256,
+        Height: 128,
+        DepthOrArraySize: 2,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut tex_opt: Option<ID3D12Resource> = None;
+    // SAFETY: 有効な `device` 上に 256x128 NV12 テクスチャ配列を作成し `Option` が所有する。
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex_opt,
+            )
+            .expect("create NV12 D3D12 texture");
+    }
+    let tex = tex_opt.expect("NV12 texture");
+
+    let make_src = |sw_format: ffmpeg::ffi::AVPixelFormat,
+                    raw_frame: &mut ffmpeg::ffi::AVD3D12VAFrame|
+     -> Video {
+        let mut src = Video::empty();
+        // SAFETY: `av_buffer_allocz` は `src.hw_frames_ctx` が所有して `Drop` 時に解放する。
+        unsafe {
+            let buf_ref = ffmpeg::ffi::av_buffer_allocz(std::mem::size_of::<
+                ffmpeg::ffi::AVHWFramesContext,
+            >());
+            assert!(!buf_ref.is_null());
+            let frames_ctx = (*buf_ref).data as *mut ffmpeg::ffi::AVHWFramesContext;
+            (*frames_ctx).width = 256;
+            (*frames_ctx).height = 128;
+            (*frames_ctx).sw_format = sw_format;
+            let ptr = src.as_mut_ptr();
+            (*ptr).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12 as i32;
+            (*ptr).width = 256;
+            (*ptr).height = 120;
+            (*ptr).hw_frames_ctx = buf_ref;
+            (*ptr).data[0] = (raw_frame as *mut ffmpeg::ffi::AVD3D12VAFrame).cast();
+            (*ptr).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_MPEG;
+            (*ptr).colorspace = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709;
+        }
+        src
+    };
+
+    // SAFETY: `AVD3D12VAFrame` は C 構造体で全ビット 0 初期化が有効。
+    let mut raw_frame: ffmpeg::ffi::AVD3D12VAFrame = unsafe { std::mem::zeroed() };
+    raw_frame.texture = tex.as_raw().cast();
+    raw_frame.subresource_index = 1;
+
+    let mut dst = HwTransferScratch::empty();
+    let mut nv12_src = make_src(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12, &mut raw_frame);
+    transfer_hardware_frame_reused(&nv12_src, &mut dst)
+        .expect("NV12 D3D12 フレームの直接読み戻し転送が成功すること");
+    // SAFETY: `dst.frame()` は有効な `AVFrame` を保持する。
+    let first_y_ptr = unsafe { (*dst.frame().as_ptr()).data[0] };
+    assert!(!first_y_ptr.is_null());
+    assert_eq!(
+        // SAFETY: `dst.frame()` は有効な `AVFrame` を保持する。
+        unsafe { (*dst.frame().as_ptr()).format },
+        ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32
+    );
+    assert_eq!(
+        dst.allocated_hw_shape(),
+        Some(HwFrameShape {
+            width: 256,
+            height: 128,
+            sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+        })
+    );
+    assert!(
+        dst.direct_display_allocated(),
+        "直接読み戻し成功時は direct_display_allocated が true になること"
+    );
+    assert_eq!(
+        // SAFETY: `dst.frame()` は有効な `AVFrame` を保持する。
+        unsafe { (*dst.frame().as_ptr()).colorspace },
+        ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709
+    );
+
+    // 2 回目も同一形状なので転送先 AVFrame バッファが再利用される。
+    transfer_hardware_frame_reused(&nv12_src, &mut dst)
+        .expect("2 回目の NV12 読み戻しも成功すること");
+    // SAFETY: 同上。
+    let second_y_ptr = unsafe { (*dst.frame().as_ptr()).data[0] };
+    assert_eq!(
+        first_y_ptr, second_y_ptr,
+        "定常フレームでは dst バッファが再利用されること"
+    );
+
+    // 実際の DXGI_FORMAT_NV12 に対して sw_format=P010LE を申告すると、
+    // av_hwframe_transfer_data へフォールスルーせず Fatal(Err) となり形状がクリアされる。
+    let mut mismatch_src = make_src(
+        ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE,
+        &mut raw_frame,
+    );
+    let err = transfer_hardware_frame_reused(&mismatch_src, &mut dst);
+    assert!(
+        err.is_err(),
+        "DXGI フォーマット不一致時は Fatal エラーで返ること"
+    );
+    assert_eq!(
+        dst.allocated_hw_shape(),
+        None,
+        "Fatal 後は allocated_hw_shape がクリアされること"
+    );
+    assert!(
+        !dst.direct_display_allocated(),
+        "Fatal 後は direct_display_allocated が false に戻ること"
+    );
+
+    // SAFETY: Drop 前にスタック上の `raw_frame` 参照を外す。
+    unsafe {
+        (*nv12_src.as_mut_ptr()).data[0] = std::ptr::null_mut();
+        (*mismatch_src.as_mut_ptr()).data[0] = std::ptr::null_mut();
+    }
+    dst.reset();
+    assert_eq!(dst.allocated_hw_shape(), None);
+    // SAFETY: 同上。
+    assert!(unsafe { (*dst.frame().as_ptr()).buf[0].is_null() });
+}

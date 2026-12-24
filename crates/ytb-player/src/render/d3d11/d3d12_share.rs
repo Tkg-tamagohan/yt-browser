@@ -47,10 +47,10 @@ pub(crate) const D3D12_ZERO_COPY_RING_SLOTS: usize = 5;
 pub const D3D12_FENCE_WAIT_TIMEOUT_MS: u32 = 2_000;
 
 /// Win32 NT ハンドル（`CreateSharedHandle` / `CreateEventW`）の RAII ラッパ。
-struct OwnedHandle(HANDLE);
+pub(super) struct OwnedHandle(HANDLE);
 
 impl OwnedHandle {
-    fn raw(&self) -> HANDLE {
+    pub(super) fn raw(&self) -> HANDLE {
         self.0
     }
 }
@@ -158,14 +158,14 @@ fn create_shared_fence_pair(
     Ok((d3d12_fence, d3d11_fence))
 }
 
-fn create_event_handle() -> Result<OwnedHandle, YtbError> {
+pub(super) fn create_event_handle() -> Result<OwnedHandle, YtbError> {
     // SAFETY: 引数はすべて既定の自動リセット・非シグナル匿名イベント作成。ハンドルは `OwnedHandle` で解放する。
     let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
         .map_err(|e| YtbError::Render(format!("D3D12 フェンス待機イベント作成失敗: {e}")))?;
     Ok(OwnedHandle(handle))
 }
 
-fn wait_fence_event_bounded(
+pub(super) fn wait_fence_event_bounded(
     fence: &ID3D12Fence,
     target_value: u64,
     event: HANDLE,
@@ -884,7 +884,7 @@ unsafe fn drop_transition_barriers(barriers: &mut [D3D12_RESOURCE_BARRIER]) {
     }
 }
 
-fn texture_copy_subresource(
+pub(super) fn texture_copy_subresource(
     resource: &ID3D12Resource,
     subresource_index: u32,
 ) -> D3D12_TEXTURE_COPY_LOCATION {

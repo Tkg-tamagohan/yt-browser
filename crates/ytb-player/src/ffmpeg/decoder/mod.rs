@@ -43,6 +43,11 @@ pub(super) use hw_transfer::{
     copy_reused_transfer_scalar_props, is_hardware_video_frame, prepare_reused_transfer_buffer,
     should_reset_reused_transfer_buffer, HwFrameShape,
 };
+#[cfg(all(test, windows))]
+pub(super) use hw_transfer::{
+    d3d12_readback_format_from_sw_format, release_direct_display_buffer_if_needed,
+    transfer_hardware_frame_reused, try_transfer_d3d12_direct, D3d12DirectOutcome,
+};
 use reinit::active_video_decoder_backend;
 #[cfg(windows)]
 use reinit::{reinitialize_d3d11_zero_copy_or_fallback, D3d11ReinitOutcome};
