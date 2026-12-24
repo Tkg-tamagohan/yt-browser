@@ -225,6 +225,74 @@ fn v41_pace_001_wake_schedule_matches_due_frame_tolerance_and_avoids_busy_spin()
 }
 
 #[test]
+fn pace_jump_01_wake_schedule_shortens_wait_for_pending_audio_jump_without_busy_spin() {
+    use super::event_loop::window_wake_schedule_with_jump;
+
+    let now = Instant::now();
+    let interval = 1.0 / 60.0;
+    // 1. +8.0s ジャンプ予約中（残音声 1.45s）は 9.44s ではなく 1.45s で起床する
+    match window_wake_schedule_with_jump(
+        now,
+        true,
+        false,
+        Some(109.5),
+        100.05,
+        1.0,
+        interval,
+        Some((1.45, 8.0)),
+    ) {
+        WindowWakeSchedule::WakeAt(deadline) => {
+            let wait = deadline.duration_since(now);
+            assert!(
+                wait >= Duration::from_millis(1440) && wait <= Duration::from_millis(1460),
+                "ジャンプ境界消費直後（約 1.45s）に起床すること: {wait:?}"
+            );
+        }
+        WindowWakeSchedule::Wait => panic!("再生中は WakeAt が返ること"),
+    }
+    // 2. ジャンプ後でも PTS がまだ先（110.5s）ならジャンプ後到着時刻（約 2.44s）で起床する
+    match window_wake_schedule_with_jump(
+        now,
+        true,
+        false,
+        Some(110.5),
+        100.05,
+        1.0,
+        interval,
+        Some((1.45, 8.0)),
+    ) {
+        WindowWakeSchedule::WakeAt(deadline) => {
+            let wait = deadline.duration_since(now);
+            assert!(
+                wait >= Duration::from_millis(2430) && wait <= Duration::from_millis(2460),
+                "ジャンプ後到着時刻（約 2.44s）で起床すること: {wait:?}"
+            );
+        }
+        WindowWakeSchedule::Wait => panic!("再生中は WakeAt が返ること"),
+    }
+    // 3. 倍速 scratch 先読み等で remaining_audio=0 になっても 0ms スピンせず min_wait を保つ
+    match window_wake_schedule_with_jump(
+        now,
+        true,
+        false,
+        Some(108.0),
+        100.05,
+        2.0,
+        interval,
+        Some((0.0, 8.0)),
+    ) {
+        WindowWakeSchedule::WakeAt(deadline) => {
+            let wait = deadline.duration_since(now);
+            assert!(
+                wait >= Duration::from_millis(8) && wait <= Duration::from_millis(9),
+                "最小待機幅（interval/2 ≒ 8.33ms）を保つこと: {wait:?}"
+            );
+        }
+        WindowWakeSchedule::Wait => panic!("再生中は WakeAt が返ること"),
+    }
+}
+
+#[test]
 fn p9d_window_003_window_notification_wakes_session_notifier() {
     let link = WindowPlaybackLink::new();
     let calls = Arc::new(AtomicU64::new(0));

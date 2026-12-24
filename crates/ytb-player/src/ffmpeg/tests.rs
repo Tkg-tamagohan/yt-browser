@@ -1557,11 +1557,35 @@ fn lpts_02_pending_audio_forward_gap_prevents_double_resync_on_shared_anchor() {
     }
     assert_eq!(anchor.epoch(), 0);
 
-    // 境界サンプル消費完了で未適用残高が 0 に戻る
+    // 境界サンプル消費直後にライブ時計が進み、定期 update_master_seconds() が未到達でも
+    // 残高解放とのタイミング差で二重再同期しないことを検証する。
+    let live_clock_bits = Arc::new(std::sync::atomic::AtomicU64::new(100.05_f64.to_bits()));
+    let reader_bits = Arc::clone(&live_clock_bits);
+    anchor.attach_master_clock_reader(Arc::new(move || {
+        f64::from_bits(reader_bits.load(Ordering::Acquire))
+    }));
     let (delta, epoch) = buffer.take_clock_jump_offset_with_epoch(1);
     assert_eq!(delta, 8_000_000_000);
+    // AudioClock::advance_with_offset -> release_pending_clock_jump_ns と同順
+    live_clock_bits.store(108.05_f64.to_bits(), Ordering::Release);
     buffer.release_pending_clock_jump_ns(delta, epoch);
     assert_eq!(anchor.pending_audio_jump_seconds(), 0.0);
+    assert!((anchor.master_seconds() - 108.05).abs() < 1e-6);
+
+    for raw in [7308.100, 7308.133, 7308.166] {
+        let decision = tracker.normalize_and_check_resync(raw);
+        assert!(
+            matches!(
+                decision,
+                LivePtsDecision::Accept {
+                    flush_queue: false,
+                    ..
+                }
+            ),
+            "消費直後・定期更新未到達の窓で二重再同期が発生した: {decision:?}"
+        );
+    }
+    assert_eq!(anchor.epoch(), 0);
 }
 
 #[test]

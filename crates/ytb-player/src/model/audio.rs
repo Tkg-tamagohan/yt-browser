@@ -46,6 +46,25 @@ impl SpscClockJumpQueue {
         Arc::clone(&self.pending_delta_ns)
     }
 
+    /// 先頭の未消費ジャンプ境界フレームと未適用補正合計ナノ秒をロックレスで参照する。
+    /// 空または `clear()` と競合した場合は `None` を返す。
+    fn peek_head_boundary_and_pending(&self) -> Option<(u64, i64)> {
+        let hs = self.head_state.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = hs as u32;
+        if head == tail {
+            return None;
+        }
+        let slot = &self.slots[(head as usize) & (CLOCK_JUMP_QUEUE_CAPACITY - 1)];
+        let boundary = slot.boundary_frame.load(Ordering::Acquire);
+        let pending = self.pending_delta_ns.load(Ordering::Acquire);
+        let hs_after = self.head_state.load(Ordering::Acquire);
+        if hs_after != hs || pending <= 0 {
+            return None;
+        }
+        Some((boundary, pending))
+    }
+
     fn push(&self, boundary_frame: u64, delta_ns: i64) -> bool {
         if delta_ns == 0 {
             return true;
@@ -228,6 +247,11 @@ impl StreamingPcmBuffer {
 
     pub fn pending_clock_jump_ns_handle(&self) -> Arc<AtomicI64> {
         self.clock_jumps.pending_delta_ns_handle()
+    }
+
+    /// 先頭の未消費前方ジャンプの `(boundary_frame, pending_delta_ns)` を非破壊で返す。
+    pub fn peek_pending_clock_jump(&self) -> Option<(u64, i64)> {
+        self.clock_jumps.peek_head_boundary_and_pending()
     }
 
     pub fn push_clock_jump(&self, boundary_frame: u64, delta_ns: i64) -> bool {

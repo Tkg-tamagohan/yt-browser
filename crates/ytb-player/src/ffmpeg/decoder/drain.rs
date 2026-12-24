@@ -636,8 +636,10 @@ impl LivePtsResyncTracker {
             self.last_raw_pts = None;
             self.discontinuity = LivePtsDiscontinuityState::None;
         }
-        let master = self.anchor.master_seconds();
+        // 消費側（advance_with_offset -> release_pending_delta_ns）と逆順で読むことで、
+        // `(旧 master, 減算後 pending = 0)` の torn read を構造的に排除する。
         let pending_audio_jump = self.anchor.pending_audio_jump_seconds();
+        let master = self.anchor.master_seconds();
         let backward_delta = normalized - master;
         let forward_delta = normalized - (master + pending_audio_jump);
         if backward_delta < -LIVE_PTS_DISCONTINUITY_THRESHOLD_SECONDS {

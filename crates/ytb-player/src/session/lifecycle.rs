@@ -338,8 +338,16 @@ impl PlayerSession {
             core.duration = Some(media.duration);
             core.is_live = media.is_live;
             core.live_pts_anchor = media.live_pts_anchor;
+            if let (Some(anchor), Some(playback)) = (&core.live_pts_anchor, &playback) {
+                let clock_playback = Arc::clone(playback);
+                anchor.attach_master_clock_reader(Arc::new(move || {
+                    clock_playback.clock.position_seconds(0.0)
+                }));
+            }
             core.title = Some(media.title.clone());
             core.playback = playback.clone();
+            core.last_audio_clock_offset_ns =
+                playback.as_ref().map(|p| p.clock.discontinuity_offset_ns());
             core.sink_handle = sink_handle;
             core.streaming_audio = streaming_audio;
             if let Some(video) = &video {
@@ -999,6 +1007,7 @@ impl PlayerSession {
             core.last_time_pos_emitted_at = None;
             core.last_frame_drop_count = None;
             core.last_pixel_format = None;
+            core.last_audio_clock_offset_ns = None;
             core.seek_in_progress = false;
             (
                 playback,

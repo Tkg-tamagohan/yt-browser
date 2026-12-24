@@ -93,6 +93,59 @@ pub(super) fn window_wake_schedule(
     WindowWakeSchedule::WakeAt(now + Duration::from_secs_f64(delay))
 }
 
+/// 未適用の前方音声クロックジャンプ `(remaining_audio_seconds, pending_jump_seconds)` を考慮し、
+/// 境界サンプル消費直後に起床してギャップ後映像の長期フリーズと Stage 3 誤ドロップを防ぐ。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn window_wake_schedule_with_jump(
+    now: Instant,
+    playing: bool,
+    step_pending: bool,
+    next_pts_seconds: Option<f64>,
+    master_seconds: f64,
+    speed: f64,
+    frame_interval: f64,
+    pending_clock_jump: Option<(f64, f64)>,
+) -> WindowWakeSchedule {
+    let base = window_wake_schedule(
+        now,
+        playing,
+        step_pending,
+        next_pts_seconds,
+        master_seconds,
+        speed,
+        frame_interval,
+    );
+    let (
+        WindowWakeSchedule::WakeAt(base_deadline),
+        Some(pts_seconds),
+        Some((remaining_audio_seconds, pending_jump_seconds)),
+    ) = (base, next_pts_seconds, pending_clock_jump)
+    else {
+        return base;
+    };
+    if !playing
+        || step_pending
+        || !remaining_audio_seconds.is_finite()
+        || !pending_jump_seconds.is_finite()
+        || pending_jump_seconds <= 0.0
+    {
+        return base;
+    }
+    let tolerance = due_frame_tolerance(frame_interval);
+    if pts_seconds <= master_seconds + tolerance {
+        return base;
+    }
+    let safe_speed = speed.max(0.01);
+    // 倍速時の scratch 先読み等で remaining_audio が 0 になった微小区間の 0ms スピンを避ける。
+    let min_wait = (frame_interval * 0.5).max(0.005);
+    let post_jump_delay =
+        (pts_seconds - tolerance - (master_seconds + pending_jump_seconds)) / safe_speed;
+    let jump_trigger_delay = remaining_audio_seconds.max(0.0) / safe_speed;
+    let shortened_delay = jump_trigger_delay.max(post_jump_delay).max(min_wait);
+    let shortened_deadline = now + Duration::from_secs_f64(shortened_delay);
+    WindowWakeSchedule::WakeAt(base_deadline.min(shortened_deadline))
+}
+
 impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.initialize(event_loop) {
@@ -333,8 +386,18 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             }
             return;
         }
+        let pending_clock_jump = audio.as_ref().and_then(|playback| {
+            let stream = playback.streaming_buffer()?;
+            let (boundary_frame, pending_ns) = stream.peek_pending_clock_jump()?;
+            let remaining_frames = boundary_frame.saturating_sub(stream.consumed_frames());
+            let sample_rate = f64::from(stream.spec().sample_rate.max(1));
+            Some((
+                remaining_frames as f64 / sample_rate,
+                pending_ns as f64 * 1e-9,
+            ))
+        });
         let now = Instant::now();
-        let base_schedule = window_wake_schedule(
+        let base_schedule = window_wake_schedule_with_jump(
             now,
             playing,
             step_pending,
@@ -342,6 +405,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
             master_seconds,
             speed,
             frame_interval,
+            pending_clock_jump,
         );
         let merged =
             merge_resize_retry_schedule(now, hidden, base_schedule, self.resize_retry_deadline);
