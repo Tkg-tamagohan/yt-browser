@@ -3322,7 +3322,7 @@ fn d3d12_readback_hw_transfer_01_format_classification_and_fallback() {
     let outcome = unsafe { try_transfer_d3d12_direct(&mut dst, sw_src.as_ptr(), Some(nv12_shape)) };
     assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
 
-    // 2. AV_PIX_FMT_D3D12 で hw_frames_ctx 形状が None の場合は FallbackToFfmpeg。
+    // 2. sw_format 非対応（YUV420P 等）の D3D12 フレームのみ FallbackToFfmpeg。
     let mut d3d12_src = Video::empty();
     // SAFETY: 有効な `AVFrame*` へ最小フィールドを設定し、data[0] は null のまま扱う。
     unsafe {
@@ -3331,11 +3331,6 @@ fn d3d12_readback_hw_transfer_01_format_classification_and_fallback() {
         (*ptr).width = 1920;
         (*ptr).height = 1080;
     }
-    // SAFETY: `d3d12_src` は有効な `Video`（形状 None のため data[0] は参照されない）。
-    let outcome = unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), None) };
-    assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
-
-    // 3. sw_format 非対応（YUV420P）の場合は FallbackToFfmpeg。
     let unsupported_shape = HwFrameShape {
         width: 1920,
         height: 1088,
@@ -3346,13 +3341,42 @@ fn d3d12_readback_hw_transfer_01_format_classification_and_fallback() {
         unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(unsupported_shape)) };
     assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
 
-    // 4. AVD3D12VAFrame ポインタ null の場合は FallbackToFfmpeg。
+    // 3. AV_PIX_FMT_D3D12 で hw_frames_ctx 形状が None の場合は Fatal（transfer_hardware_frame_reused 経由も Err）。
+    // SAFETY: `d3d12_src` は有効な `Video`（形状 None のため data[0] は参照されない）。
+    let outcome = unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), None) };
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    dst.set_allocated_hw_shape_for_test(Some(nv12_shape));
+    assert!(
+        transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err(),
+        "形状欠落の D3D12 フレームは FFmpeg へ落とさず Err で返ること"
+    );
+    assert_eq!(dst.allocated_hw_shape(), None);
+
+    // 4. 表示寸法が 0 以下の AV_PIX_FMT_D3D12 フレームも Fatal。
+    // SAFETY: `d3d12_src` は有効な `Video`。
+    unsafe {
+        (*d3d12_src.as_mut_ptr()).width = 0;
+    }
+    // SAFETY: 寸法 0 で data[0] 参照前に Fatal を返す。
+    let outcome =
+        unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    // SAFETY: 元の寸法へ戻す。
+    unsafe {
+        (*d3d12_src.as_mut_ptr()).width = 1920;
+    }
+
+    // 5. AVD3D12VAFrame ポインタ null の場合は Fatal（transfer_hardware_frame_reused でもクラッシュせず Err）。
     // SAFETY: `d3d12_src` は有効な `Video` で `data[0]` は null。
     let outcome =
         unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
-    assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    assert!(
+        transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err(),
+        "data[0]==null の D3D12 フレームは FFmpeg の NULL 逆参照へ落とさず Err で返ること"
+    );
 
-    // 5. texture null / subresource_index 負値の AVD3D12VAFrame も FallbackToFfmpeg。
+    // 6. texture null / subresource_index 負値の AVD3D12VAFrame も Fatal。
     // SAFETY: `AVD3D12VAFrame` は C 構造体で全ビット 0 初期化が有効。
     let mut raw_frame: ffmpeg::ffi::AVD3D12VAFrame = unsafe { std::mem::zeroed() };
     raw_frame.subresource_index = 0;
@@ -3364,7 +3388,8 @@ fn d3d12_readback_hw_transfer_01_format_classification_and_fallback() {
     // SAFETY: `raw_frame.texture` は null のため参照されない。
     let outcome =
         unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
-    assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    assert!(transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err());
 
     // SAFETY: `AVD3D12VAFrame` は C 構造体で全ビット 0 初期化が有効。
     let mut neg_frame: ffmpeg::ffi::AVD3D12VAFrame = unsafe { std::mem::zeroed() };
@@ -3375,15 +3400,37 @@ fn d3d12_readback_hw_transfer_01_format_classification_and_fallback() {
         (*d3d12_src.as_mut_ptr()).data[0] =
             (&mut neg_frame as *mut ffmpeg::ffi::AVD3D12VAFrame).cast();
     }
-    // SAFETY: `subresource_index < 0` で `texture` を逆参照する前に FallbackToFfmpeg を返す。
+    // SAFETY: `subresource_index < 0` で `texture` を逆参照する前に Fatal を返す。
     let outcome =
         unsafe { try_transfer_d3d12_direct(&mut dst, d3d12_src.as_ptr(), Some(nv12_shape)) };
-    assert!(matches!(outcome, D3d12DirectOutcome::FallbackToFfmpeg));
+    assert!(matches!(outcome, D3d12DirectOutcome::Fatal(_)));
+    assert!(transfer_hardware_frame_reused(&d3d12_src, &mut dst).is_err());
 
     // SAFETY: Drop 時にスタックポインタが残らないようクリアする。
     unsafe {
         (*d3d12_src.as_mut_ptr()).data[0] = std::ptr::null_mut();
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d12_readback_hw_transfer_03_direct_display_buffer_released_before_fallback() {
+    let mut dst = HwTransferScratch::empty();
+    let coded_shape = HwFrameShape {
+        width: 896,
+        height: 512,
+        sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32,
+    };
+    *dst.frame_mut() = Video::new(Pixel::NV12, 854, 480);
+    dst.set_allocated_hw_shape_for_test(Some(coded_shape));
+    dst.set_direct_display_allocated_for_test(true);
+
+    // SAFETY: `dst` は独占所有する有効な `HwTransferScratch`。
+    unsafe { release_direct_display_buffer_if_needed(&mut dst) };
+    assert_eq!(dst.allocated_hw_shape(), None);
+    assert!(!dst.direct_display_allocated());
+    // SAFETY: `dst.frame()` は有効な `AVFrame`。
+    assert!(unsafe { (*dst.frame().as_ptr()).buf[0].is_null() });
 }
 
 #[cfg(windows)]
@@ -3522,6 +3569,10 @@ fn d3d12_readback_hw_transfer_02_e2e_reuse_and_fatal_format_mismatch() {
             sw_format: ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32,
         })
     );
+    assert!(
+        dst.direct_display_allocated(),
+        "直接読み戻し成功時は direct_display_allocated が true になること"
+    );
     assert_eq!(
         // SAFETY: `dst.frame()` は有効な `AVFrame` を保持する。
         unsafe { (*dst.frame().as_ptr()).colorspace },
@@ -3553,6 +3604,10 @@ fn d3d12_readback_hw_transfer_02_e2e_reuse_and_fatal_format_mismatch() {
         dst.allocated_hw_shape(),
         None,
         "Fatal 後は allocated_hw_shape がクリアされること"
+    );
+    assert!(
+        !dst.direct_display_allocated(),
+        "Fatal 後は direct_display_allocated が false に戻ること"
     );
 
     // SAFETY: Drop 前にスタック上の `raw_frame` 参照を外す。

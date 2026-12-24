@@ -496,6 +496,9 @@ pub struct D3d12DirectReadback {
     staging_bytes: u64,
     /// 未完了コマンドが残存し得る状態。true の間は `reset()` まで再利用を禁止してフェイルクローズする。
     aborted: bool,
+    /// `ExecuteCommandLists` 後に `Signal` 失敗または待機タイムアウトしたソーステクスチャ。
+    /// フィールド宣言順により `queue` より後ろに置き、`queue` 破棄後にのみ解放する。
+    aborted_in_flight_source: Option<ID3D12Resource>,
 }
 
 impl D3d12DirectReadback {
@@ -516,6 +519,8 @@ impl D3d12DirectReadback {
         self.staging = None;
         self.staging_bytes = 0;
         self.aborted = false;
+        // `queue` を先に解放した後で未完了ソースの COM 参照を解放する。
+        self.aborted_in_flight_source = None;
     }
 
     /// タイムアウトまたはデバイスロストにより再利用禁止状態か返す。
@@ -655,6 +660,13 @@ impl D3d12DirectReadback {
             .ok_or_else(|| YtbError::Render("D3D12 読み戻しイベントが未初期化です".into()))?
             .raw();
 
+        if src.sync_fence.is_none() && src.sync_fence_value > 0 {
+            return Err(YtbError::Render(format!(
+                "D3D12 デコーダ同期フェンス値が正 ({}) ですがフェンスオブジェクトが null です",
+                src.sync_fence_value
+            )));
+        }
+
         // デコーダ側同期フェンスが既にデバイスロスト (u64::MAX) なら送信前にフェイルクローズする。
         if let Some(sync_fence) = src.sync_fence {
             if src.sync_fence_value > 0 {
@@ -766,6 +778,7 @@ impl D3d12DirectReadback {
         // SAFETY: `queue` と `fence` は同一デバイス上の有効な COM 参照。
         if let Err(e) = unsafe { queue.Signal(&fence, target_value) } {
             self.aborted = true;
+            self.aborted_in_flight_source = Some(src.texture.clone());
             log_readback_failure(
                 &src_device,
                 "queue_signal_failed",
@@ -784,6 +797,7 @@ impl D3d12DirectReadback {
             wait_fence_event_bounded(&fence, target_value, event, D3D12_FENCE_WAIT_TIMEOUT_MS)
         {
             self.aborted = true;
+            self.aborted_in_flight_source = Some(src.texture.clone());
             log_readback_failure(
                 &src_device,
                 "wait_readback_fence_failed",

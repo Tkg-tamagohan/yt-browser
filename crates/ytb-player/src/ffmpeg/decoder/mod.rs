@@ -45,8 +45,8 @@ pub(super) use hw_transfer::{
 };
 #[cfg(all(test, windows))]
 pub(super) use hw_transfer::{
-    d3d12_readback_format_from_sw_format, transfer_hardware_frame_reused,
-    try_transfer_d3d12_direct, D3d12DirectOutcome,
+    d3d12_readback_format_from_sw_format, release_direct_display_buffer_if_needed,
+    transfer_hardware_frame_reused, try_transfer_d3d12_direct, D3d12DirectOutcome,
 };
 use reinit::active_video_decoder_backend;
 #[cfg(windows)]

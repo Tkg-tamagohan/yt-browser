@@ -2498,3 +2498,49 @@ fn d3d12_readback_03_debug_layer_zero_errors() {
         "D3D12 Debug Layer で Error/Corruption/Warning/id=1334 が 0 件であること: {issues:#?}"
     );
 }
+
+#[test]
+fn d3d12_readback_04_rejects_missing_sync_fence_with_positive_value() {
+    use crate::render::{D3d12DirectReadback, D3d12ReadbackFormat, D3d12ReadbackSource};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_readback_04: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_readback_04: D3D12 cross-API init unavailable");
+        return;
+    };
+    let ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 256, 128, 1, false);
+    let mut dst_y = vec![0u8; 256 * 128];
+    let mut dst_uv = vec![0u8; 256 * 64];
+    let mut readback = D3d12DirectReadback::new();
+    let err = readback.readback_to_planes(
+        D3d12ReadbackSource {
+            texture: &src,
+            array_slice: 0,
+            sync_fence: None,
+            sync_fence_value: 1,
+            display_w: 256,
+            display_h: 128,
+            format: D3d12ReadbackFormat::Nv12,
+        },
+        &mut dst_y,
+        256,
+        &mut dst_uv,
+        256,
+    );
+    assert!(
+        err.is_err(),
+        "sync_fence が None かつ sync_fence_value > 0 のときは無同期読み取りせず Err を返すこと"
+    );
+    assert!(
+        !readback.is_aborted(),
+        "コマンド未発行の事前入力検証拒否では aborted を立てないこと"
+    );
+}

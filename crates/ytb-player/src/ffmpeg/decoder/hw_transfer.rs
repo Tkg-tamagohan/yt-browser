@@ -78,6 +78,10 @@ pub(in crate::ffmpeg) struct HwTransferScratch {
     last_logged_key: Option<HwTransferLogKey>,
     #[cfg(windows)]
     d3d12_readback: D3d12DirectReadback,
+    /// `D3d12DirectReadback` が表示寸法で `av_frame_get_buffer` 確保した再利用バッファか。
+    /// `FallbackToFfmpeg` で符号化寸法を書き込む `av_hwframe_transfer_data` へ入る前に解放するために追跡する。
+    #[cfg(windows)]
+    direct_display_allocated: bool,
 }
 
 impl HwTransferScratch {
@@ -88,6 +92,8 @@ impl HwTransferScratch {
             last_logged_key: None,
             #[cfg(windows)]
             d3d12_readback: D3d12DirectReadback::new(),
+            #[cfg(windows)]
+            direct_display_allocated: false,
         }
     }
 
@@ -96,7 +102,20 @@ impl HwTransferScratch {
         self.allocated_hw_shape = None;
         self.last_logged_key = None;
         #[cfg(windows)]
-        self.d3d12_readback.reset();
+        {
+            self.d3d12_readback.reset();
+            self.direct_display_allocated = false;
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(in crate::ffmpeg) fn direct_display_allocated(&self) -> bool {
+        self.direct_display_allocated
+    }
+
+    #[cfg(all(test, windows))]
+    pub(in crate::ffmpeg) fn set_direct_display_allocated_for_test(&mut self, value: bool) {
+        self.direct_display_allocated = value;
     }
 
     pub(in crate::ffmpeg) fn frame(&self) -> &Video {
@@ -267,6 +286,55 @@ fn readback_format_to_av_pix_fmt(format: D3d12ReadbackFormat) -> i32 {
     }
 }
 
+/// `av_frame_get_buffer` で新規確保した未初期化バッファ（`av_malloc` 由来）をゼロ初期化し、
+/// 直後の `from_raw_parts_mut` および後段 `frame.data(plane)` の未初期化バイト参照を防ぐ。
+///
+/// # Safety
+///
+/// `dst_ptr` は `av_frame_get_buffer` 成功直後の独占所有 `AVFrame*` であること。
+#[cfg(windows)]
+unsafe fn zero_initialize_av_frame_buffers(dst_ptr: *mut ffmpeg::ffi::AVFrame) {
+    // SAFETY: 呼び出し側が独占所有・確保直後の `AVFrame*` を保証する。
+    // 各非 null `AVBufferRef` は FFmpeg 所有の `size` バイト書き込み可能領域を指す。
+    unsafe {
+        for buf_ref in (*dst_ptr).buf {
+            if !buf_ref.is_null() && !(*buf_ref).data.is_null() && (*buf_ref).size > 0 {
+                std::ptr::write_bytes((*buf_ref).data, 0, (*buf_ref).size);
+            }
+        }
+        let nb_ext = (*dst_ptr).nb_extended_buf;
+        let ext = (*dst_ptr).extended_buf;
+        if nb_ext > 0 && !ext.is_null() {
+            for i in 0..(nb_ext as usize) {
+                let buf_ref = *ext.add(i);
+                if !buf_ref.is_null() && !(*buf_ref).data.is_null() && (*buf_ref).size > 0 {
+                    std::ptr::write_bytes((*buf_ref).data, 0, (*buf_ref).size);
+                }
+            }
+        }
+    }
+}
+
+/// 表示寸法で確保された直接読み戻しバッファが `FallbackToFfmpeg`（`av_hwframe_transfer_data`）へ
+/// 流れ込まないよう、`av_frame_unref` で事前解放する。
+///
+/// # Safety
+///
+/// `dst` は独占可変借用中の有効な `HwTransferScratch` であること。
+#[cfg(windows)]
+pub(in crate::ffmpeg) unsafe fn release_direct_display_buffer_if_needed(
+    dst: &mut HwTransferScratch,
+) {
+    if dst.direct_display_allocated {
+        // SAFETY: 呼び出し側が独占可変借用を保証する。
+        unsafe {
+            ffmpeg::ffi::av_frame_unref(dst.frame.as_mut_ptr());
+        }
+        dst.allocated_hw_shape = None;
+        dst.direct_display_allocated = false;
+    }
+}
+
 #[cfg(windows)]
 fn write_mapped_planes_to_av_frame(
     dst_frame: &mut Video,
@@ -306,6 +374,7 @@ fn write_mapped_planes_to_av_frame(
             if alloc_ret < 0 {
                 return Err(ffmpeg::Error::from(alloc_ret).into());
             }
+            zero_initialize_av_frame_buffers(dst_ptr);
         }
         let y_ptr = (*dst_ptr).data[0];
         let uv_ptr = (*dst_ptr).data[1];
@@ -364,7 +433,9 @@ pub(in crate::ffmpeg) unsafe fn try_transfer_d3d12_direct(
             return D3d12DirectOutcome::FallbackToFfmpeg;
         }
         let Some(shape) = src_hw_shape else {
-            return D3d12DirectOutcome::FallbackToFfmpeg;
+            return D3d12DirectOutcome::Fatal(YtbError::Ffmpeg(
+                "D3D12VA フレームの AVHWFramesContext 形状が欠落しています".into(),
+            ));
         };
         let Some(readback_format) = d3d12_readback_format_from_sw_format(shape.sw_format) else {
             return D3d12DirectOutcome::FallbackToFfmpeg;
@@ -373,22 +444,35 @@ pub(in crate::ffmpeg) unsafe fn try_transfer_d3d12_direct(
             u32::try_from((*src_ptr).width),
             u32::try_from((*src_ptr).height),
         ) else {
-            return D3d12DirectOutcome::FallbackToFfmpeg;
+            return D3d12DirectOutcome::Fatal(YtbError::Ffmpeg(format!(
+                "D3D12VA フレームの表示寸法が負値です ({}x{})",
+                (*src_ptr).width,
+                (*src_ptr).height
+            )));
         };
         if display_w == 0 || display_h == 0 {
-            return D3d12DirectOutcome::FallbackToFfmpeg;
+            return D3d12DirectOutcome::Fatal(YtbError::Ffmpeg(format!(
+                "D3D12VA フレームの表示寸法が無効です ({display_w}x{display_h})"
+            )));
         }
         let raw_d3d12_frame = (*src_ptr).data[0] as *const ffmpeg::ffi::AVD3D12VAFrame;
         if raw_d3d12_frame.is_null() {
-            return D3d12DirectOutcome::FallbackToFfmpeg;
+            return D3d12DirectOutcome::Fatal(YtbError::Ffmpeg(
+                "D3D12VA フレームの AVD3D12VAFrame ポインタが null です".into(),
+            ));
         }
         let d3d12_frame = &*raw_d3d12_frame;
         let raw_tex = d3d12_frame.texture as *mut std::ffi::c_void;
         if raw_tex.is_null() {
-            return D3d12DirectOutcome::FallbackToFfmpeg;
+            return D3d12DirectOutcome::Fatal(YtbError::Ffmpeg(
+                "D3D12VA フレームの ID3D12Resource ポインタが null です".into(),
+            ));
         }
         let Ok(array_slice) = u32::try_from(d3d12_frame.subresource_index) else {
-            return D3d12DirectOutcome::FallbackToFfmpeg;
+            return D3d12DirectOutcome::Fatal(YtbError::Ffmpeg(format!(
+                "D3D12VA フレームの subresource_index が負値です ({})",
+                d3d12_frame.subresource_index
+            )));
         };
         let raw_fence = d3d12_frame.sync_ctx.fence as *mut std::ffi::c_void;
         (
@@ -405,7 +489,9 @@ pub(in crate::ffmpeg) unsafe fn try_transfer_d3d12_direct(
     // SAFETY: `raw_tex` は直前で非 null 確認済みの `AVD3D12VAFrame::texture`（`src_ptr` 生存中有効）。
     // `from_raw_borrowed` 直後に `clone()` して独立した COM 参照カウントを得る。
     let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw_tex).cloned() }) else {
-        return D3d12DirectOutcome::FallbackToFfmpeg;
+        return D3d12DirectOutcome::Fatal(YtbError::Ffmpeg(
+            "D3D12VA フレームの ID3D12Resource 借用に失敗しました".into(),
+        ));
     };
     let sync_fence = if !raw_fence.is_null() {
         // SAFETY: `raw_fence` は非 null 確認済みの `AVD3D12VAFrame::sync_ctx.fence`。
@@ -453,10 +539,18 @@ pub(in crate::ffmpeg) fn transfer_hardware_frame_reused(
         let (has_buffer, released_buffer, src_hw_shape) =
             prepare_reused_transfer_buffer(dst, src_ptr);
         #[cfg(windows)]
+        if released_buffer {
+            dst.direct_display_allocated = false;
+        }
+        #[cfg(windows)]
         let transferred_directly = match try_transfer_d3d12_direct(dst, src_ptr, src_hw_shape) {
-            D3d12DirectOutcome::Transferred => true,
+            D3d12DirectOutcome::Transferred => {
+                dst.direct_display_allocated = true;
+                true
+            }
             D3d12DirectOutcome::Fatal(err) => {
                 dst.allocated_hw_shape = None;
+                dst.direct_display_allocated = false;
                 return Err(err);
             }
             D3d12DirectOutcome::FallbackToFfmpeg => false,
@@ -464,6 +558,10 @@ pub(in crate::ffmpeg) fn transfer_hardware_frame_reused(
         #[cfg(not(windows))]
         let transferred_directly = false;
         if !transferred_directly {
+            // 表示寸法で確保した直接読み戻しバッファが符号化寸法コピーの av_hwframe_transfer_data へ
+            // 渡されてバッファオーバーフローするのを防ぐため、フォールバック前に必ず解放する。
+            #[cfg(windows)]
+            release_direct_display_buffer_if_needed(dst);
             let dst_ptr = dst.frame.as_mut_ptr();
             let mut result = ffmpeg::ffi::av_hwframe_transfer_data(dst_ptr, src_ptr, 0);
             if result < 0 && has_buffer && !released_buffer {
