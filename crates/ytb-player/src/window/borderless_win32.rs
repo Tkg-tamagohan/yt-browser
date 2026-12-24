@@ -562,13 +562,15 @@ impl PlayerWindowApp {
         } else {
             None
         };
-        self.overlay_hide_deadline =
-            if !want_visible || has_active_interaction || (in_window && hit.suppresses_auto_hide())
-            {
-                None
-            } else {
-                Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
-            };
+        self.overlay_hide_deadline = if !want_visible
+            || has_active_interaction
+            || (in_window && hit.suppresses_auto_hide())
+            || self.active_status_badge() != crate::model::PlaybackStatusBadge::None
+        {
+            None
+        } else {
+            Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY)
+        };
         self.request_overlay_repaint_if_changed();
     }
 

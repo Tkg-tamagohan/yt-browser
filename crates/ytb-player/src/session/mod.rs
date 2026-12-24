@@ -730,6 +730,47 @@ fn video_eof_reached(core: &SessionCore) -> bool {
     video.shared().is_eof() && video.shared().queue_len() == 0
 }
 
+/// 映像キュー枯渇（`video_starved`）を判定する純粋関数。
+/// EOF またはキューにフレームがあれば枯渇ではなく、提示済み PTS がある場合は
+/// 次フレーム期限余裕幅（`max(2 * frame_interval, 0.15s)`）を超え、かつ直近提示の壁時計経過が
+/// `max(2 * frame_interval / speed, 0.15s)` を超えた（または提示時刻不明）ときのみ枯渇とみなす。
+fn is_video_starved(
+    is_eof: bool,
+    queue_len: usize,
+    presented_pts: Option<f64>,
+    last_presented_age: Option<std::time::Duration>,
+    master_seconds: f64,
+    frame_interval: f64,
+    speed: f64,
+) -> bool {
+    if is_eof || queue_len > 0 {
+        return false;
+    }
+    let Some(pts) = presented_pts else {
+        return true;
+    };
+    let safe_interval = if frame_interval.is_finite() && frame_interval > 0.0 {
+        frame_interval
+    } else {
+        0.0
+    };
+    let stall_margin = (safe_interval * 2.0).max(0.15);
+    if master_seconds <= pts + stall_margin {
+        return false;
+    }
+    // 映像遅延状態（#664）でも壁時計上でフレーム提示が継続していれば枯渇扱いにしない。
+    let safe_speed = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    let wall_stall_limit = (safe_interval / safe_speed * 2.0).max(0.15);
+    match last_presented_age {
+        None => true,
+        Some(age) => age.as_secs_f64() > wall_stall_limit,
+    }
+}
+
 fn paused_for_cache(core: &SessionCore) -> bool {
     if core.pause || core.eof_reached || core.seek_in_progress {
         return false;
@@ -739,10 +780,36 @@ fn paused_for_cache(core: &SessionCore) -> bool {
         .as_ref()
         .and_then(|playback| playback.streaming_buffer())
         .is_some_and(|stream| !stream.is_eof() && stream.buffered_frames() == 0);
-    let video_starved = core
-        .video
-        .as_ref()
-        .is_some_and(|video| !video.shared().is_eof() && video.shared().queue_len() == 0);
+    let video_starved = core.video.as_ref().is_some_and(|video| {
+        let shared = video.shared();
+        let is_eof = shared.is_eof();
+        let queue_len = shared.queue_len();
+        if is_eof || queue_len > 0 {
+            return false;
+        }
+        let (presented_pts, last_presented_age) = match shared.presented_pts_and_time() {
+            Some((pts, presented_at)) => {
+                let age = presented_at.map(|at| Instant::now().saturating_duration_since(at));
+                (Some(pts), age)
+            }
+            None => (None, None),
+        };
+        let frame_interval = shared.params().frame_interval();
+        let (master_seconds, speed) = core
+            .playback
+            .as_ref()
+            .map(|playback| (playback.pacing_position_seconds(), playback.control().speed))
+            .unwrap_or_else(|| (fallback_position_unclamped(core), core.speed));
+        is_video_starved(
+            is_eof,
+            queue_len,
+            presented_pts,
+            last_presented_age,
+            master_seconds,
+            frame_interval,
+            speed,
+        )
+    });
     audio_starved || video_starved
 }
 

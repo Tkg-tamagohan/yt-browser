@@ -507,8 +507,8 @@ impl super::PlayerWindowApp {
             || self.open_popover.is_some()
     }
 
-    /// 現在の再生状態・リンク信号から静的状態バッジ（優先度 `Error > Reconnecting > Buffering > None`）を算出する。
-    pub(super) fn active_status_badge(&self) -> PlaybackStatusBadge {
+    /// 現在の再生状態・リンク信号からデバウンス前の生の状態バッジ（優先度 `Error > Reconnecting > Buffering > None`）を算出する。
+    pub(super) fn raw_status_badge(&self) -> PlaybackStatusBadge {
         let (video, audio, _generation) = self.link.playback();
         let has_error = self.link.session_playback_error()
             || self.link.has_render_failure()
@@ -519,6 +519,94 @@ impl super::PlayerWindowApp {
             self.link.session_reconnecting() || self.link.demux_reconnecting(),
             self.link.session_paused_for_cache(),
         )
+    }
+
+    /// デバウンス・最小表示時間を適用済みの現在表示中ステータスバッジを返す。
+    pub(super) fn active_status_badge(&self) -> PlaybackStatusBadge {
+        self.displayed_status_badge
+    }
+
+    /// 状態バッジ状態機械を `now` で進め、表示確定値と次ワンショット起床期限を更新する。
+    pub(super) fn update_status_badge_at(
+        &mut self,
+        now: Instant,
+        hidden: bool,
+        suppress_transient: bool,
+        generation: u64,
+    ) -> (PlaybackStatusBadge, Option<Instant>) {
+        let seek_rev = self.link.seek_revision();
+        let boundary_reset = self
+            .last_badge_seek_revision
+            .is_some_and(|prev| prev != seek_rev)
+            || self
+                .last_badge_generation
+                .is_some_and(|prev| prev != generation);
+        self.last_badge_seek_revision = Some(seek_rev);
+        self.last_badge_generation = Some(generation);
+        let raw = self.raw_status_badge();
+        let update = self.status_badge_stabilizer.update(
+            now,
+            raw,
+            super::geometry::StatusBadgeContext {
+                window_hidden: hidden,
+                suppress_transient,
+                boundary_reset,
+            },
+        );
+        self.displayed_status_badge = update.displayed;
+        self.status_badge_deadline = update.next_deadline;
+        (update.displayed, update.next_deadline)
+    }
+
+    /// 本番 `about_to_wait()` と同一経路で状態バッジ更新・カーソル制御・再描画要求を適用する。
+    pub(super) fn sync_and_apply_status_badge(
+        &mut self,
+        now: Instant,
+        hidden: bool,
+        suppress_transient: bool,
+        generation: u64,
+    ) -> Option<Instant> {
+        let (status_badge, deadline) =
+            self.update_status_badge_at(now, hidden, suppress_transient, generation);
+        if status_badge != PlaybackStatusBadge::None {
+            self.overlay_hide_deadline = None;
+            self.set_os_cursor_visible(true);
+        }
+        if !hidden {
+            let badge_changed = status_badge != self.last_status_badge;
+            self.last_status_badge = status_badge;
+            if badge_changed {
+                if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
+                    let (_, scale) = self.resolve_overlay_scale_and_milli();
+                    let logical_size = (f64::from(w) / scale, f64::from(h) / scale);
+                    if self.open_popover.is_some() {
+                        self.validate_open_popover_for_size(logical_size, scale, w);
+                    }
+                    if status_badge == PlaybackStatusBadge::None {
+                        self.handle_status_badge_cleared(now, logical_size, scale, w);
+                    }
+                }
+                self.request_overlay_repaint_if_changed();
+            }
+        }
+        deadline
+    }
+
+    #[cfg(test)]
+    pub(super) fn sync_status_badge_for_test(&mut self, now: Instant) -> PlaybackStatusBadge {
+        let (video, audio, generation) = self.link.playback();
+        let has_media = video.is_some() || audio.is_some();
+        // clear_playback 後（session_reconnecting 中等）は media 不在で playback_paused() が true になるため、
+        // 再生対象メディアが存在するときの一時停止および EOF のみ一時バッジ（Buffering / Reconnecting）を抑止する。
+        let suppress_transient =
+            (has_media && self.link.playback_paused()) || self.link.session_eof_reached();
+        let _ = self.sync_and_apply_status_badge(
+            now,
+            self.is_window_hidden(),
+            suppress_transient,
+            generation,
+        );
+        self.displayed_status_badge
     }
 
     /// 自動非表示期限満了時の専用処理。
@@ -573,6 +661,7 @@ impl super::PlayerWindowApp {
 
     pub(super) fn handle_status_badge_cleared(
         &mut self,
+        now: Instant,
         win_size_logical: (f64, f64),
         scale: f64,
         surface_width: u32,
@@ -609,7 +698,7 @@ impl super::PlayerWindowApp {
         );
         if hit == HitZone::VideoCanvas {
             // 通常の操作バーは再表示せず、カーソル自動非表示の待機期限だけを再開する。
-            self.overlay_hide_deadline = Some(Instant::now() + OVERLAY_AUTO_HIDE_DELAY);
+            self.overlay_hide_deadline = Some(now + OVERLAY_AUTO_HIDE_DELAY);
         }
     }
 

@@ -1313,9 +1313,13 @@ fn jtl_03_clear_for_live_jump_discards_queue_and_step_frame_while_preserving_las
     assert!((presented.pts_seconds - 1.0).abs() < 1e-6);
     assert_eq!(shared.queue_len(), 2);
     assert!(shared.cache_len() >= 1);
+    assert!(matches!(
+        shared.presented_pts_and_time(),
+        Some((pts, Some(_))) if (pts - 1.0).abs() < 1e-6
+    ));
     shared.present_step_frame(test_timed_frame(2.0));
     assert!(shared.has_step_frame());
-    assert_eq!(shared.presented_pts_seconds(), Some(2.0));
+    assert_eq!(shared.presented_pts_and_time(), Some((2.0, None)));
     shared.set_frame_cache_enabled(true);
     assert!(shared.is_frame_cache_enabled());
     shared.set_eof();
@@ -1332,8 +1336,8 @@ fn jtl_03_clear_for_live_jump_discards_queue_and_step_frame_while_preserving_las
     assert!(!shared.has_step_frame(), "step_frame がクリアされること");
     assert!(!shared.is_eof(), "eof_reached がリセットされること");
     assert!(shared.error().is_none(), "error がリセットされること");
-    // step_frame がクリアされ、last_presented (pts=1.0) が保持されていること
-    assert_eq!(shared.presented_pts_seconds(), Some(1.0));
+    // step_frame がクリアされ、last_presented (pts=1.0) は保持しつつ presented_at は None へ戻ること
+    assert_eq!(shared.presented_pts_and_time(), Some((1.0, None)));
     let retained = shared
         .frame_for_screenshot(99.0)
         .expect("暗転回避のため last_presented が保持されること");

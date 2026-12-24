@@ -33,6 +33,17 @@ use super::PlayerWindowApp;
 pub(super) const DEVICE_RECOVERY_BASE_BACKOFF: Duration = Duration::from_millis(100);
 #[cfg(any(windows, test))]
 pub(super) const DEVICE_RECOVERY_MAX_BACKOFF: Duration = Duration::from_millis(1600);
+
+/// 一時停止中の通常再生停止時に遅延映像フレームの消費を遮断し、
+/// 初回未提示・シーク直後の 1 枚反映・コマ送りのみ通過させる純粋判定関数。
+pub(super) fn should_consume_due_frame(
+    paused: bool,
+    has_current_frame: bool,
+    seek_frame_pending: bool,
+    step_pending: bool,
+) -> bool {
+    !paused || !has_current_frame || seek_frame_pending || step_pending
+}
 #[cfg(any(windows, test))]
 pub(super) const DEVICE_RECOVERY_MAX_RETRIES: u32 = 5;
 
@@ -778,6 +789,7 @@ impl PlayerWindowApp {
         if self.current_generation != Some(generation) {
             self.current_generation = Some(generation);
             self.current_frame_presented = false;
+            self.last_consumed_seek_revision = None;
             self.last_logged_video_error = None;
             if self.current_frame.take().is_some() {
                 self.surface_cleared = false;
@@ -963,7 +975,11 @@ impl PlayerWindowApp {
         }
     }
 
-    pub(super) fn accept_due_frame(&mut self, frame: crate::model::TimedYuv420Frame) -> bool {
+    pub(super) fn accept_due_frame_for_seek_revision(
+        &mut self,
+        frame: crate::model::TimedYuv420Frame,
+        seek_revision: u64,
+    ) -> bool {
         #[cfg(windows)]
         if self
             .renderer
@@ -974,7 +990,14 @@ impl PlayerWindowApp {
         }
         self.current_frame = Some(frame);
         self.current_frame_presented = false;
+        self.last_consumed_seek_revision = Some(seek_revision);
         true
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn accept_due_frame(&mut self, frame: crate::model::TimedYuv420Frame) -> bool {
+        let seek_revision = self.link.seek_revision();
+        self.accept_due_frame_for_seek_revision(frame, seek_revision)
     }
 
     pub(super) fn prune_incompatible_current_frame(&mut self) {
@@ -1038,6 +1061,7 @@ impl PlayerWindowApp {
             let had_frame =
                 self.current_frame.take().is_some() || self.current_generation.take().is_some();
             self.current_frame_presented = false;
+            self.last_consumed_seek_revision = None;
             self.last_logged_video_error = None;
             if had_frame {
                 self.surface_cleared = false;
@@ -1062,9 +1086,20 @@ impl PlayerWindowApp {
             .as_ref()
             .map(|playback| playback.pacing_position_seconds())
             .unwrap_or_else(|| self.link.fallback_seconds());
+        let paused = self.link.playback_paused();
+        let seek_revision = self.link.seek_revision();
+        let seek_frame_pending = self.last_consumed_seek_revision != Some(seek_revision);
+        let step_pending = video.has_step_frame();
         let mut has_new_frame = false;
-        if let Some(frame) = video.take_due_frame(master_seconds) {
-            has_new_frame = self.accept_due_frame(frame);
+        if should_consume_due_frame(
+            paused,
+            self.current_frame.is_some(),
+            seek_frame_pending,
+            step_pending,
+        ) {
+            if let Some(frame) = video.take_due_frame(master_seconds) {
+                has_new_frame = self.accept_due_frame_for_seek_revision(frame, seek_revision);
+            }
         }
         self.prune_incompatible_current_frame();
         if should_skip_redundant_present(
