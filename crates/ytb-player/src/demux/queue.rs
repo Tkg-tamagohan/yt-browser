@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(test)]
 use std::time::Duration;
@@ -19,12 +19,16 @@ pub struct LivePtsAnchor {
     state: Mutex<LivePtsAnchorState>,
 }
 
+type LiveMasterClockReader = Arc<dyn Fn() -> f64 + Send + Sync>;
+
 struct LivePtsAnchorState {
     epoch: u64,
     last_jump_id: u64,
     base_master_seconds: f64,
     anchor_raw_pts: Option<f64>,
     last_master_seconds: f64,
+    pending_audio_jump_ns: Option<Arc<AtomicI64>>,
+    live_master_reader: Option<LiveMasterClockReader>,
 }
 
 impl LivePtsAnchor {
@@ -41,8 +45,32 @@ impl LivePtsAnchor {
                 base_master_seconds: base,
                 anchor_raw_pts: None,
                 last_master_seconds: base,
+                pending_audio_jump_ns: None,
+                live_master_reader: None,
             }),
         }
+    }
+
+    /// ロックレスな音声マスター時刻リーダーを接続し、定期更新遅延（最大 100ms）に依存せず
+    /// 消費境界ジャンプ直後の最新マスター時刻を参照できるようにする。
+    pub fn attach_master_clock_reader(&self, reader: LiveMasterClockReader) {
+        let mut state = crate::sync::lock_or_recover(&self.state);
+        state.live_master_reader = Some(reader);
+    }
+
+    /// 音声側 `SpscClockJumpQueue` の未適用前方ギャップ残高カウンタを共有する。
+    /// 同一の前方スキップに対する `AudioClock` 加算と映像側再アンカーの二重補正を抑止する。
+    pub fn attach_pending_audio_jump_ns(&self, pending_ns: Arc<AtomicI64>) {
+        let mut state = crate::sync::lock_or_recover(&self.state);
+        state.pending_audio_jump_ns = Some(pending_ns);
+    }
+
+    pub fn pending_audio_jump_seconds(&self) -> f64 {
+        let state = crate::sync::lock_or_recover(&self.state);
+        state
+            .pending_audio_jump_ns
+            .as_ref()
+            .map_or(0.0, |ns| ns.load(Ordering::Acquire).max(0) as f64 * 1e-9)
     }
 
     pub fn update_master_seconds(&self, master_seconds: f64) {
@@ -54,7 +82,17 @@ impl LivePtsAnchor {
     }
 
     pub fn master_seconds(&self) -> f64 {
-        crate::sync::lock_or_recover(&self.state).last_master_seconds
+        let (reader, fallback) = {
+            let state = crate::sync::lock_or_recover(&self.state);
+            (state.live_master_reader.clone(), state.last_master_seconds)
+        };
+        if let Some(reader) = reader {
+            let live = reader();
+            if live.is_finite() && live >= 0.0 {
+                return live;
+            }
+        }
+        fallback
     }
 
     pub fn epoch(&self) -> u64 {
@@ -74,14 +112,27 @@ impl LivePtsAnchor {
         Some((state.epoch, normalized))
     }
 
+    /// アンカーを新規確定せずに raw PTS（秒）を現行エポックで正規化する。
+    /// 未確定または非有限値の場合は `None` を返す。
+    pub fn normalize_readonly(&self, raw_pts_seconds: f64) -> Option<f64> {
+        if !raw_pts_seconds.is_finite() {
+            return None;
+        }
+        let state = crate::sync::lock_or_recover(&self.state);
+        let anchor = state.anchor_raw_pts?;
+        Some(state.base_master_seconds + (raw_pts_seconds - anchor))
+    }
+
     /// 再接続時など、次に到達する有効パケットの raw PTS を基準マスター位置へ再紐付けするため
     /// エポックを進めてアンカーを未確定へ戻す。
     pub fn begin_resync(&self, target_master_seconds: Option<f64>) -> u64 {
+        let live_master = self.master_seconds();
         let mut state = crate::sync::lock_or_recover(&self.state);
         state.epoch = state.epoch.saturating_add(1);
         state.base_master_seconds = target_master_seconds
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(state.last_master_seconds);
+            .unwrap_or(live_master);
+        state.last_master_seconds = state.base_master_seconds;
         state.anchor_raw_pts = None;
         state.epoch
     }
@@ -120,10 +171,12 @@ impl LivePtsAnchor {
         if !raw_pts_seconds.is_finite() {
             return None;
         }
+        let live_master = self.master_seconds();
         let mut state = crate::sync::lock_or_recover(&self.state);
         if state.epoch == expected_epoch {
             state.epoch = state.epoch.saturating_add(1);
-            state.base_master_seconds = state.last_master_seconds;
+            state.base_master_seconds = live_master;
+            state.last_master_seconds = live_master;
             state.anchor_raw_pts = Some(raw_pts_seconds);
             Some((state.epoch, state.base_master_seconds, true))
         } else {

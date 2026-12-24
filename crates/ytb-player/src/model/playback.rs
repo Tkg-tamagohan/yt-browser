@@ -229,3 +229,108 @@ fn select_due_frame_with_drop_limit(
         dropped_before_present: dropped,
     })
 }
+
+/// A/V 同期診断ログの最短出力間隔。
+pub const AV_SYNC_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// 映像遅延診断ログの開始・回復閾値（秒）。
+pub const VIDEO_LAG_LOG_THRESHOLD_SECONDS: f64 = 0.25;
+
+/// 最短間隔 `interval` でイベントログを抑制し、抑止件数を返すレート制限器。
+#[derive(Debug, Clone)]
+pub struct AvSyncLogRateLimiter {
+    interval: std::time::Duration,
+    last_logged: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl Default for AvSyncLogRateLimiter {
+    fn default() -> Self {
+        Self::new(AV_SYNC_LOG_INTERVAL)
+    }
+}
+
+impl AvSyncLogRateLimiter {
+    pub fn new(interval: std::time::Duration) -> Self {
+        Self {
+            interval,
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    /// 出力可能なら前回の出力以降に抑止した件数を `Some(suppressed)` として返しリセットする。
+    /// 抑制中は内部カウンタを加算して `None` を返す。
+    pub fn check(&mut self, now: std::time::Instant) -> Option<u64> {
+        let elapsed_ok = self
+            .last_logged
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
+        if elapsed_ok {
+            self.last_logged = Some(now);
+            let suppressed = self.suppressed;
+            self.suppressed = 0;
+            Some(suppressed)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_logged = None;
+        self.suppressed = 0;
+    }
+}
+
+/// 提示フレームの映像遅延（`master - frame.pts > 0.25 s`）と回復をレート制限付きで判定する。
+#[derive(Debug, Clone, Default)]
+pub struct VideoLagLogTracker {
+    in_lag: bool,
+    lag_limiter: AvSyncLogRateLimiter,
+    recovery_limiter: AvSyncLogRateLimiter,
+}
+
+/// 映像遅延診断ログの出力イベント。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VideoLagLogEvent {
+    Lag { lag_seconds: f64, suppressed: u64 },
+    Recovered { lag_seconds: f64, suppressed: u64 },
+}
+
+impl VideoLagLogTracker {
+    pub fn reset(&mut self) {
+        self.in_lag = false;
+        self.lag_limiter.reset();
+        self.recovery_limiter.reset();
+    }
+
+    pub fn observe(
+        &mut self,
+        now: std::time::Instant,
+        master_seconds: f64,
+        frame_pts_seconds: f64,
+    ) -> Option<VideoLagLogEvent> {
+        if !master_seconds.is_finite() || !frame_pts_seconds.is_finite() {
+            return None;
+        }
+        let lag_seconds = master_seconds - frame_pts_seconds;
+        if lag_seconds > VIDEO_LAG_LOG_THRESHOLD_SECONDS {
+            self.in_lag = true;
+            self.lag_limiter
+                .check(now)
+                .map(|suppressed| VideoLagLogEvent::Lag {
+                    lag_seconds,
+                    suppressed,
+                })
+        } else if self.in_lag {
+            self.in_lag = false;
+            self.recovery_limiter
+                .check(now)
+                .map(|suppressed| VideoLagLogEvent::Recovered {
+                    lag_seconds,
+                    suppressed,
+                })
+        } else {
+            None
+        }
+    }
+}

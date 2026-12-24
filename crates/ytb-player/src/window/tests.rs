@@ -38,6 +38,47 @@ fn p6_win_005_window_id_initialization_is_queued_for_observers() {
 }
 
 #[test]
+fn slot_01_consume_due_frame_waits_before_take_and_refreshes_master_clock() {
+    use std::cell::RefCell;
+
+    let events = RefCell::new(Vec::new());
+    let (taken, refreshed) = present::consume_due_frame_with_slot_wait(
+        10.0,
+        true,
+        || events.borrow_mut().push("wait"),
+        || {
+            events.borrow_mut().push("refresh");
+            10.064
+        },
+        |master| {
+            events.borrow_mut().push("take");
+            Some(master)
+        },
+    );
+    assert_eq!(events.into_inner(), vec!["wait", "refresh", "take"]);
+    assert!((refreshed - 10.064).abs() < 1e-9);
+    assert_eq!(taken, Some(10.064));
+
+    let skipped_events = RefCell::new(Vec::new());
+    let (taken_skip, kept_master) = present::consume_due_frame_with_slot_wait(
+        12.0,
+        false,
+        || skipped_events.borrow_mut().push("wait"),
+        || {
+            skipped_events.borrow_mut().push("refresh");
+            99.0
+        },
+        |master| {
+            skipped_events.borrow_mut().push("take");
+            Some(master)
+        },
+    );
+    assert_eq!(skipped_events.into_inner(), vec!["take"]);
+    assert!((kept_master - 12.0).abs() < 1e-9);
+    assert_eq!(taken_skip, Some(12.0));
+}
+
+#[test]
 fn p6_win_007_ipc_update_discards_pending_os_mode_notification() {
     let link = WindowPlaybackLink::new();
     let revision = link.window_control_revision();
@@ -180,6 +221,74 @@ fn v41_pace_001_wake_schedule_matches_due_frame_tolerance_and_avoids_busy_spin()
             );
         }
         WindowWakeSchedule::Wait => panic!("再生中は WaitAt が返ること"),
+    }
+}
+
+#[test]
+fn pace_jump_01_wake_schedule_shortens_wait_for_pending_audio_jump_without_busy_spin() {
+    use super::event_loop::window_wake_schedule_with_jump;
+
+    let now = Instant::now();
+    let interval = 1.0 / 60.0;
+    // 1. +8.0s ジャンプ予約中（残音声 1.45s）は 9.44s ではなく 1.45s で起床する
+    match window_wake_schedule_with_jump(
+        now,
+        true,
+        false,
+        Some(109.5),
+        100.05,
+        1.0,
+        interval,
+        Some((1.45, 8.0)),
+    ) {
+        WindowWakeSchedule::WakeAt(deadline) => {
+            let wait = deadline.duration_since(now);
+            assert!(
+                wait >= Duration::from_millis(1440) && wait <= Duration::from_millis(1460),
+                "ジャンプ境界消費直後（約 1.45s）に起床すること: {wait:?}"
+            );
+        }
+        WindowWakeSchedule::Wait => panic!("再生中は WakeAt が返ること"),
+    }
+    // 2. ジャンプ後でも PTS がまだ先（110.5s）ならジャンプ後到着時刻（約 2.44s）で起床する
+    match window_wake_schedule_with_jump(
+        now,
+        true,
+        false,
+        Some(110.5),
+        100.05,
+        1.0,
+        interval,
+        Some((1.45, 8.0)),
+    ) {
+        WindowWakeSchedule::WakeAt(deadline) => {
+            let wait = deadline.duration_since(now);
+            assert!(
+                wait >= Duration::from_millis(2430) && wait <= Duration::from_millis(2460),
+                "ジャンプ後到着時刻（約 2.44s）で起床すること: {wait:?}"
+            );
+        }
+        WindowWakeSchedule::Wait => panic!("再生中は WakeAt が返ること"),
+    }
+    // 3. 倍速 scratch 先読み等で remaining_audio=0 になっても 0ms スピンせず min_wait を保つ
+    match window_wake_schedule_with_jump(
+        now,
+        true,
+        false,
+        Some(108.0),
+        100.05,
+        2.0,
+        interval,
+        Some((0.0, 8.0)),
+    ) {
+        WindowWakeSchedule::WakeAt(deadline) => {
+            let wait = deadline.duration_since(now);
+            assert!(
+                wait >= Duration::from_millis(8) && wait <= Duration::from_millis(9),
+                "最小待機幅（interval/2 ≒ 8.33ms）を保つこと: {wait:?}"
+            );
+        }
+        WindowWakeSchedule::Wait => panic!("再生中は WakeAt が返ること"),
     }
 }
 

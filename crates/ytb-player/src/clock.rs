@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::model::AudioSpec;
@@ -14,6 +14,7 @@ pub struct AudioClock {
     spec: AudioSpec,
     base_seconds: f64,
     consumed_frames: AtomicU64,
+    discontinuity_offset_ns: AtomicI64,
     origin: Instant,
     /// 最後に `advance` が呼ばれた時刻の `origin` からの経過ナノ秒（0 は未設定・補間無効）。
     last_advance_ns: AtomicU64,
@@ -25,6 +26,7 @@ impl AudioClock {
             spec,
             base_seconds,
             consumed_frames: AtomicU64::new(0),
+            discontinuity_offset_ns: AtomicI64::new(0),
             origin: Instant::now(),
             last_advance_ns: AtomicU64::new(0),
         }
@@ -34,14 +36,31 @@ impl AudioClock {
         self.consumed_frames.load(Ordering::SeqCst)
     }
 
+    pub fn discontinuity_offset_ns(&self) -> i64 {
+        self.discontinuity_offset_ns.load(Ordering::SeqCst)
+    }
+
     pub fn advance(&self, frames: u64) -> u64 {
-        if frames == 0 {
+        self.advance_with_offset(frames, 0)
+    }
+
+    /// 消費フレーム数と消費境界で到達した不連続補正ナノ秒を同一更新区間で反映する。
+    pub fn advance_with_offset(&self, frames: u64, offset_ns: i64) -> u64 {
+        if frames == 0 && offset_ns == 0 {
             return self.consumed_frames();
         }
-        // 読取側が「更新後の consumed_frames + 更新前の last_advance_ns」を
+        // 読取側が「更新後の consumed_frames / offset_ns + 更新前の last_advance_ns」を
         // 同時観測して +1 コールバック分跳ねるのを防ぐため、更新区間だけ 0 へ倒す。
         self.last_advance_ns.store(0, Ordering::Release);
-        let updated = self.consumed_frames.fetch_add(frames, Ordering::SeqCst) + frames;
+        if offset_ns != 0 {
+            self.discontinuity_offset_ns
+                .fetch_add(offset_ns, Ordering::SeqCst);
+        }
+        let updated = if frames > 0 {
+            self.consumed_frames.fetch_add(frames, Ordering::SeqCst) + frames
+        } else {
+            self.consumed_frames.load(Ordering::SeqCst)
+        };
         let now_ns = self.elapsed_origin_ns().max(1);
         self.last_advance_ns.store(now_ns, Ordering::Release);
         updated
@@ -71,14 +90,17 @@ impl AudioClock {
             0
         };
         let frame = frame.min(total_frames);
+        self.discontinuity_offset_ns.store(0, Ordering::SeqCst);
         self.consumed_frames.store(frame, Ordering::SeqCst);
         self.reset_interpolation();
         frame
     }
 
     pub fn position_seconds(&self, duration: f64) -> f64 {
-        let position =
-            self.base_seconds + self.consumed_frames() as f64 / f64::from(self.spec.sample_rate);
+        let offset_ns = self.discontinuity_offset_ns();
+        let position = self.base_seconds
+            + self.consumed_frames() as f64 / f64::from(self.spec.sample_rate)
+            + offset_ns as f64 * 1e-9;
         if duration > 0.0 {
             position.min(duration)
         } else {
@@ -120,9 +142,12 @@ impl AudioClock {
             return self.position_seconds(duration);
         }
         let last_ns_before = self.last_advance_ns.load(Ordering::Acquire);
+        let offset_ns = self.discontinuity_offset_ns.load(Ordering::SeqCst);
         let frames = self.consumed_frames.load(Ordering::SeqCst);
         let last_ns_after = self.last_advance_ns.load(Ordering::Acquire);
-        let base_position = self.base_seconds + frames as f64 / f64::from(self.spec.sample_rate);
+        let base_position = self.base_seconds
+            + frames as f64 / f64::from(self.spec.sample_rate)
+            + offset_ns as f64 * 1e-9;
         let clamped_base = if duration > 0.0 {
             base_position.min(duration)
         } else {
@@ -238,5 +263,35 @@ mod tests {
             clock.interpolated_position_at_ns(u64::MAX, 10.0, false, false, false, 1.0),
             6.0
         );
+    }
+
+    #[test]
+    fn audclk_01_advance_with_offset_adjusts_position_and_resets_on_seek() {
+        let clock = AudioClock::new(
+            AudioSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            1.0,
+        );
+        clock.advance_with_offset(48_000, 2_500_000_000);
+        assert_eq!(clock.consumed_frames(), 48_000);
+        assert_eq!(clock.discontinuity_offset_ns(), 2_500_000_000);
+        assert!((clock.position_seconds(0.0) - 4.5).abs() < 1e-6);
+
+        let anchor_ns = clock.last_advance_ns.load(Ordering::Acquire);
+        let interp = clock.interpolated_position_at_ns(
+            anchor_ns + 10_000_000,
+            0.0,
+            false,
+            false,
+            false,
+            1.0,
+        );
+        assert!((interp - 4.510).abs() < 1e-6);
+
+        clock.seek_to(3.0, 480_000);
+        assert_eq!(clock.discontinuity_offset_ns(), 0);
+        assert!((clock.position_seconds(0.0) - 4.0).abs() < 1e-6);
     }
 }

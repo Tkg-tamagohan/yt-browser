@@ -9,7 +9,7 @@ use winit::window::Window;
 
 #[cfg(test)]
 use crate::model::due_frame_tolerance;
-use crate::model::{PlaybackStatusBadge, TimedYuv420Frame};
+use crate::model::{PlaybackStatusBadge, TimedYuv420Frame, VideoLagLogTracker};
 use crate::overlay::{
     build_popover_item_ids, compute_control_bar_layout, compute_popover_layout_for_status_badge,
     effective_overlay_scale, ControlBarOverlayCache, ControlWidget, OverlayFrameVisualKeys,
@@ -137,6 +137,7 @@ struct PlayerWindowApp {
     current_generation: Option<u64>,
     last_consumed_seek_revision: Option<u64>,
     last_logged_video_error: Option<(u64, String)>,
+    lag_log_tracker: VideoLagLogTracker,
     surface_cleared: bool,
     init_error: Option<String>,
     screen_index: Option<usize>,
@@ -250,6 +251,7 @@ impl PlayerWindowApp {
             current_generation: None,
             last_consumed_seek_revision: None,
             last_logged_video_error: None,
+            lag_log_tracker: VideoLagLogTracker::default(),
             surface_cleared: false,
             init_error: None,
             screen_index,

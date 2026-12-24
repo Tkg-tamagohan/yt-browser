@@ -1232,6 +1232,425 @@ fn live_pts_resync_tracker_drops_transient_spikes_without_blocking_fifo_and_rean
 }
 
 #[test]
+fn lpts_01_monotonic_decode_lag_suppresses_resync_and_true_backward_jump_reanchors() {
+    use super::decoder::{LivePtsDecision, LivePtsResyncTracker};
+    use crate::demux::LivePtsAnchor;
+
+    let anchor = Arc::new(LivePtsAnchor::new(0.0));
+    let mut tracker = LivePtsResyncTracker::new(Arc::clone(&anchor));
+
+    // 初回フレーム: raw = 7200.0 -> normalized = 0.0
+    assert_eq!(
+        tracker.normalize_and_check_resync(7200.0),
+        LivePtsDecision::Accept {
+            pts_seconds: 0.0,
+            flush_queue: false,
+        }
+    );
+
+    // master が 12 秒先へ進んだ状態（デコード遅延）でも、raw PTS が単調増加中なら
+    // resync_if_epoch を呼ばず Track 1 追いつき制御へ委譲する。
+    anchor.update_master_seconds(12.0);
+    for (idx, raw) in [7200.033, 7200.066, 7200.100, 7200.133, 7200.166]
+        .into_iter()
+        .enumerate()
+    {
+        let expected = raw - 7200.0;
+        let decision = tracker.normalize_and_check_resync(raw);
+        assert!(
+            matches!(
+                decision,
+                LivePtsDecision::Accept {
+                    pts_seconds,
+                    flush_queue: false,
+                } if (pts_seconds - expected).abs() < 1e-6
+            ),
+            "単調増加中の遅延フレーム {idx} が誤って再同期された: {decision:?}"
+        );
+    }
+    assert_eq!(anchor.epoch(), 0);
+
+    // B フレーム程度の小幅逆行（-0.1s）も単調増加扱いで再同期しない。
+    let bframe_decision = tracker.normalize_and_check_resync(7200.066);
+    assert!(matches!(
+        bframe_decision,
+        LivePtsDecision::Accept {
+            pts_seconds,
+            flush_queue: false,
+        } if (pts_seconds - 0.066).abs() < 1e-6
+    ));
+    assert_eq!(anchor.epoch(), 0);
+
+    // 乱高下する負方向異常値（100.0 -> 500.0 -> 200.0）は安定しないため再同期しない。
+    assert_eq!(
+        tracker.normalize_and_check_resync(100.0),
+        LivePtsDecision::DropOutlier
+    );
+    assert_eq!(
+        tracker.normalize_and_check_resync(500.0),
+        LivePtsDecision::DropOutlier
+    );
+    assert_eq!(
+        tracker.normalize_and_check_resync(200.0),
+        LivePtsDecision::DropOutlier
+    );
+    assert_eq!(anchor.epoch(), 0);
+
+    // 真の不連続逆行（raw - last_raw < -1.0 の後に 3 フレーム安定）で初めて再アンカーする。
+    assert_eq!(
+        tracker.normalize_and_check_resync(10.0),
+        LivePtsDecision::DropOutlier
+    );
+    assert_eq!(
+        tracker.normalize_and_check_resync(10.033),
+        LivePtsDecision::DropOutlier
+    );
+    assert!(matches!(
+        tracker.normalize_and_check_resync(10.066),
+        LivePtsDecision::Accept {
+            pts_seconds,
+            flush_queue: true,
+        } if (pts_seconds - 12.0).abs() < 1e-6
+    ));
+    assert_eq!(anchor.epoch(), 1);
+}
+
+#[test]
+fn slot_02_has_due_frame_checks_tolerance_nan_and_step_without_consuming() {
+    let params = VideoParams {
+        width: 16,
+        height: 16,
+        fps: 30.0,
+        sar_num: 1,
+        sar_den: 1,
+    };
+    let shared = VideoPlaybackShared::with_frame_capacities(
+        params,
+        VideoColorMetadata::default(),
+        1024 * 1024,
+        4,
+    );
+    assert!(!shared.has_due_frame(1.0));
+    shared.push_frame_for_generation(test_timed_frame(1.0), 0);
+    // 30fps の tolerance は 1/60s ≒ 0.0167s
+    assert!(!shared.has_due_frame(0.95));
+    assert!(!shared.has_due_frame(f64::NAN));
+    assert!(shared.has_due_frame(0.99));
+    // 非破壊であること
+    assert!(shared.take_due_frame(1.0).is_some());
+    assert!(!shared.has_due_frame(1.0));
+
+    shared.present_step_frame(test_timed_frame(5.0));
+    assert!(shared.has_due_frame(0.0));
+    assert!(shared.take_due_frame(0.0).is_some());
+}
+
+#[test]
+fn catchup_01_stage_transitions_hysteresis_and_skip_budget() {
+    use super::decoder::{
+        CatchupGuard, CatchupStage, VideoCatchupController, CATCHUP_STAGE1_MAX_CONSECUTIVE_SKIPS,
+    };
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut ctrl = VideoCatchupController::new();
+    let active = CatchupGuard {
+        hardware_output_started: true,
+        ..CatchupGuard::default()
+    };
+
+    // 閾値以下は Stage 0 のまま（浮動小数点誤差を避けるため基準 PTS = 0.0 で境界値検証）
+    let d = ctrl.observe_frame(t0, 0.15, 0.0, active);
+    assert_eq!(d.stage, CatchupStage::Normal);
+    assert!(!d.skip_transfer_and_push);
+    assert!(!d.set_discard_nonref);
+
+    // lag > 0.15s で Stage 1 へ入り、連続スキップ上限で 1 フレーム強制投入する
+    let mut forced = false;
+    for i in 0..=CATCHUP_STAGE1_MAX_CONSECUTIVE_SKIPS {
+        let d = ctrl.observe_frame(
+            t0 + Duration::from_millis(u64::from(i) * 16),
+            0.20,
+            0.0,
+            active,
+        );
+        assert_eq!(d.stage, CatchupStage::SkipOutput);
+        assert!(!d.set_discard_nonref);
+        if !d.skip_transfer_and_push {
+            assert_eq!(i, CATCHUP_STAGE1_MAX_CONSECUTIVE_SKIPS);
+            forced = true;
+        }
+    }
+    assert!(
+        forced,
+        "最大連続スキップ上限で 1 フレーム強制投入されること"
+    );
+
+    // 0.05 < lag <= 0.15 ではヒステリシスにより Stage 1 を維持
+    assert_eq!(
+        ctrl.observe_frame(t0 + Duration::from_secs(1), 0.08, 0.0, active)
+            .stage,
+        CatchupStage::SkipOutput
+    );
+    // lag <= 0.05 で Stage 0 へ復帰
+    let recovered = ctrl.observe_frame(t0 + Duration::from_secs(1), 0.05, 0.0, active);
+    assert_eq!(recovered.stage, CatchupStage::Normal);
+    assert!(!recovered.skip_transfer_and_push);
+
+    // lag > 0.45s で Stage 2（AVDISCARD_NONREF）へ入り、0.10s 以下で解除される
+    let s2 = ctrl.observe_frame(t0 + Duration::from_secs(2), 0.50, 0.0, active);
+    assert_eq!(s2.stage, CatchupStage::DiscardNonRef);
+    assert!(s2.set_discard_nonref);
+    let s2_hold = ctrl.observe_frame(t0 + Duration::from_secs(2), 0.20, 0.0, active);
+    assert_eq!(s2_hold.stage, CatchupStage::DiscardNonRef);
+    assert!(s2_hold.set_discard_nonref);
+    let s2_exit = ctrl.observe_frame(t0 + Duration::from_secs(2), 0.10, 0.0, active);
+    assert_eq!(s2_exit.stage, CatchupStage::SkipOutput);
+    assert!(!s2_exit.set_discard_nonref);
+}
+
+#[test]
+fn catchup_02_stage3_requires_streak_cooldown_and_resumes_or_demotes() {
+    use super::decoder::{
+        CatchupGuard, CatchupPacketDecision, CatchupStage, VideoCatchupController,
+        CATCHUP_STAGE3_COOLDOWN, CATCHUP_STAGE3_MAX_PACKET_SKIPS,
+    };
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut ctrl = VideoCatchupController::new();
+    let active = CatchupGuard {
+        hardware_output_started: true,
+        ..CatchupGuard::default()
+    };
+
+    // lag > 1.50s が連続 2 回ではまだ Stage 2
+    assert!(!ctrl.observe_frame(t0, 12.0, 10.0, active).enter_stage3);
+    assert!(!ctrl.observe_frame(t0, 12.0, 10.0, active).enter_stage3);
+    assert_eq!(ctrl.stage(), CatchupStage::DiscardNonRef);
+    // 3 回目で Stage 3 へ進入
+    let enter = ctrl.observe_frame(t0, 12.0, 10.0, active);
+    assert_eq!(enter.stage, CatchupStage::SkipToKeyframe);
+    assert!(enter.enter_stage3);
+
+    // 非キーフレームや古すぎるキーフレームはスキップ
+    assert_eq!(
+        ctrl.on_packet(t0, false, Some(11.8), 12.0, active),
+        CatchupPacketDecision::SkipPacket
+    );
+    assert_eq!(
+        ctrl.on_packet(t0, true, Some(11.0), 12.0, active),
+        CatchupPacketDecision::SkipPacket
+    );
+    // master - 0.50s 以上の新キーフレームで flush + Stage 0 復帰
+    assert_eq!(
+        ctrl.on_packet(t0, true, Some(11.5), 12.0, active),
+        CatchupPacketDecision::DecodeNormal {
+            flush_before_decode: true,
+            set_discard_nonref: false,
+            await_keyframe: false,
+        }
+    );
+    assert_eq!(ctrl.stage(), CatchupStage::Normal);
+
+    // クールダウン 1.5s 未満では 3 連続でも Stage 3 へ再進入しない
+    for _ in 0..3 {
+        assert!(
+            !ctrl
+                .observe_frame(t0 + Duration::from_millis(1400), 15.0, 10.0, active)
+                .enter_stage3
+        );
+    }
+    assert_eq!(ctrl.stage(), CatchupStage::DiscardNonRef);
+
+    // クールダウン経過後は再進入でき、360 パケット超過でも非キーフレームでは再開しない
+    let t1 = t0 + CATCHUP_STAGE3_COOLDOWN;
+    assert!(!ctrl.observe_frame(t1, 15.0, 10.0, active).enter_stage3);
+    assert!(!ctrl.observe_frame(t1, 15.0, 10.0, active).enter_stage3);
+    assert!(ctrl.observe_frame(t1, 15.0, 10.0, active).enter_stage3);
+    assert_eq!(CATCHUP_STAGE3_MAX_PACKET_SKIPS, 360);
+    for _ in 0..=CATCHUP_STAGE3_MAX_PACKET_SKIPS {
+        assert_eq!(
+            ctrl.on_packet(t1, false, Some(14.0), 15.0, active),
+            CatchupPacketDecision::SkipPacket
+        );
+    }
+    // タイムアウト緩和後は古いキーフレーム（pts < master - 0.50）で flush して Stage 2 へ降格する
+    assert_eq!(
+        ctrl.on_packet(t1, true, Some(12.0), 15.0, active),
+        CatchupPacketDecision::DecodeNormal {
+            flush_before_decode: true,
+            set_discard_nonref: true,
+            await_keyframe: false,
+        }
+    );
+    assert_eq!(ctrl.stage(), CatchupStage::DiscardNonRef);
+
+    // Stage 3 途中でガード（一時停止など）により復帰する場合も、非キーフレームなら flush + await_keyframe とする
+    let t2 = t1 + CATCHUP_STAGE3_COOLDOWN;
+    assert!(!ctrl.observe_frame(t2, 20.0, 10.0, active).enter_stage3);
+    assert!(!ctrl.observe_frame(t2, 20.0, 10.0, active).enter_stage3);
+    assert!(ctrl.observe_frame(t2, 20.0, 10.0, active).enter_stage3);
+    assert_eq!(
+        ctrl.on_packet(
+            t2,
+            false,
+            Some(19.0),
+            20.0,
+            CatchupGuard {
+                paused: true,
+                ..active
+            },
+        ),
+        CatchupPacketDecision::DecodeNormal {
+            flush_before_decode: true,
+            set_discard_nonref: false,
+            await_keyframe: true,
+        }
+    );
+    assert_eq!(ctrl.stage(), CatchupStage::Normal);
+}
+
+#[test]
+fn lpts_02_pending_audio_forward_gap_prevents_double_resync_on_shared_anchor() {
+    use super::decoder::{LivePtsDecision, LivePtsResyncTracker};
+    use crate::demux::LivePtsAnchor;
+    use crate::model::{AudioSpec, StreamingPcmBuffer};
+
+    let anchor = Arc::new(LivePtsAnchor::new(100.0));
+    let buffer = StreamingPcmBuffer::new(
+        AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        2.0,
+    );
+    anchor.attach_pending_audio_jump_ns(buffer.pending_clock_jump_ns_handle());
+    let mut tracker = LivePtsResyncTracker::new(Arc::clone(&anchor));
+
+    // 初期アンカー: raw = 7300.0 -> norm = 100.0
+    assert_eq!(
+        tracker.normalize_and_check_resync(7300.0),
+        LivePtsDecision::Accept {
+            pts_seconds: 100.0,
+            flush_queue: false,
+        }
+    );
+    // 音声デコーダが +8.0s 前方スキップを SpscClockJumpQueue へ予約済み（未消費）
+    assert!(buffer.push_clock_jump(0, 8_000_000_000));
+    assert!((anchor.pending_audio_jump_seconds() - 8.0).abs() < 1e-6);
+
+    // 音声消費完了前（master = 100.05s）に映像がスキップ後 3 フレームを受信しても二重再同期しない
+    anchor.update_master_seconds(100.05);
+    for raw in [7308.0, 7308.033, 7308.066] {
+        let decision = tracker.normalize_and_check_resync(raw);
+        assert!(
+            matches!(
+                decision,
+                LivePtsDecision::Accept {
+                    flush_queue: false,
+                    ..
+                }
+            ),
+            "音声前方ギャップ予約中に二重再同期が発生した: {decision:?}"
+        );
+    }
+    assert_eq!(anchor.epoch(), 0);
+
+    // 境界サンプル消費直後にライブ時計が進み、定期 update_master_seconds() が未到達でも
+    // 残高解放とのタイミング差で二重再同期しないことを検証する。
+    let live_clock_bits = Arc::new(std::sync::atomic::AtomicU64::new(100.05_f64.to_bits()));
+    let reader_bits = Arc::clone(&live_clock_bits);
+    anchor.attach_master_clock_reader(Arc::new(move || {
+        f64::from_bits(reader_bits.load(Ordering::Acquire))
+    }));
+    let (delta, epoch) = buffer.take_clock_jump_offset_with_epoch(1);
+    assert_eq!(delta, 8_000_000_000);
+    // AudioClock::advance_with_offset -> release_pending_clock_jump_ns と同順
+    live_clock_bits.store(108.05_f64.to_bits(), Ordering::Release);
+    buffer.release_pending_clock_jump_ns(delta, epoch);
+    assert_eq!(anchor.pending_audio_jump_seconds(), 0.0);
+    assert!((anchor.master_seconds() - 108.05).abs() < 1e-6);
+
+    for raw in [7308.100, 7308.133, 7308.166] {
+        let decision = tracker.normalize_and_check_resync(raw);
+        assert!(
+            matches!(
+                decision,
+                LivePtsDecision::Accept {
+                    flush_queue: false,
+                    ..
+                }
+            ),
+            "消費直後・定期更新未到達の窓で二重再同期が発生した: {decision:?}"
+        );
+    }
+    assert_eq!(anchor.epoch(), 0);
+}
+
+#[test]
+fn catchup_03_guards_and_nan_clock_always_force_stage0() {
+    use super::decoder::{CatchupGuard, CatchupStage, VideoCatchupController};
+    use std::time::Instant;
+
+    let t0 = Instant::now();
+    let active = CatchupGuard {
+        hardware_output_started: true,
+        ..CatchupGuard::default()
+    };
+    let guards = [
+        (f64::NAN, active),
+        (
+            12.0,
+            CatchupGuard {
+                paused: true,
+                ..active
+            },
+        ),
+        (
+            12.0,
+            CatchupGuard {
+                cache_leading_frames: true,
+                ..active
+            },
+        ),
+        (
+            12.0,
+            CatchupGuard {
+                hardware_output_started: false,
+                ..active
+            },
+        ),
+        (
+            12.0,
+            CatchupGuard {
+                draining_eof: true,
+                ..active
+            },
+        ),
+        (
+            12.0,
+            CatchupGuard {
+                step_pending: true,
+                ..active
+            },
+        ),
+    ];
+    for (master, guard) in guards {
+        let mut ctrl = VideoCatchupController::new();
+        assert_eq!(
+            ctrl.observe_frame(t0, 11.0, 10.0, active).stage,
+            CatchupStage::DiscardNonRef
+        );
+        let d = ctrl.observe_frame(t0, master, 10.0, guard);
+        assert_eq!(d.stage, CatchupStage::Normal);
+        assert!(!d.skip_transfer_and_push);
+        assert!(!d.set_discard_nonref);
+        assert!(!d.enter_stage3);
+    }
+}
+
+#[test]
 fn flush_pending_queue_for_generation_respects_generation_and_preserves_error_and_last_presented() {
     let params = VideoParams {
         width: 16,

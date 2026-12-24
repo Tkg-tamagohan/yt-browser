@@ -12,7 +12,7 @@ use crate::subtitle::SubtitleRenderer;
 use super::media_load::should_resolve_with_ytdl;
 use super::properties::{selected_subtitle_lines, track_list_json};
 use super::{
-    clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
+    audio_starved, clamp_media_position, fallback_position, fallback_position_unclamped, outcome,
     paused_for_cache, video_eof_reached, ActiveStreamFailure, CommandOutcome, ObservableProperty,
     PlayerSession, MAX_STREAM_RETRIES_PER_MEDIA,
 };
@@ -1105,7 +1105,7 @@ impl PlayerSession {
         let mut cache_event = None;
         let mut frame_drop_event = None;
         let mut pixel_format_changed = false;
-        let (position, time_pos_changed) = {
+        let (position, time_pos_changed, audio_clock_offset_changed) = {
             let mut core = crate::sync::lock_or_recover(&self.core);
             if core.seek_in_progress {
                 return None;
@@ -1155,6 +1155,11 @@ impl PlayerSession {
             if let Some(anchor) = &core.live_pts_anchor {
                 anchor.update_master_seconds(position);
             }
+            if let Some(video) = &core.video {
+                // 映像枯渇中は音声マスタークロックが進行し続けるため追いつき制御を停止しない。
+                let clock_paused = core.pause || audio_starved(&core) || core.eof_reached;
+                video.shared().update_master_clock(position, clock_paused);
+            }
             // A-B ループは終端処理より先に判定する。B と終端へ同じ監視周期で
             // 達した映像 only 入力でも終了せず A へ戻るため。
             // pause 中およびライブ配信中は発火させない（ライブは seek が no-op のため
@@ -1196,6 +1201,19 @@ impl PlayerSession {
                     pixel_format_changed = true;
                 }
             }
+            let mut audio_clock_offset_changed = false;
+            if let Some(playback) = &core.playback {
+                let offset_ns = playback.clock.discontinuity_offset_ns();
+                if core
+                    .last_audio_clock_offset_ns
+                    .is_some_and(|prev| prev != offset_ns)
+                {
+                    audio_clock_offset_changed = true;
+                }
+                core.last_audio_clock_offset_ns = Some(offset_ns);
+            } else {
+                core.last_audio_clock_offset_ns = None;
+            }
             let now = Instant::now();
             let time_pos_throttled = core.last_time_pos_emitted_at.is_some_and(|last_at| {
                 now.saturating_duration_since(last_at) < TIME_POS_EMIT_MIN_INTERVAL
@@ -1209,6 +1227,7 @@ impl PlayerSession {
                 && cache_event.is_none()
                 && frame_drop_event.is_none()
                 && !pixel_format_changed
+                && !audio_clock_offset_changed
             {
                 return None;
             }
@@ -1216,8 +1235,12 @@ impl PlayerSession {
                 core.last_time_pos = Some(position);
                 core.last_time_pos_emitted_at = Some(now);
             }
-            (position, time_pos_changed)
+            (position, time_pos_changed, audio_clock_offset_changed)
         };
+        if audio_clock_offset_changed {
+            // WaitUntil 設定後に前方クロックジャンプが消費された場合も窓イベントループを再起床させる。
+            self.window_link.notify_window_state_change();
+        }
         let mut events = Vec::new();
         if let Some(value) = cache_event {
             events.extend(self.observer_events(ObservableProperty::PausedForCache, value));

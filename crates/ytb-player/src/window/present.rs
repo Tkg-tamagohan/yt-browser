@@ -1,6 +1,7 @@
 use std::sync::Arc;
 #[cfg(any(windows, test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -12,6 +13,7 @@ use crate::error::YtbError;
 use crate::hdr::{select_hdr_surface, HdrSurfaceOutput, RenderTargetFormat, SurfaceColorSpaceKind};
 #[cfg(not(windows))]
 use crate::hdr::{SurfaceCapabilitiesInfo, SurfaceFormatCapability};
+use crate::model::VideoLagLogEvent;
 #[cfg(not(windows))]
 use crate::render::surface_output_kind;
 use crate::render::{
@@ -43,6 +45,24 @@ pub(super) fn should_consume_due_frame(
     step_pending: bool,
 ) -> bool {
     !paused || !has_current_frame || seek_frame_pending || step_pending
+}
+
+/// DXGI スロット待機を `take_due_frame()` の手前へ配置し、待機直後に最新マスター時刻を再取得する。
+#[cfg(any(windows, test))]
+pub(super) fn consume_due_frame_with_slot_wait<T>(
+    initial_master_seconds: f64,
+    wait_for_slot: bool,
+    ensure_slot: impl FnOnce(),
+    refresh_master: impl FnOnce() -> f64,
+    take_due: impl FnOnce(f64) -> Option<T>,
+) -> (Option<T>, f64) {
+    let master_seconds = if wait_for_slot {
+        ensure_slot();
+        refresh_master()
+    } else {
+        initial_master_seconds
+    };
+    (take_due(master_seconds), master_seconds)
 }
 #[cfg(any(windows, test))]
 pub(super) const DEVICE_RECOVERY_MAX_RETRIES: u32 = 5;
@@ -791,6 +811,7 @@ impl PlayerWindowApp {
             self.current_frame_presented = false;
             self.last_consumed_seek_revision = None;
             self.last_logged_video_error = None;
+            self.lag_log_tracker.reset();
             if self.current_frame.take().is_some() {
                 self.surface_cleared = false;
             }
@@ -1063,6 +1084,7 @@ impl PlayerWindowApp {
             self.current_frame_presented = false;
             self.last_consumed_seek_revision = None;
             self.last_logged_video_error = None;
+            self.lag_log_tracker.reset();
             if had_frame {
                 self.surface_cleared = false;
             }
@@ -1082,23 +1104,98 @@ impl PlayerWindowApp {
                 tracing::warn!(%error, "映像 decode スレッドでエラー");
             }
         }
-        let master_seconds = audio
-            .as_ref()
-            .map(|playback| playback.pacing_position_seconds())
-            .unwrap_or_else(|| self.link.fallback_seconds());
+        let read_master = || {
+            audio
+                .as_ref()
+                .map(|playback| playback.pacing_position_seconds())
+                .unwrap_or_else(|| self.link.fallback_seconds())
+        };
+        let initial_master_seconds = read_master();
         let paused = self.link.playback_paused();
+        let audio_starved = audio
+            .as_ref()
+            .and_then(|playback| playback.streaming_buffer())
+            .is_some_and(|stream| stream.is_starved());
+        let clock_paused = paused || audio_starved || self.link.session_eof_reached();
+        video.update_master_clock(initial_master_seconds, clock_paused);
         let seek_revision = self.link.seek_revision();
         let seek_frame_pending = self.last_consumed_seek_revision != Some(seek_revision);
         let step_pending = video.has_step_frame();
-        let mut has_new_frame = false;
-        if should_consume_due_frame(
+        let (has_new_frame, master_seconds) = if should_consume_due_frame(
             paused,
             self.current_frame.is_some(),
             seek_frame_pending,
             step_pending,
         ) {
-            if let Some(frame) = video.take_due_frame(master_seconds) {
-                has_new_frame = self.accept_due_frame_for_seek_revision(frame, seek_revision);
+            #[cfg(windows)]
+            let (frame, refreshed_master) = {
+                let wait_for_slot = !paused
+                    && !resized
+                    && self.surface.is_some()
+                    && video.has_due_frame(initial_master_seconds);
+                let (frame, refreshed_master) = consume_due_frame_with_slot_wait(
+                    initial_master_seconds,
+                    wait_for_slot,
+                    || {
+                        if let Some(surface) = self.surface.as_ref() {
+                            surface.ensure_frame_latency_slot();
+                        }
+                    },
+                    read_master,
+                    |master| video.take_due_frame(master),
+                );
+                if wait_for_slot {
+                    video.update_master_clock(refreshed_master, clock_paused);
+                }
+                (frame, refreshed_master)
+            };
+            #[cfg(not(windows))]
+            let (frame, refreshed_master) = (
+                video.take_due_frame(initial_master_seconds),
+                initial_master_seconds,
+            );
+            let accepted =
+                frame.is_some_and(|f| self.accept_due_frame_for_seek_revision(f, seek_revision));
+            (accepted, refreshed_master)
+        } else {
+            (false, initial_master_seconds)
+        };
+        if !paused {
+            if let Some(frame) = self.current_frame.as_ref() {
+                if let Some(event) =
+                    self.lag_log_tracker
+                        .observe(Instant::now(), master_seconds, frame.pts_seconds)
+                {
+                    match event {
+                        VideoLagLogEvent::Lag {
+                            lag_seconds,
+                            suppressed,
+                        } => {
+                            tracing::warn!(
+                                target: "yb_av_sync",
+                                master_seconds,
+                                frame_pts_seconds = frame.pts_seconds,
+                                lag_ms = lag_seconds * 1000.0,
+                                dropped_frames = video.dropped_frames(),
+                                suppressed,
+                                "映像提示が音声マスタークロックより遅延"
+                            );
+                        }
+                        VideoLagLogEvent::Recovered {
+                            lag_seconds,
+                            suppressed,
+                        } => {
+                            tracing::info!(
+                                target: "yb_av_sync",
+                                master_seconds,
+                                frame_pts_seconds = frame.pts_seconds,
+                                lag_ms = lag_seconds * 1000.0,
+                                suppressed,
+                                "映像提示遅延が回復"
+                            );
+                        }
+                    }
+                }
             }
         }
         self.prune_incompatible_current_frame();

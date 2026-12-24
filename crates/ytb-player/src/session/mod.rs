@@ -148,6 +148,7 @@ struct SessionCore {
     last_time_pos_emitted_at: Option<Instant>,
     last_frame_drop_count: Option<u64>,
     last_pixel_format: Option<&'static str>,
+    last_audio_clock_offset_ns: Option<i64>,
     fallback_base: f64,
     fallback_started: Instant,
     seek_seq: u64,
@@ -282,6 +283,7 @@ impl PlayerSession {
                 last_time_pos_emitted_at: None,
                 last_frame_drop_count: None,
                 last_pixel_format: None,
+                last_audio_clock_offset_ns: None,
                 fallback_base: 0.0,
                 fallback_started: Instant::now(),
                 seek_seq: 0,
@@ -771,15 +773,18 @@ fn is_video_starved(
     }
 }
 
+fn audio_starved(core: &SessionCore) -> bool {
+    core.playback
+        .as_ref()
+        .and_then(|playback| playback.streaming_buffer())
+        .is_some_and(|stream| stream.is_starved())
+}
+
 fn paused_for_cache(core: &SessionCore) -> bool {
     if core.pause || core.eof_reached || core.seek_in_progress {
         return false;
     }
-    let audio_starved = core
-        .playback
-        .as_ref()
-        .and_then(|playback| playback.streaming_buffer())
-        .is_some_and(|stream| !stream.is_eof() && stream.buffered_frames() == 0);
+    let audio_starved = audio_starved(core);
     let video_starved = core.video.as_ref().is_some_and(|video| {
         let shared = video.shared();
         let is_eof = shared.is_eof();

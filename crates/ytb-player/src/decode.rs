@@ -116,10 +116,20 @@ impl PreparedAudioDecoder {
 }
 
 const LIVE_AUDIO_TRIM_MAX_SKIP_SECONDS: f64 = 5.0;
+const AUDIO_OVERLAP_TOLERANCE_SECONDS: f64 = 0.005;
+const AUDIO_FORWARD_GAP_THRESHOLD_SECONDS: f64 = 0.100;
+const AUDIO_FORWARD_GAP_MAX_SECONDS: f64 = 3600.0;
 
 struct AudioTrimState {
     target_seconds: f64,
     reached_target: bool,
+    require_pts: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AudioFramePts {
+    epoch: Option<u64>,
+    seconds: f64,
 }
 
 impl AudioTrimState {
@@ -127,6 +137,15 @@ impl AudioTrimState {
         Self {
             target_seconds,
             reached_target: false,
+            require_pts: target_seconds > 0.0,
+        }
+    }
+
+    fn new_strict(target_seconds: f64) -> Self {
+        Self {
+            target_seconds,
+            reached_target: false,
+            require_pts: true,
         }
     }
 
@@ -134,29 +153,67 @@ impl AudioTrimState {
         Self {
             target_seconds: 0.0,
             reached_target: true,
+            require_pts: false,
         }
     }
 
-    fn trim_slice<'a>(
+    fn trim_slice_with_pts<'a>(
         &mut self,
         decoded: &Audio,
         slice: &'a [f32],
         core: &AudioDecoderCore,
-    ) -> &'a [f32] {
-        if self.reached_target || slice.is_empty() {
-            return slice;
+    ) -> (&'a [f32], Option<AudioFramePts>) {
+        if slice.is_empty() {
+            return (&[], None);
         }
-        let Some(frame_start) = normalized_audio_pts_seconds(decoded, core) else {
-            self.reached_target = true;
-            return slice;
-        };
+        let frame_pts = normalized_audio_pts_seconds(decoded, core);
         let frame_duration = decoded.samples() as f64 / f64::from(core.input_rate.max(1));
-        self.trim_slice_at(
-            frame_start,
+        self.trim_slice_at_opt(
+            frame_pts,
             frame_duration,
             core.output_spec,
             core.live_pts_anchor.is_some(),
             slice,
+        )
+    }
+
+    fn trim_slice_at_opt<'a>(
+        &mut self,
+        frame_pts: Option<AudioFramePts>,
+        frame_duration: f64,
+        output_spec: AudioSpec,
+        is_live: bool,
+        slice: &'a [f32],
+    ) -> (&'a [f32], Option<AudioFramePts>) {
+        if slice.is_empty() {
+            return (&[], None);
+        }
+        if self.reached_target {
+            return (slice, frame_pts);
+        }
+        let Some(pts) = frame_pts else {
+            if self.require_pts {
+                // シーク・再接続トリム中は PTS 欠落フレームの無条件素通りを抑止する。
+                return (&[], None);
+            }
+            self.reached_target = true;
+            return (slice, None);
+        };
+        let channels = usize::from(output_spec.channels).max(1);
+        let original_frames = slice.len() / channels;
+        let trimmed = self.trim_slice_at(pts.seconds, frame_duration, output_spec, is_live, slice);
+        if trimmed.is_empty() {
+            return (&[], None);
+        }
+        let skipped_frames = original_frames.saturating_sub(trimmed.len() / channels);
+        let effective_start =
+            pts.seconds + skipped_frames as f64 / f64::from(output_spec.sample_rate.max(1));
+        (
+            trimmed,
+            Some(AudioFramePts {
+                epoch: pts.epoch,
+                seconds: effective_start,
+            }),
         )
     }
 
@@ -197,17 +254,207 @@ impl AudioTrimState {
     }
 }
 
-fn normalized_audio_pts_seconds(decoded: &Audio, core: &AudioDecoderCore) -> Option<f64> {
+/// 音声 PCM 送出の連続性（後方重複トリム・前方ギャップ検出・PTS 欠落抑止）を管理する。
+struct AudioPtsContinuityState {
+    last_anchor_epoch: Option<u64>,
+    last_pushed_end_pts: Option<f64>,
+    deferred_delta_ns: i64,
+    overlap_log: crate::model::AvSyncLogRateLimiter,
+    gap_log: crate::model::AvSyncLogRateLimiter,
+    missing_pts_log: crate::model::AvSyncLogRateLimiter,
+}
+
+impl AudioPtsContinuityState {
+    fn new() -> Self {
+        Self {
+            last_anchor_epoch: None,
+            last_pushed_end_pts: None,
+            deferred_delta_ns: 0,
+            overlap_log: crate::model::AvSyncLogRateLimiter::default(),
+            gap_log: crate::model::AvSyncLogRateLimiter::default(),
+            missing_pts_log: crate::model::AvSyncLogRateLimiter::default(),
+        }
+    }
+
+    fn last_pushed_end_pts(&self) -> Option<f64> {
+        self.last_pushed_end_pts
+    }
+
+    fn deferred_delta_ns(&self) -> i64 {
+        self.deferred_delta_ns
+    }
+
+    fn set_deferred_delta_ns(&mut self, delta_ns: i64) {
+        self.deferred_delta_ns = delta_ns;
+    }
+
+    fn reset(&mut self) {
+        self.last_anchor_epoch = None;
+        self.last_pushed_end_pts = None;
+        self.deferred_delta_ns = 0;
+    }
+
+    fn process_frame<'a>(
+        &mut self,
+        now: std::time::Instant,
+        frame_pts: Option<AudioFramePts>,
+        output_spec: AudioSpec,
+        slice: &'a [f32],
+    ) -> (&'a [f32], i64) {
+        if slice.is_empty() {
+            return (&[], 0);
+        }
+        let channels = usize::from(output_spec.channels).max(1);
+        let output_frames = slice.len() / channels;
+        if output_frames == 0 {
+            return (&[], 0);
+        }
+        let sample_rate = f64::from(output_spec.sample_rate.max(1));
+        let Some(pts) = frame_pts.filter(|v| v.seconds.is_finite()) else {
+            if self.last_pushed_end_pts.is_some() {
+                if let Some(suppressed) = self.missing_pts_log.check(now) {
+                    tracing::info!(
+                        target: "yb_av_sync",
+                        suppressed,
+                        "PTS 欠落音声フレームの素通りを抑止して破棄"
+                    );
+                }
+                return (&[], 0);
+            }
+            return (slice, 0);
+        };
+        if pts.epoch.is_some() && pts.epoch != self.last_anchor_epoch {
+            if self.last_anchor_epoch.is_some() {
+                // 共有 LivePtsAnchor のエポック切替時は旧エポック由来の重複・ギャップ基準を破棄する。
+                self.last_pushed_end_pts = None;
+                self.deferred_delta_ns = 0;
+            }
+            self.last_anchor_epoch = pts.epoch;
+        }
+        let start = pts.seconds;
+        let frame_end = start + output_frames as f64 / sample_rate;
+        if let Some(last_end) = self.last_pushed_end_pts {
+            let diff = start - last_end;
+            if diff < -AUDIO_OVERLAP_TOLERANCE_SECONDS {
+                if frame_end <= last_end + AUDIO_OVERLAP_TOLERANCE_SECONDS {
+                    if let Some(suppressed) = self.overlap_log.check(now) {
+                        tracing::info!(
+                            target: "yb_av_sync",
+                            frame_start = start,
+                            frame_end,
+                            last_end,
+                            overlap_ms = -diff * 1000.0,
+                            suppressed,
+                            "重複音声フレームを破棄"
+                        );
+                    }
+                    return (&[], 0);
+                }
+                let skip_frames = ((last_end - start) * sample_rate).round() as usize;
+                if skip_frames >= output_frames {
+                    return (&[], 0);
+                }
+                self.last_pushed_end_pts = Some(frame_end);
+                if let Some(suppressed) = self.overlap_log.check(now) {
+                    tracing::info!(
+                        target: "yb_av_sync",
+                        frame_start = start,
+                        last_end,
+                        trimmed_frames = skip_frames,
+                        overlap_ms = -diff * 1000.0,
+                        suppressed,
+                        "重複音声フレームの先頭をトリム"
+                    );
+                }
+                return (&slice[skip_frames * channels..], 0);
+            }
+            if diff > AUDIO_FORWARD_GAP_THRESHOLD_SECONDS {
+                self.last_pushed_end_pts = Some(frame_end);
+                if diff <= AUDIO_FORWARD_GAP_MAX_SECONDS {
+                    let delta_ns = (diff * 1e9).round() as i64;
+                    if let Some(suppressed) = self.gap_log.check(now) {
+                        tracing::warn!(
+                            target: "yb_av_sync",
+                            last_end,
+                            frame_start = start,
+                            gap_seconds = diff,
+                            delta_ns,
+                            applied = true,
+                            suppressed,
+                            "音声 PTS 前方ギャップを検出し消費境界クロック補正へ予約"
+                        );
+                    }
+                    return (slice, delta_ns);
+                }
+                if let Some(suppressed) = self.gap_log.check(now) {
+                    tracing::warn!(
+                        target: "yb_av_sync",
+                        last_end,
+                        frame_start = start,
+                        gap_seconds = diff,
+                        applied = false,
+                        suppressed,
+                        "上限超過の音声 PTS 前方ギャップ補正を抑止"
+                    );
+                }
+                return (slice, 0);
+            }
+        }
+        self.last_pushed_end_pts = Some(frame_end);
+        (slice, 0)
+    }
+}
+
+fn push_audio_chunk_with_jump(
+    buffer: &StreamingPcmBuffer,
+    chunk: &[f32],
+    gap_delta_ns: i64,
+    deferred_delta_ns: &mut i64,
+    cancel: &AtomicBool,
+    output_blocked: &AtomicBool,
+) -> Result<(), YtbError> {
+    let total_delta_ns = deferred_delta_ns.saturating_add(gap_delta_ns);
+    if total_delta_ns != 0 {
+        let boundary = buffer.produced_frames();
+        if buffer.push_clock_jump(boundary, total_delta_ns) {
+            *deferred_delta_ns = 0;
+        } else {
+            *deferred_delta_ns = total_delta_ns;
+        }
+    }
+    if buffer
+        .push_samples(chunk, || {
+            cancel.load(Ordering::Acquire) || output_blocked.load(Ordering::Acquire)
+        })
+        .is_err()
+    {
+        if cancel.load(Ordering::Acquire) || output_blocked.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(YtbError::InvalidInput(
+                "streaming PCM キューへの書き込みに失敗しました".to_string(),
+            ))
+        }
+    } else {
+        Ok(())
+    }
+}
+
+fn normalized_audio_pts_seconds(decoded: &Audio, core: &AudioDecoderCore) -> Option<AudioFramePts> {
     let pts = decoded.timestamp().or_else(|| decoded.pts())?;
     if let Some(anchor) = &core.live_pts_anchor {
         let raw_pts_seconds = pts as f64 * f64::from(core.stream_time_base);
-        anchor.normalize(raw_pts_seconds).map(|(_, norm)| norm)
+        anchor
+            .normalize(raw_pts_seconds)
+            .map(|(epoch, seconds)| AudioFramePts {
+                epoch: Some(epoch),
+                seconds,
+            })
     } else {
-        Some(normalized_pts_seconds(
-            pts,
-            core.stream_time_base,
-            core.pts_origin_seconds,
-        ))
+        Some(AudioFramePts {
+            epoch: None,
+            seconds: normalized_pts_seconds(pts, core.stream_time_base, core.pts_origin_seconds),
+        })
     }
 }
 
@@ -242,10 +489,13 @@ impl AudioDecodeError {
     }
 }
 
+type AudioChunkSink<'a> = dyn FnMut(&[f32], i64, &mut i64) -> Result<(), YtbError> + 'a;
+
 fn drain_decoder(
     core: &mut AudioDecoderCore,
     trim: &mut AudioTrimState,
-    output: &mut dyn FnMut(&[f32]) -> Result<(), YtbError>,
+    continuity: &mut AudioPtsContinuityState,
+    output: &mut AudioChunkSink<'_>,
 ) -> Result<bool, AudioDecodeError> {
     let mut produced_frame = false;
     loop {
@@ -262,9 +512,19 @@ fn drain_decoder(
                         .map_err(AudioDecodeError::from_ytb)?;
                     resample_frame_into(&extracted, core).map_err(AudioDecodeError::from_ytb)?;
                     let slice = converted_frame_slice(&core.converted_frame, core.output_spec);
-                    let trimmed = trim.trim_slice(&extracted, slice, core);
-                    if !trimmed.is_empty() {
-                        output(trimmed).map_err(AudioDecodeError::from_ytb)?;
+                    let (trimmed, effective_start) =
+                        trim.trim_slice_with_pts(&extracted, slice, core);
+                    let (checked, gap_delta_ns) = continuity.process_frame(
+                        std::time::Instant::now(),
+                        effective_start,
+                        core.output_spec,
+                        trimmed,
+                    );
+                    if !checked.is_empty() {
+                        let mut deferred = continuity.deferred_delta_ns();
+                        let res = output(checked, gap_delta_ns, &mut deferred);
+                        continuity.set_deferred_delta_ns(deferred);
+                        res.map_err(AudioDecodeError::from_ytb)?;
                     }
                 } else {
                     if core.decoded_frame.channel_layout().is_empty() {
@@ -272,9 +532,19 @@ fn drain_decoder(
                     }
                     resample_decoded_in_place(core).map_err(AudioDecodeError::from_ytb)?;
                     let slice = converted_frame_slice(&core.converted_frame, core.output_spec);
-                    let trimmed = trim.trim_slice(&core.decoded_frame, slice, core);
-                    if !trimmed.is_empty() {
-                        output(trimmed).map_err(AudioDecodeError::from_ytb)?;
+                    let (trimmed, effective_start) =
+                        trim.trim_slice_with_pts(&core.decoded_frame, slice, core);
+                    let (checked, gap_delta_ns) = continuity.process_frame(
+                        std::time::Instant::now(),
+                        effective_start,
+                        core.output_spec,
+                        trimmed,
+                    );
+                    if !checked.is_empty() {
+                        let mut deferred = continuity.deferred_delta_ns();
+                        let res = output(checked, gap_delta_ns, &mut deferred);
+                        continuity.set_deferred_delta_ns(deferred);
+                        res.map_err(AudioDecodeError::from_ytb)?;
                     }
                 }
                 produced_frame = true;
@@ -615,6 +885,9 @@ impl StreamingAudioDecodeHandle {
             output_spec,
             STREAMING_PCM_CAPACITY_SECONDS,
         ));
+        if let Some(anchor) = &prepared.core.live_pts_anchor {
+            anchor.attach_pending_audio_jump_ns(buffer.pending_clock_jump_ns_handle());
+        }
         let output_blocked = Arc::new(AtomicBool::new(start_seconds > 0.0));
         let handle = Self {
             demuxer,
@@ -814,6 +1087,7 @@ fn run_streaming_audio_decoder(
     demux_generation: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let mut trim = AudioTrimState::new(start_seconds);
+    let mut continuity = AudioPtsContinuityState::new();
     let mut local_generation = demux_generation.load(Ordering::Acquire);
     let mut decoder_eof = false;
     let mut decode_failed = false;
@@ -848,33 +1122,26 @@ fn run_streaming_audio_decoder(
                     .send_packet(&packet)
                     .map_err(AudioDecodeError::from_ffmpeg)
                     .and_then(|()| {
-                        drain_decoder(&mut prepared.core, &mut trim, &mut |chunk| {
-                            if output_blocked.load(Ordering::Acquire)
-                                || local_generation != demux_generation.load(Ordering::Acquire)
-                            {
-                                return Ok(());
-                            }
-                            if buffer
-                                .push_samples(chunk, || {
-                                    cancel.load(Ordering::Acquire)
-                                        || output_blocked.load(Ordering::Acquire)
-                                })
-                                .is_err()
-                            {
-                                if cancel.load(Ordering::Acquire)
-                                    || output_blocked.load(Ordering::Acquire)
+                        drain_decoder(
+                            &mut prepared.core,
+                            &mut trim,
+                            &mut continuity,
+                            &mut |chunk, gap_delta_ns, deferred_delta_ns| {
+                                if output_blocked.load(Ordering::Acquire)
+                                    || local_generation != demux_generation.load(Ordering::Acquire)
                                 {
-                                    Ok(())
-                                } else {
-                                    Err(YtbError::InvalidInput(
-                                        "streaming PCM キューへの書き込みに失敗しました"
-                                            .to_string(),
-                                    ))
+                                    return Ok(());
                                 }
-                            } else {
-                                Ok(())
-                            }
-                        })
+                                push_audio_chunk_with_jump(
+                                    &buffer,
+                                    chunk,
+                                    gap_delta_ns,
+                                    deferred_delta_ns,
+                                    &cancel,
+                                    &output_blocked,
+                                )
+                            },
+                        )
                     });
                 if matches!(decode_result, Ok(true)) {
                     consecutive_invalid_data = 0;
@@ -888,6 +1155,7 @@ fn run_streaming_audio_decoder(
             } => {
                 prepared.core.decoder.flush();
                 trim = AudioTrimState::new(target_seconds);
+                continuity.reset();
                 local_generation = generation;
                 decoder_eof = false;
                 decode_failed = false;
@@ -904,8 +1172,18 @@ fn run_streaming_audio_decoder(
                 } else {
                     prepared.core.decoder.flush();
                     trim = match discard_before_seconds {
-                        Some(target) => AudioTrimState::new(target),
-                        None => AudioTrimState::pass_through(),
+                        Some(resume_pts) => {
+                            let target = continuity
+                                .last_pushed_end_pts()
+                                .map_or(resume_pts, |last_end| resume_pts.max(last_end));
+                            AudioTrimState::new_strict(target)
+                        }
+                        None => {
+                            // ライブ再接続は共有アンカーが last_master_seconds 基準で切り替わるため、
+                            // 旧エポック由来の重複判定基準を持ち越さずリセットする。
+                            continuity.reset();
+                            AudioTrimState::pass_through()
+                        }
                     };
                     decoder_eof = false;
                     output_blocked.store(false, Ordering::Release);
@@ -922,6 +1200,7 @@ fn run_streaming_audio_decoder(
                     anchor.begin_resync_for_jump(jump_id, Some(target_master_seconds));
                 }
                 trim = AudioTrimState::new(target_master_seconds);
+                continuity.reset();
                 local_generation = generation;
                 decoder_eof = false;
                 decode_failed = false;
@@ -941,33 +1220,27 @@ fn run_streaming_audio_decoder(
                         .send_eof()
                         .map_err(AudioDecodeError::from_ffmpeg)
                         .and_then(|()| {
-                            drain_decoder(&mut prepared.core, &mut trim, &mut |chunk| {
-                                if output_blocked.load(Ordering::Acquire)
-                                    || local_generation != demux_generation.load(Ordering::Acquire)
-                                {
-                                    return Ok(());
-                                }
-                                if buffer
-                                    .push_samples(chunk, || {
-                                        cancel.load(Ordering::Acquire)
-                                            || output_blocked.load(Ordering::Acquire)
-                                    })
-                                    .is_err()
-                                {
-                                    if cancel.load(Ordering::Acquire)
-                                        || output_blocked.load(Ordering::Acquire)
+                            drain_decoder(
+                                &mut prepared.core,
+                                &mut trim,
+                                &mut continuity,
+                                &mut |chunk, gap_delta_ns, deferred_delta_ns| {
+                                    if output_blocked.load(Ordering::Acquire)
+                                        || local_generation
+                                            != demux_generation.load(Ordering::Acquire)
                                     {
-                                        Ok(())
-                                    } else {
-                                        Err(YtbError::InvalidInput(
-                                            "streaming PCM キューへの書き込みに失敗しました"
-                                                .to_string(),
-                                        ))
+                                        return Ok(());
                                     }
-                                } else {
-                                    Ok(())
-                                }
-                            })
+                                    push_audio_chunk_with_jump(
+                                        &buffer,
+                                        chunk,
+                                        gap_delta_ns,
+                                        deferred_delta_ns,
+                                        &cancel,
+                                        &output_blocked,
+                                    )
+                                },
+                            )
                         })
                         .and_then(|_| {
                             flush_resampler(&mut prepared.core, &mut |chunk| {
@@ -1383,5 +1656,156 @@ mod tests {
         cancel.store(true, Ordering::Release);
         packet_stream.close();
         worker.join().expect("audio worker join");
+    }
+
+    #[test]
+    fn audcont_01_overlap_trim_missing_pts_suppression_gap_cap_and_deferred_merge() {
+        use std::time::Instant;
+
+        let spec = AudioSpec {
+            sample_rate: 1000,
+            channels: 2,
+        };
+        let t0 = Instant::now();
+        let mut continuity = AudioPtsContinuityState::new();
+        let frame_100ms = vec![1.0_f32; 200]; // 100 frames = 0.100s
+
+        // 1. 初回フレーム採用（10.000 -> 10.100）
+        let pts = |seconds| {
+            Some(AudioFramePts {
+                epoch: None,
+                seconds,
+            })
+        };
+        let (out, delta) = continuity.process_frame(t0, pts(10.0), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 10.1).abs() < 1e-9);
+
+        // 2. PTS 確立後の frame_pts == None は素通りさせず破棄する
+        let (out, delta) = continuity.process_frame(t0, None, spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+
+        // 3. 5 ms 以内の微小重複はそのまま採用
+        let (out, delta) = continuity.process_frame(t0, pts(10.096), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 10.196).abs() < 1e-9);
+
+        // 4. 5 ms 超の完全重複（末尾 <= last_end + 5ms）は丸ごと破棄
+        let (out, delta) = continuity.process_frame(t0, pts(10.050), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+
+        // 5. 5 ms 超の部分重複（10.150..10.250）は先頭 46 frames をトリム
+        let (out, delta) = continuity.process_frame(t0, pts(10.150), spec, &frame_100ms);
+        assert_eq!(out.len(), (100 - 46) * 2);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 10.250).abs() < 1e-9);
+
+        // 6. 100 ms 超の前方ギャップ（+0.500s）は消費境界補正ナノ秒を返す
+        let (out, delta) = continuity.process_frame(t0, pts(10.750), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 500_000_000);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 10.850).abs() < 1e-9);
+
+        // 7. 3600 s 超の異常前方ギャップは補正を抑止する（delta = 0）
+        let (out, delta) = continuity.process_frame(t0, pts(4000.0), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+
+        // 8. new_strict トリム中は frame_pts == None で reached_target へ遷移させず破棄する
+        let slice = vec![0.5_f32; 200];
+        let mut strict_trim = AudioTrimState::new_strict(20.0);
+        let (out, out_pts) = strict_trim.trim_slice_at_opt(None, 0.1, spec, true, &slice);
+        assert!(out.is_empty());
+        assert!(out_pts.is_none());
+        assert!(!strict_trim.reached_target);
+        assert!(strict_trim.require_pts);
+
+        let mut strict_zero_trim = AudioTrimState::new_strict(0.0);
+        assert!(strict_zero_trim
+            .trim_slice_at_opt(None, 0.1, spec, true, &slice)
+            .0
+            .is_empty());
+        assert!(!strict_zero_trim.reached_target);
+
+        // 対照: new(0.0) は PTS 非保有の初期 0.0s トラックを無音化しないよう通過させる
+        let mut zero_trim = AudioTrimState::new(0.0);
+        let (passed, passed_pts) = zero_trim.trim_slice_at_opt(None, 0.1, spec, false, &slice);
+        assert_eq!(passed.len(), slice.len());
+        assert!(passed_pts.is_none());
+        assert!(zero_trim.reached_target);
+
+        // 9. ジャンプキュー満杯時は deferred_delta_ns へ合算保持される
+        let buffer = StreamingPcmBuffer::new(spec, 1.0);
+        for i in 0..128_u64 {
+            assert!(buffer.push_clock_jump(i, 1_000_000));
+        }
+        let cancel = AtomicBool::new(false);
+        let blocked = AtomicBool::new(false);
+        let mut deferred = 10_000_000_i64;
+        push_audio_chunk_with_jump(
+            &buffer,
+            &slice,
+            20_000_000,
+            &mut deferred,
+            &cancel,
+            &blocked,
+        )
+        .expect("push ok");
+        assert_eq!(deferred, 30_000_000);
+    }
+
+    #[test]
+    fn audcont_02_live_epoch_change_resets_continuity_without_dropping_new_audio() {
+        use std::time::Instant;
+
+        let spec = AudioSpec {
+            sample_rate: 1000,
+            channels: 2,
+        };
+        let t0 = Instant::now();
+        let frame_100ms = vec![1.0_f32; 200]; // 100 frames = 0.100s
+        let anchor = LivePtsAnchor::new(100.0);
+        let mut continuity = AudioPtsContinuityState::new();
+
+        // 旧エポック 0 で PCM 先行分まで押し込み済み（norm = 101.4 -> 101.5）
+        let (ep0, norm0) = anchor.normalize(7301.4).expect("ep0");
+        assert_eq!(ep0, 0);
+        let (out, delta) = continuity.process_frame(
+            t0,
+            Some(AudioFramePts {
+                epoch: Some(ep0),
+                seconds: norm0,
+            }),
+            spec,
+            &frame_100ms,
+        );
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        continuity.set_deferred_delta_ns(50_000_000);
+
+        // 映像側再アンカー等で新エポック 1（base_master_seconds = 100.0）へ切替
+        anchor.update_master_seconds(100.0);
+        let (ep1, norm1, resynced) = anchor.resync_if_epoch(ep0, 5.0).expect("ep1");
+        assert!(resynced);
+        assert_eq!(ep1, 1);
+
+        // 旧エポックの last_pushed_end_pts (101.5) と比較して重複誤破棄されず全量受理される
+        let (out, delta) = continuity.process_frame(
+            t0,
+            Some(AudioFramePts {
+                epoch: Some(ep1),
+                seconds: norm1,
+            }),
+            spec,
+            &frame_100ms,
+        );
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.deferred_delta_ns(), 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 100.1).abs() < 1e-9);
     }
 }
