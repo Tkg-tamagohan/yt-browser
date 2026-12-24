@@ -68,7 +68,8 @@ mod d3d11;
 #[cfg(windows)]
 pub use d3d11::{
     AsyncPeakMeasurement, D3d11DeviceProvider, D3d11SharedDeviceContext, D3d11WindowSurface,
-    D3d11ZeroCopyFrame, D3d11ZeroCopyRing, D3d12CrossApiContext, D3d12ZeroCopyRing,
+    D3d11ZeroCopyFrame, D3d11ZeroCopyRing, D3d12CrossApiContext, D3d12DirectReadback,
+    D3d12MappedPlanes, D3d12ReadbackFormat, D3d12ReadbackSource, D3d12ZeroCopyRing,
     DirectArraySrvs, GpuYuvRenderer, ReentrantDeviceLock, D3D12_FENCE_WAIT_TIMEOUT_MS,
 };
 
