@@ -3,6 +3,11 @@ resolver = "2"
 members = ["crates/ytb-core", "crates/ytb-gpui", "crates/ytb-player"]
 default-members = ["crates/ytb-core", "crates/ytb-gpui"]
 
+# .cargo/config.toml の global-min-publish-age（1.100+）および
+# [profile.release] の trim-paths（1.101+、RFC 3127）適用に必要な最低 Rust バージョン
+[workspace.package]
+rust-version = "1.101"
+
 # すべての unsafe ブロック・unsafe fn・unsafe fn 内操作に具体的な安全前提コメントを必須化する
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -18,6 +23,8 @@ lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true
+# 公開バイナリの panic メッセージ等からビルド環境の絶対パスを除去する（Rust 1.101+ / RFC 3127）
+trim-paths = "object"
 
 # メディアワーカー ytb-player はソフトウェアデコード・色変換性能を優先して opt-level = 3 を維持する
 [profile.release.package.ytb-player]
