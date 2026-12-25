@@ -20,7 +20,7 @@
 
 ## 開発環境
 
-- Rust（stable、1.100 以降。`.cargo/config.toml` の `global-min-publish-age` 適用に必要）
+- Rust（stable、1.101 以降。`.cargo/config.toml` の `global-min-publish-age` および `Cargo.toml` の `profile.release.trim-paths` 適用に必要）
 - Python 3.10+（整合チェック・ビルド補助スクリプト用、標準ライブラリのみ）
 - Node.js 24+（Chrome 拡張 `extension/shared.test.js` の `node --test`・`node --check` 実行用、npm 依存なし）
 - 実行依存：`yt-dlp` と `deno`

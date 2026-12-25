@@ -3,6 +3,7 @@ name = "ytb-player"
 version = "0.20.1"
 description = "yt-browser 同梱の既定 Rust メディア再生ワーカー"
 edition = "2021"
+rust-version.workspace = true
 license = "MIT"
 
 [dependencies]
