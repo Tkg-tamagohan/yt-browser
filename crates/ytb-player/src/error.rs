@@ -138,6 +138,80 @@ fn find_path_delim(lower: &str) -> Option<(usize, usize)> {
     }
 }
 
+fn earliest_twitch_playlist_keep_end(lower: &str) -> Option<usize> {
+    const PLAYLIST_PREFIXES: &[&str] = &[
+        "/v1/playlist",
+        "/v1%2fplaylist",
+        "%2fv1/playlist",
+        "%2fv1%2fplaylist",
+    ];
+    let mut best: Option<(usize, usize)> = None;
+    for playlist_prefix in PLAYLIST_PREFIXES {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(playlist_prefix) {
+            let pos = search_from + rel;
+            let delim_pos = pos + playlist_prefix.len();
+            if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
+                let keep_end = delim_pos + sep_len;
+                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                    best = Some((pos, keep_end));
+                }
+                break;
+            }
+            search_from = delim_pos;
+        }
+    }
+    best.map(|(_, keep_end)| keep_end)
+}
+
+fn redact_sensitive_path_segments(path: &str, sensitive_keys: &[&str]) -> String {
+    // 汎用 CDN 署名パス（/<key>/<value>）の値を伏せる。
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut output = String::with_capacity(path.len());
+    let mut index = 0;
+    while index < segments.len() {
+        if index > 0 {
+            output.push('/');
+        }
+        let seg = segments[index];
+        output.push_str(seg);
+        if sensitive_keys.contains(&seg.to_ascii_lowercase().as_str()) {
+            // フェイルクローズ連鎖マスク:
+            // 直後の非空セグメントはキー名との衝突有無にかかわらず必ず <redacted> へ置換し、
+            // 置換前の値が機微キー名と一致する場合は後続の非空セグメントも連鎖して伏せる。
+            let mut key_idx = index;
+            loop {
+                let mut next_idx = key_idx + 1;
+                while next_idx < segments.len() && segments[next_idx].is_empty() {
+                    next_idx += 1;
+                }
+                if next_idx >= segments.len() {
+                    for _ in (key_idx + 1)..segments.len() {
+                        output.push('/');
+                    }
+                    index = segments.len();
+                    break;
+                }
+                for _ in (key_idx + 1)..next_idx {
+                    output.push('/');
+                }
+                output.push('/');
+                output.push_str("<redacted>");
+                let replaced_is_key =
+                    sensitive_keys.contains(&segments[next_idx].to_ascii_lowercase().as_str());
+                index = next_idx + 1;
+                if !replaced_is_key {
+                    break;
+                }
+                key_idx = next_idx;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    output
+}
+
 fn redact_url_path(rest: &str) -> String {
     const SENSITIVE_PATH_KEYS: &[&str] = &[
         "signature",
@@ -198,66 +272,17 @@ fn redact_url_path(rest: &str) -> String {
         search_from = delim_pos;
     }
 
-    // Twitch ライブ署名 HLS パス（/v1/playlist/<token>.m3u8 等）を丸ごと伏せる。
-    for playlist_prefix in ["/v1/playlist", "/v1%2fplaylist"] {
-        let mut playlist_search_from = 0;
-        while let Some(rel) = lower[playlist_search_from..].find(playlist_prefix) {
-            let pos = playlist_search_from + rel;
-            let delim_pos = pos + playlist_prefix.len();
-            if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
-                let keep_end = delim_pos + sep_len;
-                return format!("{authority}{}<redacted>", &path[..keep_end]);
-            }
-            playlist_search_from = delim_pos;
-        }
+    // Twitch ライブ署名 HLS パス（/v1/playlist/<token>.m3u8 等）を最前の出現位置で丸ごと伏せ、
+    // 手前パスの汎用機微キーも同時にマスクする。
+    if let Some(keep_end) = earliest_twitch_playlist_keep_end(&lower) {
+        let safe_prefix = redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
+        return format!("{authority}{safe_prefix}<redacted>");
     }
 
-    // 汎用 CDN 署名パス（/<key>/<value>）の値を伏せる。
-    let segments: Vec<&str> = path.split('/').collect();
-    let mut output = String::with_capacity(rest.len());
-    output.push_str(authority);
-    let mut index = 0;
-    while index < segments.len() {
-        if index > 0 {
-            output.push('/');
-        }
-        let seg = segments[index];
-        output.push_str(seg);
-        if SENSITIVE_PATH_KEYS.contains(&seg.to_ascii_lowercase().as_str()) {
-            // フェイルクローズ連鎖マスク:
-            // 直後の非空セグメントはキー名との衝突有無にかかわらず必ず <redacted> へ置換し、
-            // 置換前の値が機微キー名と一致する場合は後続の非空セグメントも連鎖して伏せる。
-            let mut key_idx = index;
-            loop {
-                let mut next_idx = key_idx + 1;
-                while next_idx < segments.len() && segments[next_idx].is_empty() {
-                    next_idx += 1;
-                }
-                if next_idx >= segments.len() {
-                    for _ in (key_idx + 1)..segments.len() {
-                        output.push('/');
-                    }
-                    index = segments.len();
-                    break;
-                }
-                for _ in (key_idx + 1)..next_idx {
-                    output.push('/');
-                }
-                output.push('/');
-                output.push_str("<redacted>");
-                let replaced_is_key =
-                    SENSITIVE_PATH_KEYS.contains(&segments[next_idx].to_ascii_lowercase().as_str());
-                index = next_idx + 1;
-                if !replaced_is_key {
-                    break;
-                }
-                key_idx = next_idx;
-            }
-            continue;
-        }
-        index += 1;
-    }
-    output
+    format!(
+        "{authority}{}",
+        redact_sensitive_path_segments(path, SENSITIVE_PATH_KEYS)
+    )
 }
 
 fn is_api_key_char(byte: u8) -> bool {
@@ -761,6 +786,12 @@ mod tests {
         let raw_tok = ["FAKE_TWITCH_PLAYLIST_", "TOKEN_0123456789"].concat();
         let enc_tok = ["FAKE_ENCODED_", "TOKEN_9876543210"].concat();
         let enc_both_tok = ["FAKE_BOTH_ENC_", "TOKEN_5555555555"].concat();
+        let pre_secret = ["FAKE_PRE_", "SECRET_7777777777"].concat();
+        let earlier_enc_tok = ["FAKE_EARLIER_ENC_", "TOKEN_1111111111"].concat();
+        let later_raw_tok = ["FAKE_LATER_RAW_", "TOKEN_2222222222"].concat();
+        let proxy_enc_tok = ["FAKE_PROXY_ENC_", "TOKEN_3333333333"].concat();
+        let nested_tok = ["FAKE_NESTED_", "TOKEN_4444444444"].concat();
+        let upper_tok = ["FAKE_UPPER_", "TOKEN_6666666666"].concat();
         let query_sig = ["FAKE_SIG_", "ABCDEF"].concat();
         let query_tok = ["FAKE_QTOK_", "GHIJKL"].concat();
         let raw = format!(
@@ -768,11 +799,29 @@ mod tests {
              https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist/{raw_tok}.m3u8?sig={query_sig}&token={query_tok} \
              https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist%2F{enc_tok}.m3u8 \
              https://video-weaver.nrt02.hls.ttvnw.net/v1%2fplaylist%2f{enc_both_tok}.m3u8 \
+             https://cdn.example.com/token/{pre_secret}/v1/playlist/{raw_tok}.m3u8 \
+             https://video-weaver.nrt02.hls.ttvnw.net/v1%2fplaylist/{earlier_enc_tok}/v1/playlist/{later_raw_tok}.m3u8 \
+             https://proxy.example.com/fetch/https%3A%2F%2Fvideo-weaver.nrt02.hls.ttvnw.net%2Fv1%2Fplaylist%2F{proxy_enc_tok}.m3u8 \
+             https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/v1/playlist/{nested_tok}.m3u8 \
+             https://video-weaver.nrt02.hls.ttvnw.net/V1/PLAYLIST/{upper_tok}.m3u8 \
              https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/keep.m3u8 \
+             https://cdn.example.com/foo/av1/playlist/keep.m3u8 \
              https://usher.ttvnw.net/api/channel/hls/sample_channel.m3u8?sig={query_sig}&token={query_tok}"
         );
         let redacted = redact_manifest_error_text(&raw);
-        for secret in [&raw_tok, &enc_tok, &enc_both_tok, &query_sig, &query_tok] {
+        for secret in [
+            &raw_tok,
+            &enc_tok,
+            &enc_both_tok,
+            &pre_secret,
+            &earlier_enc_tok,
+            &later_raw_tok,
+            &proxy_enc_tok,
+            &nested_tok,
+            &upper_tok,
+            &query_sig,
+            &query_tok,
+        ] {
             assert!(
                 !redacted.contains(secret),
                 "秘匿値が残存しています ({secret}): {redacted}"
@@ -790,8 +839,24 @@ mod tests {
         assert!(redacted
             .contains("https://video-weaver.nrt02.hls.ttvnw.net/v1%2fplaylist%2f<redacted>"));
         assert!(
+            redacted.contains("https://cdn.example.com/token/<redacted>/v1/playlist/<redacted>")
+        );
+        assert!(
+            redacted.contains("https://video-weaver.nrt02.hls.ttvnw.net/v1%2fplaylist/<redacted>")
+        );
+        assert!(redacted.contains(
+            "https://proxy.example.com/fetch/https%3A%2F%2Fvideo-weaver.nrt02.hls.ttvnw.net%2Fv1%2Fplaylist%2F<redacted>"
+        ));
+        assert!(redacted.contains(
+            "https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/v1/playlist/<redacted>"
+        ));
+        assert!(
+            redacted.contains("https://video-weaver.nrt02.hls.ttvnw.net/V1/PLAYLIST/<redacted>")
+        );
+        assert!(
             redacted.contains("https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/keep.m3u8")
         );
+        assert!(redacted.contains("https://cdn.example.com/foo/av1/playlist/keep.m3u8"));
         assert!(redacted
             .contains("https://usher.ttvnw.net/api/channel/hls/sample_channel.m3u8?<redacted>"));
     }

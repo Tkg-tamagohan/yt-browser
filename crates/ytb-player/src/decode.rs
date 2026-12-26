@@ -264,6 +264,7 @@ struct AudioPtsContinuityState {
     last_pushed_end_pts: Option<f64>,
     deferred_delta_ns: i64,
     backward_discontinuity_streak: u8,
+    pending_backward_pts: Option<(f64, f64)>,
     overlap_log: crate::model::AvSyncLogRateLimiter,
     gap_log: crate::model::AvSyncLogRateLimiter,
     backward_discontinuity_log: crate::model::AvSyncLogRateLimiter,
@@ -277,6 +278,7 @@ impl AudioPtsContinuityState {
             last_pushed_end_pts: None,
             deferred_delta_ns: 0,
             backward_discontinuity_streak: 0,
+            pending_backward_pts: None,
             overlap_log: crate::model::AvSyncLogRateLimiter::default(),
             gap_log: crate::model::AvSyncLogRateLimiter::default(),
             backward_discontinuity_log: crate::model::AvSyncLogRateLimiter::default(),
@@ -296,11 +298,16 @@ impl AudioPtsContinuityState {
         self.deferred_delta_ns = delta_ns;
     }
 
+    fn clear_backward_discontinuity_candidate(&mut self) {
+        self.backward_discontinuity_streak = 0;
+        self.pending_backward_pts = None;
+    }
+
     fn reset(&mut self) {
         self.last_anchor_epoch = None;
         self.last_pushed_end_pts = None;
         self.deferred_delta_ns = 0;
-        self.backward_discontinuity_streak = 0;
+        self.clear_backward_discontinuity_candidate();
     }
 
     fn process_frame<'a>(
@@ -320,7 +327,7 @@ impl AudioPtsContinuityState {
         }
         let sample_rate = f64::from(output_spec.sample_rate.max(1));
         let Some(pts) = frame_pts.filter(|v| v.seconds.is_finite()) else {
-            self.backward_discontinuity_streak = 0;
+            self.clear_backward_discontinuity_candidate();
             if self.last_pushed_end_pts.is_some() {
                 if let Some(suppressed) = self.missing_pts_log.check(now) {
                     tracing::info!(
@@ -338,7 +345,7 @@ impl AudioPtsContinuityState {
                 // 共有 LivePtsAnchor のエポック切替時は旧エポック由来の重複・ギャップ基準を破棄する。
                 self.last_pushed_end_pts = None;
                 self.deferred_delta_ns = 0;
-                self.backward_discontinuity_streak = 0;
+                self.clear_backward_discontinuity_candidate();
             }
             self.last_anchor_epoch = pts.epoch;
         }
@@ -349,15 +356,29 @@ impl AudioPtsContinuityState {
             if diff < -AUDIO_OVERLAP_TOLERANCE_SECONDS {
                 if frame_end <= last_end + AUDIO_OVERLAP_TOLERANCE_SECONDS {
                     if pts.epoch.is_some() && diff < -LIVE_AUDIO_TRIM_MAX_SKIP_SECONDS {
-                        self.backward_discontinuity_streak =
-                            self.backward_discontinuity_streak.saturating_add(1);
+                        // MPEG-TS 等でサンプルレート切替直後にパケット PTS 刻みがフレーム長より短く
+                        // （例: 48kHz->24kHz で 21.3ms 刻み / 42.7ms 長）外挿される場合もあるため、
+                        // 前候補の開始 PTS より厳密に進みつつ終了 PTS からの前方ギャップ上限以内なら連続とみなす。
+                        let continues_pending =
+                            self.pending_backward_pts
+                                .is_some_and(|(prev_start, prev_end)| {
+                                    start > prev_start
+                                        && start - prev_end <= AUDIO_FORWARD_GAP_THRESHOLD_SECONDS
+                                });
+                        if continues_pending {
+                            self.backward_discontinuity_streak =
+                                self.backward_discontinuity_streak.saturating_add(1);
+                        } else {
+                            self.backward_discontinuity_streak = 1;
+                        }
+                        self.pending_backward_pts = Some((start, frame_end));
                         if self.backward_discontinuity_streak
                             >= LIVE_AUDIO_BACKWARD_DISCONTINUITY_CONFIRM_FRAMES
                         {
                             // ライブ配信（SSAI 広告境界等）の大幅な後方不連続は、音声スレッドから
                             // 共有 LivePtsAnchor を書き換えず（先行デコード分による A/V ズレとピンポン防止）、
-                            // 連続確認後に基準 PTS のみ更新して素通しする。
-                            self.backward_discontinuity_streak = 0;
+                            // 連続性確認後に基準 PTS のみ更新して素通しする。
+                            self.clear_backward_discontinuity_candidate();
                             self.last_pushed_end_pts = Some(frame_end);
                             if let Some(suppressed) = self.backward_discontinuity_log.check(now) {
                                 tracing::warn!(
@@ -374,7 +395,7 @@ impl AudioPtsContinuityState {
                             return (slice, 0);
                         }
                     } else {
-                        self.backward_discontinuity_streak = 0;
+                        self.clear_backward_discontinuity_candidate();
                     }
                     if let Some(suppressed) = self.overlap_log.check(now) {
                         tracing::info!(
@@ -389,7 +410,7 @@ impl AudioPtsContinuityState {
                     }
                     return (&[], 0);
                 }
-                self.backward_discontinuity_streak = 0;
+                self.clear_backward_discontinuity_candidate();
                 let skip_frames = ((last_end - start) * sample_rate).round() as usize;
                 if skip_frames >= output_frames {
                     return (&[], 0);
@@ -408,7 +429,7 @@ impl AudioPtsContinuityState {
                 }
                 return (&slice[skip_frames * channels..], 0);
             }
-            self.backward_discontinuity_streak = 0;
+            self.clear_backward_discontinuity_candidate();
             if diff > AUDIO_FORWARD_GAP_THRESHOLD_SECONDS {
                 self.last_pushed_end_pts = Some(frame_end);
                 if diff <= AUDIO_FORWARD_GAP_MAX_SECONDS {
@@ -441,7 +462,7 @@ impl AudioPtsContinuityState {
                 return (slice, 0);
             }
         }
-        self.backward_discontinuity_streak = 0;
+        self.clear_backward_discontinuity_candidate();
         self.last_pushed_end_pts = Some(frame_end);
         (slice, 0)
     }
@@ -1984,19 +2005,71 @@ mod tests {
         assert_eq!(delta, 0);
         assert!((continuity.last_pushed_end_pts().unwrap() - 540.2).abs() < 1e-9);
 
-        // 2. 連続した大幅後方ジャンプ（遷移 #3 相当 -30.19s）は 2 フレーム目でパススルーし基準 PTS を更新
+        // 1b. 無関係な大幅後方異常フレームの 2 連続（-10s の直後に -500s、または同位置の重複異常）は
+        // フレーム間連続性を満たさないため確定せず、直後の通常フレームで疑似前方ジャンプを起こさない
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 530.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 40.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 540.2).abs() < 1e-9);
+        // 同一 PTS の重複異常も連続確認とみなさない
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 40.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 540.2), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!(continuity.pending_backward_pts.is_none());
+        assert!((continuity.last_pushed_end_pts().unwrap() - 540.3).abs() < 1e-9);
+
+        // 1c. 単発異常（530.0）に続いて別位置の実ジャンプ先が 2 フレーム連続した場合（510.0 -> 510.1）は
+        // 510.0 を候補起点に差し替え、510.1 で確定通過する
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 530.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
         let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 510.0), spec, &frame_100ms);
         assert!(out.is_empty());
         assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
         let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 510.1), spec, &frame_100ms);
         assert_eq!(out.len(), 200);
         assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!(continuity.pending_backward_pts.is_none());
         assert!((continuity.last_pushed_end_pts().unwrap() - 510.2).abs() < 1e-9);
-        // 3 フレーム目以降は通常連続
-        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 510.2), spec, &frame_100ms);
+
+        // 1d. PTS 刻みがフレーム長より短い後方ジャンプ（例: 48kHz->24kHz で +21.3ms 刻み / 100ms 長）でも
+        // start > prev_start かつ gap <= 100ms を満たすため 2 フレーム目で確定通過する
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 490.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, 490.0213), spec, &frame_100ms);
         assert_eq!(out.len(), 200);
         assert_eq!(delta, 0);
-        assert!((continuity.last_pushed_end_pts().unwrap() - 510.3).abs() < 1e-9);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!(continuity.pending_backward_pts.is_none());
+        assert!((continuity.last_pushed_end_pts().unwrap() - 490.1213).abs() < 1e-9);
+
+        // 2. 連続した大幅後方ジャンプ（遷移 #3 相当 -30.19s）は 2 フレーム目でパススルーし基準 PTS を更新
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 480.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 480.1), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 480.2).abs() < 1e-9);
+        // 3 フレーム目以降は通常連続
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 480.2), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 480.3).abs() < 1e-9);
 
         // 3. 遷移 #2 相当の極端な後方ジャンプ（-71680s）でも同様に通過し、LivePtsAnchor は書き換えない
         let (out, delta) =
@@ -2284,5 +2357,195 @@ mod tests {
         assert_eq!(prepared.core.input_layout, saved_layout);
         assert_eq!(prepared.core.input_rate, saved_rate);
         assert_eq!(prepared.core.extract_front_channels, saved_extract);
+
+        // 7. flush_old=true で deferred_delta_ns が非 0 の場合もフラッシュ時に渡される
+        let mut frame_44k_retry =
+            Audio::new(Sample::F32(SampleType::Packed), 441, ChannelLayout::STEREO);
+        frame_44k_retry.set_rate(44_100);
+        frame_44k_retry.plane_mut::<f32>(0).fill(0.1);
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            frame_44k_retry.format(),
+            frame_44k_retry.channel_layout(),
+            frame_44k_retry.rate(),
+            false,
+            false,
+            &mut continuity,
+            &mut sink,
+        )
+        .expect("rebuild back to 44.1k"));
+        resample_frame_into(&frame_44k_retry, &mut prepared.core).expect("resample 44.1k again");
+        continuity.set_deferred_delta_ns(123_456);
+        let mut seen_deferred = None;
+        let mut deferred_sink = |_chunk: &[f32], delta: i64, deferred: &mut i64| {
+            assert_eq!(delta, 0);
+            seen_deferred = Some(*deferred);
+            *deferred = 0;
+            Ok(())
+        };
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            Sample::F32(SampleType::Packed),
+            ChannelLayout::MONO,
+            48_000,
+            false,
+            true,
+            &mut continuity,
+            &mut deferred_sink,
+        )
+        .expect("rebuild with deferred flush"));
+        assert_eq!(seen_deferred, Some(123_456));
+        assert_eq!(continuity.deferred_delta_ns(), 0);
+    }
+
+    #[test]
+    fn audresamp_02_drain_decoder_rebuilds_resampler_on_midstream_mpegts_changes() {
+        use std::process::Command;
+
+        ffmpeg::init().expect("ffmpeg init");
+        let ffmpeg_bin = crate::demux::ffmpeg_executable_for_test();
+        let dir = std::env::temp_dir().join(format!("ytb-audresamp02-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let seg_specs: &[(&str, &str, &str)] = &[
+            ("seg0.ts", "48000", "stereo"),
+            ("seg1.ts", "44100", "mono"),
+            ("seg2.ts", "48000", "5.1"),
+            ("seg3.ts", "24000", "stereo"),
+        ];
+        let build_combined = |out_name: &str, offsets: &[f64]| {
+            let mut combined = Vec::new();
+            for ((name, rate, layout), offset) in seg_specs.iter().zip(offsets.iter()) {
+                let seg_path = dir.join(format!("{out_name}_{name}"));
+                let status = Command::new(&ffmpeg_bin)
+                    .args([
+                        "-y",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("sine=frequency=440:sample_rate={rate}:duration=0.3"),
+                        "-af",
+                        &format!("aformat=channel_layouts={layout}"),
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "96k",
+                        "-output_ts_offset",
+                        &format!("{offset:.3}"),
+                        "-f",
+                        "mpegts",
+                    ])
+                    .arg(&seg_path)
+                    .status()
+                    .expect("ffmpeg seg 生成");
+                assert!(status.success(), "{name} の生成に失敗しました");
+                combined.extend_from_slice(&std::fs::read(&seg_path).expect("read seg"));
+            }
+            let combined_path = dir.join(out_name);
+            std::fs::write(&combined_path, &combined).expect("write combined");
+            combined_path
+        };
+
+        let run_case = |combined_path: &std::path::Path,
+                        live_anchor: Option<Arc<LivePtsAnchor>>| {
+            let mut ictx = ffmpeg::format::input(combined_path).expect("open combined.ts");
+            let stream = ictx
+                .streams()
+                .best(ffmpeg::media::Type::Audio)
+                .expect("audio stream exists");
+            let stream_index = stream.index();
+            let time_base = stream.time_base();
+            let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+                .expect("codec ctx")
+                .decoder()
+                .audio()
+                .expect("audio decoder");
+            let output_spec = AudioSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            let mut prepared =
+                PreparedAudioDecoder::new(decoder, output_spec, time_base, 0.0, live_anchor)
+                    .expect("prepared decoder");
+            let mut trim = AudioTrimState::pass_through();
+            let mut continuity = AudioPtsContinuityState::new();
+            let total_samples = std::cell::Cell::new(0usize);
+            let mut spec_samples = std::collections::BTreeMap::<(u32, i32), usize>::new();
+            let non_finite = std::cell::Cell::new(0usize);
+            let mut sink = |chunk: &[f32], _delta: i64, _deferred: &mut i64| {
+                total_samples.set(total_samples.get() + chunk.len());
+                non_finite.set(non_finite.get() + chunk.iter().filter(|v| !v.is_finite()).count());
+                Ok(())
+            };
+
+            for (pkt_stream, packet) in ictx.packets() {
+                if pkt_stream.index() != stream_index {
+                    continue;
+                }
+                if prepared.core.decoder.send_packet(&packet).is_err() {
+                    continue;
+                }
+                let before_samples = total_samples.get();
+                drain_decoder(&mut prepared.core, &mut trim, &mut continuity, &mut sink)
+                    .unwrap_or_else(|e| panic!("drain_decoder failed: {}", e.error));
+                let cur_spec = (
+                    prepared.core.input_rate,
+                    prepared.core.input_layout.channels(),
+                );
+                *spec_samples.entry(cur_spec).or_insert(0) +=
+                    total_samples.get().saturating_sub(before_samples);
+            }
+            let before_eof = total_samples.get();
+            prepared.core.decoder.send_eof().expect("send_eof");
+            drain_decoder(&mut prepared.core, &mut trim, &mut continuity, &mut sink)
+                .unwrap_or_else(|e| panic!("drain_decoder eof failed: {}", e.error));
+            let cur_spec = (
+                prepared.core.input_rate,
+                prepared.core.input_layout.channels(),
+            );
+            *spec_samples.entry(cur_spec).or_insert(0) +=
+                total_samples.get().saturating_sub(before_eof);
+            flush_resampler(&mut prepared.core, &mut |chunk| {
+                total_samples.set(total_samples.get() + chunk.len());
+                non_finite.set(non_finite.get() + chunk.iter().filter(|v| !v.is_finite()).count());
+                Ok(())
+            })
+            .expect("flush_resampler");
+            let total_frames = total_samples.get() / usize::from(output_spec.channels);
+            let duration_sec = total_frames as f64 / f64::from(output_spec.sample_rate);
+            (duration_sec, spec_samples, non_finite.get())
+        };
+
+        // Case A: 連続 PTS で 48k stereo -> 44.1k mono -> 48k 5.1 -> 24k stereo
+        let continuous_path = build_combined("continuous.ts", &[0.0, 0.3, 0.6, 0.9]);
+        let (dur_a, specs_a, non_finite_a) = run_case(&continuous_path, None);
+
+        // Case B: ライブ配信（anchor あり）で大幅な後方ジャンプ（-10s/-15s）と前方ジャンプ（+20s）を伴う仕様変化
+        let reset_pts_path = build_combined("live_jump.ts", &[10.0, 0.0, 20.0, 5.0]);
+        let live_anchor = Arc::new(LivePtsAnchor::new(10.0));
+        let (dur_b, specs_b, non_finite_b) = run_case(&reset_pts_path, Some(live_anchor));
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (label, dur, spec_samples, non_finite) in [
+            ("continuous", dur_a, specs_a, non_finite_a),
+            ("live_reset_pts", dur_b, specs_b, non_finite_b),
+        ] {
+            assert_eq!(non_finite, 0, "{label}: 非有限サンプルが出力されました");
+            for expected in [(48_000, 2), (44_100, 1), (48_000, 6), (24_000, 2)] {
+                let count = spec_samples.get(&expected).copied().unwrap_or(0);
+                assert!(
+                    count > 0,
+                    "{label}: {expected:?} から音声サンプルが出力されませんでした: {spec_samples:?}"
+                );
+            }
+            assert!(
+                dur > 1.0 && dur < 1.5,
+                "{label}: 合計再生時間が期待範囲外: {dur:.3}s (spec_samples={spec_samples:?})"
+            );
+        }
     }
 }
