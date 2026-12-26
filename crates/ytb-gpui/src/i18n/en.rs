@@ -221,7 +221,7 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     ("chat.hide", "Close chat"),
     (
         "chat.unsupportedService",
-        "Live chat is currently only supported for YouTube",
+        "Live chat is not supported for this media",
     ),
     ("chat.popup", "Popup"),
     ("chat.popup.hint", "Open in a separate window (closes this panel)"),

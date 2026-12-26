@@ -904,3 +904,348 @@ async fn replay_rewind_fetches_continuation_when_reemit_hits_buf_max() {
     handle.abort();
     players.remove_test_player(31);
 }
+
+struct FullCaptureEventSink {
+    events: std::sync::Mutex<Vec<crate::model::ChatEvent>>,
+    statuses: std::sync::Mutex<Vec<crate::model::ChatStatus>>,
+    notify: tokio::sync::Notify,
+}
+
+impl FullCaptureEventSink {
+    fn new() -> Self {
+        Self {
+            events: std::sync::Mutex::new(Vec::new()),
+            statuses: std::sync::Mutex::new(Vec::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn events(&self) -> Vec<crate::model::ChatEvent> {
+        super::lock(&self.events).clone()
+    }
+
+    fn statuses(&self) -> Vec<crate::model::ChatStatus> {
+        super::lock(&self.statuses).clone()
+    }
+}
+
+impl crate::ports::EventSink for FullCaptureEventSink {
+    fn emit(&self, event: std::sync::Arc<crate::ports::AppEvent>) {
+        match event.as_ref() {
+            crate::ports::AppEvent::ChatMessage(items) => {
+                super::lock(&self.events).extend(items.iter().cloned());
+                self.notify.notify_waiters();
+            }
+            crate::ports::AppEvent::ChatStatus(st) => {
+                super::lock(&self.statuses).push(st.clone());
+                self.notify.notify_waiters();
+            }
+            _ => {}
+        }
+    }
+}
+
+struct RecordingPopupWindow {
+    closed: std::sync::Mutex<Vec<String>>,
+}
+
+impl RecordingPopupWindow {
+    fn new() -> Self {
+        Self {
+            closed: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn closed_ids(&self) -> Vec<String> {
+        super::lock(&self.closed).clone()
+    }
+}
+
+impl crate::ports::PopupWindowPort for RecordingPopupWindow {
+    fn close_popup(&self, video_id: &str) {
+        super::lock(&self.closed).push(video_id.to_string());
+    }
+}
+
+fn build_twitch_test_harness() -> (
+    std::sync::Arc<super::ChatPoller>,
+    crate::db::Db,
+    std::sync::Arc<crate::filter::NgMatcher>,
+    std::sync::Arc<FullCaptureEventSink>,
+    std::sync::Arc<RecordingPopupWindow>,
+) {
+    use crate::db::Db;
+    use crate::ports::{EventSink, NoopMonitorProvider};
+
+    let db = Db::connect_in_memory().unwrap();
+    let clients = crate::util::http::HttpClients::new().unwrap();
+    let tube = std::sync::Arc::new(crate::innertube::InnerTube::with_client(
+        clients.standard.clone(),
+    ));
+    let capture = std::sync::Arc::new(FullCaptureEventSink::new());
+    let popup_window = std::sync::Arc::new(RecordingPopupWindow::new());
+    let events: std::sync::Arc<dyn EventSink> = capture.clone();
+    let players = std::sync::Arc::new(crate::mpv::PlayerManager::new(
+        events.clone(),
+        std::sync::Arc::new(NoopMonitorProvider),
+        db.clone(),
+        std::path::PathBuf::from("."),
+        crate::yt::YtDlpResolver::new(None),
+        None,
+        None,
+        clients.standard,
+        std::sync::Arc::new(|_, _, _, _| {}),
+        std::sync::Arc::new(|_| {}),
+    ));
+    let ng = std::sync::Arc::new(crate::filter::NgMatcher::new(db.clone(), events.clone()));
+    let poller = std::sync::Arc::new(super::ChatPoller::new(
+        events,
+        db.clone(),
+        players,
+        popup_window.clone(),
+        tube,
+        ng.clone(),
+    ));
+    (poller, db, ng, capture, popup_window)
+}
+
+/// TWCHAT-01: `ChatPoller::run_twitch_with_endpoint` が通常発言・Bits・Sub・CLEARMSG・重複除去・NG/HL（`chat_text`/`chat_author`/`tw:u:`）・接続中動的 NG 更新を統合処理する。
+#[tokio::test]
+async fn twchat_01_poller_twitch_filters_highlights_dedups_and_deletes() {
+    use crate::model::ChatKind;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (poller, db, ng, capture, _popup) = build_twitch_test_harness();
+    for (target, kind, pattern) in [
+        ("chat_text", "literal", "spam"),
+        ("chat_author", "literal", "tw:u:555"),
+        ("chat_text", "highlight", "VIP"),
+        ("chat_author", "highlight", "Hero"),
+    ] {
+        db.filter_add(target, kind, pattern).expect("filter_add");
+    }
+    ng.refresh().expect("ng refresh");
+
+    let (batch2_tx, batch2_rx) = tokio::sync::oneshot::channel::<()>();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let url = format!("ws://127.0.0.1:{}", addr.port());
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("ws accept");
+        for _ in 0..4 {
+            let _ = ws.next().await;
+        }
+        let payload = [
+            "@display-name=Alice;id=m1;tmi-sent-ts=1700000010000;user-id=1 :alice!a@tmi.twitch.tv PRIVMSG #shroud :hello world",
+            "@display-name=Alice;id=m1;tmi-sent-ts=1700000010000;user-id=1 :alice!a@tmi.twitch.tv PRIVMSG #shroud :hello world duplicate",
+            "@bits=100;display-name=Hero;id=m2;tmi-sent-ts=1700000010001;user-id=2 :hero!h@tmi.twitch.tv PRIVMSG #shroud :gg",
+            "@display-name=Subber;id=m3;msg-id=resub;tmi-sent-ts=1700000010002;user-id=3 :tmi.twitch.tv USERNOTICE #shroud :3 months!",
+            "@display-name=BadGuy;id=m4;tmi-sent-ts=1700000010003;user-id=555 :bad!b@tmi.twitch.tv PRIVMSG #shroud :VIP message",
+            "@display-name=Bot;id=m5;tmi-sent-ts=1700000010004;user-id=4 :bot!b@tmi.twitch.tv PRIVMSG #shroud :free spam link",
+            "@target-msg-id=m1;tmi-sent-ts=1700000010005 :tmi.twitch.tv CLEARMSG #shroud :hello world",
+        ]
+        .join("\r\n");
+        ws.send(Message::Text(format!("{payload}\r\n").into()))
+            .await
+            .expect("send batch 1");
+
+        // 接続維持のまま NG/HL ルール更新後の第 2 バッチを送る
+        if batch2_rx.await.is_ok() {
+            let payload2 = [
+                "@display-name=DynBan;id=m6;tmi-sent-ts=1700000010006;user-id=6 :d!d@tmi.twitch.tv PRIVMSG #shroud :dynamicban word",
+                "@display-name=DynHl;id=m7;tmi-sent-ts=1700000010007;user-id=777 :h!h@tmi.twitch.tv PRIVMSG #shroud :normal text",
+            ]
+            .join("\r\n");
+            ws.send(Message::Text(format!("{payload2}\r\n").into()))
+                .await
+                .expect("send batch 2");
+        }
+        let _ = ws.next().await;
+    });
+
+    let timing = crate::twitch::irc::IrcTiming::for_test(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(200),
+    );
+    let poller_task = std::sync::Arc::clone(&poller);
+    let task = tokio::spawn(async move {
+        poller_task
+            .run_twitch_with_endpoint(&url, "tw:live:shroud", "shroud", timing)
+            .await;
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while capture.events().len() < 6 {
+            capture.notify.notified().await;
+        }
+    })
+    .await
+    .expect("received 6 unique twitch events");
+
+    db.filter_add("chat_text", "literal", "dynamicban")
+        .expect("dynamic filter_add ng");
+    db.filter_add("chat_author", "highlight", "tw:u:777")
+        .expect("dynamic filter_add hl");
+    ng.refresh().expect("dynamic ng refresh");
+    batch2_tx.send(()).expect("trigger batch 2");
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while capture.events().len() < 8 {
+            capture.notify.notified().await;
+        }
+    })
+    .await
+    .expect("received dynamic batch events");
+    task.abort();
+    let _ = task.await;
+
+    let evs = capture.events();
+    assert_eq!(evs.len(), 8);
+    // m1: 通常発言
+    assert_eq!(evs[0].item_id, "m1");
+    assert_eq!(evs[0].kind, ChatKind::Text);
+    assert!(!evs[0].ng && !evs[0].hl);
+    // m2: Bits + 投稿者ハイライト（Hero）
+    assert_eq!(evs[1].item_id, "m2");
+    assert_eq!(evs[1].kind, ChatKind::Superchat);
+    assert_eq!(evs[1].amount_display.as_deref(), Some("100 Bits"));
+    assert!(!evs[1].ng && evs[1].hl);
+    // m3: Membership
+    assert_eq!(evs[2].item_id, "m3");
+    assert_eq!(evs[2].kind, ChatKind::Membership);
+    assert_eq!(evs[2].message, "3 months!");
+    // m4: tw:u:555 で NG かつ本文 "VIP" で HL（双方独立に true、UI は ng 優先で非表示）
+    assert_eq!(evs[3].item_id, "m4");
+    assert_eq!(evs[3].author_channel_id.as_deref(), Some("tw:u:555"));
+    assert!(evs[3].ng && evs[3].hl);
+    // m5: chat_text で NG
+    assert_eq!(evs[4].item_id, "m5");
+    assert!(evs[4].ng && !evs[4].hl);
+    // del:m1: CLEARMSG（NG/HL 対象外）
+    assert_eq!(evs[5].item_id, "del:m1");
+    assert_eq!(evs[5].kind, ChatKind::Deleted);
+    assert_eq!(evs[5].message, "m1");
+    assert!(!evs[5].ng && !evs[5].hl);
+    // m6: 接続中動的追加した chat_text NG が反映される
+    assert_eq!(evs[6].item_id, "m6");
+    assert!(evs[6].ng && !evs[6].hl);
+    // m7: 接続中動的追加した chat_author highlight (tw:u:777) が反映される
+    assert_eq!(evs[7].item_id, "m7");
+    assert_eq!(evs[7].author_channel_id.as_deref(), Some("tw:u:777"));
+    assert!(!evs[7].ng && evs[7].hl);
+}
+
+/// TWCHAT-02: `ChatPoller::run` に Twitch VOD / クリップ / 不正 ID を渡した場合はエラー通知して即終了する。
+#[tokio::test]
+async fn twchat_02_poller_run_rejects_twitch_vod_and_clip() {
+    let (poller, _db, _ng, capture, _popup) = build_twitch_test_harness();
+
+    for unsupported in ["tw:vod:123456789", "tw:clip:FunSlug-1", "bad-id"] {
+        poller.acquire(unsupported, &super::super::panel_consumer(Some(1)), Some(1));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !capture
+                .statuses()
+                .iter()
+                .any(|s| s.video_id.as_deref() == Some(unsupported) && s.level == "error")
+            {
+                capture.notify.notified().await;
+            }
+        })
+        .await
+        .expect("error status emitted");
+        poller.release(unsupported, &super::super::panel_consumer(Some(1)));
+    }
+    poller.stop_all();
+}
+
+/// TWCHAT-03: コロンを含む `tw:live:<login>` で `popup_label`・消費者キー・`ChatPoller` セッション管理が衝突しない。
+#[tokio::test]
+async fn twchat_03_colon_video_id_popup_label_and_consumer_keys() {
+    use super::super::{panel_consumer, popup_label, POPUP_CONSUMER, POPUP_LABEL_PREFIX};
+
+    assert_eq!(popup_label("tw:live:shroud"), "chat-popup-tw:live:shroud");
+    assert!(popup_label("tw:live:shroud").starts_with(POPUP_LABEL_PREFIX));
+    assert_ne!(
+        popup_label("tw:live:shroud"),
+        popup_label("tw:live:shroud2")
+    );
+
+    let (poller, _db, _ng, _capture, _popup) = build_twitch_test_harness();
+    let v1 = "tw:live:shroud";
+    let v2 = "tw:live:shroud2";
+    poller.acquire(v1, &panel_consumer(Some(1)), Some(1));
+    poller.acquire(v1, POPUP_CONSUMER, Some(1));
+    poller.acquire(v2, &panel_consumer(Some(2)), Some(2));
+
+    assert_eq!(poller.consumer_count(v1), 2);
+    assert_eq!(poller.consumer_count(v2), 1);
+    assert!(poller.has_consumer(v1, POPUP_CONSUMER));
+    assert!(poller.has_consumer(v1, "panel:1"));
+
+    // v1 の panel:1 解放後も popup と v2 は維持される
+    poller.release(v1, &panel_consumer(Some(1)));
+    assert_eq!(poller.consumer_count(v1), 1);
+    assert!(poller.has_consumer(v1, POPUP_CONSUMER));
+    assert_eq!(poller.consumer_count(v2), 1);
+
+    // v1 の popup 解放で v1 のみ停止し、v2 は影響を受けない
+    poller.release(v1, POPUP_CONSUMER);
+    assert_eq!(poller.consumer_count(v1), 0);
+    assert_eq!(poller.consumer_count(v2), 1);
+
+    poller.stop_all();
+    assert_eq!(poller.consumer_count(v2), 0);
+}
+
+/// TWCHAT-04: `tw:live:<login>` のプレイヤー終了時ポップアップ自動クローズ設定連携。
+#[test]
+fn twchat_04_twitch_live_popup_close_on_end() {
+    let (_poller, db, _ng, _capture, popup_window) = build_twitch_test_harness();
+    let vid = "tw:live:shroud";
+
+    // 他プレイヤー視聴中は閉じない
+    super::super::popup::handle_player_video_end(
+        popup_window.as_ref(),
+        &db,
+        vid,
+        true,
+        false,
+        true,
+    );
+    assert!(popup_window.closed_ids().is_empty());
+
+    // 既定（on）でプレイヤー終了時は閉じる
+    super::super::popup::handle_player_video_end(
+        popup_window.as_ref(),
+        &db,
+        vid,
+        true,
+        false,
+        false,
+    );
+    assert_eq!(popup_window.closed_ids(), vec![vid.to_string()]);
+
+    // off 設定時は閉じない
+    db.setting_set(super::super::SETTING_CHAT_POPUP_CLOSE_ON_END, "off")
+        .expect("setting_set");
+    super::super::popup::handle_player_video_end(
+        popup_window.as_ref(),
+        &db,
+        vid,
+        true,
+        false,
+        false,
+    );
+    assert_eq!(popup_window.closed_ids().len(), 1);
+}

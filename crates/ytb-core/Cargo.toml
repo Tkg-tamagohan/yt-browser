@@ -48,6 +48,15 @@ rustls = { version = "0.23", default-features = false, features = [
   "std",
   "tls12",
 ] }
+# Twitch 匿名 IRC over WebSocket TLS（Issue #673）。
+# 公開 7 日経過ルール確認済み（tokio-tungstenite 0.29.0: 2026-03-17、futures-util 0.3.34: 2026-08-11）。
+# 既存 rustls 0.23 + ring + rustls-native-certs 0.8 + rand 0.9 を共用し、native-tls / aws-lc-rs / rand 0.10 を増やさない。
+# ライセンス: tokio-tungstenite は MIT（内部 tungstenite 0.29.0 は MIT OR Apache-2.0）、futures-util は MIT OR Apache-2.0。
+tokio-tungstenite = { version = "0.29", default-features = false, features = [
+  "connect",
+  "rustls-tls-native-roots",
+] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 roxmltree = "0.21"
 aho-corasick = "1"
 regex = "1"

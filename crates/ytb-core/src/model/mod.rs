@@ -23,9 +23,9 @@ pub use parse::{is_video_id, MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SET
 pub use service::{
     is_allowed_thumbnail_url, is_twitch_fallback_title, is_valid_channel_key, is_valid_media_id,
     parse_start_seconds, parse_twitch_start_seconds, parse_twitch_url,
-    sanitize_media_title_for_video, service_kind_for_media_id, watch_url_for_id, ChannelKey,
-    MediaId, ServiceCapabilities, ServiceKind, MAX_TWITCH_CLIP_SLUG_LEN, MAX_TWITCH_LOGIN_LEN,
-    MAX_TWITCH_NUMERIC_ID_LEN,
+    sanitize_media_title_for_video, service_kind_for_media_id, supports_live_chat,
+    watch_url_for_id, ChannelKey, MediaId, ServiceCapabilities, ServiceKind,
+    MAX_TWITCH_CLIP_SLUG_LEN, MAX_TWITCH_LOGIN_LEN, MAX_TWITCH_NUMERIC_ID_LEN,
 };
 
 /// `db_status` コマンドの戻り値。DB の生存確認に使う。

@@ -13,7 +13,7 @@ use crate::mpv::PlayerManager;
 use crate::ports::{emit_event, AppEvent, EventSink, PopupWindowPort};
 use crate::util::lock;
 
-use super::normalize::{commit_pending, normalize_all};
+use super::normalize::{commit_pending, filter_and_dedup_events, normalize_all};
 
 /// 連続失敗がこの回数を超えたら `chat://status` に warn を出す。
 const WARN_AFTER_FAILURES: u32 = 2;
@@ -217,13 +217,29 @@ impl ChatPoller {
 
     /// 1 動画のポーリングループ。終了・エラー・中断のいずれでも
     /// `SessionDropGuard` により自世代一致時のみ `sessions` から自分を外して終わる。
-    /// 初期継続トークンの種別でライブ/リプレイを自動判定する（仕様決定 AQ）。
+    /// メディア ID の種別で YouTube（InnerTube）と Twitch ライブ（匿名 IRC）へ分岐する。
     async fn run(self: &Arc<Self>, video_id: &str, instance_id: Option<u32>, gen: u64) {
         let _session_guard = SessionDropGuard {
             poller: Arc::clone(self),
             video_id: video_id.to_string(),
             gen,
         };
+        match crate::model::MediaId::parse(video_id) {
+            Some(crate::model::MediaId::TwitchLive(login)) => {
+                self.run_twitch(video_id, &login).await;
+                return;
+            }
+            Some(crate::model::MediaId::YouTube(_)) => {}
+            Some(crate::model::MediaId::TwitchVod(_) | crate::model::MediaId::TwitchClip(_))
+            | None => {
+                self.status(
+                    Some(video_id),
+                    "error",
+                    "このメディアのライブチャットは未対応です",
+                );
+                return;
+            }
+        }
         let html = match self.innertube.watch_html(video_id).await {
             Ok(html) => html,
             Err(e) => {
@@ -256,6 +272,61 @@ impl ChatPoller {
                     "info",
                     "チャットが見つかりません（ライブ配信以外か、チャットが無効です）",
                 );
+            }
+        }
+    }
+
+    /// Twitch ライブ配信の匿名 IRC 受信ループ（Issue #673）。
+    async fn run_twitch(self: &Arc<Self>, video_id: &str, login: &str) {
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut order: VecDeque<Arc<str>> = VecDeque::new();
+        let mut pending: HashSet<Arc<str>> = HashSet::new();
+        crate::twitch::irc::run_irc(login, video_id, |update| {
+            self.handle_twitch_update(video_id, update, &mut seen, &mut order, &mut pending);
+        })
+        .await;
+    }
+
+    #[cfg(test)]
+    async fn run_twitch_with_endpoint(
+        self: &Arc<Self>,
+        url: &str,
+        video_id: &str,
+        login: &str,
+        timing: crate::twitch::irc::IrcTiming,
+    ) {
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
+        let mut order: VecDeque<Arc<str>> = VecDeque::new();
+        let mut pending: HashSet<Arc<str>> = HashSet::new();
+        crate::twitch::irc::run_irc_with_endpoint(url, login, video_id, timing, |update| {
+            self.handle_twitch_update(video_id, update, &mut seen, &mut order, &mut pending);
+        })
+        .await;
+    }
+
+    fn handle_twitch_update(
+        &self,
+        video_id: &str,
+        update: crate::twitch::irc::IrcUpdate,
+        seen: &mut HashSet<Arc<str>>,
+        order: &mut VecDeque<Arc<str>>,
+        pending: &mut HashSet<Arc<str>>,
+    ) {
+        match update {
+            crate::twitch::irc::IrcUpdate::Events(raw_events) => {
+                // matcher はバッチごとに取り直し、フィルタ変更を走行中にも反映する。
+                let matcher = self.ng.get();
+                pending.clear();
+                let events = filter_and_dedup_events(&matcher, raw_events, seen, pending);
+                if !events.is_empty() {
+                    commit_pending(seen, order, pending);
+                    emit_event(self.events.as_ref(), AppEvent::ChatMessage(events));
+                } else {
+                    pending.clear();
+                }
+            }
+            crate::twitch::irc::IrcUpdate::Status { level, message } => {
+                self.status(Some(video_id), level, &message);
             }
         }
     }

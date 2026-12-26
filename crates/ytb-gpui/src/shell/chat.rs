@@ -333,9 +333,7 @@ impl ShellView {
             self.cleanup_chat_panel(instance_id, Some(&prev_vid), cx);
         }
 
-        if ytb_core::model::service_kind_for_media_id(&target_vid)
-            != Some(ytb_core::model::ServiceKind::YouTube)
-        {
+        if !ytb_core::model::supports_live_chat(&target_vid) {
             self.push_toast(
                 t_fmt(
                     self.lang,
@@ -405,9 +403,7 @@ impl ShellView {
                 return;
             }
         };
-        if ytb_core::model::service_kind_for_media_id(&vid)
-            != Some(ytb_core::model::ServiceKind::YouTube)
-        {
+        if !ytb_core::model::supports_live_chat(&vid) {
             self.push_toast(
                 t_fmt(
                     self.lang,
@@ -1246,5 +1242,34 @@ mod tests {
             multi_groups.get("vidB"),
             Some(&vec!["b1".to_string(), "b2".to_string()])
         );
+    }
+
+    /// CH-12: コロンを含む `tw:live:<login>` でもポップアップ登録・イベントグルーピングが正常に機能する。
+    #[test]
+    fn ch_12_twitch_live_colon_id_popup_commit_and_grouping() {
+        let mut opening = HashSet::from(["tw:live:shroud".to_string()]);
+        let popups: Mutex<HashMap<String, u32>> = Mutex::new(HashMap::new());
+        let outcome = commit_chat_popup_open(&mut opening, &popups, "tw:live:shroud", 42, true);
+        assert_eq!(outcome, PopupOpenCommitOutcome::Registered);
+        assert_eq!(popups.lock().unwrap().get("tw:live:shroud"), Some(&42));
+        assert!(popups.lock().unwrap().remove("tw:live:shroud").is_some());
+
+        let events = vec![
+            make_chat_event("tw:live:shroud", "t1"),
+            make_chat_event("jNQXAC9IVRw", "y1"),
+            make_chat_event("tw:live:shroud", "t2"),
+        ];
+        let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+        for_each_chat_event_group(events, |vid, evs| {
+            groups.insert(
+                vid.to_string(),
+                evs.iter().map(|e| e.item_id.clone()).collect(),
+            );
+        });
+        assert_eq!(
+            groups.get("tw:live:shroud"),
+            Some(&vec!["t1".to_string(), "t2".to_string()])
+        );
+        assert_eq!(groups.get("jNQXAC9IVRw"), Some(&vec!["y1".to_string()]));
     }
 }

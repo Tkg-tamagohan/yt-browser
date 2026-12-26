@@ -73,6 +73,32 @@ pub(crate) fn commit_pending(
     }
 }
 
+/// 既に正規化済みの [`ChatEvent`] 列（Twitch IRC 等）に重複除去・NG・ハイライト判定を適用する。
+/// 削除イベント（`ChatKind::Deleted`）は `message` が対象 ID のため NG/HL 判定の対象外とする。
+pub(crate) fn filter_and_dedup_events(
+    matcher: &Matcher,
+    events: Vec<ChatEvent>,
+    seen: &HashSet<Arc<str>>,
+    pending: &mut HashSet<Arc<str>>,
+) -> Vec<ChatEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    for mut e in events {
+        if !e.item_id.is_empty() {
+            let id = e.item_id.as_str();
+            if seen.contains(id) || pending.contains(id) {
+                continue;
+            }
+            pending.insert(Arc::from(id));
+        }
+        if e.kind != ChatKind::Deleted {
+            e.ng = is_ng(matcher, &e);
+            e.hl = is_hl(matcher, &e);
+        }
+        out.push(e);
+    }
+    out
+}
+
 /// アクションから取り出した処理対象。`Item` は renderer を含む
 /// `{<name>Renderer: {...}}` 形の値オブジェクト、`Deleted` は削除対象 ID。
 /// `offset_ms` はリプレイの動画内時刻（`videoOffsetTimeMsec`）、ライブでは None。
