@@ -4,7 +4,9 @@
 use crate::db::Db;
 use crate::innertube::InnerTube;
 use crate::metaresolve::MetaResolver;
-use crate::model::{Playlist, PlaylistQueueState, QueueItem, QueueSnapshot, VideoRef};
+use crate::model::{
+    MediaId, Playlist, PlaylistQueueState, QueueItem, QueueSnapshot, ServiceKind, VideoRef,
+};
 use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::ytapi::{QuotaBucket, YtApi};
 
@@ -159,6 +161,14 @@ pub async fn fetch_video_meta(
     ytapi: &YtApi,
     innertube: &InnerTube,
 ) -> Result<Option<VideoRef>, WorkflowError> {
+    let trimmed = video_id.trim();
+    if MediaId::parse(trimmed)
+        .or_else(|| MediaId::parse_url(trimmed))
+        .is_some_and(|m| m.service() != ServiceKind::YouTube)
+        || trimmed.starts_with("tw:")
+    {
+        return Ok(None);
+    }
     if ytapi.can_use(QuotaBucket::Shared) {
         match ytapi.videos_list(&[video_id]).await {
             Ok(mut map) => {
@@ -377,5 +387,62 @@ mod tests {
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0].video_id, "dQw4w9WgXcQ");
         assert_eq!(stored[1].video_id, "jNQXAC9IVRw");
+    }
+
+    /// WFQ-04: Twitch メディアは `video_meta_resolve` / `fetch_video_meta` で
+    /// YouTube 外部呼び出しを発火せず `Ok(None)` を返す。
+    #[tokio::test]
+    async fn wfq_04_twitch_skips_youtube_video_meta_resolve() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let ytapi = YtApi::with_test_base_url(
+            Some("dummy-api-key-for-unit-test".to_string()),
+            format!("http://{addr}"),
+        );
+        assert!(ytapi.can_use(QuotaBucket::Shared));
+        let tube = InnerTube::with_test_urls(
+            format!("http://{addr}/watch"),
+            format!("http://{addr}/api"),
+            Duration::from_secs(2),
+        );
+
+        for input in [
+            "tw:live:shroud",
+            "tw:vod:123456789",
+            "tw:clip:FunSlug-1",
+            "https://www.twitch.tv/shroud",
+        ] {
+            assert!(video_meta_resolve(input, &ytapi, &tube)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(fetch_video_meta(input, &ytapi, &tube)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        for raw in [
+            "  tw:vod:123456789  ",
+            "  https://www.twitch.tv/videos/123456789  ",
+            "tw:live:BAD",
+        ] {
+            assert!(fetch_video_meta(raw, &ytapi, &tube)
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
     }
 }

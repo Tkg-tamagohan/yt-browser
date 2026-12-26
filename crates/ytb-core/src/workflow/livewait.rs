@@ -3,7 +3,9 @@
 use crate::db::Db;
 use crate::innertube::InnerTube;
 use crate::livewait::{classify_broadcast, emit_changed, epoch_ms, LiveWaitPoller, WaitBroadcast};
-use crate::model::{BroadcastStatus, LiveWait, LiveWaitAddOutcome, VideoRef};
+use crate::model::{
+    service_kind_for_media_id, BroadcastStatus, LiveWait, LiveWaitAddOutcome, ServiceKind, VideoRef,
+};
 use crate::ports::EventSink;
 use crate::ytapi::{QuotaBucket, YtApi};
 
@@ -57,6 +59,11 @@ pub async fn live_wait_add(
     event_sink: &dyn EventSink,
 ) -> Result<LiveWaitAddOutcome, WorkflowError> {
     let video_id = parse_video_id(&video.video_id)?;
+    if service_kind_for_media_id(&video_id) != Some(ServiceKind::YouTube) {
+        return Err(WorkflowError::invalid_input(
+            "YouTube 以外のライブ待機は未対応です",
+        ));
+    }
     let too_long =
         |s: &Option<String>| s.as_deref().unwrap_or("").chars().count() > MAX_WAIT_TEXT_LEN;
     if video.title.chars().count() > MAX_WAIT_TEXT_LEN
@@ -223,5 +230,57 @@ mod tests {
 
         yt_srv.abort();
         tube_srv.abort();
+    }
+
+    /// WFL-02: Twitch メディアは `live_wait_add` で YouTube 外部呼び出しを発火せず拒否する。
+    #[tokio::test]
+    async fn wfl_02_live_wait_add_rejects_twitch_without_network() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let db = Db::connect_in_memory().unwrap();
+        let ytapi = Arc::new(YtApi::with_test_base_url(
+            Some("dummy-api-key-for-unit-test".to_string()),
+            format!("http://{addr}"),
+        ));
+        let tube = Arc::new(InnerTube::with_test_urls(
+            format!("http://{addr}/watch"),
+            format!("http://{addr}/api"),
+            Duration::from_secs(2),
+        ));
+        let events = Arc::new(crate::ports::NoopEventSink);
+        let poller = LiveWaitPoller::new_test(db.clone(), Arc::clone(&ytapi), Arc::clone(&tube));
+
+        for input in [
+            "tw:live:shroud",
+            "tw:vod:123456789",
+            "tw:clip:FunSlug-1",
+            "https://www.twitch.tv/shroud",
+        ] {
+            let video = VideoRef {
+                video_id: input.to_string(),
+                title: "Twitch".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            };
+            let err = live_wait_add(video, &db, &ytapi, &tube, &poller, events.as_ref())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, WorkflowError::InvalidInput(_)));
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
     }
 }

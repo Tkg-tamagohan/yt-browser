@@ -46,6 +46,13 @@ pub fn player_card_display_changed(prev: &PlayerState, next: &PlayerState) -> bo
         || prev.is_live != next.is_live
 }
 
+/// Twitch ライブまたは配信中 Twitch VOD などブックマーク不可な再生状態かを返す。
+pub fn is_bookmark_blocked_for_player(video_id: &str, is_live: bool) -> bool {
+    ytb_core::model::MediaId::parse(video_id).is_some_and(|id| {
+        id.is_live_id() || (id.service() == ytb_core::model::ServiceKind::Twitch && is_live)
+    })
+}
+
 /// ブックマーク追加クリック時点で対象 `video_id` に一致するカードの最新再生位置を返す（`GPUI-NEW-01`）。
 ///
 /// 描画時の再生位置キャプチャを撤去したため、終了済みカードや別動画へ切り替わったカードでの誤登録を防ぐ。
@@ -54,7 +61,10 @@ pub fn resolve_bookmark_position_for_card(
     expected_video_id: &str,
 ) -> Option<f64> {
     state
-        .filter(|st| st.video_id == expected_video_id)
+        .filter(|st| {
+            st.video_id == expected_video_id
+                && !is_bookmark_blocked_for_player(&st.video_id, st.is_live)
+        })
         .map(|st| st.position)
 }
 
@@ -448,5 +458,34 @@ mod tests {
             None
         );
         assert_eq!(resolve_bookmark_position_for_card(Some(&state), ""), None);
+
+        // Twitch ライブおよび配信中 VOD はブックマーク対象外、アーカイブ VOD は許可
+        let mut tw_live = sample_player_state(true, PlayStatus::Playing);
+        tw_live.video_id = "tw:live:shroud".to_string();
+        tw_live.position = 50.0;
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&tw_live), "tw:live:shroud"),
+            None
+        );
+
+        let mut tw_vod_live = sample_player_state(true, PlayStatus::Playing);
+        tw_vod_live.video_id = "tw:vod:123456789".to_string();
+        tw_vod_live.position = 50.0;
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&tw_vod_live), "tw:vod:123456789"),
+            None
+        );
+
+        let mut tw_vod_arch = sample_player_state(false, PlayStatus::Playing);
+        tw_vod_arch.video_id = "tw:vod:123456789".to_string();
+        tw_vod_arch.position = 50.0;
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&tw_vod_arch), "tw:vod:123456789"),
+            Some(50.0)
+        );
+        assert!(is_bookmark_blocked_for_player("tw:live:shroud", false));
+        assert!(is_bookmark_blocked_for_player("tw:vod:123456789", true));
+        assert!(!is_bookmark_blocked_for_player("tw:vod:123456789", false));
+        assert!(!is_bookmark_blocked_for_player("jNQXAC9IVRw", true));
     }
 }

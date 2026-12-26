@@ -19,6 +19,11 @@ pub fn chat_start(
     poller: &Arc<ChatPoller>,
 ) -> Result<String, WorkflowError> {
     let id = parse_video_id(video_id)?;
+    if crate::model::service_kind_for_media_id(&id) != Some(crate::model::ServiceKind::YouTube) {
+        return Err(WorkflowError::invalid_input(
+            "YouTube 以外のライブチャットは未対応です",
+        ));
+    }
     poller.acquire(&id, &panel_consumer(instance_id), instance_id);
     Ok(id)
 }
@@ -64,6 +69,11 @@ where
     F: FnOnce(u32, &str) -> bool,
 {
     let id = parse_video_id(video_id)?;
+    if crate::model::service_kind_for_media_id(&id) != Some(crate::model::ServiceKind::YouTube) {
+        return Err(WorkflowError::invalid_input(
+            "YouTube 以外のライブチャットは未対応です",
+        ));
+    }
     if !has_matching_player(instance_id, &id) {
         return Err(WorkflowError::invalid_input(
             "戻り先のプレイヤーが見つかりません（終了済みか別の動画を再生中です）",
@@ -236,5 +246,31 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&rst).expect("serialize ChatReset"))
                 .expect("deserialize ChatReset");
         assert_eq!(rst_back, rst);
+    }
+
+    /// WCH-04: Twitch メディアは YouTube ライブチャット開始・復帰を拒否し、`chat_stop` は安全に no-op になる。
+    #[tokio::test]
+    async fn wch_04_chat_start_and_return_reject_twitch_without_acquiring() {
+        let (poller, _players) = test_poller_and_players();
+
+        for input in [
+            "tw:live:shroud",
+            "tw:vod:123456789",
+            "tw:clip:FunSlug-1",
+            "https://www.twitch.tv/shroud",
+        ] {
+            let err = chat_start(input, Some(1), &poller).unwrap_err();
+            assert!(matches!(err, WorkflowError::InvalidInput(_)));
+
+            let ret_err =
+                chat_popup_return_prepare_with(input, 1, &poller, |_, _| true).unwrap_err();
+            assert!(matches!(ret_err, WorkflowError::InvalidInput(_)));
+
+            chat_stop(input, Some(1), &poller).expect("chat_stop stays safe for twitch");
+        }
+
+        assert_eq!(poller.consumer_count("tw:live:shroud"), 0);
+        assert_eq!(poller.consumer_count("tw:vod:123456789"), 0);
+        assert_eq!(poller.consumer_count("tw:clip:FunSlug-1"), 0);
     }
 }

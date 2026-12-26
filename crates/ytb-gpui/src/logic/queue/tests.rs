@@ -260,6 +260,18 @@ fn ql_05_standalone_loop_uid_rearm_pending_and_fallback_title() {
     let fx_second = store.on_player_media_title("vidFall0001", "Another Title");
     assert!(fx_second.persist_jobs.is_empty());
     assert_eq!(store.meta_of("vidFall0001").title, "Real Video Title");
+
+    // 外部 mpv の Twitch URL 末尾片（raw_part）は仮タイトル扱いとし、後着の実タイトルで上書きできる
+    store.queue_add(&vref("tw:vod:123456789", "")).unwrap();
+    assert!(is_fallback_title("123456789", "tw:vod:123456789"));
+    assert!(is_fallback_title("shroud", "tw:live:shroud"));
+    assert!(is_fallback_title("FunSlug-1", "tw:clip:FunSlug-1"));
+    let fx_tw_prov = store.on_player_media_title("tw:vod:123456789", "123456789");
+    assert!(fx_tw_prov.persist_jobs.is_empty());
+    assert_eq!(store.meta_of("tw:vod:123456789").title, "tw:vod:123456789");
+    let fx_tw_real = store.on_player_media_title("tw:vod:123456789", "Real VOD Title");
+    assert_eq!(fx_tw_real.persist_jobs.len(), 1);
+    assert_eq!(store.meta_of("tw:vod:123456789").title, "Real VOD Title");
 }
 
 /// QL-06: `begin_import_queue_guard` / `end_import_queue_guard` / `prepare_refresh_queues`（FR-94）。

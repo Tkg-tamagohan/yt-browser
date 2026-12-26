@@ -8,14 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{AppContext, Context, SharedString};
-use ytb_core::model::{normalize_video_id, PlayerAction, PlayerState};
+use ytb_core::model::{parse_start_seconds, MediaId, PlayerAction, PlayerState};
 use ytb_core::workflow;
 
 use crate::components::related_panel::RelatedPanelState;
 use crate::components::seek_bar::{SeekBar, SeekBarEvent};
 use crate::components::toast::{ToastAction, ToastKind};
 use crate::i18n::{t, t_fmt};
-use crate::logic::deeplink::parse_time_param_from_str;
 use crate::logic::format::fmt_duration;
 use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
 use crate::logic::player::{player_card_display_changed, player_state_unchanged};
@@ -40,7 +39,7 @@ impl ShellView {
         }
         // 入力の動画 ID が既存の resume_hint と一致しなくなったらデバウンス完了を待たず即クリアする
         if let Some(hint) = &self.resume_hint {
-            if normalize_video_id(&query).as_deref() != Some(hint.video_id.as_str()) {
+            if workflow::parse_video_id(&query).ok().as_deref() != Some(hint.video_id.as_str()) {
                 self.resume_hint = None;
                 cx.notify();
             }
@@ -70,11 +69,16 @@ impl ShellView {
     }
 
     fn fetch_resume_hint(&mut self, req: u64, query: String, cx: &mut Context<Self>) {
-        let Some(video_id) = normalize_video_id(&query) else {
+        let Some(video_id) = workflow::parse_video_id(&query).ok() else {
             self.resume_hint = None;
             cx.notify();
             return;
         };
+        if MediaId::parse(&video_id).is_some_and(|m| m.is_live_id()) {
+            self.resume_hint = None;
+            cx.notify();
+            return;
+        }
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -104,15 +108,20 @@ impl ShellView {
         if query.is_empty() {
             return;
         }
-        let query_video_id = normalize_video_id(&query);
-        let resume_pos_if_applied = if resume && parse_time_param_from_str(&query).is_none() {
-            self.resume_hint
-                .as_ref()
-                .filter(|h| query_video_id.as_deref() == Some(h.video_id.as_str()))
-                .map(|h| h.position_sec as f64)
-        } else {
-            None
-        };
+        let query_video_id = workflow::parse_video_id(&query).ok();
+        let is_live_id = query_video_id
+            .as_deref()
+            .and_then(MediaId::parse)
+            .is_some_and(|m| m.is_live_id());
+        let resume_pos_if_applied =
+            if resume && !is_live_id && parse_start_seconds(&query).is_none() {
+                self.resume_hint
+                    .as_ref()
+                    .filter(|h| query_video_id.as_deref() == Some(h.video_id.as_str()))
+                    .map(|h| h.position_sec as f64)
+            } else {
+                None
+            };
         let players = Arc::clone(&self.players);
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
@@ -176,7 +185,18 @@ impl ShellView {
 
         let mut need_channel_fetch = false;
         let mut need_desc_fetch = false;
+        let mut need_related_prune = false;
         let mut prev_video_for_chat: Option<String> = None;
+        let media_id = ytb_core::model::MediaId::parse(&video_id);
+        // Twitch は workflow::channel::playing_channel 側で外部 YouTube 解決を抑止し、
+        // ローカル DB にある既存 channel_title のみ返すため取得自体は起動する。
+        let need_channel_lookup = media_id.is_some();
+        let supports_desc_resolve = media_id
+            .as_ref()
+            .is_some_and(|m| m.capabilities().supports_video_desc_resolve);
+        let supports_related_resolve = media_id
+            .as_ref()
+            .is_some_and(|m| m.capabilities().supports_innertube_related);
 
         let (is_new_card, display_changed) = if let Some(entry) = self.cards.get_mut(&instance_id) {
             if player_state_unchanged(&entry.state, &state) {
@@ -230,10 +250,26 @@ impl ShellView {
                 entry.channel_video_id = video_id.clone();
                 entry.channel = None;
                 entry.subscribing = false;
-                need_channel_fetch = true;
+                need_channel_fetch = need_channel_lookup;
             }
             if entry.desc_open && entry.desc_video_id != video_id {
-                need_desc_fetch = true;
+                if supports_desc_resolve {
+                    need_desc_fetch = true;
+                } else {
+                    entry.desc_req = entry.desc_req.saturating_add(1);
+                    entry.desc_loading = false;
+                    entry.desc_text = None;
+                    entry.desc_parsed = None;
+                    entry.desc_error = None;
+                    entry.desc_video_id = video_id.clone();
+                }
+            }
+            if video_changed && entry.related.open && !supports_related_resolve {
+                entry.related.generation = entry.related.generation.wrapping_add(1);
+                entry.related.loading = false;
+                entry.related.items.clear();
+                entry.related.prefetch_guard.clear();
+                need_related_prune = true;
             }
             (false, display_changed)
         } else {
@@ -291,7 +327,7 @@ impl ShellView {
                     related: RelatedPanelState::new_with_scrollbar(cx),
                 },
             );
-            need_channel_fetch = true;
+            need_channel_fetch = need_channel_lookup;
             if !self.audio_devices_loaded && !self.audio_devices_loading {
                 self.refresh_audio_devices(cx);
             }
@@ -308,6 +344,10 @@ impl ShellView {
         let chat_panel_changed = had_panel != self.chat_panels.contains_key(&instance_id);
         if prev_video_for_chat.is_some() {
             self.close_play_dropdown_for_instance(instance_id, cx);
+        }
+        if need_related_prune {
+            self.close_context_menu_if_source_card(instance_id, cx);
+            self.prune_shortcut_selection();
         }
 
         if need_channel_fetch {

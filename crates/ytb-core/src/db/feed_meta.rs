@@ -77,9 +77,10 @@ impl Db {
                         (kind_state <> 1)      AS needs_kind,
                         (description IS NULL)  AS needs_desc
                    FROM videos
-                  WHERE kind_state <> 1
-                     OR (published_at IS NULL AND meta_checked = 0)
-                     OR description IS NULL
+                  WHERE video_id NOT GLOB 'tw:*'
+                    AND (kind_state <> 1
+                         OR (published_at IS NULL AND meta_checked = 0)
+                         OR description IS NULL)
                   ORDER BY first_seen_at DESC, video_id
                   LIMIT ?1",
             )?;
@@ -299,7 +300,8 @@ impl Db {
                         CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
                    FROM videos
                   WHERE ingested = 1
-                    AND broadcast_state IN ('live', 'upcoming')",
+                    AND broadcast_state IN ('live', 'upcoming')
+                    AND video_id NOT GLOB 'tw:*'",
             )?;
             let mut rows = stmt.query([])?;
             let mut tier1: Vec<BroadcastRefreshTarget> = Vec::new();
@@ -370,7 +372,8 @@ impl Db {
                         CAST(strftime('%s', first_seen_at) AS INTEGER) * 1000 AS first_seen_ms
                    FROM videos
                   WHERE ingested = 1
-                    AND broadcast_state IN ('live', 'upcoming')",
+                    AND broadcast_state IN ('live', 'upcoming')
+                    AND video_id NOT GLOB 'tw:*'",
             )?;
             let mut rows = stmt.query([])?;
             let mut min_delay: Option<i64> = None;

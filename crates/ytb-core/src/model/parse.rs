@@ -102,7 +102,7 @@ pub fn normalize_video_id(input: &str) -> Option<String> {
 /// YouTube URL の開始位置指定（`t=` / `start=` パラメータ）を秒へ変換する。
 /// 受理する形式: `2630`、`2630s`、`1h2m3s`、`2m5s`、`90m` のような h/m/s 接尾辞付き
 /// または素の秒数。非 YouTube URL やパラメータ無しの入力は None。
-pub fn parse_start_seconds(input: &str) -> Option<f64> {
+pub(super) fn parse_youtube_start_seconds(input: &str) -> Option<f64> {
     let input = input.trim();
     if input.chars().any(|c| c.is_control()) {
         return None;

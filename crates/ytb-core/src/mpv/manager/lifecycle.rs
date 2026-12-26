@@ -118,8 +118,9 @@ impl PlayerManager {
             start_sec,
             ytdl_format: ytdl_format.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string()),
             ytdlp_path,
-            // PO Token（FR-86、仕様決定 DK）。起動引数へ載せるため
-            // 変更は次回の再生開始から有効（ytdlp.path と同じ有効化経路）
+            // PO Token（FR-86、仕様決定 DK）。ここでは生値を保持し、
+            // 起動引数構築・適用状態記録・先読み時にサービス能力で抑止する
+            // （Twitch 起動→YouTube 連続再生→respawn で失われないようにする）。
             po_token: crate::yt::po_token_setting(&self.db),
             js_runtime_deno,
             wheel_script,

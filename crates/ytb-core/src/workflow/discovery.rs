@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::db::Db;
 use crate::filter::{Matcher, NgMatcher};
 use crate::innertube::InnerTube;
-use crate::model::{is_channel_id, SearchPage, SearchResult};
+use crate::model::{is_channel_id, MediaId, SearchPage, SearchResult};
 use crate::yt::{self, YtDlpResolver};
 use crate::ytapi::{QuotaBucket, YtApi, YtVideoItem, SEARCH_MAX_PAGES_PER_CALL, VIDEOS_BATCH_MAX};
 
@@ -266,6 +266,14 @@ pub async fn fetch_description(
     ytapi: &YtApi,
     innertube: &InnerTube,
 ) -> Result<String, WorkflowError> {
+    let trimmed = video_id.trim();
+    if MediaId::parse(trimmed)
+        .or_else(|| MediaId::parse_url(trimmed))
+        .is_some_and(|m| !m.capabilities().supports_video_desc_resolve)
+        || trimmed.starts_with("tw:")
+    {
+        return Ok(String::new());
+    }
     if ytapi.can_use(QuotaBucket::Shared) {
         match ytapi.videos_list(&[video_id]).await {
             Ok(mut map) => {
@@ -299,6 +307,9 @@ pub async fn get_related(
     ng: &NgMatcher,
 ) -> Result<Vec<SearchResult>, WorkflowError> {
     let video_id = parse_video_id(video_id)?;
+    if MediaId::parse(&video_id).is_some_and(|m| !m.capabilities().supports_innertube_related) {
+        return Ok(Vec::new());
+    }
     let mut results = innertube.related(&video_id).await?;
     let blocked = run_db(db, |db| Ok(db.blocked_ids()?)).await?;
     let matcher = ng.get();
@@ -606,6 +617,61 @@ mod tests {
             created_at: String::new(),
         };
 
+        srv.abort();
+    }
+
+    /// WFD-05: Twitch メディアは概要欄・関連動画取得で YouTube 外部呼び出しを行わず空を返す。
+    #[tokio::test]
+    async fn wfd_05_twitch_skips_youtube_description_and_related() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let db = Db::connect_in_memory().unwrap();
+        let events = Arc::new(NoopEventSink);
+        let ng = NgMatcher::new(db.clone(), events);
+        let ytapi = YtApi::with_test_base_url(
+            Some("dummy-api-key-for-unit-test".to_string()),
+            format!("http://{addr}"),
+        );
+        assert!(ytapi.can_use(QuotaBucket::Shared));
+        let tube = InnerTube::with_test_urls(
+            format!("http://{addr}/watch"),
+            format!("http://{addr}/api"),
+            Duration::from_secs(2),
+        );
+
+        for input in [
+            "tw:live:shroud",
+            "tw:vod:123456789",
+            "tw:clip:FunSlug-1",
+            "https://www.twitch.tv/shroud",
+        ] {
+            assert_eq!(fetch_description(input, &ytapi, &tube).await.unwrap(), "");
+            assert_eq!(get_description(input, &ytapi, &tube).await.unwrap(), "");
+            assert!(get_related(input, &db, &tube, &ng)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        // 前後空白付きおよび不正 `tw:` プレフィックスでも外部呼び出しを発火しない。
+        for raw in [
+            "  tw:live:shroud  ",
+            "  https://www.twitch.tv/shroud  ",
+            "tw:live:BAD",
+        ] {
+            assert_eq!(fetch_description(raw, &ytapi, &tube).await.unwrap(), "");
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
         srv.abort();
     }
 }

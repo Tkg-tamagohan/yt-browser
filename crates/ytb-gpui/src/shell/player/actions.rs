@@ -458,13 +458,20 @@ impl ShellView {
         let Some(entry) = self.cards.get_mut(&instance_id) else {
             return;
         };
+        let supports_desc = ytb_core::model::MediaId::parse(&video_id)
+            .is_some_and(|m| m.capabilities().supports_video_desc_resolve);
         entry.desc_req = entry.desc_req.saturating_add(1);
         let req = entry.desc_req;
-        entry.desc_loading = true;
         entry.desc_text = None;
         entry.desc_parsed = None;
         entry.desc_error = None;
         entry.desc_video_id = video_id.clone();
+        if !supports_desc {
+            entry.desc_loading = false;
+            cx.notify();
+            return;
+        }
+        entry.desc_loading = true;
 
         let ytapi = Arc::clone(&self.ytapi);
         let innertube = Arc::clone(&self.innertube);

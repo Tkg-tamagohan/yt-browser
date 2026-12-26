@@ -334,6 +334,10 @@ pub fn render_feed_row(
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
+            service_badge: crate::components::video_row::service_badge_for_video_id(
+                &item.video_id,
+                lang,
+            ),
             metrics: ctx.metrics,
             theme,
         },

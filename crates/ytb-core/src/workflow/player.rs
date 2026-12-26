@@ -32,6 +32,7 @@ pub fn resolve_playback_start_sec(
         validate_explicit_start(start_sec)?.or_else(|| parse_start_seconds(video_id));
     match explicit_start {
         Some(sec) => Ok(sec),
+        None if crate::model::MediaId::parse(&id).is_some_and(|m| m.is_live_id()) => Ok(0.0),
         None if resume => Ok(db
             .history_get(&id)?
             .filter(|h| !h.completed)
@@ -195,5 +196,33 @@ mod tests {
             other => panic!("BackendNotFound を期待したが {other:?} を受け取った"),
         }
         assert!(players.list().is_empty());
+    }
+
+    #[test]
+    fn resolve_playback_start_sec_never_resumes_twitch_live_row() {
+        let db = Db::connect_in_memory().unwrap();
+        db.history_upsert("tw:live:shroud").unwrap();
+        db.with_exclusive_conn(|conn| {
+            conn.execute(
+                "UPDATE watch_history SET position_sec = 420, completed = 0 WHERE video_id = 'tw:live:shroud'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            resolve_playback_start_sec("tw:live:shroud", true, None, &db).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            resolve_playback_start_sec(
+                "https://www.twitch.tv/videos/123456789?t=1h2m3s",
+                true,
+                None,
+                &db
+            )
+            .unwrap(),
+            3723.0
+        );
     }
 }

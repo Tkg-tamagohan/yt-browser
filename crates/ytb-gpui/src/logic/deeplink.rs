@@ -396,4 +396,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn dl_twitch_urls_dispatch_for_play_and_queue() {
+        let mut dedup = SeqDeduper::default();
+        assert_eq!(
+            plan_open_url_dispatch(
+                &mut dedup,
+                1,
+                "yt-browser://open?url=https%3A%2F%2Fwww.twitch.tv%2Fvideos%2F123456%3Ft%3D1m30s",
+                true
+            ),
+            OpenUrlDispatch::PlayVideo {
+                video_id: "tw:vod:123456".to_string(),
+                start_sec: Some(90.0),
+            }
+        );
+        assert_eq!(
+            plan_open_url_dispatch(
+                &mut dedup,
+                2,
+                "yt-browser://queue?url=https%3A%2F%2Fclips.twitch.tv%2FSampleSlug",
+                true
+            ),
+            OpenUrlDispatch::DispatchQueueTarget(OpenTarget::Queue {
+                video_id: "tw:clip:SampleSlug".to_string(),
+            })
+        );
+    }
 }

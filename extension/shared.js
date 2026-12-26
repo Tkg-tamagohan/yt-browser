@@ -4,6 +4,136 @@
 // DOM・chrome API に触れない純粋関数だけを置く
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+// ytb-core/src/model/service.rs（MAX_TWITCH_*）と同期（CWE-20 / CWE-400 対策）
+const TWITCH_LOGIN_RE = /^[A-Za-z0-9_]{1,64}$/;
+const TWITCH_VOD_RE = /^[0-9]{1,32}$/;
+const TWITCH_CLIP_RE = /^[A-Za-z0-9_-]{1,128}$/;
+// ytb-core/src/model/service.rs・ytb-player/src/session/media_load.rs と同期
+const TWITCH_RESERVED_PATHS = new Set([
+  "directory",
+  "downloads",
+  "settings",
+  "search",
+  "subscriptions",
+  "inventory",
+  "wallet",
+  "drops",
+  "p",
+  "u",
+  "popout",
+  "videos",
+  "clip",
+  "clips",
+  "embed",
+  "following",
+  "browse",
+  "dashboard",
+  "moderator",
+  "login",
+  "signup",
+  "logout",
+  "activate",
+  "payments",
+  "friends",
+  "messages",
+  "turbo",
+  "prime",
+  "jobs",
+  "store",
+  "team",
+  "collections",
+  "subs",
+  "security",
+]);
+const CLIPS_RESERVED_PATHS = new Set([
+  "embed",
+  "create",
+  "directory",
+  "settings",
+  "search",
+  "login",
+  "signup",
+  "logout",
+]);
+
+function parseHttpUrlHostAndPath(rawUrl) {
+  if (typeof rawUrl !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(rawUrl)) {
+    return null;
+  }
+  const lower = rawUrl.toLowerCase();
+  let rest;
+  if (lower.startsWith("https://")) {
+    rest = rawUrl.slice(8);
+  } else if (lower.startsWith("http://")) {
+    rest = rawUrl.slice(7);
+  } else {
+    return null;
+  }
+  const endMatch = rest.search(/[\/\\?#]/);
+  const end = endMatch === -1 ? rest.length : endMatch;
+  const authority = rest.slice(0, end);
+  if (!authority || authority.includes("@")) {
+    return null;
+  }
+  const colonIdx = authority.indexOf(":");
+  const hostRaw = colonIdx === -1 ? authority : authority.slice(0, colonIdx);
+  if (colonIdx !== -1) {
+    const portStr = authority.slice(colonIdx + 1);
+    if (!/^[0-9]+$/.test(portStr)) return null;
+    const portNum = Number(portStr);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return null;
+    }
+  }
+  const host = hostRaw.replace(/\.+$/, "").toLowerCase();
+  if (!host || !/^[a-z0-9.-]+$/.test(host)) {
+    return null;
+  }
+  const path = rest.slice(end).split(/[?#]/, 1)[0] ?? "";
+  return { host, path };
+}
+
+function isValidTwitchLogin(login) {
+  return (
+    TWITCH_LOGIN_RE.test(login) &&
+    !TWITCH_RESERVED_PATHS.has(login.toLowerCase())
+  );
+}
+
+function isTwitchVideoUrl(rawUrl) {
+  const parsed = parseHttpUrlHostAndPath(rawUrl);
+  if (!parsed) return false;
+  const { host, path } = parsed;
+  const pathNoTrailing = path.endsWith("/") ? path.slice(0, -1) : path;
+  if (!pathNoTrailing.startsWith("/")) return false;
+  const segments = pathNoTrailing.slice(1).split("/");
+  if (segments.some((s) => s.length === 0)) return false;
+
+  if (
+    host === "twitch.tv" ||
+    host === "www.twitch.tv" ||
+    host === "m.twitch.tv"
+  ) {
+    if (segments.length === 1) {
+      return isValidTwitchLogin(segments[0]);
+    }
+    if (segments.length === 2 && segments[0] === "videos") {
+      return TWITCH_VOD_RE.test(segments[1]);
+    }
+    if (segments.length === 3 && segments[1] === "clip") {
+      return isValidTwitchLogin(segments[0]) && TWITCH_CLIP_RE.test(segments[2]);
+    }
+    return false;
+  }
+  if (host === "clips.twitch.tv") {
+    return (
+      segments.length === 1 &&
+      TWITCH_CLIP_RE.test(segments[0]) &&
+      !CLIPS_RESERVED_PATHS.has(segments[0].toLowerCase())
+    );
+  }
+  return false;
+}
 
 /**
  * アクション別のスキームプレフィックス（native_host.rs の scheme_prefix と揃える）
@@ -13,11 +143,15 @@ export function schemePrefix(action) {
 }
 
 /**
- * 対象 URL の種別: 動画（watch / youtu.be / shorts / live）は "video"、
- * プレイリスト（/playlist?list=）は "playlist"、対象外は null。
+ * 対象 URL の種別: 動画（YouTube watch / youtu.be / shorts / live、
+ * Twitch ライブ / VOD / クリップ）は "video"、
+ * プレイリスト（YouTube /playlist?list=）は "playlist"、対象外は null。
  * watch+list 複合は動画として扱う（アプリ側の classifyTarget と揃える）
  */
 export function classifyKind(url) {
+  if (isTwitchVideoUrl(url)) {
+    return "video";
+  }
   let u;
   try {
     u = new URL(url);

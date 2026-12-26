@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 mod export;
 mod parse;
+mod service;
 #[cfg(test)]
 mod tests;
 
@@ -15,10 +16,17 @@ pub use export::{
 };
 pub use parse::{
     classify_broadcast_meta, classify_kind, is_channel_id, is_playlist_source_id,
-    normalize_video_id, parse_channel_ref, parse_start_seconds, parse_time_value, BroadcastStatus,
-    ChannelRef, MetaSnapshot,
+    normalize_video_id, parse_channel_ref, parse_time_value, BroadcastStatus, ChannelRef,
+    MetaSnapshot,
 };
 pub use parse::{is_video_id, MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN};
+pub use service::{
+    is_allowed_thumbnail_url, is_twitch_fallback_title, is_valid_channel_key, is_valid_media_id,
+    parse_start_seconds, parse_twitch_start_seconds, parse_twitch_url,
+    sanitize_media_title_for_video, service_kind_for_media_id, watch_url_for_id, ChannelKey,
+    MediaId, ServiceCapabilities, ServiceKind, MAX_TWITCH_CLIP_SLUG_LEN, MAX_TWITCH_LOGIN_LEN,
+    MAX_TWITCH_NUMERIC_ID_LEN,
+};
 
 /// `db_status` コマンドの戻り値。DB の生存確認に使う。
 #[derive(Debug, Serialize)]

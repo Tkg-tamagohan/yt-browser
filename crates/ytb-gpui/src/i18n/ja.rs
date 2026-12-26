@@ -122,6 +122,15 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     ("player.failed.reason.unavailable", "利用不可または削除済み"),
     ("player.failed.reason.membersOnly", "メンバー限定動画"),
     ("player.failed.reason.upcoming", "公開前のプレミア・待機枠"),
+    ("player.failed.reason.twitchOffline", "チャンネルは現在オフラインです"),
+    (
+        "player.failed.reason.twitchSubscriberOnly",
+        "サブスクライバー限定コンテンツ",
+    ),
+    (
+        "player.failed.reason.geoBlocked",
+        "お住まいの地域からは視聴できません",
+    ),
     ("player.failed.reason.other", "視聴制限または取得不可"),
     (
         "player.failed.cookieFailed",
@@ -143,6 +152,8 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
         "player.failed.network",
         "ネットワークエラーで再生を開始できませんでした。接続を確認して再試行してください",
     ),
+    ("service.badge.youtube", "YouTube"),
+    ("service.badge.twitch", "Twitch"),
     ("player.failed.action.openDeps", "設定を開く"),
     ("player.failed.action.openLogs", "ログフォルダを開く"),
     // ---- プレイヤーカード本体 ----
@@ -208,6 +219,7 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     // ---- Phase 4-7 ライブチャット（埋め込みパネル・別ウィンドウ /chat） ----
     ("chat.show", "チャットを表示"),
     ("chat.hide", "チャットを閉じる"),
+    ("chat.unsupportedService", "YouTube 以外のライブチャットは未対応です"),
     ("chat.popup", "ポップアップ"),
     ("chat.popup.hint", "別窓で開く（このパネルは閉じます）"),
     ("chat.pin", "最前面"),

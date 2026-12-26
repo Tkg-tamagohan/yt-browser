@@ -122,6 +122,15 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     ("player.failed.reason.unavailable", "Unavailable or removed"),
     ("player.failed.reason.membersOnly", "Members-only video"),
     ("player.failed.reason.upcoming", "Upcoming premiere / live"),
+    ("player.failed.reason.twitchOffline", "Channel is currently offline"),
+    (
+        "player.failed.reason.twitchSubscriberOnly",
+        "Subscriber-only content",
+    ),
+    (
+        "player.failed.reason.geoBlocked",
+        "Not available in your region",
+    ),
     ("player.failed.reason.other", "Restricted or unreachable"),
     (
         "player.failed.cookieFailed",
@@ -143,6 +152,8 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
         "player.failed.network",
         "Network error while starting playback. Check your connection and retry",
     ),
+    ("service.badge.youtube", "YouTube"),
+    ("service.badge.twitch", "Twitch"),
     ("player.failed.action.openDeps", "Open settings"),
     ("player.failed.action.openLogs", "Open logs folder"),
     // ---- Player card body ----
@@ -208,6 +219,10 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     // ---- Phase 4-7 Live chat (embedded panel & popup window /chat) ----
     ("chat.show", "Show chat"),
     ("chat.hide", "Close chat"),
+    (
+        "chat.unsupportedService",
+        "Live chat is currently only supported for YouTube",
+    ),
     ("chat.popup", "Popup"),
     ("chat.popup.hint", "Open in a separate window (closes this panel)"),
     ("chat.pin", "Always on top"),

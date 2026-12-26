@@ -632,3 +632,68 @@ async fn cr03_close_and_close_all_await_emitter_before_shutdown() {
     );
     assert!(!mgr.has_active_players());
 }
+
+#[test]
+fn persist_snapshot_treats_twitch_live_and_live_vod_as_position_zero_uncompleted() {
+    use super::emitter;
+    use crate::db::Db;
+    use crate::model::{PlayStatus, PlayerState};
+
+    let db = Db::connect_in_memory().unwrap();
+    let live_snap = PlayerState {
+        instance_id: 1,
+        video_id: "tw:live:shroud".to_string(),
+        pause: false,
+        position: 555.0,
+        duration: 7200.0,
+        fps: 60.0,
+        state: PlayStatus::Playing,
+        volume: 100.0,
+        mute: false,
+        speed: 1.0,
+        media_title: "Live Title".to_string(),
+        format: "best".to_string(),
+        audio_device: "auto".to_string(),
+        sub_tracks: Arc::from([]),
+        sid: "no".to_string(),
+        is_live: true,
+    };
+    emitter::persist_snapshot(&db, &live_snap, true);
+    let row = db.history_get("tw:live:shroud").unwrap().unwrap();
+    assert_eq!(row.position_sec, 0);
+    assert_eq!(row.duration_sec, None);
+    assert!(!row.completed);
+
+    let mut live_vod = live_snap.clone();
+    live_vod.video_id = "tw:vod:999888777".to_string();
+    live_vod.media_title = "Streaming VOD".to_string();
+    emitter::persist_snapshot(&db, &live_vod, true);
+    let vod_row = db.history_get("tw:vod:999888777").unwrap().unwrap();
+    assert_eq!(vod_row.position_sec, 0);
+    assert_eq!(vod_row.duration_sec, None);
+    assert!(!vod_row.completed);
+
+    let mut archive_vod = live_vod;
+    archive_vod.is_live = false;
+    archive_vod.position = 240.0;
+    archive_vod.duration = 3600.0;
+    emitter::persist_snapshot(&db, &archive_vod, false);
+    let arch_row = db.history_get("tw:vod:999888777").unwrap().unwrap();
+    assert_eq!(arch_row.position_sec, 240);
+    assert_eq!(arch_row.duration_sec, Some(3600));
+    assert!(!arch_row.completed);
+
+    // オフライン失敗時に外部 mpv が URL 末尾片（login）を media-title へ置いても既存実タイトルを保護する
+    emitter::persist_snapshot(&db, &live_snap, false);
+    assert_eq!(
+        db.history_get("tw:live:shroud").unwrap().unwrap().title,
+        "Live Title"
+    );
+    let mut offline_live = live_snap;
+    offline_live.media_title = "shroud".to_string();
+    emitter::persist_snapshot(&db, &offline_live, false);
+    assert_eq!(
+        db.history_get("tw:live:shroud").unwrap().unwrap().title,
+        "Live Title"
+    );
+}

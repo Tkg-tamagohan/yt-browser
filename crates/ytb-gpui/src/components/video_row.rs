@@ -12,9 +12,48 @@ use gpui::{
     MouseButton, MouseDownEvent, ObjectFit, RenderImage, SharedString, Window,
 };
 
+use crate::i18n::{t, Language};
 use crate::image_cache::ImageCache;
 use crate::logic::video_actions::{fallback_thumbnail_url, is_allowed_thumbnail_url};
 use crate::theme::{DensityMetrics, Theme};
+use ytb_core::model::{service_kind_for_media_id, ServiceKind};
+
+/// サービス種別に対応するバッジ表示名の i18n キーを返す。
+pub const fn service_badge_label_key(service: ServiceKind) -> &'static str {
+    match service {
+        ServiceKind::YouTube => "service.badge.youtube",
+        ServiceKind::Twitch => "service.badge.twitch",
+    }
+}
+
+/// メディア ID からサービスバッジ表示用 `(ServiceKind, label)` を解決する。
+pub fn service_badge_for_video_id(
+    video_id: &str,
+    lang: Language,
+) -> Option<(ServiceKind, SharedString)> {
+    let service = service_kind_for_media_id(video_id)?;
+    Some((
+        service,
+        SharedString::new_static(t(lang, service_badge_label_key(service))),
+    ))
+}
+
+/// サービス種別バッジ要素（YouTube / Twitch）を描画する。
+pub fn render_service_badge(service: ServiceKind, label: SharedString, theme: Theme) -> gpui::Div {
+    let (bg, fg) = match service {
+        ServiceKind::YouTube => (theme.bg_inset, theme.fg_muted),
+        ServiceKind::Twitch => (theme.bg_selected, theme.accent_bright),
+    };
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .flex_shrink_0()
+        .child(label)
+}
 
 /// 失敗サムネイル URL キャッシュの最大件数（無制限増大を防ぐ有界上限）。
 const MAX_FAILED_THUMB_URLS: usize = 2048;
@@ -106,25 +145,30 @@ fn is_static_normalizable_thumbnail_url(video_id: &str, url: &str) -> bool {
 /// 動画 ID とメタデータ由来サムネイル URL から `(primary, fallback)` URL ペアを解決する。
 ///
 /// - `video_id` が不正な場合は `(None, None)` を返す。
+/// - YouTube 以外（Twitch 等）は許可済み `thumbnail_url` をそのままプライマリとし、
+///   欠落・非許可時も含めて `i.ytimg.com` へのフォールバックを返さない。
 /// - `thumbnail_url` が `is_allowed_thumbnail_url` を通過し、厳密な静的パス
 ///   `/vi/<video_id>/(hqdefault|sddefault|maxresdefault|0).jpg`（クエリ・`_live.jpg` なし）に
 ///   一致する場合は、ネイティブ 16:9（320x180）の `mqdefault.jpg` をプライマリ、
 ///   元の検証済み `thumbnail_url` をフォールバックへペア反転して返す。
 /// - 上記以外の許可済み URL はそのままプライマリとし、`mqdefault.jpg` と異なる場合のみ
 ///   `mqdefault.jpg` をフォールバックとして返す。
-/// - `thumbnail_url` が未指定・空白・非許可 URL の場合は `(Some(mqdefault.jpg), None)` を返す。
+/// - YouTube で `thumbnail_url` が未指定・空白・非許可 URL の場合は `(Some(mqdefault.jpg), None)` を返す。
 pub fn resolve_thumbnail_pair(
     video_id: &str,
     thumbnail_url: Option<&str>,
 ) -> (Option<String>, Option<String>) {
-    if !ytb_core::model::is_video_id(video_id) {
+    if !ytb_core::model::is_valid_media_id(video_id) {
         return (None, None);
     }
-    let mq = fallback_thumbnail_url(video_id);
-    let Some(valid_url) = thumbnail_url
+    let valid_url = thumbnail_url
         .map(str::trim)
-        .filter(|s| is_allowed_thumbnail_url(s))
-    else {
+        .filter(|s| is_allowed_thumbnail_url(s));
+    if !ytb_core::model::is_video_id(video_id) {
+        return (valid_url.map(str::to_string), None);
+    }
+    let mq = fallback_thumbnail_url(video_id);
+    let Some(valid_url) = valid_url else {
         return (Some(mq), None);
     };
     if is_static_normalizable_thumbnail_url(video_id, valid_url) {
@@ -246,6 +290,8 @@ pub struct VideoRowProps {
     pub max_title_lines: Option<usize>,
     /// 外側ラッパで下罫線を描く場合に `video_row` 側の下罫線を抑止する。
     pub hide_bottom_border: bool,
+    /// 行サブ領域に表示するサービス種別バッジ（YouTube / Twitch）。
+    pub service_badge: Option<(ServiceKind, SharedString)>,
     pub metrics: DensityMetrics,
     pub theme: Theme,
 }
@@ -365,8 +411,19 @@ pub fn video_row_with_uid(
         txt.into_any_element()
     };
 
-    // 補足行（チャンネル名・日時など）。dimmed 時はここだけ淡色化する
-    let mut sub_box = div().text_color(theme.fg_muted).child(slots.sub);
+    // 補足行（サービスバッジ＋チャンネル名・日時など）。dimmed 時はここだけ淡色化する
+    let sub_inner = match props.service_badge {
+        Some((service, label)) => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .min_w_0()
+            .child(render_service_badge(service, label, theme))
+            .child(div().flex_1().min_w_0().child(slots.sub)),
+        None => div().min_w_0().child(slots.sub),
+    };
+    let mut sub_box = div().text_color(theme.fg_muted).child(sub_inner);
     if props.dense {
         sub_box = sub_box.text_xs().mt(px(2.0)).mb(px(4.0));
     } else if props.actions_placement == ActionsPlacement::Side {
@@ -686,6 +743,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resolve_thumbnail_pair_handles_twitch_without_youtube_fallback() {
+        let tw = "tw:vod:123456789";
+        let ok = "https://vod-secure.twitch.tv/thumb/thumb0-320x180.jpg";
+        assert_eq!(
+            resolve_thumbnail_pair(tw, Some(ok)),
+            (Some(ok.to_string()), None)
+        );
+        assert_eq!(resolve_thumbnail_pair(tw, None), (None, None));
+        assert_eq!(
+            resolve_thumbnail_pair(tw, Some("http://vod-secure.twitch.tv/a.jpg")),
+            (None, None)
+        );
+    }
+
     /// VR-07: `cancel_in_flight` は `in_flight` のみ解除し `failed` へ登録せず再取得可能を維持する。
     #[test]
     fn vr_07_thumbnail_tracker_cancel_in_flight_prevents_permanent_blank() {
@@ -737,5 +809,18 @@ mod tests {
         assert_ne!(tracker.generation(), gen0);
         assert!(tracker.mark_in_flight(inflight_url));
         assert!(tracker.mark_in_flight(failed_url));
+    }
+
+    #[test]
+    fn service_badge_resolves_youtube_and_twitch_labels() {
+        let yt = service_badge_for_video_id("jNQXAC9IVRw", Language::Ja).unwrap();
+        assert_eq!(yt.0, ServiceKind::YouTube);
+        assert_eq!(yt.1.as_ref(), "YouTube");
+
+        let tw = service_badge_for_video_id("tw:live:shroud", Language::En).unwrap();
+        assert_eq!(tw.0, ServiceKind::Twitch);
+        assert_eq!(tw.1.as_ref(), "Twitch");
+
+        assert!(service_badge_for_video_id("tw:live:BAD", Language::Ja).is_none());
     }
 }

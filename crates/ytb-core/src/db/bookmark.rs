@@ -16,7 +16,7 @@ macro_rules! bookmark_select_sql {
         concat!(
             "SELECT b.id, b.video_id, b.position_sec, b.label,
         b.created_at,
-        COALESCE(NULLIF(v.title, ''), NULLIF(h.title, '')) AS title
+        COALESCE(NULLIF(NULLIF(v.title, ''), b.video_id), NULLIF(h.title, '')) AS title
      FROM video_bookmarks b
      LEFT JOIN videos v ON v.video_id = b.video_id
      LEFT JOIN watch_history h ON h.video_id = b.video_id",

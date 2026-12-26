@@ -276,9 +276,11 @@ pub fn index_after_stop(playlist_id: Option<i64>, index: usize) -> usize {
     }
 }
 
-/// キュー表示メタがフォールバック（タイトルが空、または動画 ID と同一）か判定する。
+/// キュー表示メタがフォールバック（空、動画 ID 同一、または Twitch URL 末尾片一致）か判定する。
 pub fn is_fallback_title(title: &str, video_id: &str) -> bool {
-    title.is_empty() || title == video_id
+    title.is_empty()
+        || title == video_id
+        || ytb_core::model::is_twitch_fallback_title(video_id, title)
 }
 
 /// `queue_load` の保存位置を項目数へ収める（FR-30）。
@@ -429,19 +431,6 @@ pub fn flush_deferred_playlist_persists(
     };
     pending.clear();
     entries
-}
-
-/// URL 形式の仮 `media_title` を空文字へ潰す（`format::sanitize_media_title` と同一規則）。
-pub(super) fn sanitize_media_title_inner(title: &str) -> &str {
-    let trimmed = title.trim();
-    if trimmed.starts_with("watch?")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-    {
-        ""
-    } else {
-        trimmed
-    }
 }
 
 /// 再生で届いた `media_title` をキューのフォールバック項目へ補完し、

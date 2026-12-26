@@ -304,7 +304,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
-// --- 右クリックメニュー（YouTube リンク上のみ） ---
+// --- 右クリックメニュー（YouTube / Twitch リンク上のみ） ---
 
 chrome.runtime.onInstalled.addListener(() => {
   void syncActionStates();
@@ -319,6 +319,10 @@ chrome.runtime.onInstalled.addListener(() => {
         "*://*.youtube.com/shorts/*",
         "*://*.youtube.com/live/*",
         "*://youtu.be/*",
+        "*://twitch.tv/*",
+        "*://www.twitch.tv/*",
+        "*://m.twitch.tv/*",
+        "*://clips.twitch.tv/*",
       ],
     });
     // キュー追加は動画リンクのみ（プレイリスト単体は対象外、仕様決定 AX）
@@ -331,6 +335,10 @@ chrome.runtime.onInstalled.addListener(() => {
         "*://*.youtube.com/shorts/*",
         "*://*.youtube.com/live/*",
         "*://youtu.be/*",
+        "*://twitch.tv/*",
+        "*://www.twitch.tv/*",
+        "*://m.twitch.tv/*",
+        "*://clips.twitch.tv/*",
       ],
     });
   });

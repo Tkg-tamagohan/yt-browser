@@ -65,7 +65,9 @@ impl Db {
     pub fn channel_poll_targets(&self) -> Result<Vec<PollTarget>, DbError> {
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(
-                "SELECT channel_id, title, rss_etag, rss_last_modified FROM channels",
+                "SELECT channel_id, title, rss_etag, rss_last_modified
+                 FROM channels
+                 WHERE channel_id NOT GLOB 'tw:*'",
             )?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();

@@ -22,7 +22,7 @@ use crate::i18n::t;
 use crate::logic::ab::AbState;
 use crate::logic::feed::prefetch_window_for_visible;
 use crate::logic::format::{
-    link_copy_text, quality_label, sanitize_media_title, selected_audio_device_label,
+    link_copy_text, quality_label, sanitize_media_title_for_video, selected_audio_device_label,
     selected_speed_preset, selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::player::{
@@ -60,7 +60,7 @@ impl ShellView {
         let st = &entry.state;
 
         let display_title = {
-            let clean = sanitize_media_title(&st.media_title);
+            let clean = sanitize_media_title_for_video(&st.video_id, &st.media_title);
             if clean.is_empty() {
                 st.video_id.clone()
             } else {
@@ -313,7 +313,7 @@ impl ShellView {
                 SharedString::from(format!("p-{instance_id}-bookmark")),
                 t(lang, "bookmark.add"),
                 ButtonVariant::Default,
-                false,
+                crate::logic::player::is_bookmark_blocked_for_player(&st.video_id, st.is_live),
                 theme,
                 cx.listener(move |this, _, _, cx| {
                     let state = this.cards.get(&instance_id).map(|entry| &entry.state);
@@ -390,6 +390,17 @@ impl ShellView {
                     .min_w_0()
                     .text_xs()
                     .text_color(theme.fg_muted)
+                    .when_some(
+                        crate::components::video_row::service_badge_for_video_id(
+                            &st.video_id,
+                            lang,
+                        ),
+                        |el, (service, label)| {
+                            el.child(crate::components::video_row::render_service_badge(
+                                service, label, theme,
+                            ))
+                        },
+                    )
                     .child(status_label)
                     .when(st.fps.is_finite() && st.fps > 0.0, |el| {
                         el.child(format!("{:.0} fps", st.fps))

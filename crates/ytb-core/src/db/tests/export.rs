@@ -1361,3 +1361,126 @@ fn legacy_over_u32_max_position_restore_and_export_reimport() {
         ]
     );
 }
+
+#[test]
+fn validate_dump_accepts_twitch_ids_under_format_v1_and_rejects_invalid_keys() {
+    assert_eq!(EXPORT_FORMAT_VERSION, 1);
+    let db = Db::connect_in_memory().unwrap();
+    let (_cat, _pl) = seed(&db);
+    let base = db.export_dump().unwrap();
+
+    let mut ok = base.clone();
+    ok.channels.push(ExportChannel {
+        channel_id: "tw:u:37402112".to_string(),
+        title: "shroud".to_string(),
+        thumbnail_url: Some(
+            "https://static-cdn.jtvnw.net/jtv_user_pictures/shroud.png".to_string(),
+        ),
+        category_id: None,
+        subscribed_at: "2026-01-01T00:00:00+00:00".to_string(),
+        last_polled_at: None,
+        rss_etag: None,
+        rss_last_modified: None,
+        backfill_videos_pos: 0,
+        backfill_streams_pos: 0,
+        backfill_shorts_pos: 0,
+    });
+    ok.channels.push(ExportChannel {
+        channel_id: "tw:l:summit1g".to_string(),
+        title: "summit1g".to_string(),
+        thumbnail_url: None,
+        category_id: None,
+        subscribed_at: "2026-01-01T00:00:00+00:00".to_string(),
+        last_polled_at: None,
+        rss_etag: None,
+        rss_last_modified: None,
+        backfill_videos_pos: 0,
+        backfill_streams_pos: 0,
+        backfill_shorts_pos: 0,
+    });
+    ok.playlists[0].items.push(ExportPlaylistItem {
+        video_id: "tw:live:shroud".to_string(),
+        position: 10,
+        title: Some("Live Stream".to_string()),
+        channel_id: Some("tw:u:37402112".to_string()),
+        channel_title: Some("shroud".to_string()),
+        thumbnail_url: Some("https://static-cdn.jtvnw.net/live.jpg".to_string()),
+    });
+    ok.playlists[0].items.push(ExportPlaylistItem {
+        video_id: "tw:vod:123456789".to_string(),
+        position: 11,
+        title: Some("Archive VOD".to_string()),
+        channel_id: Some("tw:l:summit1g".to_string()),
+        channel_title: Some("summit1g".to_string()),
+        thumbnail_url: Some("https://vod-secure.twitch.tv/thumb.jpg".to_string()),
+    });
+    ok.playlists[0].items.push(ExportPlaylistItem {
+        video_id: "tw:clip:FunSlug-abc123_XYZ".to_string(),
+        position: 12,
+        title: Some("Clip".to_string()),
+        channel_id: Some("tw:u:37402112".to_string()),
+        channel_title: Some("shroud".to_string()),
+        thumbnail_url: Some("https://clips-media-assets2.twitch.tv/clip.jpg".to_string()),
+    });
+
+    let dst = Db::connect_in_memory().unwrap();
+    dst.import_dump(&ok).unwrap();
+    assert_eq!(
+        dst.video_channel("tw:vod:123456789").unwrap().0.as_deref(),
+        Some("tw:l:summit1g")
+    );
+    assert_eq!(
+        dst.video_channel("tw:live:shroud").unwrap().0.as_deref(),
+        Some("tw:u:37402112")
+    );
+    // 取り込んだ Twitch チャンネルは YouTube RSS 巡回対象（channel_poll_targets）から除外される
+    let poll_ids: Vec<String> = dst
+        .channel_poll_targets()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.channel_id)
+        .collect();
+    assert!(!poll_ids.iter().any(|id| id.starts_with("tw:")));
+    assert!(poll_ids.iter().any(|id| id.starts_with("UC")));
+
+    let over_login = format!(
+        "tw:l:{}",
+        "a".repeat(crate::model::MAX_TWITCH_LOGIN_LEN + 1)
+    );
+    let over_uid = format!(
+        "tw:u:{}",
+        "1".repeat(crate::model::MAX_TWITCH_NUMERIC_ID_LEN + 1)
+    );
+    for bad_ch in [
+        "tw:u:abc",
+        "tw:l:SETTINGS",
+        "tw:l:Upper",
+        over_login.as_str(),
+        over_uid.as_str(),
+    ] {
+        let mut bad = base.clone();
+        bad.channels[0].channel_id = bad_ch.to_string();
+        assert!(
+            matches!(db.import_dump(&bad), Err(DbError::Import(_))),
+            "expected invalid channel key rejected: {bad_ch}"
+        );
+    }
+    let over_clip = format!(
+        "tw:clip:{}",
+        "c".repeat(crate::model::MAX_TWITCH_CLIP_SLUG_LEN + 1)
+    );
+    for bad_vid in [
+        "tw:live:settings",
+        "tw:live:Upper",
+        "tw:vod:abc",
+        "tw:clip:",
+        over_clip.as_str(),
+    ] {
+        let mut bad = base.clone();
+        bad.playlists[0].items[0].video_id = bad_vid.to_string();
+        assert!(
+            matches!(db.import_dump(&bad), Err(DbError::Import(_))),
+            "expected invalid media id rejected: {bad_vid}"
+        );
+    }
+}

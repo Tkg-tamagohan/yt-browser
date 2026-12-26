@@ -161,7 +161,22 @@ impl Db {
                     })
                 })
                 .optional()?;
-            if let Some(v) = from_videos {
+            if let Some(mut v) = from_videos {
+                if v.title.is_empty() || v.title == video_id {
+                    let hist_title: Option<String> = conn
+                        .prepare_cached(
+                            "SELECT NULLIF(title, '') FROM watch_history WHERE video_id = ?1",
+                        )?
+                        .query_row([video_id], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    if let Some(ht) = hist_title {
+                        if ht != video_id && !crate::model::is_twitch_fallback_title(video_id, &ht)
+                        {
+                            v.title = ht;
+                        }
+                    }
+                }
                 return Ok(Some(v));
             }
             let from_history = conn

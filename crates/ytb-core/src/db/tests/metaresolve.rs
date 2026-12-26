@@ -883,3 +883,39 @@ fn batch_broadcast_refresh_shorts_and_channels_mark_polled() {
         .last_polled_at
         .is_some());
 }
+
+/// Twitch メディア ID（`tw:*`）は YouTube 専用 `MetaResolver` の遅延解決および放送再確認対象から除外される。
+#[test]
+fn meta_resolve_and_broadcast_refresh_exclude_twitch_ids() {
+    let db = Db::connect_in_memory().unwrap();
+    let now_ms = 1_760_000_000_000i64;
+    seed(
+        &db,
+        &[
+            ("tw:live:shroud", "video", None),
+            ("tw:vod:123456789", "video", None),
+            ("tw:clip:FunSlug-1", "video", None),
+            ("dQw4w9WgXcQ", "video", None),
+        ],
+    );
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE videos
+                SET ingested = 1, broadcast_state = 'live', broadcast_checked_at_ms = 0
+              WHERE video_id = 'tw:live:shroud'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let targets = db.meta_resolve_targets(50).unwrap();
+    let ids: Vec<&str> = targets.iter().map(|t| t.video_id.as_str()).collect();
+    assert_eq!(ids, vec!["dQw4w9WgXcQ"]);
+
+    assert!(db
+        .broadcast_refresh_targets(now_ms, true, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(db.next_broadcast_refresh_delay_ms(now_ms).unwrap(), None);
+}

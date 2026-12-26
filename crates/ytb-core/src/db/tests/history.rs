@@ -734,3 +734,118 @@ fn history_stats_matches_three_query_sql_oracle() {
     assert!(null_pos < tie_a_pos);
     assert_eq!(got.by_channel[null_pos].channel_title, None);
 }
+
+#[test]
+fn twitch_live_history_keeps_single_row_at_zero_and_never_completes() {
+    let db = Db::connect_in_memory().unwrap();
+    db.history_upsert("tw:live:shroud").unwrap();
+    db.history_update_progress("tw:live:shroud", "Stream A", 1234.0, Some(7200), false)
+        .unwrap();
+    db.history_update_progress("tw:live:shroud", "Stream B", 5678.0, Some(9999), true)
+        .unwrap();
+    let row = db.history_get("tw:live:shroud").unwrap().unwrap();
+    assert_eq!(row.title, "Stream B");
+    assert_eq!(row.position_sec, 0);
+    assert_eq!(row.duration_sec, None);
+    assert!(!row.completed);
+
+    // 既存 DB 行に不正な position_sec / duration_sec / completed が残っていてもリセットされる
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE watch_history SET position_sec = 420, duration_sec = 7200, completed = 1 WHERE video_id = 'tw:live:shroud'",
+            [],
+        )
+        .unwrap();
+    }
+    db.history_update_progress("tw:live:shroud", "Stream C", 500.0, Some(3600), true)
+        .unwrap();
+    let reset = db.history_get("tw:live:shroud").unwrap().unwrap();
+    assert_eq!(reset.title, "Stream C");
+    assert_eq!(reset.position_sec, 0);
+    assert_eq!(reset.duration_sec, None);
+    assert!(!reset.completed);
+
+    // Twitch アーカイブ VOD とクリップは通常どおり位置・完了フラグを保持する
+    db.history_update_progress("tw:vod:123456789", "VOD 1", 420.0, Some(3600), false)
+        .unwrap();
+    let vod = db.history_get("tw:vod:123456789").unwrap().unwrap();
+    assert_eq!(vod.position_sec, 420);
+    assert_eq!(vod.duration_sec, Some(3600));
+    assert!(!vod.completed);
+    db.history_update_progress("tw:clip:FunSlug-1", "Clip 1", 15.0, Some(30), true)
+        .unwrap();
+    let clip = db.history_get("tw:clip:FunSlug-1").unwrap().unwrap();
+    assert_eq!(clip.position_sec, 0);
+    assert_eq!(clip.duration_sec, Some(30));
+    assert!(clip.completed);
+}
+
+#[test]
+fn playback_title_backfills_fallback_video_row_and_meta_and_bookmark_resolution() {
+    let db = Db::connect_in_memory().unwrap();
+    let vod = "tw:vod:777888999";
+    // 未視聴でプレイリスト/お気に入りへ先行登録されたフォールバック title = video_id の行
+    db.favorite_add(&crate::model::VideoRef {
+        video_id: vod.to_string(),
+        title: vod.to_string(),
+        channel_id: Some("tw:u:37402112".to_string()),
+        channel_title: Some("shroud".to_string()),
+        thumbnail_url: None,
+    })
+    .unwrap();
+    let bm = db.bookmark_insert(vod, 42, "0:42").unwrap().unwrap();
+
+    // 仮タイトル（URL 末尾片）は videos.title を上書きしない
+    db.history_update_progress(vod, "777888999", 10.0, Some(600), false)
+        .unwrap();
+    assert_eq!(db.video_meta_lookup(vod).unwrap().unwrap().title, vod);
+
+    // 実タイトル到着後は videos.title を補完し、ブックマーク・meta_lookup も実タイトルを返す
+    db.history_update_progress(vod, "Real VOD Title", 120.0, Some(600), false)
+        .unwrap();
+    let meta = db.video_meta_lookup(vod).unwrap().unwrap();
+    assert_eq!(meta.title, "Real VOD Title");
+    assert_eq!(meta.channel_id.as_deref(), Some("tw:u:37402112"));
+    assert_eq!(
+        db.bookmark_get(bm.id).unwrap().unwrap().title.as_deref(),
+        Some("Real VOD Title")
+    );
+    assert_eq!(db.favorite_list().unwrap()[0].title, "Real VOD Title");
+
+    // 既存の実タイトルは別タイトルの後着進捗で上書きされない
+    db.history_update_progress(vod, "Renamed Later", 150.0, Some(600), false)
+        .unwrap();
+    assert_eq!(
+        db.video_meta_lookup(vod).unwrap().unwrap().title,
+        "Real VOD Title"
+    );
+
+    // videos.title が video_id のまま watch_history だけ実タイトルを持つ既存状態でも解決できる
+    let vod2 = "tw:vod:111222333";
+    db.favorite_add(&crate::model::VideoRef {
+        video_id: vod2.to_string(),
+        title: vod2.to_string(),
+        channel_id: Some("tw:l:summit1g".to_string()),
+        channel_title: Some("summit1g".to_string()),
+        thumbnail_url: None,
+    })
+    .unwrap();
+    let bm2 = db.bookmark_insert(vod2, 5, "0:05").unwrap().unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO watch_history (video_id, title, position_sec, last_watched_at, completed)
+             VALUES (?1, 'History Real Title', 5, datetime('now'), 0)",
+            [vod2],
+        )
+        .unwrap();
+    }
+    let meta2 = db.video_meta_lookup(vod2).unwrap().unwrap();
+    assert_eq!(meta2.title, "History Real Title");
+    assert_eq!(meta2.channel_title.as_deref(), Some("summit1g"));
+    assert_eq!(
+        db.bookmark_get(bm2.id).unwrap().unwrap().title.as_deref(),
+        Some("History Real Title")
+    );
+}

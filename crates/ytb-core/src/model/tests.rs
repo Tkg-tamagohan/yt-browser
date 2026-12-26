@@ -150,3 +150,301 @@ fn normalize_rejects_invalid() {
         Some("dQw4w9WgXcQ".into())
     );
 }
+
+#[test]
+fn service_capabilities_and_media_channel_keys_roundtrip() {
+    let yt_caps = ServiceKind::YouTube.capabilities();
+    assert!(yt_caps.supports_po_token);
+    assert!(yt_caps.supports_sponsorblock);
+    assert!(yt_caps.supports_shorts);
+    assert!(yt_caps.supports_innertube_related);
+    assert!(yt_caps.supports_video_desc_resolve);
+    assert!(yt_caps.supports_live_prefetch);
+    assert_eq!(ServiceKind::YouTube.as_str(), "youtube");
+    assert_eq!(ServiceKind::YouTube.display_name(), "YouTube");
+
+    let tw_caps = ServiceKind::Twitch.capabilities();
+    assert!(!tw_caps.supports_po_token);
+    assert!(!tw_caps.supports_sponsorblock);
+    assert!(!tw_caps.supports_shorts);
+    assert!(!tw_caps.supports_innertube_related);
+    assert!(!tw_caps.supports_video_desc_resolve);
+    assert!(!tw_caps.supports_live_prefetch);
+    assert_eq!(ServiceKind::Twitch.as_str(), "twitch");
+    assert_eq!(ServiceKind::Twitch.display_name(), "Twitch");
+
+    let yt = MediaId::parse("dQw4w9WgXcQ").unwrap();
+    assert_eq!(yt.service(), ServiceKind::YouTube);
+    assert!(!yt.is_live_id());
+    assert_eq!(
+        yt.watch_url(),
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert_eq!(yt.to_string(), "dQw4w9WgXcQ");
+
+    let live = MediaId::parse("tw:live:shroud").unwrap();
+    assert_eq!(live.service(), ServiceKind::Twitch);
+    assert!(live.is_live_id());
+    assert_eq!(live.watch_url(), "https://www.twitch.tv/shroud");
+    assert_eq!(live.to_string(), "tw:live:shroud");
+
+    let vod = MediaId::parse("tw:vod:123456789").unwrap();
+    assert_eq!(vod.service(), ServiceKind::Twitch);
+    assert!(!vod.is_live_id());
+    assert_eq!(vod.watch_url(), "https://www.twitch.tv/videos/123456789");
+    assert_eq!(vod.to_string(), "tw:vod:123456789");
+
+    let clip = MediaId::parse("tw:clip:FunSlug-abc123_XYZ").unwrap();
+    assert_eq!(clip.service(), ServiceKind::Twitch);
+    assert!(!clip.is_live_id());
+    assert_eq!(
+        clip.watch_url(),
+        "https://clips.twitch.tv/FunSlug-abc123_XYZ"
+    );
+    assert_eq!(clip.to_string(), "tw:clip:FunSlug-abc123_XYZ");
+
+    for bad_media in [
+        "",
+        "tw:live:",
+        "tw:live:Shroud",
+        "tw:live:settings",
+        "tw:live:bad-char",
+        "tw:vod:",
+        "tw:vod:abc",
+        "tw:clip:",
+        "tw:clip:bad/slug",
+        "tw:unknown:123",
+    ] {
+        assert!(!is_valid_media_id(bad_media), "should reject {bad_media}");
+    }
+
+    assert_eq!(
+        ChannelKey::parse("UCuAXFkgsw1L7xaCfnd5JJOw")
+            .unwrap()
+            .service(),
+        ServiceKind::YouTube
+    );
+    assert_eq!(
+        ChannelKey::parse("tw:u:37402112").unwrap().service(),
+        ServiceKind::Twitch
+    );
+    assert_eq!(
+        ChannelKey::parse("tw:l:shroud").unwrap().service(),
+        ServiceKind::Twitch
+    );
+    for bad_ch in [
+        "tw:u:",
+        "tw:u:notdigits",
+        "tw:l:",
+        "tw:l:Shroud",
+        "tw:l:SETTINGS",
+        "tw:l:foo-bar",
+    ] {
+        assert!(!is_valid_channel_key(bad_ch), "should reject {bad_ch}");
+    }
+}
+
+#[test]
+fn parse_twitch_url_matches_ytb_player_rules_and_start_time() {
+    for (url, expected) in [
+        ("https://twitch.tv/shroud", "tw:live:shroud"),
+        ("https://www.twitch.tv/Shroud", "tw:live:shroud"),
+        ("https://m.twitch.tv/shroud/", "tw:live:shroud"),
+        (
+            "https://www.twitch.tv/foo_bar123?referrer=raid",
+            "tw:live:foo_bar123",
+        ),
+        ("https://twitch.tv/videos/123456789", "tw:vod:123456789"),
+        (
+            "https://www.twitch.tv/videos/123456789/",
+            "tw:vod:123456789",
+        ),
+        (
+            "https://m.twitch.tv/videos/987654321?t=0h10m0s",
+            "tw:vod:987654321",
+        ),
+        (
+            "https://www.twitch.tv/shroud/clip/FunSlug-abc123_XYZ",
+            "tw:clip:FunSlug-abc123_XYZ",
+        ),
+        (
+            "https://m.twitch.tv/shroud/clip/FunSlug-abc123_XYZ/",
+            "tw:clip:FunSlug-abc123_XYZ",
+        ),
+        (
+            "https://clips.twitch.tv/FunSlug-abc123_XYZ",
+            "tw:clip:FunSlug-abc123_XYZ",
+        ),
+        (
+            "https://clips.twitch.tv/FunSlug-abc123_XYZ/?range=7d",
+            "tw:clip:FunSlug-abc123_XYZ",
+        ),
+        ("https://www.twitch.tv:443/shroud", "tw:live:shroud"),
+        ("http://www.twitch.tv/shroud", "tw:live:shroud"),
+    ] {
+        let got = parse_twitch_url(url).unwrap_or_else(|| panic!("expected valid: {url}"));
+        assert_eq!(got.to_string(), expected, "url={url}");
+        assert_eq!(MediaId::parse_url(url).unwrap(), got, "url={url}");
+    }
+
+    for rejected in [
+        "https://www.twitch.tv/",
+        "https://www.twitch.tv",
+        "https://www.twitch.tv/directory",
+        "https://www.twitch.tv/directory/",
+        "https://www.twitch.tv/directory/following",
+        "https://www.twitch.tv/downloads",
+        "https://www.twitch.tv/settings",
+        "https://www.twitch.tv/search",
+        "https://www.twitch.tv/subscriptions",
+        "https://www.twitch.tv/inventory",
+        "https://www.twitch.tv/wallet",
+        "https://www.twitch.tv/drops",
+        "https://www.twitch.tv/drops/campaigns",
+        "https://www.twitch.tv/p/about",
+        "https://www.twitch.tv/u/someone/profile",
+        "https://www.twitch.tv/popout/shroud/chat",
+        "https://www.twitch.tv/videos",
+        "https://www.twitch.tv/videos/",
+        "https://www.twitch.tv/videos/notdigits",
+        "https://www.twitch.tv/shroud/clip",
+        "https://www.twitch.tv/shroud/clip/",
+        "https://www.twitch.tv/shroud/clip/slug/extra",
+        "https://www.twitch.tv/shroud/videos",
+        "https://www.twitch.tv/shroud/about",
+        "https://www.twitch.tv/p/clip/slug",
+        "https://www.twitch.tv/SETTINGS",
+        "https://clips.twitch.tv/",
+        "https://clips.twitch.tv/embed",
+        "https://clips.twitch.tv/Embed?clip=abc",
+        "https://clips.twitch.tv/create",
+        "https://clips.twitch.tv/slug/extra",
+        "https://www.twitch.tv/shroud//",
+        "https://www.twitch.tv//shroud",
+        "https://evil-twitch.tv/shroud",
+        "https://twitch.tv.evil/shroud",
+        "https://clips.twitch.tv.evil/slug",
+        "https://dashboard.twitch.tv/u/foo",
+        "ftp://www.twitch.tv/shroud",
+        "https://evil.example\\.twitch.tv/shroud",
+        "https://www.twitch.tv/shroud\n",
+        "https://www.twitch.tv/shroud\r\n",
+        "https://www.twitch.tv/shroud\0",
+        "https://www.twitch.tv/shroud?a=1\tb=2",
+        "https://user@www.twitch.tv/shroud",
+        "https://user:pass@clips.twitch.tv/slug",
+        "https://www.twitch.tv:/shroud",
+        "https://www.twitch.tv:abc/shroud",
+        "https://www.twitch.tv:0/shroud",
+        "https://www.twitch.tv:65536/shroud",
+        "https://www.twitch.tv:99999/shroud",
+    ] {
+        assert_eq!(
+            parse_twitch_url(rejected),
+            None,
+            "expected rejected: {rejected}"
+        );
+    }
+
+    assert_eq!(
+        parse_twitch_start_seconds("https://www.twitch.tv/videos/123456?t=1h2m3s"),
+        Some(3723.0)
+    );
+    assert_eq!(
+        parse_twitch_start_seconds("  https://www.twitch.tv/videos/123456?t=1h2m3s  "),
+        Some(3723.0)
+    );
+    assert_eq!(
+        parse_start_seconds("https://www.twitch.tv/videos/123456?t=1h2m3s"),
+        Some(3723.0)
+    );
+    assert_eq!(
+        parse_twitch_start_seconds("https://www.twitch.tv/videos/123456?t=bad"),
+        None
+    );
+    assert_eq!(
+        parse_twitch_start_seconds("https://www.twitch.tv/shroud?t=30s"),
+        None
+    );
+    assert_eq!(
+        parse_twitch_start_seconds("https://www.twitch.tv/videos/123456?t=10s\n"),
+        None
+    );
+}
+
+#[test]
+fn thumbnail_allowlist_accepts_twitch_cdns_and_blocks_spoofs() {
+    for ok in [
+        "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-320x180.jpg",
+        "https://clips-media-assets2.twitch.tv/12345-preview-480x272.jpg",
+        "https://vod-secure.twitch.tv/thumb/thumb0-320x180.jpg",
+    ] {
+        assert!(is_allowed_thumbnail_url(ok), "should allow: {ok}");
+    }
+    for bad in [
+        "http://static-cdn.jtvnw.net/a.jpg",
+        "https://user:pass@static-cdn.jtvnw.net/a.jpg",
+        "https://:@static-cdn.jtvnw.net/a.jpg",
+        "https://static-cdn.jtvnw.net:8443/a.jpg",
+        "https://clips-media-assets2.twitch.tv:80/a.jpg",
+        "https://vod-secure.twitch.tv.evil.example/a.jpg",
+        "https://sub.static-cdn.jtvnw.net/a.jpg",
+        "https://twitch.tv/avatar.jpg",
+        "https://static-cdn.jtvnw.net/a.jpg\n",
+    ] {
+        assert!(!is_allowed_thumbnail_url(bad), "should reject: {bad}");
+    }
+}
+
+#[test]
+fn twitch_id_length_limits_and_fallback_title_helpers() {
+    let login_ok = "a".repeat(MAX_TWITCH_LOGIN_LEN);
+    let login_ng = "a".repeat(MAX_TWITCH_LOGIN_LEN + 1);
+    assert!(is_valid_media_id(&format!("tw:live:{login_ok}")));
+    assert!(!is_valid_media_id(&format!("tw:live:{login_ng}")));
+    assert!(is_valid_channel_key(&format!("tw:l:{login_ok}")));
+    assert!(!is_valid_channel_key(&format!("tw:l:{login_ng}")));
+    assert!(parse_twitch_url(&format!("https://www.twitch.tv/{login_ok}")).is_some());
+    assert!(parse_twitch_url(&format!("https://www.twitch.tv/{login_ng}")).is_none());
+
+    let num_ok = "1".repeat(MAX_TWITCH_NUMERIC_ID_LEN);
+    let num_ng = "1".repeat(MAX_TWITCH_NUMERIC_ID_LEN + 1);
+    assert!(is_valid_media_id(&format!("tw:vod:{num_ok}")));
+    assert!(!is_valid_media_id(&format!("tw:vod:{num_ng}")));
+    assert!(is_valid_channel_key(&format!("tw:u:{num_ok}")));
+    assert!(!is_valid_channel_key(&format!("tw:u:{num_ng}")));
+
+    let clip_ok = "c".repeat(MAX_TWITCH_CLIP_SLUG_LEN);
+    let clip_ng = "c".repeat(MAX_TWITCH_CLIP_SLUG_LEN + 1);
+    assert!(is_valid_media_id(&format!("tw:clip:{clip_ok}")));
+    assert!(!is_valid_media_id(&format!("tw:clip:{clip_ng}")));
+    assert!(parse_twitch_url(&format!("https://clips.twitch.tv/{clip_ok}")).is_some());
+    assert!(parse_twitch_url(&format!("https://clips.twitch.tv/{clip_ng}")).is_none());
+
+    assert!(is_twitch_fallback_title("tw:live:shroud", "shroud"));
+    assert!(is_twitch_fallback_title("tw:live:shroud", "Shroud"));
+    assert_eq!(
+        sanitize_media_title_for_video("tw:live:shroud", "shroud"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("tw:vod:123456789", "123456789"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("tw:clip:FunSlug-1", "FunSlug-1"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("tw:vod:123456789", "Real VOD Title"),
+        "Real VOD Title"
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("jNQXAC9IVRw", "watch?v=jNQXAC9IVRw"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("jNQXAC9IVRw", "Me at the zoo"),
+        "Me at the zoo"
+    );
+}

@@ -93,10 +93,14 @@ impl Db {
         duration_sec: Option<i64>,
         completed: bool,
     ) -> Result<(), DbError> {
-        let position = if completed {
-            0
+        let title = crate::model::sanitize_media_title_for_video(video_id, title);
+        let is_live_id = crate::model::MediaId::parse(video_id).is_some_and(|id| id.is_live_id());
+        let (position, duration_sec, completed) = if is_live_id {
+            (0, None, false)
+        } else if completed {
+            (0, duration_sec, true)
         } else {
-            position_sec.max(0.0) as i64
+            (position_sec.max(0.0) as i64, duration_sec, false)
         };
         // 抑止確認と書き込みは conn ロックの同一排他区間に置く。
         // ここで先に確認してからロックを取ると、間に割り込んだ削除が
@@ -134,11 +138,28 @@ impl Db {
                channel_id = COALESCE(NULLIF(watch_history.channel_id, ''), excluded.channel_id),
                channel_title = COALESCE(NULLIF(watch_history.channel_title, ''), excluded.channel_title),
                position_sec = excluded.position_sec,
-               duration_sec = COALESCE(excluded.duration_sec, watch_history.duration_sec),
+               duration_sec = CASE WHEN ?6 THEN NULL
+                                   ELSE COALESCE(excluded.duration_sec, watch_history.duration_sec) END,
                last_watched_at = excluded.last_watched_at,
                completed = excluded.completed",
-            rusqlite::params![video_id, title, position, duration_sec, completed as i64,],
+            rusqlite::params![
+                video_id,
+                title,
+                position,
+                duration_sec,
+                completed as i64,
+                is_live_id as i64,
+            ],
         )?;
+        // 未視聴で先行登録された videos 行（title が空または video_id 自体）がある場合、
+        // 再生で得た実タイトルを同一排他区間で補完する（既にある実タイトルは上書きしない）。
+        if !title.is_empty() && title != video_id {
+            conn.execute(
+                "UPDATE videos SET title = ?2
+                 WHERE video_id = ?1 AND (title = '' OR title = ?1)",
+                rusqlite::params![video_id, title],
+            )?;
+        }
         Ok(())
     }
 

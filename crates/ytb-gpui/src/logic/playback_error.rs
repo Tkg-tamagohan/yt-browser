@@ -45,6 +45,9 @@ pub fn resolve_playback_error_notice(
                 Some("unavailable") => "player.failed.reason.unavailable",
                 Some("members_only") => "player.failed.reason.membersOnly",
                 Some("upcoming") => "player.failed.reason.upcoming",
+                Some("twitch_offline") => "player.failed.reason.twitchOffline",
+                Some("twitch_subscriber_only") => "player.failed.reason.twitchSubscriberOnly",
+                Some("geo_blocked") => "player.failed.reason.geoBlocked",
                 _ => "player.failed.reason.other",
             };
             let reason = t(lang, reason_key);
@@ -144,5 +147,53 @@ mod tests {
         );
         assert_eq!(unk.action_kind, Some(PlaybackErrorActionKind::OpenLogs));
         assert!(unk.msg.contains("HTTP 500"));
+    }
+
+    #[test]
+    fn twitch_error_details_resolve_localized_notices() {
+        let off_ja = resolve_playback_error_notice(
+            Language::Ja,
+            "tw:live:shroud",
+            Some("video_unavailable"),
+            Some("twitch_offline"),
+        );
+        assert!(off_ja.msg.contains("オフライン"));
+        let off_en = resolve_playback_error_notice(
+            Language::En,
+            "tw:live:shroud",
+            Some("video_unavailable"),
+            Some("twitch_offline"),
+        );
+        assert!(off_en.msg.contains("offline"));
+
+        let sub_ja = resolve_playback_error_notice(
+            Language::Ja,
+            "tw:vod:123",
+            Some("video_unavailable"),
+            Some("twitch_subscriber_only"),
+        );
+        assert!(sub_ja.msg.contains("サブスク"));
+        let sub_en = resolve_playback_error_notice(
+            Language::En,
+            "tw:vod:123",
+            Some("video_unavailable"),
+            Some("twitch_subscriber_only"),
+        );
+        assert!(sub_en.msg.contains("Subscriber-only"));
+
+        let geo_ja = resolve_playback_error_notice(
+            Language::Ja,
+            "tw:vod:123",
+            Some("video_unavailable"),
+            Some("geo_blocked"),
+        );
+        assert!(geo_ja.msg.contains("地域"));
+        let geo_en = resolve_playback_error_notice(
+            Language::En,
+            "tw:vod:123",
+            Some("video_unavailable"),
+            Some("geo_blocked"),
+        );
+        assert!(geo_en.msg.contains("region"));
     }
 }

@@ -39,6 +39,57 @@ use thiserror::Error;
 /// 未設定時の画質式（設計書 §4.3 の 1080p 上限プリセット）。
 pub(crate) const DEFAULT_YTDL_FORMAT: &str = "bv*[height<=1080]+ba/b[height<=1080]";
 
+/// 再生用メディア ID から正規視聴 URL を返す。
+/// 既存単体テストの短いダミー ID（非 `tw:` かつ `MediaId::parse` 不可）のみ
+/// 従来の YouTube watch URL 形式へフォールバックし、不正な `tw:` プレフィックスは
+/// YouTube URL へ誤変換しない。
+pub(crate) fn watch_url_for_playback(video_id: &str) -> String {
+    if let Some(id) = crate::model::MediaId::parse(video_id) {
+        return id.watch_url();
+    }
+    if video_id.starts_with("tw:") {
+        return String::new();
+    }
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+/// 指定メディアの `ServiceCapabilities` が `youtube:po_token` 付与を要するときだけ
+/// 正規化済み PO Token を返す。Twitch では常に `None`。
+pub(crate) fn effective_po_token_for_video(
+    video_id: &str,
+    po_token: Option<&str>,
+) -> Option<String> {
+    let supports =
+        crate::model::MediaId::parse(video_id).is_none_or(|id| id.capabilities().supports_po_token);
+    if !supports {
+        return None;
+    }
+    po_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 指定メディアが SponsorBlock に対応しているか判定する（Twitch では `false`）。
+pub(crate) fn supports_sponsorblock_for_video(video_id: &str) -> bool {
+    crate::model::MediaId::parse(video_id).is_none_or(|id| id.capabilities().supports_sponsorblock)
+}
+
+/// 指定メディアがライブ先読み（`tw:live:*`）対象外か判定する。
+pub(crate) fn should_skip_prefetch_for_video(video_id: &str) -> bool {
+    let Some(id) = crate::model::MediaId::parse(video_id) else {
+        return false;
+    };
+    id.is_live_id() && !id.capabilities().supports_live_prefetch
+}
+
+/// Twitch ライブ（`tw:live:*`）または配信中 Twitch VOD（`is_live == true`）か判定する。
+pub(crate) fn is_twitch_live_media(video_id: &str, is_live: bool) -> bool {
+    crate::model::MediaId::parse(video_id).is_some_and(|id| {
+        id.is_live_id() || (id.service() == crate::model::ServiceKind::Twitch && is_live)
+    })
+}
+
 /// ホイール分岐スクリプト（設計書 §4.2）。バイナリに埋め込み、
 /// 起動時に app_data/mpv/wheel.lua へ書き出して `--script` で読ませる。
 pub const WHEEL_LUA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/mpv/wheel.lua"));

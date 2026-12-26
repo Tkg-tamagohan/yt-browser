@@ -157,37 +157,9 @@ fn normalize_channel_id(id: &str) -> String {
     }
 }
 
-/// `media:thumbnail` の URL が想定ホストかを確認する。フィード由来の値を
-/// そのまま `<img src>` に使うため、YouTube 系ホスト以外は採用しない暫定仕様
-/// （WebView の CSP img-src とも一致させる）。
+/// `media:thumbnail` の URL が想定ホスト（YouTube / Twitch 公式画像 CDN）かを確認する。
 fn is_allowed_thumbnail(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    if parsed.scheme() != "https" {
-        return false;
-    }
-    // WHATWG URL パーサは空の userinfo（`https://:@host` 等）を正規化で除去するため、
-    // 生の authority 部でも `@` を拒否する。
-    let Some((_, rest)) = url.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
-    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    if parsed.port().is_some() {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.to_ascii_lowercase();
-    !host.starts_with('.')
-        && (host == "ytimg.com"
-            || host.ends_with(".ytimg.com")
-            || host == "ggpht.com"
-            || host.ends_with(".ggpht.com"))
+    crate::model::is_allowed_thumbnail_url(url)
 }
 
 /// Atom XML をパースする。YouTube のチャンネルフィードは固定構造
@@ -1475,6 +1447,29 @@ mod w2a_feed_tests {
             assert!(
                 !is_allowed_thumbnail(rejected),
                 "expected thumbnail URL to be rejected: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_allowed_thumbnail_accepts_twitch_cdns_and_rejects_invalid() {
+        for allowed in [
+            "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-320x180.jpg",
+            "https://clips-media-assets2.twitch.tv/clip-preview.jpg",
+            "https://vod-secure.twitch.tv/thumb.jpg",
+        ] {
+            assert!(is_allowed_thumbnail(allowed), "expected allowed: {allowed}");
+        }
+        for rejected in [
+            "http://static-cdn.jtvnw.net/a.jpg",
+            "https://user:pass@clips-media-assets2.twitch.tv/a.jpg",
+            "https://:@vod-secure.twitch.tv/a.jpg",
+            "https://static-cdn.jtvnw.net:8443/a.jpg",
+            "https://static-cdn.jtvnw.net.evil.example/a.jpg",
+        ] {
+            assert!(
+                !is_allowed_thumbnail(rejected),
+                "expected rejected: {rejected}"
             );
         }
     }
