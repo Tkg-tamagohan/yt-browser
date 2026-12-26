@@ -138,19 +138,23 @@ fn find_path_delim(lower: &str) -> Option<(usize, usize)> {
     }
 }
 
-fn earliest_twitch_playlist_keep_end(lower: &str) -> Option<usize> {
-    const PLAYLIST_PREFIXES: &[&str] = &[
+fn earliest_twitch_hls_signed_keep_end(lower: &str) -> Option<usize> {
+    const SIGNED_PREFIXES: &[&str] = &[
         "/v1/playlist",
         "/v1%2fplaylist",
         "%2fv1/playlist",
         "%2fv1%2fplaylist",
+        "/v1/segment",
+        "/v1%2fsegment",
+        "%2fv1/segment",
+        "%2fv1%2fsegment",
     ];
     let mut best: Option<(usize, usize)> = None;
-    for playlist_prefix in PLAYLIST_PREFIXES {
+    for signed_prefix in SIGNED_PREFIXES {
         let mut search_from = 0;
-        while let Some(rel) = lower[search_from..].find(playlist_prefix) {
+        while let Some(rel) = lower[search_from..].find(signed_prefix) {
             let pos = search_from + rel;
-            let delim_pos = pos + playlist_prefix.len();
+            let delim_pos = pos + signed_prefix.len();
             if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
                 let keep_end = delim_pos + sep_len;
                 if best.is_none_or(|(best_pos, _)| pos < best_pos) {
@@ -272,9 +276,9 @@ fn redact_url_path(rest: &str) -> String {
         search_from = delim_pos;
     }
 
-    // Twitch ライブ署名 HLS パス（/v1/playlist/<token>.m3u8 等）を最前の出現位置で丸ごと伏せ、
-    // 手前パスの汎用機微キーも同時にマスクする。
-    if let Some(keep_end) = earliest_twitch_playlist_keep_end(&lower) {
+    // Twitch ライブ署名 HLS パス（/v1/playlist/<token>.m3u8・/v1/segment/<token>.ts 等）を
+    // 最前の出現位置で丸ごと伏せ、手前パスの汎用機微キーも同時にマスクする。
+    if let Some(keep_end) = earliest_twitch_hls_signed_keep_end(&lower) {
         let safe_prefix = redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
         return format!("{authority}{safe_prefix}<redacted>");
     }
@@ -792,6 +796,14 @@ mod tests {
         let proxy_enc_tok = ["FAKE_PROXY_ENC_", "TOKEN_3333333333"].concat();
         let nested_tok = ["FAKE_NESTED_", "TOKEN_4444444444"].concat();
         let upper_tok = ["FAKE_UPPER_", "TOKEN_6666666666"].concat();
+        let seg_raw_tok = ["FAKE_SEG_RAW_", "TOKEN_8888888888"].concat();
+        let seg_enc_tok = ["FAKE_SEG_ENC_", "TOKEN_9999999999"].concat();
+        let seg_both_enc_tok = ["FAKE_SEG_BOTH_", "TOKEN_1212121212"].concat();
+        let seg_pre_secret = ["FAKE_SEG_PRE_", "SECRET_3434343434"].concat();
+        let seg_earlier_tok = ["FAKE_SEG_EARLY_", "TOKEN_5656565656"].concat();
+        let seg_proxy_tok = ["FAKE_SEG_PROXY_", "TOKEN_7878787878"].concat();
+        let seg_nested_tok = ["FAKE_SEG_NEST_", "TOKEN_9090909090"].concat();
+        let seg_upper_tok = ["FAKE_SEG_UPPER_", "TOKEN_1313131313"].concat();
         let query_sig = ["FAKE_SIG_", "ABCDEF"].concat();
         let query_tok = ["FAKE_QTOK_", "GHIJKL"].concat();
         let raw = format!(
@@ -806,6 +818,18 @@ mod tests {
              https://video-weaver.nrt02.hls.ttvnw.net/V1/PLAYLIST/{upper_tok}.m3u8 \
              https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/keep.m3u8 \
              https://cdn.example.com/foo/av1/playlist/keep.m3u8 \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment/{seg_raw_tok}.ts \
+             https://f3c469a86b72.j.cloudfront.hls.ttvnw.net/v1/segment/{seg_raw_tok}.ts?sig={query_sig}&token={query_tok} \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment%2F{seg_enc_tok}.ts \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1%2fsegment%2f{seg_both_enc_tok}.ts \
+             https://cdn.example.com/token/{seg_pre_secret}/v1/segment/{seg_raw_tok}.ts \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1%2fsegment/{seg_earlier_tok}/v1/playlist/{later_raw_tok}.m3u8 \
+             https://proxy.example.com/fetch/https%3A%2F%2Fvideo-edge-abc.nrt02.abs.hls.ttvnw.net%2Fv1%2Fsegment%2F{seg_proxy_tok}.ts \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment2/v1/segment/{seg_nested_tok}.ts \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/V1/SEGMENT/{seg_upper_tok}.ts \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segments/keep.ts \
+             https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment2/keep.ts \
+             https://cdn.example.com/foo/av1/segment/keep.ts \
              https://usher.ttvnw.net/api/channel/hls/sample_channel.m3u8?sig={query_sig}&token={query_tok}"
         );
         let redacted = redact_manifest_error_text(&raw);
@@ -819,6 +843,14 @@ mod tests {
             &proxy_enc_tok,
             &nested_tok,
             &upper_tok,
+            &seg_raw_tok,
+            &seg_enc_tok,
+            &seg_both_enc_tok,
+            &seg_pre_secret,
+            &seg_earlier_tok,
+            &seg_proxy_tok,
+            &seg_nested_tok,
+            &seg_upper_tok,
             &query_sig,
             &query_tok,
         ] {
@@ -857,6 +889,33 @@ mod tests {
             redacted.contains("https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/keep.m3u8")
         );
         assert!(redacted.contains("https://cdn.example.com/foo/av1/playlist/keep.m3u8"));
+        assert!(redacted
+            .contains("https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment/<redacted>"));
+        assert!(redacted.contains(
+            "https://f3c469a86b72.j.cloudfront.hls.ttvnw.net/v1/segment/<redacted>?<redacted>"
+        ));
+        assert!(redacted
+            .contains("https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment%2F<redacted>"));
+        assert!(redacted
+            .contains("https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1%2fsegment%2f<redacted>"));
+        assert!(redacted.contains("https://cdn.example.com/token/<redacted>/v1/segment/<redacted>"));
+        assert!(redacted
+            .contains("https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1%2fsegment/<redacted>"));
+        assert!(redacted.contains(
+            "https://proxy.example.com/fetch/https%3A%2F%2Fvideo-edge-abc.nrt02.abs.hls.ttvnw.net%2Fv1%2Fsegment%2F<redacted>"
+        ));
+        assert!(redacted.contains(
+            "https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment2/v1/segment/<redacted>"
+        ));
+        assert!(redacted
+            .contains("https://video-edge-abc.nrt02.abs.hls.ttvnw.net/V1/SEGMENT/<redacted>"));
+        assert!(
+            redacted.contains("https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segments/keep.ts")
+        );
+        assert!(
+            redacted.contains("https://video-edge-abc.nrt02.abs.hls.ttvnw.net/v1/segment2/keep.ts")
+        );
+        assert!(redacted.contains("https://cdn.example.com/foo/av1/segment/keep.ts"));
         assert!(redacted
             .contains("https://usher.ttvnw.net/api/channel/hls/sample_channel.m3u8?<redacted>"));
     }
