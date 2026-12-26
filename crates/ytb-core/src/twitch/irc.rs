@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
-use crate::model::{ChatEvent, ChatKind, MediaId};
+use crate::model::{ChannelKey, ChatEvent, ChatKind, MediaId, MAX_TWITCH_NUMERIC_ID_LEN};
 use crate::util::http::ensure_rustls_provider;
 
 /// 本番接続先（Twitch IRC WebSocket TLS）。非テストビルドでは定数固定。
@@ -183,25 +183,23 @@ async fn run_irc_inner<F>(
         };
 
         if let Err(reason) = send_login_sequence(&mut ws, login, timing.send_timeout).await {
+            drop(ws);
             handle_failure_wait(&mut health, timing, &reason, &mut on_update).await;
             continue;
         }
 
         let end = drive_session(&mut ws, video_id, timing, &mut health, &mut on_update).await;
-        // 再接続前に明示的にソケットを閉じる（abort 時は Future drop で即破棄される）。
+        // 再接続バックオフ待機前に Close を試行してソケットと TLS バッファを即時解放する
+        // （abort 時は Future drop で即破棄される）。
         let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+        drop(ws);
 
         match end {
             SessionEnd::ReconnectRequested => {
                 // 正常なサーバー側 RECONNECT 要求は連続失敗回数へ加算せず、
                 // 無トラフィックの RECONNECT 連打のみ専用カウンタでバックオフを伸ばす。
-                // 既に連続失敗で warn 状態なら UI ステータスを info で上書きしない。
-                if !health.is_warned() {
-                    on_update(IrcUpdate::Status {
-                        level: "info",
-                        message: "チャットサーバーから再接続要求を受信しました".to_string(),
-                    });
-                }
+                // UI には通知しない（YouTube `run_live` と同じく、通常再接続のたびに
+                // 警告色ステータスがチャット欄に残留するのを防ぐ）。
                 let backoff_step = health.record_reconnect_request();
                 let delay = equal_jitter_backoff(
                     timing.backoff_base,
@@ -293,10 +291,6 @@ impl SessionHealth {
         self.reconnect_streak = 0;
         self.warned = false;
         self.ack_recovery_used = false;
-    }
-
-    fn is_warned(&self) -> bool {
-        self.warned
     }
 
     fn record_reconnect_request(&mut self) -> u32 {
@@ -720,7 +714,22 @@ pub(crate) fn classify_irc_line(line: &str, video_id: &str) -> LineAction {
         return LineAction::ConnectedAck;
     }
     if msg.command.eq_ignore_ascii_case("NOTICE") {
-        return LineAction::Notice(msg.trailing.unwrap_or_default().to_string());
+        // 部屋モード切替等の通常 NOTICE（`subs_on` 等）は閲覧専用クライアントでは無視し、
+        // 全体通知（`NOTICE *`）と視聴不能を示す致命的 msg-id のみ UI 警告へ昇格する。
+        let is_global = msg.params.first() == Some(&"*");
+        let is_fatal_msg_id = matches!(
+            msg.tag_raw("msg-id"),
+            Some("msg_channel_suspended" | "tos_ban" | "msg_room_not_found" | "msg_banned")
+        );
+        if is_global || is_fatal_msg_id {
+            return LineAction::Notice(msg.trailing.unwrap_or_default().to_string());
+        }
+        tracing::debug!(
+            target_param = ?msg.params.first(),
+            msg_id = ?msg.tag_raw("msg-id"),
+            "Twitch IRC 通常 NOTICE を無視"
+        );
+        return LineAction::Ignore;
     }
     if msg.command.eq_ignore_ascii_case("PRIVMSG") {
         let Some(raw_text) = msg.trailing else {
@@ -734,10 +743,7 @@ pub(crate) fn classify_irc_line(line: &str, video_id: &str) -> LineAction {
             Some(b) => (ChatKind::Superchat, Some(format!("{b} Bits"))),
             None => (ChatKind::Text, None),
         };
-        let author_channel_id = msg
-            .tag_raw("user-id")
-            .filter(|s| !s.is_empty())
-            .map(|uid| format!("tw:u:{uid}"));
+        let author_channel_id = parse_author_channel_id(&msg);
         let author_name = msg
             .tag_unescaped("display-name")
             .filter(|s| !s.is_empty())
@@ -763,10 +769,7 @@ pub(crate) fn classify_irc_line(line: &str, video_id: &str) -> LineAction {
         if !matches!(msg_id, "sub" | "resub" | "subgift" | "submysterygift") {
             return LineAction::Ignore;
         }
-        let author_channel_id = msg
-            .tag_raw("user-id")
-            .filter(|s| !s.is_empty())
-            .map(|uid| format!("tw:u:{uid}"));
+        let author_channel_id = parse_author_channel_id(&msg);
         let author_name = msg
             .tag_unescaped("display-name")
             .filter(|s| !s.is_empty())
@@ -812,6 +815,15 @@ pub(crate) fn classify_irc_line(line: &str, video_id: &str) -> LineAction {
     }
 
     LineAction::Ignore
+}
+
+fn parse_author_channel_id(msg: &ParsedIrcMessage<'_>) -> Option<String> {
+    let uid = msg.tag_raw("user-id")?;
+    if uid.is_empty() || uid.len() > MAX_TWITCH_NUMERIC_ID_LEN {
+        return None;
+    }
+    let candidate = format!("tw:u:{uid}");
+    ChannelKey::parse(&candidate).map(|_| candidate)
 }
 
 fn parse_tmi_sent_ts_usec(msg: &ParsedIrcMessage<'_>) -> i64 {

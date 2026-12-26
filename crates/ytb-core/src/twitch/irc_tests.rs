@@ -142,6 +142,25 @@ fn twirc_02_privmsg_normalizes_to_chat_text() {
         ev_real.message,
         "Your voice brings me peace of mind ironmouseLOVE"
     );
+
+    // 不正 user-id（非数字・エスケープ・33桁超過）は None に倒し、32桁上限は受理する
+    let uid_32 = "1".repeat(32);
+    let uid_33 = "1".repeat(33);
+    for (bad_uid, expected) in [
+        ("abc", None),
+        ("12\\s3", None),
+        (uid_33.as_str(), None),
+        ("", None),
+        (uid_32.as_str(), Some(format!("tw:u:{uid_32}"))),
+    ] {
+        let line = format!(
+            "@display-name=U;id=u-chk;tmi-sent-ts=1700000000000;user-id={bad_uid} :u!u@u.tmi.twitch.tv PRIVMSG #shroud :hi"
+        );
+        let LineAction::Event(ev) = classify_irc_line(&line, "tw:live:shroud") else {
+            panic!("expected PRIVMSG event for user-id={bad_uid:?}");
+        };
+        assert_eq!(ev.author_channel_id, expected, "user-id={bad_uid:?}");
+    }
 }
 
 /// TWIRC-03: `bits` タグ付き `PRIVMSG` は `Superchat` となり、`bits=0`・不正値は通常 `Text` のまま。
@@ -200,6 +219,13 @@ fn twirc_04_usernotice_subscription_variants_and_exclusions() {
     };
     assert_eq!(ev_no_author.author_name, None);
     assert_eq!(ev_no_author.message, "Subscribed");
+
+    // USERNOTICE でも不正 user-id は ChannelKey 制約で None に倒す
+    let bad_uid_un = "@id=un-baduid;msg-id=sub;system-msg=Subscribed;tmi-sent-ts=1700000003000;user-id=not_numeric :tmi.twitch.tv USERNOTICE #shroud";
+    let LineAction::Event(ev_bad_uid) = classify_irc_line(bad_uid_un, "tw:live:shroud") else {
+        panic!("expected Membership with invalid user-id");
+    };
+    assert_eq!(ev_bad_uid.author_channel_id, None);
 
     for ignored in ["raid", "ritual", "announcement", "viewermilestone", ""] {
         let line = format!(
@@ -508,6 +534,13 @@ async fn twirc_09_disconnect_reconnect_warn_recovery_and_abort_cleanup() {
         "expected recovery info status: {updates:?}"
     );
     assert!(
+        !updates.iter().any(|u| matches!(
+            u,
+            IrcUpdate::Status { message, .. } if message.contains("再接続要求")
+        )),
+        "routine RECONNECT must not emit sticky UI status: {updates:?}"
+    );
+    assert!(
         updates.iter().any(|u| matches!(
             u,
             IrcUpdate::Events(evs) if evs.len() == 1 && evs[0].item_id == "r1"
@@ -588,10 +621,8 @@ async fn twirc_11_repeated_001_reconnect_escalates_backoff() {
         updates.push(u);
     }
     assert!(
-        !updates
-            .iter()
-            .any(|u| matches!(u, IrcUpdate::Status { level: "warn", .. })),
-        "001+RECONNECT alone must not emit failure warn: {updates:?}"
+        updates.is_empty(),
+        "001+RECONNECT alone must not emit any UI status: {updates:?}"
     );
 }
 
@@ -1063,4 +1094,125 @@ fn twirc_10_supports_live_chat_matrix() {
     assert!(!crate::model::supports_live_chat("tw:vod:123456789"));
     assert!(!crate::model::supports_live_chat("tw:clip:FunSlug-1"));
     assert!(!crate::model::supports_live_chat("invalid"));
+}
+
+/// TWIRC-15: 部屋モード変更等の通常 `NOTICE` は無視し、全体通知（`*`）と致命的 `msg-id` のみ警告へ昇格する。
+#[test]
+fn twirc_15_notice_filtering_ignores_room_modes_and_surfaces_fatal() {
+    for msg_id in [
+        "subs_on",
+        "subs_off",
+        "followers_on",
+        "followers_off",
+        "slow_on",
+        "slow_off",
+        "emote_only_on",
+        "emote_only_off",
+        "r9k_on",
+        "r9k_off",
+        "host_on",
+    ] {
+        let line = format!("@msg-id={msg_id} :tmi.twitch.tv NOTICE #shroud :Room mode changed.");
+        assert_eq!(
+            classify_irc_line(&line, "tw:live:shroud"),
+            LineAction::Ignore,
+            "msg-id={msg_id}"
+        );
+    }
+    assert_eq!(
+        classify_irc_line(
+            ":tmi.twitch.tv NOTICE #shroud :Your message was not sent.",
+            "tw:live:shroud"
+        ),
+        LineAction::Ignore
+    );
+
+    assert_eq!(
+        classify_irc_line(
+            ":tmi.twitch.tv NOTICE * :Improperly formatted auth",
+            "tw:live:shroud"
+        ),
+        LineAction::Notice("Improperly formatted auth".to_string())
+    );
+    for fatal_id in [
+        "msg_channel_suspended",
+        "tos_ban",
+        "msg_room_not_found",
+        "msg_banned",
+    ] {
+        let line =
+            format!("@msg-id={fatal_id} :tmi.twitch.tv NOTICE #shroud :Channel unavailable.");
+        assert_eq!(
+            classify_irc_line(&line, "tw:live:shroud"),
+            LineAction::Notice("Channel unavailable.".to_string()),
+            "fatal_id={fatal_id}"
+        );
+    }
+}
+
+/// TWIRC-16: `RECONNECT` 後のバックオフ待機中に旧 `WebSocketStream` / 下層 TCP ソケットが即時解放される。
+#[tokio::test]
+async fn twirc_16_ws_dropped_before_backoff_wait() {
+    let (eof_elapsed_tx, eof_elapsed_rx) = oneshot::channel::<Duration>();
+    let (reconn_gap_tx, reconn_gap_rx) = oneshot::channel::<Duration>();
+
+    let url = spawn_mock_ws(move |listener| async move {
+        let (s1, _) = listener.accept().await.expect("accept 1");
+        let mut ws1 = accept_async(s1).await.expect("ws 1");
+        for _ in 0..4 {
+            let _ = ws1.next().await;
+        }
+        ws1.send(Message::Text("RECONNECT\r\n".into()))
+            .await
+            .expect("send reconnect");
+        let sent_at = tokio::time::Instant::now();
+        // Close フレームを受信したのち TCP ソケット自体は閉じずに EOF 到達までの時間を測る
+        while let Some(Ok(msg)) = ws1.next().await {
+            if matches!(msg, Message::Close(_)) {
+                let _ = ws1.send(Message::Close(None)).await;
+                break;
+            }
+        }
+        let mut tcp1 = ws1.into_inner();
+        let mut buf = [0u8; 16];
+        let _ = tokio::io::AsyncReadExt::read(&mut tcp1, &mut buf).await;
+        let _ = eof_elapsed_tx.send(sent_at.elapsed());
+
+        let (_s2, _) = listener.accept().await.expect("accept 2");
+        let _ = reconn_gap_tx.send(sent_at.elapsed());
+    })
+    .await;
+
+    // equal jitter は [300ms, 600ms] の待機を強制する
+    let timing = IrcTiming::for_test(
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+        Duration::from_secs(5),
+        Duration::from_millis(600),
+        Duration::from_millis(600),
+    );
+    let handle = tokio::spawn(async move {
+        run_irc_with_endpoint(&url, "shroud", "tw:live:shroud", timing, |_| {}).await;
+    });
+
+    let eof_elapsed = tokio::time::timeout(Duration::from_secs(3), eof_elapsed_rx)
+        .await
+        .expect("eof timeout")
+        .expect("eof recv");
+    let reconn_gap = tokio::time::timeout(Duration::from_secs(3), reconn_gap_rx)
+        .await
+        .expect("reconn timeout")
+        .expect("reconn recv");
+    handle.abort();
+    let _ = handle.await;
+
+    assert!(
+        reconn_gap >= Duration::from_millis(280),
+        "expected backoff delay >= 300ms, got {reconn_gap:?}"
+    );
+    assert!(
+        eof_elapsed < Duration::from_millis(200),
+        "expected TCP EOF before backoff sleep completes (eof={eof_elapsed:?}, reconn={reconn_gap:?})"
+    );
 }
