@@ -317,10 +317,10 @@ struct ProtectedThumbScopeKey {
     range: std::ops::Range<usize>,
 }
 
-/// 動画行の描画と同一の解決規則（`is_video_id` + `initial_thumbnail_url` + `fallback_thumbnail_url`）で
+/// 動画行の描画と同一の解決規則（`is_valid_media_id` + `initial_thumbnail_url` + `fallback_thumbnail_url`）で
 /// 保護対象サムネイル URL を `out` へ追加する（`ImageCache` ロックなし・非同期取得なし）。
 fn push_protected_thumb_urls(out: &mut Vec<String>, video_id: &str, thumbnail_url: Option<&str>) {
-    if !ytb_core::model::is_video_id(video_id) {
+    if !ytb_core::model::is_valid_media_id(video_id) {
         return;
     }
     let primary = initial_thumbnail_url(video_id, thumbnail_url);
@@ -1028,6 +1028,15 @@ mod tests {
         let mut out_same = Vec::new();
         push_protected_thumb_urls(&mut out_same, vid, Some(&fb));
         assert_eq!(out_same, vec![fb]);
+
+        // Twitch メディア ID は許可済み URL のみ保護対象にし、i.ytimg.com へフォールバックしない
+        let tw_thumb = "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-320x180.jpg";
+        let mut out_tw = Vec::new();
+        push_protected_thumb_urls(&mut out_tw, "tw:live:shroud", Some(tw_thumb));
+        assert_eq!(out_tw, vec![tw_thumb.to_string()]);
+        let mut out_tw_none = Vec::new();
+        push_protected_thumb_urls(&mut out_tw_none, "tw:live:shroud", None);
+        assert!(out_tw_none.is_empty());
 
         // 不正動画 ID は何も登録しない（ThumbnailTracker::resolve の Failed 契約と一致）
         let mut out_invalid = Vec::new();

@@ -10,37 +10,26 @@ use ytb_core::model::{
     WatchLaterEntry,
 };
 
-/// 動画サムネイル URL が許可された HTTPS YouTube 画像ホストかを検証する（CWE-918 対策）。
+/// 動画サムネイル URL が許可された HTTPS 画像ホスト（YouTube / Twitch 公式 CDN）かを検証する（CWE-918 対策）。
 ///
-/// WebView 版の CSP `img-src 'self' https://i.ytimg.com https://*.ggpht.com` および
-/// `feed::is_allowed_thumbnail` と同等の防御境界を GPUI 側にも適用する。
+/// `ytb_core::model::is_allowed_thumbnail_url` と同一の防御境界を GPUI 側にも適用する。
 pub fn is_allowed_thumbnail_url(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
-        return false;
-    };
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.port().is_some()
-    {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    host == "ytimg.com"
-        || host.ends_with(".ytimg.com")
-        || host == "ggpht.com"
-        || host.ends_with(".ggpht.com")
+    ytb_core::model::is_allowed_thumbnail_url(url)
 }
 
 /// サムネイル欠落時または取得失敗時に使用するフォールバック URL（`mqdefault.jpg`）を生成する。
+/// YouTube 動画 ID 以外（Twitch 等）は `i.ytimg.com` へフォールバックせず空文字列を返す。
 pub fn fallback_thumbnail_url(video_id: &str) -> String {
-    format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
+    if ytb_core::model::is_video_id(video_id) {
+        format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
+    } else {
+        String::new()
+    }
 }
 
 /// 動画行の初回取得 URL を返す。
-/// `thumbnail_url` が未指定・空白のみ・非許可スキーム／ホストの場合は `mqdefault.jpg` へフォールバックする。
+/// `thumbnail_url` が未指定・空白のみ・非許可スキーム／ホストの場合、YouTube は `mqdefault.jpg`
+/// へフォールバックし、Twitch 等は空文字列を返す。
 pub fn initial_thumbnail_url(video_id: &str, thumbnail_url: Option<&str>) -> String {
     match thumbnail_url
         .map(str::trim)
@@ -382,5 +371,24 @@ mod tests {
             assert!(!is_allowed_thumbnail_url(bad), "expected rejected: {bad}");
             assert_eq!(initial_thumbnail_url("jNQXAC9IVRw", Some(bad)), fb);
         }
+    }
+
+    /// VA-07: Twitch 公式画像 CDN を許可し、欠落・拒否時に `i.ytimg.com` へフォールバックしない。
+    #[test]
+    fn va_07_twitch_thumbnail_allowlist_and_no_youtube_fallback() {
+        let tw_id = "tw:live:shroud";
+        let ok = "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-320x180.jpg";
+        assert!(is_allowed_thumbnail_url(ok));
+        assert_eq!(initial_thumbnail_url(tw_id, Some(ok)), ok);
+        assert_eq!(fallback_thumbnail_url(tw_id), "");
+        assert_eq!(initial_thumbnail_url(tw_id, None), "");
+        assert_eq!(
+            initial_thumbnail_url(tw_id, Some("https://evil.example/x.jpg")),
+            ""
+        );
+        assert_eq!(
+            initial_thumbnail_url(tw_id, Some("https://:@static-cdn.jtvnw.net/x.jpg")),
+            ""
+        );
     }
 }

@@ -106,25 +106,30 @@ fn is_static_normalizable_thumbnail_url(video_id: &str, url: &str) -> bool {
 /// 動画 ID とメタデータ由来サムネイル URL から `(primary, fallback)` URL ペアを解決する。
 ///
 /// - `video_id` が不正な場合は `(None, None)` を返す。
+/// - YouTube 以外（Twitch 等）は許可済み `thumbnail_url` をそのままプライマリとし、
+///   欠落・非許可時も含めて `i.ytimg.com` へのフォールバックを返さない。
 /// - `thumbnail_url` が `is_allowed_thumbnail_url` を通過し、厳密な静的パス
 ///   `/vi/<video_id>/(hqdefault|sddefault|maxresdefault|0).jpg`（クエリ・`_live.jpg` なし）に
 ///   一致する場合は、ネイティブ 16:9（320x180）の `mqdefault.jpg` をプライマリ、
 ///   元の検証済み `thumbnail_url` をフォールバックへペア反転して返す。
 /// - 上記以外の許可済み URL はそのままプライマリとし、`mqdefault.jpg` と異なる場合のみ
 ///   `mqdefault.jpg` をフォールバックとして返す。
-/// - `thumbnail_url` が未指定・空白・非許可 URL の場合は `(Some(mqdefault.jpg), None)` を返す。
+/// - YouTube で `thumbnail_url` が未指定・空白・非許可 URL の場合は `(Some(mqdefault.jpg), None)` を返す。
 pub fn resolve_thumbnail_pair(
     video_id: &str,
     thumbnail_url: Option<&str>,
 ) -> (Option<String>, Option<String>) {
-    if !ytb_core::model::is_video_id(video_id) {
+    if !ytb_core::model::is_valid_media_id(video_id) {
         return (None, None);
     }
-    let mq = fallback_thumbnail_url(video_id);
-    let Some(valid_url) = thumbnail_url
+    let valid_url = thumbnail_url
         .map(str::trim)
-        .filter(|s| is_allowed_thumbnail_url(s))
-    else {
+        .filter(|s| is_allowed_thumbnail_url(s));
+    if !ytb_core::model::is_video_id(video_id) {
+        return (valid_url.map(str::to_string), None);
+    }
+    let mq = fallback_thumbnail_url(video_id);
+    let Some(valid_url) = valid_url else {
         return (Some(mq), None);
     };
     if is_static_normalizable_thumbnail_url(video_id, valid_url) {
@@ -684,6 +689,21 @@ mod tests {
                 "expected allowlist rejection for {disallowed}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_thumbnail_pair_handles_twitch_without_youtube_fallback() {
+        let tw = "tw:vod:123456789";
+        let ok = "https://vod-secure.twitch.tv/thumb/thumb0-320x180.jpg";
+        assert_eq!(
+            resolve_thumbnail_pair(tw, Some(ok)),
+            (Some(ok.to_string()), None)
+        );
+        assert_eq!(resolve_thumbnail_pair(tw, None), (None, None));
+        assert_eq!(
+            resolve_thumbnail_pair(tw, Some("http://vod-secure.twitch.tv/a.jpg")),
+            (None, None)
+        );
     }
 
     /// VR-07: `cancel_in_flight` は `in_flight` のみ解除し `failed` へ登録せず再取得可能を維持する。

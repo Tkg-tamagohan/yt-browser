@@ -9,8 +9,8 @@
 use super::library::MAX_PLAYLIST_ITEM_POSITION;
 use super::*;
 use crate::model::{
-    is_channel_id, is_playlist_source_id, is_video_id, Category, ExportChannel, ExportDump,
-    ExportPlaylist, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
+    is_playlist_source_id, is_valid_channel_key, is_valid_media_id, Category, ExportChannel,
+    ExportDump, ExportPlaylist, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
     MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -41,9 +41,9 @@ pub(crate) fn is_encrypted_local_setting(key: &str) -> bool {
 }
 
 /// プレイリスト項目の `channel_id` を正規化する（FR-94、仕様決定 DX）。
-/// 正規 UC 形式（`is_channel_id`）のみ通し、非 UC 値は `None` に倒す。
+/// 有効なチャンネルキー（YouTube `UC...` / Twitch `tw:u:...`・`tw:l:...`）のみ通し、不正値は `None` に倒す。
 fn normalize_playlist_item_channel_id(channel_id: Option<&str>) -> Option<&str> {
-    channel_id.filter(|s| is_channel_id(s))
+    channel_id.filter(|s| is_valid_channel_key(s))
 }
 
 /// インポート検証エラー。形式版の不一致や参照先の欠落など、
@@ -425,7 +425,7 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
                 "チャンネル ID またはタイトルが空の行があります",
             ));
         }
-        if !is_channel_id(&ch.channel_id) {
+        if !is_valid_channel_key(&ch.channel_id) {
             return Err(import_error(format!(
                 "チャンネル ID {} の形式が不正です",
                 ch.channel_id
@@ -517,7 +517,7 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
             if it.video_id.trim().is_empty() {
                 return Err(import_error("動画 ID が空のプレイリスト項目があります"));
             }
-            if !is_video_id(&it.video_id) {
+            if !is_valid_media_id(&it.video_id) {
                 return Err(import_error(format!(
                     "プレイリスト {} の動画 ID {} の形式が不正です",
                     p.id, it.video_id
