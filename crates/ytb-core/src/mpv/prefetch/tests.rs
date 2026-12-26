@@ -1501,10 +1501,16 @@ fn twitch_capabilities_control_url_po_token_and_live_prefetch() {
     );
 
     assert!(crate::mpv::should_skip_prefetch_for_video("tw:live:shroud"));
-    assert!(!crate::mpv::should_skip_prefetch_for_video("tw:vod:123456789"));
-    assert!(!crate::mpv::should_skip_prefetch_for_video("tw:clip:FunSlug-1"));
+    assert!(!crate::mpv::should_skip_prefetch_for_video(
+        "tw:vod:123456789"
+    ));
+    assert!(!crate::mpv::should_skip_prefetch_for_video(
+        "tw:clip:FunSlug-1"
+    ));
     assert!(!crate::mpv::should_skip_prefetch_for_video("dQw4w9WgXcQ"));
-    assert!(!crate::mpv::supports_sponsorblock_for_video("tw:vod:123456789"));
+    assert!(!crate::mpv::supports_sponsorblock_for_video(
+        "tw:vod:123456789"
+    ));
     assert!(crate::mpv::supports_sponsorblock_for_video("dQw4w9WgXcQ"));
     assert_eq!(crate::mpv::watch_url_for_playback("tw:live:BAD"), "");
 }

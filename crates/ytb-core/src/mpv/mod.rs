@@ -59,8 +59,8 @@ pub(crate) fn effective_po_token_for_video(
     video_id: &str,
     po_token: Option<&str>,
 ) -> Option<String> {
-    let supports = crate::model::MediaId::parse(video_id)
-        .is_none_or(|id| id.capabilities().supports_po_token);
+    let supports =
+        crate::model::MediaId::parse(video_id).is_none_or(|id| id.capabilities().supports_po_token);
     if !supports {
         return None;
     }
@@ -72,8 +72,7 @@ pub(crate) fn effective_po_token_for_video(
 
 /// 指定メディアが SponsorBlock に対応しているか判定する（Twitch では `false`）。
 pub(crate) fn supports_sponsorblock_for_video(video_id: &str) -> bool {
-    crate::model::MediaId::parse(video_id)
-        .is_none_or(|id| id.capabilities().supports_sponsorblock)
+    crate::model::MediaId::parse(video_id).is_none_or(|id| id.capabilities().supports_sponsorblock)
 }
 
 /// 指定メディアがライブ先読み（`tw:live:*`）対象外か判定する。

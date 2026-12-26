@@ -12,9 +12,48 @@ use gpui::{
     MouseButton, MouseDownEvent, ObjectFit, RenderImage, SharedString, Window,
 };
 
+use crate::i18n::{t, Language};
 use crate::image_cache::ImageCache;
 use crate::logic::video_actions::{fallback_thumbnail_url, is_allowed_thumbnail_url};
 use crate::theme::{DensityMetrics, Theme};
+use ytb_core::model::{service_kind_for_media_id, ServiceKind};
+
+/// サービス種別に対応するバッジ表示名の i18n キーを返す。
+pub const fn service_badge_label_key(service: ServiceKind) -> &'static str {
+    match service {
+        ServiceKind::YouTube => "service.badge.youtube",
+        ServiceKind::Twitch => "service.badge.twitch",
+    }
+}
+
+/// メディア ID からサービスバッジ表示用 `(ServiceKind, label)` を解決する。
+pub fn service_badge_for_video_id(
+    video_id: &str,
+    lang: Language,
+) -> Option<(ServiceKind, SharedString)> {
+    let service = service_kind_for_media_id(video_id)?;
+    Some((
+        service,
+        SharedString::new_static(t(lang, service_badge_label_key(service))),
+    ))
+}
+
+/// サービス種別バッジ要素（YouTube / Twitch）を描画する。
+pub fn render_service_badge(service: ServiceKind, label: SharedString, theme: Theme) -> gpui::Div {
+    let (bg, fg) = match service {
+        ServiceKind::YouTube => (theme.bg_inset, theme.fg_muted),
+        ServiceKind::Twitch => (theme.bg_selected, theme.accent_bright),
+    };
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .flex_shrink_0()
+        .child(label)
+}
 
 /// 失敗サムネイル URL キャッシュの最大件数（無制限増大を防ぐ有界上限）。
 const MAX_FAILED_THUMB_URLS: usize = 2048;
@@ -251,6 +290,8 @@ pub struct VideoRowProps {
     pub max_title_lines: Option<usize>,
     /// 外側ラッパで下罫線を描く場合に `video_row` 側の下罫線を抑止する。
     pub hide_bottom_border: bool,
+    /// 行サブ領域に表示するサービス種別バッジ（YouTube / Twitch）。
+    pub service_badge: Option<(ServiceKind, SharedString)>,
     pub metrics: DensityMetrics,
     pub theme: Theme,
 }
@@ -370,8 +411,19 @@ pub fn video_row_with_uid(
         txt.into_any_element()
     };
 
-    // 補足行（チャンネル名・日時など）。dimmed 時はここだけ淡色化する
-    let mut sub_box = div().text_color(theme.fg_muted).child(slots.sub);
+    // 補足行（サービスバッジ＋チャンネル名・日時など）。dimmed 時はここだけ淡色化する
+    let sub_inner = match props.service_badge {
+        Some((service, label)) => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .min_w_0()
+            .child(render_service_badge(service, label, theme))
+            .child(div().flex_1().min_w_0().child(slots.sub)),
+        None => div().min_w_0().child(slots.sub),
+    };
+    let mut sub_box = div().text_color(theme.fg_muted).child(sub_inner);
     if props.dense {
         sub_box = sub_box.text_xs().mt(px(2.0)).mb(px(4.0));
     } else if props.actions_placement == ActionsPlacement::Side {
@@ -757,5 +809,18 @@ mod tests {
         assert_ne!(tracker.generation(), gen0);
         assert!(tracker.mark_in_flight(inflight_url));
         assert!(tracker.mark_in_flight(failed_url));
+    }
+
+    #[test]
+    fn service_badge_resolves_youtube_and_twitch_labels() {
+        let yt = service_badge_for_video_id("jNQXAC9IVRw", Language::Ja).unwrap();
+        assert_eq!(yt.0, ServiceKind::YouTube);
+        assert_eq!(yt.1.as_ref(), "YouTube");
+
+        let tw = service_badge_for_video_id("tw:live:shroud", Language::En).unwrap();
+        assert_eq!(tw.0, ServiceKind::Twitch);
+        assert_eq!(tw.1.as_ref(), "Twitch");
+
+        assert!(service_badge_for_video_id("tw:live:BAD", Language::Ja).is_none());
     }
 }

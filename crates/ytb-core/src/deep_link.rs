@@ -151,12 +151,23 @@ pub fn parse_open_url(raw: &str) -> Option<OpenTarget> {
     }
 }
 
-/// YouTube URL を動画またはプレイリストへ分類する。
+/// YouTube / Twitch URL を動画またはプレイリストへ分類する。
 /// `watch` + `list` 複合 URL は動画として扱う（仕様決定 AC）。
 pub fn classify_target(raw_url: &str) -> Option<OpenTarget> {
     let trimmed = raw_url.trim();
     if trimmed.chars().any(|c| c.is_control()) {
         return None;
+    }
+    if let Some(media_id) = crate::model::parse_twitch_url(trimmed) {
+        let start_sec = if matches!(media_id, crate::model::MediaId::TwitchVod(_)) {
+            crate::model::parse_twitch_start_seconds(trimmed)
+        } else {
+            None
+        };
+        return Some(OpenTarget::Video {
+            video_id: media_id.to_string(),
+            start_sec,
+        });
     }
     let parsed = Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "https" | "http") {
@@ -409,5 +420,47 @@ mod tests {
             parse_time_param_from_str("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s20s"),
             None
         );
+    }
+
+    #[test]
+    fn classify_target_and_open_url_support_twitch_live_vod_and_clips() {
+        assert_eq!(
+            classify_target("https://www.twitch.tv/Shroud"),
+            Some(OpenTarget::Video {
+                video_id: "tw:live:shroud".to_string(),
+                start_sec: None,
+            })
+        );
+        assert_eq!(
+            classify_target("https://www.twitch.tv/videos/123456789?t=1h2m3s"),
+            Some(OpenTarget::Video {
+                video_id: "tw:vod:123456789".to_string(),
+                start_sec: Some(3723.0),
+            })
+        );
+        assert_eq!(
+            classify_target("https://clips.twitch.tv/FunSlug-abc123_XYZ"),
+            Some(OpenTarget::Video {
+                video_id: "tw:clip:FunSlug-abc123_XYZ".to_string(),
+                start_sec: None,
+            })
+        );
+        assert_eq!(
+            parse_open_url("yt-browser://queue?url=https%3A%2F%2Fwww.twitch.tv%2Fshroud"),
+            Some(OpenTarget::Queue {
+                video_id: "tw:live:shroud".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_open_url(
+                "yt-browser://playlist_add?url=https%3A%2F%2Fclips.twitch.tv%2FFunSlug-1&playlist_id=5"
+            ),
+            Some(OpenTarget::PlaylistAdd {
+                video_id: "tw:clip:FunSlug-1".to_string(),
+                playlist_id: 5,
+            })
+        );
+        assert_eq!(classify_target("https://www.twitch.tv/settings"), None);
+        assert_eq!(classify_target("https://clips.twitch.tv/embed"), None);
     }
 }

@@ -152,6 +152,8 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
         "player.failed.network",
         "Network error while starting playback. Check your connection and retry",
     ),
+    ("service.badge.youtube", "YouTube"),
+    ("service.badge.twitch", "Twitch"),
     ("player.failed.action.openDeps", "Open settings"),
     ("player.failed.action.openLogs", "Open logs folder"),
     // ---- Player card body ----

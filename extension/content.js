@@ -14,7 +14,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   const primary =
     document.querySelector("#movie_player video.html5-main-video") ??
     document.querySelector("ytd-reel-video-renderer[is-active] video") ??
-    document.querySelector("#shorts-player video");
+    document.querySelector("#shorts-player video") ??
+    document.querySelector('[data-a-target="video-player"] video') ??
+    document.querySelector(".video-player video");
   if (primary && Number.isFinite(primary.currentTime)) {
     sendResponse({ position: primary.currentTime });
     return;

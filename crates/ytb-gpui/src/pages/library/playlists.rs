@@ -166,6 +166,7 @@ pub fn render_library_playlist_item_row(
 
     let on_play_row = Rc::clone(&callbacks.on_play);
     let vid_row = vid.clone();
+    let service_badge = crate::components::video_row::service_badge_for_video_id(&vid, lang);
     let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
     let vref_ctx = vref;
 
@@ -185,6 +186,7 @@ pub fn render_library_playlist_item_row(
             selected,
             max_title_lines: Some(2),
             hide_bottom_border: fixed_height.is_some(),
+            service_badge,
             metrics: ctx.metrics,
             theme,
         },

@@ -176,7 +176,10 @@ fn service_capabilities_and_media_channel_keys_roundtrip() {
     let yt = MediaId::parse("dQw4w9WgXcQ").unwrap();
     assert_eq!(yt.service(), ServiceKind::YouTube);
     assert!(!yt.is_live_id());
-    assert_eq!(yt.watch_url(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert_eq!(
+        yt.watch_url(),
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
     assert_eq!(yt.to_string(), "dQw4w9WgXcQ");
 
     let live = MediaId::parse("tw:live:shroud").unwrap();
@@ -252,7 +255,10 @@ fn parse_twitch_url_matches_ytb_player_rules_and_start_time() {
             "tw:live:foo_bar123",
         ),
         ("https://twitch.tv/videos/123456789", "tw:vod:123456789"),
-        ("https://www.twitch.tv/videos/123456789/", "tw:vod:123456789"),
+        (
+            "https://www.twitch.tv/videos/123456789/",
+            "tw:vod:123456789",
+        ),
         (
             "https://m.twitch.tv/videos/987654321?t=0h10m0s",
             "tw:vod:987654321",

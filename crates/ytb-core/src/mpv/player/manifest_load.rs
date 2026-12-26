@@ -192,8 +192,10 @@ impl MpvPlayer {
         if immediate_manifest_fallback {
             let explicit = lock(&self.explicit_format).clone();
             let params = self.prefetch.resolve_effective_params(explicit.as_deref());
-            let effective_po =
-                crate::mpv::effective_po_token_for_video(&self.video_id(), params.po_token.as_deref());
+            let effective_po = crate::mpv::effective_po_token_for_video(
+                &self.video_id(),
+                params.po_token.as_deref(),
+            );
             let sync_cmds =
                 self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
             if !sync_cmds.is_empty() {

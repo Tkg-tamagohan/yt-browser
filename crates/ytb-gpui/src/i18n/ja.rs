@@ -152,6 +152,8 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
         "player.failed.network",
         "ネットワークエラーで再生を開始できませんでした。接続を確認して再試行してください",
     ),
+    ("service.badge.youtube", "YouTube"),
+    ("service.badge.twitch", "Twitch"),
     ("player.failed.action.openDeps", "設定を開く"),
     ("player.failed.action.openLogs", "ログフォルダを開く"),
     // ---- プレイヤーカード本体 ----

@@ -150,8 +150,9 @@ impl MediaId {
             return Some(Self::YouTube(raw.to_string()));
         }
         if let Some(login) = raw.strip_prefix("tw:live:") {
-            return (is_valid_twitch_login(login) && !login.bytes().any(|b| b.is_ascii_uppercase()))
-                .then(|| Self::TwitchLive(login.to_string()));
+            return (is_valid_twitch_login(login)
+                && !login.bytes().any(|b| b.is_ascii_uppercase()))
+            .then(|| Self::TwitchLive(login.to_string()));
         }
         if let Some(vod_id) = raw.strip_prefix("tw:vod:") {
             return is_valid_twitch_vod_id(vod_id).then(|| Self::TwitchVod(vod_id.to_string()));
@@ -192,10 +193,9 @@ impl MediaId {
     /// サービス内の素の識別子（動画 ID・login・VOD 数字 ID・clip slug）を返す。
     pub fn raw_part(&self) -> &str {
         match self {
-            Self::YouTube(s)
-            | Self::TwitchLive(s)
-            | Self::TwitchVod(s)
-            | Self::TwitchClip(s) => s.as_str(),
+            Self::YouTube(s) | Self::TwitchLive(s) | Self::TwitchVod(s) | Self::TwitchClip(s) => {
+                s.as_str()
+            }
         }
     }
 
@@ -243,8 +243,9 @@ impl ChannelKey {
             return is_valid_twitch_vod_id(uid).then(|| Self::TwitchUser(uid.to_string()));
         }
         if let Some(login) = raw.strip_prefix("tw:l:") {
-            return (is_valid_twitch_login(login) && !login.bytes().any(|b| b.is_ascii_uppercase()))
-                .then(|| Self::TwitchLogin(login.to_string()));
+            return (is_valid_twitch_login(login)
+                && !login.bytes().any(|b| b.is_ascii_uppercase()))
+            .then(|| Self::TwitchLogin(login.to_string()));
         }
         None
     }

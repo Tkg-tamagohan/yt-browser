@@ -666,3 +666,70 @@ describe("CB-08 resolveTimedOpenUrl", () => {
     }
   });
 });
+
+describe("CB-09 Twitch URL 判定・時間引き継ぎ・manifest 整合", () => {
+  test("Twitch ライブ・VOD・クリップを video と判定する", () => {
+    for (const url of [
+      "https://twitch.tv/shroud",
+      "https://www.twitch.tv/shroud",
+      "https://m.twitch.tv/shroud/",
+      "https://www.twitch.tv/foo_bar123?referrer=raid",
+      "https://twitch.tv/videos/123456789",
+      "https://www.twitch.tv/videos/123456789/",
+      "https://m.twitch.tv/videos/987654321?t=0h10m0s",
+      "https://www.twitch.tv/shroud/clip/FunSlug-abc123_XYZ",
+      "https://clips.twitch.tv/FunSlug-abc123_XYZ",
+      "https://www.twitch.tv:443/shroud",
+      "http://www.twitch.tv/shroud",
+    ]) {
+      assert.equal(classifyKind(url), "video", url);
+      assert.equal(classify(url), true, url);
+    }
+  });
+
+  test("Twitch 予約パス・不正形式・制御文字・userinfo・不正ポートを拒否する", () => {
+    for (const url of [
+      "https://www.twitch.tv/",
+      "https://www.twitch.tv/directory",
+      "https://www.twitch.tv/settings",
+      "https://www.twitch.tv/SETTINGS",
+      "https://www.twitch.tv/videos",
+      "https://www.twitch.tv/videos/notdigits",
+      "https://www.twitch.tv/shroud/videos",
+      "https://www.twitch.tv/p/clip/slug",
+      "https://clips.twitch.tv/embed",
+      "https://clips.twitch.tv/create",
+      "https://www.twitch.tv/shroud//",
+      "https://www.twitch.tv//shroud",
+      "https://evil-twitch.tv/shroud",
+      "https://twitch.tv.evil/shroud",
+      "https://dashboard.twitch.tv/u/foo",
+      "https://user@www.twitch.tv/shroud",
+      "https://user:pass@clips.twitch.tv/slug",
+      "https://www.twitch.tv:/shroud",
+      "https://www.twitch.tv:0/shroud",
+      "https://www.twitch.tv:65536/shroud",
+      "https://www.twitch.tv/shroud\n",
+      "https://www.twitch.tv/shroud?a=1\tb=2",
+      "ftp://www.twitch.tv/shroud",
+    ]) {
+      assert.equal(classifyKind(url), null, url);
+      assert.equal(classify(url), false, url);
+    }
+  });
+
+  test("Twitch VOD の withTimeParam と manifest.json matches 整合", () => {
+    assert.equal(
+      withTimeParam("https://www.twitch.tv/videos/123456789?t=1h2m3s", 90),
+      "https://www.twitch.tv/videos/123456789?t=90",
+    );
+    const extDir = dirname(fileURLToPath(import.meta.url));
+    const manifest = JSON.parse(
+      readFileSync(join(extDir, "manifest.json"), "utf-8"),
+    );
+    const matches = manifest.content_scripts?.[0]?.matches ?? [];
+    assert.ok(matches.includes("*://*.youtube.com/*"));
+    assert.ok(matches.includes("*://twitch.tv/*"));
+    assert.ok(matches.includes("*://*.twitch.tv/*"));
+  });
+});

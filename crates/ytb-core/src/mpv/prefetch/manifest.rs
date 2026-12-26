@@ -589,8 +589,7 @@ pub(crate) fn build_prefetch_ytdlp_args(key: &PrefetchKey, network_timeout_ms: u
         args.push("--socket-timeout".to_string());
         args.push(secs.to_string());
     }
-    let po_token =
-        crate::mpv::effective_po_token_for_video(&key.video_id, key.po_token.as_deref());
+    let po_token = crate::mpv::effective_po_token_for_video(&key.video_id, key.po_token.as_deref());
     args.extend(crate::yt::po_token_args(po_token.as_deref()));
     args.extend(crate::yt::js_runtime_args(key.js_runtime_deno.as_deref()));
     args.push("--".to_string());

@@ -390,6 +390,17 @@ impl ShellView {
                     .min_w_0()
                     .text_xs()
                     .text_color(theme.fg_muted)
+                    .when_some(
+                        crate::components::video_row::service_badge_for_video_id(
+                            &st.video_id,
+                            lang,
+                        ),
+                        |el, (service, label)| {
+                            el.child(crate::components::video_row::render_service_badge(
+                                service, label, theme,
+                            ))
+                        },
+                    )
                     .child(status_label)
                     .when(st.fps.is_finite() && st.fps > 0.0, |el| {
                         el.child(format!("{:.0} fps", st.fps))

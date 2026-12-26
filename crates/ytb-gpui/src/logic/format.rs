@@ -102,10 +102,18 @@ pub fn sanitize_media_title(title: &str) -> &str {
 
 /// タイトル付きリンクコピー文面を組み立てる。
 pub fn link_copy_text(video_id: &str, media_title: &str) -> String {
-    let url = format!("https://www.youtube.com/watch?v={video_id}");
+    let url = ytb_core::model::watch_url_for_id(video_id).unwrap_or_else(|| {
+        if video_id.starts_with("tw:") {
+            String::new()
+        } else {
+            format!("https://www.youtube.com/watch?v={video_id}")
+        }
+    });
     let title = sanitize_media_title(media_title);
     if title.is_empty() {
         url
+    } else if url.is_empty() {
+        title.to_string()
     } else {
         format!("{title}\n{url}")
     }
@@ -276,6 +284,19 @@ mod tests {
             link_copy_text("jNQXAC9IVRw", "https://www.youtube.com/watch?v=jNQXAC9IVRw"),
             "https://www.youtube.com/watch?v=jNQXAC9IVRw"
         );
+        assert_eq!(
+            link_copy_text("tw:live:shroud", "Live Stream"),
+            "Live Stream\nhttps://www.twitch.tv/shroud"
+        );
+        assert_eq!(
+            link_copy_text("tw:vod:123456789", ""),
+            "https://www.twitch.tv/videos/123456789"
+        );
+        assert_eq!(
+            link_copy_text("tw:clip:FunSlug-1", "Funny Clip"),
+            "Funny Clip\nhttps://clips.twitch.tv/FunSlug-1"
+        );
+        assert_eq!(link_copy_text("tw:live:BAD", "Bad"), "Bad");
 
         let sub = SubTrack {
             id: 2,

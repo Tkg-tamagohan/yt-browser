@@ -1442,7 +1442,12 @@ fn validate_dump_accepts_twitch_ids_under_format_v1_and_rejects_invalid_keys() {
             "expected invalid channel key rejected: {bad_ch}"
         );
     }
-    for bad_vid in ["tw:live:settings", "tw:live:Upper", "tw:vod:abc", "tw:clip:"] {
+    for bad_vid in [
+        "tw:live:settings",
+        "tw:live:Upper",
+        "tw:vod:abc",
+        "tw:clip:",
+    ] {
         let mut bad = base.clone();
         bad.playlists[0].items[0].video_id = bad_vid.to_string();
         assert!(
