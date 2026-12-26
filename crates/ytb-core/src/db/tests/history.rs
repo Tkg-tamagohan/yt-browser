@@ -749,6 +749,23 @@ fn twitch_live_history_keeps_single_row_at_zero_and_never_completes() {
     assert_eq!(row.duration_sec, None);
     assert!(!row.completed);
 
+    // 既存 DB 行に不正な position_sec / duration_sec / completed が残っていてもリセットされる
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE watch_history SET position_sec = 420, duration_sec = 7200, completed = 1 WHERE video_id = 'tw:live:shroud'",
+            [],
+        )
+        .unwrap();
+    }
+    db.history_update_progress("tw:live:shroud", "Stream C", 500.0, Some(3600), true)
+        .unwrap();
+    let reset = db.history_get("tw:live:shroud").unwrap().unwrap();
+    assert_eq!(reset.title, "Stream C");
+    assert_eq!(reset.position_sec, 0);
+    assert_eq!(reset.duration_sec, None);
+    assert!(!reset.completed);
+
     // Twitch アーカイブ VOD とクリップは通常どおり位置・完了フラグを保持する
     db.history_update_progress("tw:vod:123456789", "VOD 1", 420.0, Some(3600), false)
         .unwrap();

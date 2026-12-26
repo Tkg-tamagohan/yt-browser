@@ -4598,3 +4598,156 @@ async fn cr04_post_load_property_errors_warn_and_update_video_state() {
     disc_player.abort_pump().await;
     disc_srv.abort();
 }
+
+#[tokio::test]
+async fn load_initial_media_twitch_cache_hit_never_syncs_po_token() {
+    let db = crate::db::Db::connect_in_memory().unwrap();
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+SECRET")
+        .unwrap();
+
+    let shared_cache = Arc::new(super::super::manifest_cache::ManifestCache::default());
+    let tw_id = "tw:vod:123456789";
+
+    let (ipc, ev_rx, received, _push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx = super::PrefetchContext {
+        db,
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        Some(ctx),
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let params = player.prefetch.resolve_effective_params(None);
+    assert_eq!(params.po_token.as_deref(), Some("web.gvs+SECRET"));
+    let key = super::PrefetchKey {
+        video_id: tw_id.to_string(),
+        ytdl_format: params.ytdl_format,
+        po_token: None,
+        ytdlp_program: params.ytdlp_program,
+        js_runtime_deno: params.js_runtime_deno,
+    };
+    assert!(shared_cache.insert_at(
+        key,
+        make_vod_cache_entry(tw_id, std::time::Duration::from_secs(600)),
+        std::time::Instant::now(),
+    ));
+    player.mutate_state(|st| {
+        st.video_id = tw_id.to_string();
+        ((), true)
+    });
+    *crate::util::lock(&player.applied_po_token) = None;
+
+    player
+        .load_initial_media(super::PlayerBackend::YtbPlayer, 0.0)
+        .await
+        .expect("Twitch load_initial_media 成功");
+
+    let cmds = received.lock().unwrap().clone();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| c[0] == "change-list" && c[1] == "ytdl-raw-options"),
+        "Twitch 初回 ManifestCache ヒット時に po_token を同期しないこと: {cmds:?}"
+    );
+    let manifest_cmd = cmds
+        .iter()
+        .find(|c| c[0] == "load-manifest")
+        .expect("load-manifest が送出されること");
+    assert_eq!(
+        manifest_cmd[1]["source_url"],
+        json!("https://www.twitch.tv/videos/123456789")
+    );
+    assert_eq!(*crate::util::lock(&player.applied_po_token), None);
+
+    player.abort_pump().await;
+    srv.abort();
+}
+
+#[tokio::test]
+async fn ytdl_sync_clears_po_token_on_twitch_and_restores_on_youtube() {
+    let db = crate::db::Db::connect_in_memory().unwrap();
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+SECRET")
+        .unwrap();
+
+    let (ipc, ev_rx, _received, _push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx = super::PrefetchContext {
+        db,
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        Some(ctx),
+        None,
+    )
+    .await;
+
+    // YouTube 再生済みで po_token が適用された状態から Twitch へ切り替えると clr が出る
+    *crate::util::lock(&player.applied_po_token) = Some("web.gvs+SECRET".to_string());
+    let tw_po = crate::mpv::effective_po_token_for_video("tw:live:shroud", Some("web.gvs+SECRET"));
+    assert_eq!(tw_po, None);
+    let clear_cmds =
+        player.build_worker_ytdl_sync_commands(super::super::DEFAULT_YTDL_FORMAT, tw_po.as_deref());
+    assert_eq!(
+        clear_cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("clr"),
+            json!(""),
+        ]]
+    );
+    player.record_worker_ytdl_applied(super::super::DEFAULT_YTDL_FORMAT, tw_po.as_deref());
+    assert_eq!(*crate::util::lock(&player.applied_po_token), None);
+
+    // 続けて YouTube へ切り替えると再び po_token が set される
+    let yt_po = crate::mpv::effective_po_token_for_video("dQw4w9WgXcQ", Some("web.gvs+SECRET"));
+    let set_cmds =
+        player.build_worker_ytdl_sync_commands(super::super::DEFAULT_YTDL_FORMAT, yt_po.as_deref());
+    assert_eq!(
+        set_cmds,
+        vec![vec![
+            json!("change-list"),
+            json!("ytdl-raw-options"),
+            json!("set"),
+            json!("extractor-args=youtube:po_token=web.gvs+SECRET"),
+        ]]
+    );
+
+    // Twitch 起動時の fallback_po_token が消えないことも確認（DB なし経路）
+    let mut tw_opts = base_spawn_opts();
+    tw_opts.video_id = "tw:live:shroud".to_string();
+    tw_opts.po_token = Some("  web.gvs+FALLBACK  ".to_string());
+    let raw_po = tw_opts
+        .po_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ctrl = super::PrefetchController::new(
+        super::PlayerBackend::YtbPlayer,
+        None,
+        tw_opts.ytdl_format.clone(),
+        raw_po,
+        0,
+        None,
+        None,
+        None,
+        Arc::new(super::super::manifest_cache::ManifestCache::default()),
+    );
+    assert_eq!(
+        ctrl.resolve_effective_params(None).po_token.as_deref(),
+        Some("web.gvs+FALLBACK")
+    );
+
+    player.abort_pump().await;
+    srv.abort();
+}

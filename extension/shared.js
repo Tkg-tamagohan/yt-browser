@@ -56,7 +56,7 @@ const CLIPS_RESERVED_PATHS = new Set([
 ]);
 
 function parseHttpUrlHostAndPath(rawUrl) {
-  if (typeof rawUrl !== "string" || /[\x00-\x1f\x7f]/.test(rawUrl)) {
+  if (typeof rawUrl !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(rawUrl)) {
     return null;
   }
   const lower = rawUrl.toLowerCase();

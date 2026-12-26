@@ -137,10 +137,18 @@ impl Db {
                channel_id = COALESCE(NULLIF(watch_history.channel_id, ''), excluded.channel_id),
                channel_title = COALESCE(NULLIF(watch_history.channel_title, ''), excluded.channel_title),
                position_sec = excluded.position_sec,
-               duration_sec = COALESCE(excluded.duration_sec, watch_history.duration_sec),
+               duration_sec = CASE WHEN ?6 THEN NULL
+                                   ELSE COALESCE(excluded.duration_sec, watch_history.duration_sec) END,
                last_watched_at = excluded.last_watched_at,
                completed = excluded.completed",
-            rusqlite::params![video_id, title, position, duration_sec, completed as i64,],
+            rusqlite::params![
+                video_id,
+                title,
+                position,
+                duration_sec,
+                completed as i64,
+                is_live_id as i64,
+            ],
         )?;
         Ok(())
     }

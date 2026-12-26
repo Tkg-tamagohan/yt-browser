@@ -7,12 +7,14 @@
 // CB-06: runWithTimeout / formatNativeErrorReason — タイムアウト識別とエラー文言分岐
 // CB-07: shouldApplyActionState — アクション状態同期の世代ガードと競合回帰
 // CB-08: resolveTimedOpenUrl — クリック時再取得のタブ ID/URL 一致確認とフォールバック
+// CB-09: Twitch URL 判定・時間引き継ぎ・manifest 整合・content.js VOD 位置制御
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import * as sharedExports from "./shared.js";
 import {
   classify,
@@ -710,6 +712,7 @@ describe("CB-09 Twitch URL 判定・時間引き継ぎ・manifest 整合", () =>
       "https://www.twitch.tv:0/shroud",
       "https://www.twitch.tv:65536/shroud",
       "https://www.twitch.tv/shroud\n",
+      "https://www.twitch.tv/shroud\u0085",
       "https://www.twitch.tv/shroud?a=1\tb=2",
       "ftp://www.twitch.tv/shroud",
     ]) {
@@ -731,5 +734,45 @@ describe("CB-09 Twitch URL 判定・時間引き継ぎ・manifest 整合", () =>
     assert.ok(matches.includes("*://*.youtube.com/*"));
     assert.ok(matches.includes("*://twitch.tv/*"));
     assert.ok(matches.includes("*://*.twitch.tv/*"));
+  });
+
+  test("content.js は Twitch ライブ・クリップで再生位置を抑止し VOD では返す", () => {
+    const extDir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(extDir, "content.js"), "utf-8");
+    const runAt = (hostname, pathname, currentTime) => {
+      let listener = null;
+      const context = {
+        location: { hostname, pathname },
+        document: {
+          querySelector: (sel) =>
+            sel === '[data-a-target="video-player"] video' ||
+            sel === "#movie_player video.html5-main-video"
+              ? { currentTime }
+              : null,
+          querySelectorAll: () => [],
+        },
+        chrome: {
+          runtime: {
+            onMessage: {
+              addListener: (fn) => {
+                listener = fn;
+              },
+            },
+          },
+        },
+      };
+      vm.runInNewContext(src, context);
+      let resp = null;
+      listener({ type: "video_position" }, {}, (r) => {
+        resp = r;
+      });
+      return resp?.position;
+    };
+    assert.equal(runAt("www.twitch.tv", "/shroud", 42.5), null);
+    assert.equal(runAt("clips.twitch.tv", "/FunSlug-1", 12.0), null);
+    assert.equal(runAt("www.twitch.tv", "/shroud/clip/FunSlug-1", 12.0), null);
+    assert.equal(runAt("www.twitch.tv", "/videos/123456789", 87.3), 87.3);
+    assert.equal(runAt("www.twitch.tv", "/videos/123456789/", 87.3), 87.3);
+    assert.equal(runAt("www.youtube.com", "/watch", 19.5), 19.5);
   });
 });

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui::Context;
 use tokio::sync::oneshot;
-use ytb_core::model::{normalize_video_id, VideoRef};
+use ytb_core::model::VideoRef;
 use ytb_core::workflow;
 
 use crate::components::toast::ToastKind;
@@ -363,7 +363,7 @@ impl ShellView {
         if query.is_empty() {
             return;
         }
-        let Some(video_id) = normalize_video_id(&query) else {
+        let Some(video_id) = workflow::parse_video_id(&query).ok() else {
             self.push_toast(
                 t(self.lang, "deeplink.unsupported").to_string(),
                 ToastKind::Warn,

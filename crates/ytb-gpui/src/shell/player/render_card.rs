@@ -313,7 +313,7 @@ impl ShellView {
                 SharedString::from(format!("p-{instance_id}-bookmark")),
                 t(lang, "bookmark.add"),
                 ButtonVariant::Default,
-                false,
+                crate::logic::player::is_bookmark_blocked_for_player(&st.video_id, st.is_live),
                 theme,
                 cx.listener(move |this, _, _, cx| {
                     let state = this.cards.get(&instance_id).map(|entry| &entry.state);

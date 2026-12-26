@@ -289,14 +289,20 @@ pub(crate) fn classify(lines: &[String]) -> PlaybackErrorSummary {
     let re_upcoming =
         RE_UPCOMING.get_or_init(|| Regex::new(r"(?i)this live event will begin").unwrap());
     let re_twitch_offline = RE_TWITCH_OFFLINE.get_or_init(|| {
-        Regex::new(r"(?i)is not currently live|channel is offline|\bis offline\b").unwrap()
+        Regex::new(
+            r"(?i)^ERROR:.*\[twitch[^\]]*\].*(?:is not currently live|channel is offline|\bis offline\b)",
+        )
+        .unwrap()
     });
     let re_twitch_sub_only = RE_TWITCH_SUB_ONLY.get_or_init(|| {
-        Regex::new(r"(?i)only available to subscribers|subscribers?-only").unwrap()
+        Regex::new(
+            r"(?i)^ERROR:.*\[twitch[^\]]*\].*(?:only available to subscribers|subscribers?-only)",
+        )
+        .unwrap()
     });
     let re_geo_blocked = RE_GEO_BLOCKED.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:\[twitch[^\]]*\].*not available in your (?:country|region|location)|geo[- ]?(?:restricted|blocked))",
+            r"(?i)^ERROR:.*(?:\[twitch[^\]]*\].*not available in your (?:country|region|location)|geo[- ]?(?:restricted|blocked))",
         )
         .unwrap()
     });
@@ -934,6 +940,10 @@ mod tests {
                 "twitch_offline",
             ),
             (
+                "ERROR: [twitch:stream] foo: foo is offline\n",
+                "twitch_offline",
+            ),
+            (
                 "ERROR: [twitch:vod] 123456: This video is only available to subscribers\n",
                 "twitch_subscriber_only",
             ),
@@ -953,6 +963,33 @@ mod tests {
             let (_, s) = feed_and_classify(&[("ytdl_hook", line)]);
             assert_eq!(s.kind, PlaybackErrorKind::VideoUnavailable, "line={line}");
             assert_eq!(s.detail.as_deref(), Some(expected_detail), "line={line}");
+        }
+
+        // 非 ERROR 行・YouTube 側エラーの文言では Twitch 固有分類へ誤爆しない
+        for (line, expected_kind) in [
+            (
+                "[debug] title: my game server is offline\n",
+                PlaybackErrorKind::Unknown,
+            ),
+            (
+                "ERROR: [youtube] dQw4w9WgXcQ: The streamer is offline\n",
+                PlaybackErrorKind::Unknown,
+            ),
+            (
+                "[debug] note: subscriber-only preview\n",
+                PlaybackErrorKind::Unknown,
+            ),
+            (
+                "ERROR: [youtube] dQw4w9WgXcQ: This video is only available to subscribers\n",
+                PlaybackErrorKind::Unknown,
+            ),
+            (
+                "[debug] note: geo-blocked test\n",
+                PlaybackErrorKind::Unknown,
+            ),
+        ] {
+            let (_, s) = feed_and_classify(&[("ytdl_hook", line)]);
+            assert_eq!(s.kind, expected_kind, "line={line}");
         }
     }
 }

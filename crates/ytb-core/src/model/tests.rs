@@ -351,6 +351,10 @@ fn parse_twitch_url_matches_ytb_player_rules_and_start_time() {
         Some(3723.0)
     );
     assert_eq!(
+        parse_twitch_start_seconds("  https://www.twitch.tv/videos/123456?t=1h2m3s  "),
+        Some(3723.0)
+    );
+    assert_eq!(
         parse_start_seconds("https://www.twitch.tv/videos/123456?t=1h2m3s"),
         Some(3723.0)
     );

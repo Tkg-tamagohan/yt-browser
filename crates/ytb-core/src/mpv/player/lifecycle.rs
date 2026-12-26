@@ -147,13 +147,19 @@ impl MpvPlayer {
         let (ended_tx, _) = broadcast::channel(8);
         let (ytdl_signal_tx, _) = watch::channel(0u64);
         let (file_loaded_tx, _) = watch::channel(0u64);
+        let raw_po_token = opts
+            .po_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let normalized_po_token =
-            crate::mpv::effective_po_token_for_video(&opts.video_id, opts.po_token.as_deref());
+            crate::mpv::effective_po_token_for_video(&opts.video_id, raw_po_token.as_deref());
         let prefetch = PrefetchController::new(
             opts.backend,
             prefetch_ctx,
             opts.ytdl_format.clone(),
-            normalized_po_token.clone(),
+            raw_po_token,
             opts.network_timeout_ms,
             opts.ytdlp_path.clone(),
             opts.js_runtime_deno.clone(),
@@ -274,7 +280,7 @@ impl MpvPlayer {
             let target_key = PrefetchKey {
                 video_id,
                 ytdl_format: params.ytdl_format.clone(),
-                po_token: effective_po,
+                po_token: effective_po.clone(),
                 ytdlp_program: params.ytdlp_program,
                 js_runtime_deno: params.js_runtime_deno,
             };
@@ -285,10 +291,8 @@ impl MpvPlayer {
                         build_load_manifest_command_raw(&entry.manifest, start_sec, Some(&url))
                     });
             if let Some(load_manifest_cmd) = cached_manifest_cmd {
-                let sync_cmds = self.build_worker_ytdl_sync_commands(
-                    &params.ytdl_format,
-                    params.po_token.as_deref(),
-                );
+                let sync_cmds = self
+                    .build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
                 let sync_len = sync_cmds.len();
                 let mut commands: Vec<IpcBatchCommand> =
                     sync_cmds.into_iter().map(IpcBatchCommand::Json).collect();
@@ -305,10 +309,7 @@ impl MpvPlayer {
                     && results.len() >= sync_len
                     && results[..sync_len].iter().all(Result::is_ok)
                 {
-                    self.record_worker_ytdl_applied(
-                        &params.ytdl_format,
-                        params.po_token.as_deref(),
-                    );
+                    self.record_worker_ytdl_applied(&params.ytdl_format, effective_po.as_deref());
                 }
                 return match results.get(sync_len) {
                     Some(Ok(_)) => Ok(()),
@@ -400,10 +401,20 @@ impl MpvPlayer {
         let generation = self.spawn_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let snap = self.snapshot();
         let was_fullscreen = lock(&self.fs_track).take_for_respawn();
-        // 起動条件は現在値へ引き直す（画質・動画・deno 解決結果の変更を温存する）
+        // 起動条件は現在値へ引き直す（画質・動画・PO Token・deno 解決結果の変更を温存し、
+        // 非対応サービスでは PO Token を抑止する）
         let mut opts = lock(&self.spawn_opts).clone();
         opts.video_id = snap.video_id.clone();
         opts.ytdl_format = snap.format.clone();
+        let explicit_fmt = lock(&self.explicit_format).clone();
+        let effective_params = self
+            .prefetch
+            .resolve_effective_params(explicit_fmt.as_deref());
+        let effective_po_token = crate::mpv::effective_po_token_for_video(
+            &opts.video_id,
+            effective_params.po_token.as_deref(),
+        );
+        opts.po_token = effective_po_token.clone();
         opts.js_runtime_deno = self.effective_js_runtime_deno();
         let log_file = log_file_path(&opts, self.instance_id, generation);
         if let Some(ref path) = log_file {
@@ -438,12 +449,7 @@ impl MpvPlayer {
         self.current_file_loaded.store(false, Ordering::Release);
         self.eof_reached.store(false, Ordering::Release);
         *lock(&self.applied_ytdl_format) = opts.ytdl_format.clone();
-        *lock(&self.applied_po_token) = opts
-            .po_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        *lock(&self.applied_po_token) = effective_po_token;
         lock(&self.spawn_opts).js_runtime_deno = opts.js_runtime_deno.clone();
         *lock(&self.applied_js_runtime_raw) =
             crate::yt::js_runtime_raw_option(opts.js_runtime_deno.as_deref());

@@ -397,6 +397,10 @@ pub fn parse_twitch_url(url: &str) -> Option<MediaId> {
 
 /// Twitch VOD URL の `?t=` パラメータ（`1h2m3s` 等）を秒数へ解析する。
 pub fn parse_twitch_start_seconds(url: &str) -> Option<f64> {
+    if url.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url.trim();
     let media_id = parse_twitch_url(url)?;
     if !matches!(media_id, MediaId::TwitchVod(_)) {
         return None;
