@@ -403,6 +403,19 @@ impl ShellView {
             return;
         }
 
+        if plan
+            .ops
+            .iter()
+            .any(|op| matches!(op.committed, CommittedField::TwitchClientId(_)))
+            && !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
+        {
+            self.settings.twitch_login_req.invalidate();
+            if let Some(tx) = self.settings.twitch_login_cancel.take() {
+                let _ = tx.send(true);
+            }
+            self.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+            self.settings.twitch_code_copied = false;
+        }
         self.settings.saving = true;
         self.settings.invalidate_ytapi_test();
         self.sync_form_inputs_for_ops(cx);
@@ -743,6 +756,14 @@ impl ShellView {
         if static_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
             self.settings.invalidate_ytapi_test();
         }
+        let is_twitch_secret = matches!(
+            static_key,
+            ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN
+                | ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN
+        );
+        if is_twitch_secret {
+            self.settings.twitch_login_req.invalidate();
+        }
         self.sync_form_inputs_for_ops(cx);
         cx.notify();
 
@@ -756,30 +777,33 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let write_res = rt
                 .spawn(async move {
-                    workflow::system::settings_set(
-                        &db,
-                        &players,
-                        &ytapi,
-                        sink.as_ref(),
-                        static_key,
-                        "",
-                    )
-                    .await?;
+                    let next_twitch_status = if is_twitch_secret {
+                        Some(
+                            workflow::twitch::twitch_discard_unreadable_key(
+                                &db,
+                                sink.as_ref(),
+                                static_key,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        workflow::system::settings_set(
+                            &db,
+                            &players,
+                            &ytapi,
+                            sink.as_ref(),
+                            static_key,
+                            "",
+                        )
+                        .await?;
+                        None
+                    };
                     let next_ytapi_status =
                         if static_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
                             Some(workflow::system::ytapi_status(&ytapi))
                         } else {
                             None
                         };
-                    let next_twitch_status = if matches!(
-                        static_key,
-                        ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN
-                            | ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN
-                    ) {
-                        workflow::twitch::twitch_auth_status_sync(&db).ok()
-                    } else {
-                        None
-                    };
                     Ok::<_, workflow::WorkflowError>((next_ytapi_status, next_twitch_status))
                 })
                 .await;
@@ -1214,6 +1238,24 @@ impl ShellView {
         {
             return;
         }
+        let has_unreadable = self
+            .settings
+            .unreadable_secrets
+            .contains(ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN)
+            || self
+                .settings
+                .unreadable_secrets
+                .contains(ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN)
+            || self
+                .settings
+                .twitch_auth_status
+                .as_ref()
+                .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Unreadable);
+        if has_unreadable {
+            return;
+        }
+        // 進行中のバックグラウンド検証の復帰結果を無効化する
+        self.settings.twitch_login_req.invalidate();
         self.settings.twitch_signing_out = true;
         self.settings.twitch_login_error = None;
         cx.notify();

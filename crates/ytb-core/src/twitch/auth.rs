@@ -347,8 +347,11 @@ fn validate_verification_uri(raw: &str, allow_test_hosts: bool) -> Result<String
         .map(str::to_ascii_lowercase)
         .ok_or(TwitchAuthError::InvalidResponse)?;
     let scheme = parsed.scheme();
-    let is_twitch_https =
-        scheme == "https" && (host == "twitch.tv" || host.ends_with(".twitch.tv"));
+    let is_twitch_https = scheme == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && (host == "twitch.tv" || host.ends_with(".twitch.tv"));
     let is_test_http = allow_test_hosts
         && matches!(scheme, "http" | "https")
         && matches!(host.as_str(), "127.0.0.1" | "localhost");

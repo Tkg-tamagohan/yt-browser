@@ -586,3 +586,102 @@ fn windows_dpapi_db_roundtrip_migration_and_corrupt_fallback() {
     assert!(recovered_raw.starts_with(DPAPI_PREFIX));
     assert!(!recovered_raw.contains("dummy-api-key-recovered"));
 }
+
+/// DB-SET-BATCH-01: `settings_set_batch_if` が事前 `seal` 失敗および CAS 不一致時に
+/// DB・キャッシュを一切更新しない原子性と、一致時の一括暗号化更新を検証する（Issue #674）。
+#[test]
+fn db_set_batch_01_atomic_seal_failure_and_cas_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("batch_cas.db");
+    let protector = FakeProtector::new("kbatch");
+    let db = Db::connect_with_protector(&db_path, protector.clone()).unwrap();
+
+    let init_at = ["bat_", "init_at"].concat();
+    let next_at = ["bat_", "next_at"].concat();
+    let next_rt = ["bat_", "next_rt"].concat();
+    db.settings_set_batch(&[
+        ("twitch.access_token", &init_at),
+        ("twitch.user_login", "before"),
+    ])
+    .unwrap();
+    assert_eq!(
+        db.setting_get("twitch.access_token").unwrap().as_deref(),
+        Some(init_at.as_str())
+    );
+    assert!(read_raw_setting(&db_path, "twitch.access_token")
+        .unwrap()
+        .starts_with(DPAPI_PREFIX));
+
+    // 1. seal 失敗時は非暗号キー含め一切変更されない
+    protector.set_fail_seal(true);
+    let err = db.settings_set_batch(&[
+        ("twitch.user_login", "should_not_commit"),
+        ("twitch.access_token", &next_at),
+    ]);
+    assert!(err.is_err());
+    assert_eq!(
+        db.setting_get("twitch.user_login").unwrap().as_deref(),
+        Some("before")
+    );
+    assert_eq!(
+        db.setting_get("twitch.access_token").unwrap().as_deref(),
+        Some(init_at.as_str())
+    );
+    protector.set_fail_seal(false);
+
+    // 2. CAS 不一致時は Ok(false) を返し一切変更されない
+    let ok = db
+        .settings_set_batch_if(
+            &[
+                ("twitch.access_token", &next_at),
+                ("twitch.refresh_token", &next_rt),
+                ("twitch.user_login", "after"),
+            ],
+            |get_state| {
+                matches!(
+                    get_state("twitch.access_token"),
+                    SecretSettingState::Present(v) if v == "wrong"
+                )
+            },
+        )
+        .unwrap();
+    assert!(!ok);
+    assert_eq!(
+        db.setting_get("twitch.user_login").unwrap().as_deref(),
+        Some("before")
+    );
+    assert_eq!(db.setting_get("twitch.refresh_token").unwrap(), None);
+
+    // 3. CAS 一致時は全キーが一括反映され暗号化される
+    let ok2 = db
+        .settings_set_batch_if(
+            &[
+                ("twitch.access_token", &next_at),
+                ("twitch.refresh_token", &next_rt),
+                ("twitch.user_login", "after"),
+            ],
+            |get_state| {
+                matches!(
+                    get_state("twitch.access_token"),
+                    SecretSettingState::Present(v) if v == init_at
+                )
+            },
+        )
+        .unwrap();
+    assert!(ok2);
+    assert_eq!(
+        db.setting_get("twitch.access_token").unwrap().as_deref(),
+        Some(next_at.as_str())
+    );
+    assert_eq!(
+        db.setting_get("twitch.refresh_token").unwrap().as_deref(),
+        Some(next_rt.as_str())
+    );
+    assert_eq!(
+        db.setting_get("twitch.user_login").unwrap().as_deref(),
+        Some("after")
+    );
+    assert!(read_raw_setting(&db_path, "twitch.refresh_token")
+        .unwrap()
+        .starts_with(DPAPI_PREFIX));
+}

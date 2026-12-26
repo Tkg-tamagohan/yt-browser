@@ -81,6 +81,70 @@ impl Db {
         Ok(())
     }
 
+    /// 複数設定を事前条件確認付きで単一 SQLite トランザクションとして一括更新する（Issue #674）。
+    ///
+    /// 1. `ENCRYPTED_LOCAL_SETTINGS` 対象かつ非空の値はロック取得前にすべて `seal` する。
+    ///    いずれかの暗号化に失敗した場合、DB とキャッシュには一切触れない。
+    /// 2. ロック順序 `conn` → `settings_cache` を維持したまま `check` へ現在の三状態取得クロージャを渡し、
+    ///    `false` が返れば書込・キャッシュ更新を行わず `Ok(false)` を返す。
+    /// 3. 全エントリを単一トランザクションでコミット後、キャッシュを一括更新して `Ok(true)` を返す。
+    pub fn settings_set_batch_if<F>(
+        &self,
+        entries: &[(&str, &str)],
+        check: F,
+    ) -> Result<bool, DbError>
+    where
+        F: FnOnce(&dyn Fn(&str) -> SecretSettingState) -> bool,
+    {
+        let mut sealed: Vec<Option<String>> = Vec::with_capacity(entries.len());
+        for &(key, value) in entries {
+            if export::is_encrypted_local_setting(key) && !value.is_empty() {
+                sealed.push(Some(self.secret_protector.seal(value)?));
+            } else {
+                sealed.push(None);
+            }
+        }
+        let mut conn = self.lock()?;
+        {
+            let cache_read = self.settings_cache.read().map_err(|_| DbError::Poisoned)?;
+            let get_state = |key: &str| match cache_read.get(key) {
+                Some(CachedSetting::Present(v)) if !v.is_empty() => {
+                    SecretSettingState::Present(v.clone())
+                }
+                Some(CachedSetting::Present(_)) | None => SecretSettingState::Unset,
+                Some(CachedSetting::Unreadable) => SecretSettingState::Unreadable,
+            };
+            if !check(&get_state) {
+                return Ok(false);
+            }
+        }
+        {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                )?;
+                for (&(key, value), sealed_val) in entries.iter().zip(sealed.iter()) {
+                    let to_store = sealed_val.as_deref().unwrap_or(value);
+                    stmt.execute(rusqlite::params![key, to_store])?;
+                }
+            }
+            tx.commit()?;
+        }
+        let mut cache = self.settings_cache.write().map_err(|_| DbError::Poisoned)?;
+        for &(key, value) in entries {
+            cache.insert(key.to_string(), CachedSetting::Present(value.to_string()));
+        }
+        Ok(true)
+    }
+
+    /// 複数設定を単一 SQLite トランザクションで一括更新する（Issue #674）。
+    pub fn settings_set_batch(&self, entries: &[(&str, &str)]) -> Result<(), DbError> {
+        let _ = self.settings_set_batch_if(entries, |_| true)?;
+        Ok(())
+    }
+
     /// 全設定をキー順で返す（診断エクスポート用、FR-82・仕様決定 DG）。
     /// 値のマスクは呼び出し側が行う。復号は行わない。
     /// RC-10（SQL 直接書換検証）保護のため `with_read_tx` による SQLite 直接読込を維持する。

@@ -179,27 +179,37 @@ async fn twauth_01_request_device_code_sends_fixed_scope_and_validates_uri() {
         assert!(form.contains(&("scopes".to_string(), TWITCH_OAUTH_SCOPE.to_string())));
     }
 
-    // フィッシング URI（非 Twitch ドメイン）を拒否すること
-    let (bad_base, _) = spawn_mock_server(move |_idx, _req| {
-        (
-            200,
-            serde_json::json!({
-                "device_code": "dc_bad_01",
-                "expires_in": 1800,
-                "interval": 5,
-                "user_code": "WXYZ-1234",
-                "verification_uri": "https://evil-twitch.example/activate"
-            })
-            .to_string(),
-        )
-    })
-    .await;
-    let bad_auth = mock_client(&bad_base);
-    let err = bad_auth
-        .request_device_code(&rt_val("mock_cid_", "0002"))
-        .await
-        .expect_err("evil verification_uri must be rejected");
-    assert!(matches!(err, TwitchAuthError::InvalidResponse), "{err:?}");
+    // フィッシング URI（非 Twitch ドメイン・userinfo 付き・非標準ポート）を拒否すること
+    for bad_uri in [
+        "https://evil-twitch.example/activate",
+        "https://user:pass@www.twitch.tv/activate",
+        "https://www.twitch.tv:8443/activate",
+    ] {
+        let bad_uri_owned = bad_uri.to_string();
+        let (bad_base, _) = spawn_mock_server(move |_idx, _req| {
+            (
+                200,
+                serde_json::json!({
+                    "device_code": "dc_bad_01",
+                    "expires_in": 1800,
+                    "interval": 5,
+                    "user_code": "WXYZ-1234",
+                    "verification_uri": bad_uri_owned
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let bad_auth = mock_client(&bad_base);
+        let err = bad_auth
+            .request_device_code(&rt_val("mock_cid_", "0002"))
+            .await
+            .expect_err("invalid verification_uri must be rejected");
+        assert!(
+            matches!(err, TwitchAuthError::InvalidResponse),
+            "uri={bad_uri} err={err:?}"
+        );
+    }
 }
 
 /// TWAUTH-02: ポーリングが `authorization_pending`（Twitch `message` 形式）と `slow_down`（RFC `error` 形式）を経てトークンを取得し、間隔増加が効く。
