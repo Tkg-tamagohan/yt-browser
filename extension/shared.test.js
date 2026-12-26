@@ -775,4 +775,25 @@ describe("CB-09 Twitch URL 判定・時間引き継ぎ・manifest 整合", () =>
     assert.equal(runAt("www.twitch.tv", "/videos/123456789/", 87.3), 87.3);
     assert.equal(runAt("www.youtube.com", "/watch", 19.5), 19.5);
   });
+
+  test("Twitch 識別子の長さ上限境界（login 64 / vod 32 / clip 128）を強制する", () => {
+    assert.equal(classifyKind(`https://www.twitch.tv/${"a".repeat(64)}`), "video");
+    assert.equal(classifyKind(`https://www.twitch.tv/${"a".repeat(65)}`), null);
+    assert.equal(
+      classifyKind(`https://www.twitch.tv/videos/${"1".repeat(32)}`),
+      "video",
+    );
+    assert.equal(
+      classifyKind(`https://www.twitch.tv/videos/${"1".repeat(33)}`),
+      null,
+    );
+    assert.equal(
+      classifyKind(`https://clips.twitch.tv/${"c".repeat(128)}`),
+      "video",
+    );
+    assert.equal(
+      classifyKind(`https://clips.twitch.tv/${"c".repeat(129)}`),
+      null,
+    );
+  });
 });

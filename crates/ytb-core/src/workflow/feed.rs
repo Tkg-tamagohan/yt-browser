@@ -196,6 +196,14 @@ pub async fn feed_backfill(
     meta_resolver: &MetaResolver,
 ) -> Result<BackfillOutcome, WorkflowError> {
     let channel_id = channel_id.trim().to_string();
+    if crate::model::ChannelKey::parse(&channel_id)
+        .is_some_and(|k| k.service() != crate::model::ServiceKind::YouTube)
+        || channel_id.starts_with("tw:")
+    {
+        return Err(WorkflowError::invalid_input(
+            "YouTube 以外のチャンネルの過去動画取得は未対応です",
+        ));
+    }
     let cid_init = channel_id.clone();
     let (ch, (videos_pos, streams_pos, shorts_pos), po_token) = run_db(db, move |db| {
         let ch = db
@@ -1028,5 +1036,50 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].video_id, "snapVid0001");
         assert!(items[0].description.is_none());
+    }
+
+    #[tokio::test]
+    async fn feed_backfill_rejects_twitch_channel_keys_without_spawning_ytdlp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flag = tmp.path().join("ytdlp_ran.flag");
+        let fake = tmp.path().join(if cfg!(windows) {
+            "fake_ytdlp.cmd"
+        } else {
+            "fake_ytdlp.sh"
+        });
+        let script = if cfg!(windows) {
+            format!(
+                "@echo off\r\necho ran > \"{}\"\r\nexit /b 1\r\n",
+                flag.display()
+            )
+        } else {
+            format!("#!/bin/sh\necho ran > '{}'\nexit 1\n", flag.display())
+        };
+        std::fs::write(&fake, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).unwrap();
+        }
+
+        let db = Db::connect_in_memory().unwrap();
+        db.setting_set(crate::yt::SETTING_YTDLP_PATH, fake.to_str().unwrap())
+            .unwrap();
+        let resolver = YtDlpResolver::new(None);
+        let poller = FeedPoller::new_test(db.clone());
+        let meta = test_meta_resolver(&db);
+
+        for tw_ch in ["tw:u:37402112", "tw:l:shroud"] {
+            let err = feed_backfill(tw_ch, &db, &resolver, &poller, &meta)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, WorkflowError::InvalidInput(_)));
+        }
+        assert!(
+            !flag.exists(),
+            "Twitch チャンネルで yt-dlp が起動されてはならない"
+        );
     }
 }

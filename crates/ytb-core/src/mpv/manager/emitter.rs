@@ -464,7 +464,8 @@ pub(super) async fn persist_snapshot_async(db: &Db, snap: &PlayerState, complete
     // mpv はタイトル未取得時に URL 片（`watch?v=...` や `https://...`）を
     // media-title に置く。その値を履歴へ書くとライブラリ表示が壊れるため、
     // URL 形式のタイトルは空として保存しない（行は既存タイトルを維持する）。
-    let sanitized_title = sanitize_media_title(&snap.media_title).to_string();
+    let sanitized_title =
+        crate::model::sanitize_media_title_for_video(&snap.video_id, &snap.media_title).to_string();
     let is_twitch_live = crate::mpv::is_twitch_live_media(&snap.video_id, snap.is_live);
     let position = if is_twitch_live { 0.0 } else { snap.position };
     let duration = if is_twitch_live {
@@ -503,7 +504,7 @@ fn persist_history_scalars(
 
 #[cfg(test)]
 pub(super) fn persist_snapshot(db: &Db, snap: &PlayerState, completed: bool) {
-    let title = sanitize_media_title(&snap.media_title);
+    let title = crate::model::sanitize_media_title_for_video(&snap.video_id, &snap.media_title);
     let is_twitch_live = crate::mpv::is_twitch_live_media(&snap.video_id, snap.is_live);
     let position = if is_twitch_live { 0.0 } else { snap.position };
     let duration = if is_twitch_live {
@@ -513,17 +514,6 @@ pub(super) fn persist_snapshot(db: &Db, snap: &PlayerState, completed: bool) {
     };
     let completed = if is_twitch_live { false } else { completed };
     persist_history_scalars(db, &snap.video_id, title, position, duration, completed);
-}
-
-/// 履歴保存用に media-title を検証する。URL 形式の値はタイトル未取得の
-/// フォールバックなので空文字へ潰す。
-fn sanitize_media_title(title: &str) -> &str {
-    let t = title.trim();
-    if t.starts_with("watch?") || t.starts_with("http://") || t.starts_with("https://") {
-        ""
-    } else {
-        t
-    }
 }
 
 /// 稼働中のエントリ列に条件を満たす別インスタンスが残っているか判定する。

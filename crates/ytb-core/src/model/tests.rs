@@ -395,3 +395,56 @@ fn thumbnail_allowlist_accepts_twitch_cdns_and_blocks_spoofs() {
         assert!(!is_allowed_thumbnail_url(bad), "should reject: {bad}");
     }
 }
+
+#[test]
+fn twitch_id_length_limits_and_fallback_title_helpers() {
+    let login_ok = "a".repeat(MAX_TWITCH_LOGIN_LEN);
+    let login_ng = "a".repeat(MAX_TWITCH_LOGIN_LEN + 1);
+    assert!(is_valid_media_id(&format!("tw:live:{login_ok}")));
+    assert!(!is_valid_media_id(&format!("tw:live:{login_ng}")));
+    assert!(is_valid_channel_key(&format!("tw:l:{login_ok}")));
+    assert!(!is_valid_channel_key(&format!("tw:l:{login_ng}")));
+    assert!(parse_twitch_url(&format!("https://www.twitch.tv/{login_ok}")).is_some());
+    assert!(parse_twitch_url(&format!("https://www.twitch.tv/{login_ng}")).is_none());
+
+    let num_ok = "1".repeat(MAX_TWITCH_NUMERIC_ID_LEN);
+    let num_ng = "1".repeat(MAX_TWITCH_NUMERIC_ID_LEN + 1);
+    assert!(is_valid_media_id(&format!("tw:vod:{num_ok}")));
+    assert!(!is_valid_media_id(&format!("tw:vod:{num_ng}")));
+    assert!(is_valid_channel_key(&format!("tw:u:{num_ok}")));
+    assert!(!is_valid_channel_key(&format!("tw:u:{num_ng}")));
+
+    let clip_ok = "c".repeat(MAX_TWITCH_CLIP_SLUG_LEN);
+    let clip_ng = "c".repeat(MAX_TWITCH_CLIP_SLUG_LEN + 1);
+    assert!(is_valid_media_id(&format!("tw:clip:{clip_ok}")));
+    assert!(!is_valid_media_id(&format!("tw:clip:{clip_ng}")));
+    assert!(parse_twitch_url(&format!("https://clips.twitch.tv/{clip_ok}")).is_some());
+    assert!(parse_twitch_url(&format!("https://clips.twitch.tv/{clip_ng}")).is_none());
+
+    assert!(is_twitch_fallback_title("tw:live:shroud", "shroud"));
+    assert!(is_twitch_fallback_title("tw:live:shroud", "Shroud"));
+    assert_eq!(
+        sanitize_media_title_for_video("tw:live:shroud", "shroud"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("tw:vod:123456789", "123456789"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("tw:clip:FunSlug-1", "FunSlug-1"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("tw:vod:123456789", "Real VOD Title"),
+        "Real VOD Title"
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("jNQXAC9IVRw", "watch?v=jNQXAC9IVRw"),
+        ""
+    );
+    assert_eq!(
+        sanitize_media_title_for_video("jNQXAC9IVRw", "Me at the zoo"),
+        "Me at the zoo"
+    );
+}

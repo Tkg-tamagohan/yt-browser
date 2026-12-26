@@ -6,8 +6,7 @@ use ytb_core::model::{PlaylistEntry, PlaylistQueueState, QueueSnapshot, VideoRef
 
 use super::pure::{
     head_playing_after_remove, index_after_move, index_after_remove, index_after_stop,
-    is_fallback_title, restored_index, restored_playlist_index, sanitize_media_title_inner,
-    save_items_of, shuffle_tail,
+    is_fallback_title, restored_index, restored_playlist_index, save_items_of, shuffle_tail,
 };
 use super::types::{
     ArmTarget, PlaylistPersistOp, QueueEffects, QueueEntry, QueueItemMeta, QueueKey,
@@ -85,7 +84,7 @@ impl QueueStore {
         video_id: &str,
         media_title: &str,
     ) -> (QueueEffects, bool) {
-        let title = sanitize_media_title_inner(media_title);
+        let title = ytb_core::model::sanitize_media_title_for_video(video_id, media_title);
         if title.is_empty() {
             return (QueueEffects::default(), false);
         }

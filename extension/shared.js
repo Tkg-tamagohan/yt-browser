@@ -4,9 +4,10 @@
 // DOM・chrome API に触れない純粋関数だけを置く
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
-const TWITCH_LOGIN_RE = /^[A-Za-z0-9_]+$/;
-const TWITCH_VOD_RE = /^[0-9]+$/;
-const TWITCH_CLIP_RE = /^[A-Za-z0-9_-]+$/;
+// ytb-core/src/model/service.rs（MAX_TWITCH_*）と同期（CWE-20 / CWE-400 対策）
+const TWITCH_LOGIN_RE = /^[A-Za-z0-9_]{1,64}$/;
+const TWITCH_VOD_RE = /^[0-9]{1,32}$/;
+const TWITCH_CLIP_RE = /^[A-Za-z0-9_-]{1,128}$/;
 // ytb-core/src/model/service.rs・ytb-player/src/session/media_load.rs と同期
 const TWITCH_RESERVED_PATHS = new Set([
   "directory",

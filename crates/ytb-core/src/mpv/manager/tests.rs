@@ -682,4 +682,18 @@ fn persist_snapshot_treats_twitch_live_and_live_vod_as_position_zero_uncompleted
     assert_eq!(arch_row.position_sec, 240);
     assert_eq!(arch_row.duration_sec, Some(3600));
     assert!(!arch_row.completed);
+
+    // オフライン失敗時に外部 mpv が URL 末尾片（login）を media-title へ置いても既存実タイトルを保護する
+    emitter::persist_snapshot(&db, &live_snap, false);
+    assert_eq!(
+        db.history_get("tw:live:shroud").unwrap().unwrap().title,
+        "Live Title"
+    );
+    let mut offline_live = live_snap;
+    offline_live.media_title = "shroud".to_string();
+    emitter::persist_snapshot(&db, &offline_live, false);
+    assert_eq!(
+        db.history_get("tw:live:shroud").unwrap().unwrap().title,
+        "Live Title"
+    );
 }

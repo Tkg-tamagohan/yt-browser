@@ -328,8 +328,16 @@ fn parse_http_url_host_and_path(url: &str) -> Option<(String, &str)> {
     Some((host, path))
 }
 
+/// Twitch login 名の最大長（バイト、CWE-20 / CWE-400 対策）。
+pub const MAX_TWITCH_LOGIN_LEN: usize = 64;
+/// Twitch 数値 ID（VOD ID / broadcaster_id）の最大長（バイト、CWE-20 / CWE-400 対策）。
+pub const MAX_TWITCH_NUMERIC_ID_LEN: usize = 32;
+/// Twitch クリップ slug の最大長（バイト、CWE-20 / CWE-400 対策）。
+pub const MAX_TWITCH_CLIP_SLUG_LEN: usize = 128;
+
 fn is_valid_twitch_login(login: &str) -> bool {
     !login.is_empty()
+        && login.len() <= MAX_TWITCH_LOGIN_LEN
         && login
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -339,19 +347,52 @@ fn is_valid_twitch_login(login: &str) -> bool {
 }
 
 fn is_valid_twitch_vod_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+    !id.is_empty()
+        && id.len() <= MAX_TWITCH_NUMERIC_ID_LEN
+        && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn is_valid_twitch_clip_slug(slug: &str) -> bool {
     !slug.is_empty()
+        && slug.len() <= MAX_TWITCH_CLIP_SLUG_LEN
         && slug
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// タイトルが Twitch 視聴 URL 末尾セグメント由来の仮タイトル（`raw_part()` 一致）か判定する。
+/// 外部 `mpv` は `ytdl_hook` 解決前やオフライン失敗時に URL 末尾片を `media-title` へ置く。
+pub fn is_twitch_fallback_title(video_id: &str, title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    match MediaId::parse(video_id) {
+        Some(MediaId::TwitchLive(login)) => t.eq_ignore_ascii_case(&login),
+        Some(MediaId::TwitchVod(id)) => t == id,
+        Some(MediaId::TwitchClip(slug)) => t == slug,
+        _ => false,
+    }
+}
+
+/// メディア ID を加味して仮 `media-title`（URL 片・Twitch URL 末尾片）を空文字へ潰す。
+pub fn sanitize_media_title_for_video<'a>(video_id: &str, title: &'a str) -> &'a str {
+    let t = title.trim();
+    if t.starts_with("watch?")
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+        || is_twitch_fallback_title(video_id, t)
+    {
+        ""
+    } else {
+        t
+    }
+}
+
 /// Twitch のライブ / VOD / クリップ URL を解析し、`MediaId` を返す。
 /// 受理規則・予約パス除外・制御文字/userinfo/ポート検証は
-/// `ytb-player/src/session/media_load.rs` の `twitch_url_kind` と一致させる。
+/// `ytb-player/src/session/media_load.rs` の `twitch_url_kind` と一致させ、
+/// 識別子長の上限は `MAX_TWITCH_*` 定数（`extension/shared.js` と同期）で制限する。
 pub fn parse_twitch_url(url: &str) -> Option<MediaId> {
     let (host, path) = parse_http_url_host_and_path(url)?;
     let path_no_trailing = path.strip_suffix('/').unwrap_or(path);

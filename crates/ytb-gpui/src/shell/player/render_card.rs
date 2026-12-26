@@ -22,7 +22,7 @@ use crate::i18n::t;
 use crate::logic::ab::AbState;
 use crate::logic::feed::prefetch_window_for_visible;
 use crate::logic::format::{
-    link_copy_text, quality_label, sanitize_media_title, selected_audio_device_label,
+    link_copy_text, quality_label, sanitize_media_title_for_video, selected_audio_device_label,
     selected_speed_preset, selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::player::{
@@ -60,7 +60,7 @@ impl ShellView {
         let st = &entry.state;
 
         let display_title = {
-            let clean = sanitize_media_title(&st.media_title);
+            let clean = sanitize_media_title_for_video(&st.video_id, &st.media_title);
             if clean.is_empty() {
                 st.video_id.clone()
             } else {

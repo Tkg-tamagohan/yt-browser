@@ -93,6 +93,7 @@ impl Db {
         duration_sec: Option<i64>,
         completed: bool,
     ) -> Result<(), DbError> {
+        let title = crate::model::sanitize_media_title_for_video(video_id, title);
         let is_live_id = crate::model::MediaId::parse(video_id).is_some_and(|id| id.is_live_id());
         let (position, duration_sec, completed) = if is_live_id {
             (0, None, false)
@@ -150,6 +151,15 @@ impl Db {
                 is_live_id as i64,
             ],
         )?;
+        // 未視聴で先行登録された videos 行（title が空または video_id 自体）がある場合、
+        // 再生で得た実タイトルを同一排他区間で補完する（既にある実タイトルは上書きしない）。
+        if !title.is_empty() && title != video_id {
+            conn.execute(
+                "UPDATE videos SET title = ?2
+                 WHERE video_id = ?1 AND (title = '' OR title = ?1)",
+                rusqlite::params![video_id, title],
+            )?;
+        }
         Ok(())
     }
 

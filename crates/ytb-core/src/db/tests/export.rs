@@ -1433,8 +1433,31 @@ fn validate_dump_accepts_twitch_ids_under_format_v1_and_rejects_invalid_keys() {
         dst.video_channel("tw:live:shroud").unwrap().0.as_deref(),
         Some("tw:u:37402112")
     );
+    // 取り込んだ Twitch チャンネルは YouTube RSS 巡回対象（channel_poll_targets）から除外される
+    let poll_ids: Vec<String> = dst
+        .channel_poll_targets()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.channel_id)
+        .collect();
+    assert!(!poll_ids.iter().any(|id| id.starts_with("tw:")));
+    assert!(poll_ids.iter().any(|id| id.starts_with("UC")));
 
-    for bad_ch in ["tw:u:abc", "tw:l:SETTINGS", "tw:l:Upper"] {
+    let over_login = format!(
+        "tw:l:{}",
+        "a".repeat(crate::model::MAX_TWITCH_LOGIN_LEN + 1)
+    );
+    let over_uid = format!(
+        "tw:u:{}",
+        "1".repeat(crate::model::MAX_TWITCH_NUMERIC_ID_LEN + 1)
+    );
+    for bad_ch in [
+        "tw:u:abc",
+        "tw:l:SETTINGS",
+        "tw:l:Upper",
+        over_login.as_str(),
+        over_uid.as_str(),
+    ] {
         let mut bad = base.clone();
         bad.channels[0].channel_id = bad_ch.to_string();
         assert!(
@@ -1442,11 +1465,16 @@ fn validate_dump_accepts_twitch_ids_under_format_v1_and_rejects_invalid_keys() {
             "expected invalid channel key rejected: {bad_ch}"
         );
     }
+    let over_clip = format!(
+        "tw:clip:{}",
+        "c".repeat(crate::model::MAX_TWITCH_CLIP_SLUG_LEN + 1)
+    );
     for bad_vid in [
         "tw:live:settings",
         "tw:live:Upper",
         "tw:vod:abc",
         "tw:clip:",
+        over_clip.as_str(),
     ] {
         let mut bad = base.clone();
         bad.playlists[0].items[0].video_id = bad_vid.to_string();

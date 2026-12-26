@@ -188,8 +188,9 @@ impl ShellView {
         let mut need_related_prune = false;
         let mut prev_video_for_chat: Option<String> = None;
         let media_id = ytb_core::model::MediaId::parse(&video_id);
-        let supports_channel_resolve =
-            media_id.as_ref().map(|m| m.service()) == Some(ytb_core::model::ServiceKind::YouTube);
+        // Twitch は workflow::channel::playing_channel 側で外部 YouTube 解決を抑止し、
+        // ローカル DB にある既存 channel_title のみ返すため取得自体は起動する。
+        let need_channel_lookup = media_id.is_some();
         let supports_desc_resolve = media_id
             .as_ref()
             .is_some_and(|m| m.capabilities().supports_video_desc_resolve);
@@ -249,7 +250,7 @@ impl ShellView {
                 entry.channel_video_id = video_id.clone();
                 entry.channel = None;
                 entry.subscribing = false;
-                need_channel_fetch = supports_channel_resolve;
+                need_channel_fetch = need_channel_lookup;
             }
             if entry.desc_open && entry.desc_video_id != video_id {
                 if supports_desc_resolve {
@@ -326,7 +327,7 @@ impl ShellView {
                     related: RelatedPanelState::new_with_scrollbar(cx),
                 },
             );
-            need_channel_fetch = supports_channel_resolve;
+            need_channel_fetch = need_channel_lookup;
             if !self.audio_devices_loaded && !self.audio_devices_loading {
                 self.refresh_audio_devices(cx);
             }
