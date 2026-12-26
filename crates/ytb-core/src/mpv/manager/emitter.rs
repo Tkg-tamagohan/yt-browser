@@ -229,7 +229,15 @@ impl PlayerManager {
                         // close_on_eof=off で残されたインスタンスの後続終端
                         // （窓の手動終了等）でも履歴の completed を維持する
                         // （FR-43、仕様決定 BS）
-                        let completed = reason == "eof" || player.terminal_completed();
+                        let snap_for_end = player.snapshot();
+                        let completed = if crate::mpv::is_twitch_live_media(
+                            &snap_for_end.video_id,
+                            snap_for_end.is_live,
+                        ) {
+                            false
+                        } else {
+                            reason == "eof" || player.terminal_completed()
+                        };
                         persist_now(&db, &player, completed).await;
                         let ended_video = player.video_id();
                         // 連続再生: 武装した次項目があれば同一 mpv で先頭から読み込む
@@ -457,8 +465,14 @@ pub(super) async fn persist_snapshot_async(db: &Db, snap: &PlayerState, complete
     // media-title に置く。その値を履歴へ書くとライブラリ表示が壊れるため、
     // URL 形式のタイトルは空として保存しない（行は既存タイトルを維持する）。
     let sanitized_title = sanitize_media_title(&snap.media_title).to_string();
-    let position = snap.position;
-    let duration = (snap.duration > 0.0).then_some(snap.duration as i64);
+    let is_twitch_live = crate::mpv::is_twitch_live_media(&snap.video_id, snap.is_live);
+    let position = if is_twitch_live { 0.0 } else { snap.position };
+    let duration = if is_twitch_live {
+        None
+    } else {
+        (snap.duration > 0.0).then_some(snap.duration as i64)
+    };
+    let completed = if is_twitch_live { false } else { completed };
     let _ = tokio::task::spawn_blocking(move || {
         persist_history_scalars(
             &db,
@@ -490,14 +504,15 @@ fn persist_history_scalars(
 #[cfg(test)]
 pub(super) fn persist_snapshot(db: &Db, snap: &PlayerState, completed: bool) {
     let title = sanitize_media_title(&snap.media_title);
-    persist_history_scalars(
-        db,
-        &snap.video_id,
-        title,
-        snap.position,
-        (snap.duration > 0.0).then_some(snap.duration as i64),
-        completed,
-    );
+    let is_twitch_live = crate::mpv::is_twitch_live_media(&snap.video_id, snap.is_live);
+    let position = if is_twitch_live { 0.0 } else { snap.position };
+    let duration = if is_twitch_live {
+        None
+    } else {
+        (snap.duration > 0.0).then_some(snap.duration as i64)
+    };
+    let completed = if is_twitch_live { false } else { completed };
+    persist_history_scalars(db, &snap.video_id, title, position, duration, completed);
 }
 
 /// 履歴保存用に media-title を検証する。URL 形式の値はタイトル未取得の

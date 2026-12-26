@@ -269,6 +269,9 @@ pub(crate) fn classify(lines: &[String]) -> PlaybackErrorSummary {
     static RE_UNAVAILABLE_EXCLUDE: OnceLock<Regex> = OnceLock::new();
     static RE_MEMBERS: OnceLock<Regex> = OnceLock::new();
     static RE_UPCOMING: OnceLock<Regex> = OnceLock::new();
+    static RE_TWITCH_OFFLINE: OnceLock<Regex> = OnceLock::new();
+    static RE_TWITCH_SUB_ONLY: OnceLock<Regex> = OnceLock::new();
+    static RE_GEO_BLOCKED: OnceLock<Regex> = OnceLock::new();
     static RE_COOKIE: OnceLock<Regex> = OnceLock::new();
     static RE_BLOCKED: OnceLock<Regex> = OnceLock::new();
     static RE_JS_CHALLENGE: OnceLock<Regex> = OnceLock::new();
@@ -285,6 +288,18 @@ pub(crate) fn classify(lines: &[String]) -> PlaybackErrorSummary {
     let re_members = RE_MEMBERS.get_or_init(|| Regex::new(r"(?i)members-only").unwrap());
     let re_upcoming =
         RE_UPCOMING.get_or_init(|| Regex::new(r"(?i)this live event will begin").unwrap());
+    let re_twitch_offline = RE_TWITCH_OFFLINE.get_or_init(|| {
+        Regex::new(r"(?i)is not currently live|channel is offline|\bis offline\b").unwrap()
+    });
+    let re_twitch_sub_only = RE_TWITCH_SUB_ONLY.get_or_init(|| {
+        Regex::new(r"(?i)only available to subscribers|subscribers?-only").unwrap()
+    });
+    let re_geo_blocked = RE_GEO_BLOCKED.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\[twitch[^\]]*\].*not available in your (?:country|region|location)|geo[- ]?(?:restricted|blocked))",
+        )
+        .unwrap()
+    });
     let re_cookie = RE_COOKIE.get_or_init(|| {
         Regex::new(r"(?i)could not (?:copy|find) .*cookie|failed to decrypt").unwrap()
     });
@@ -302,6 +317,24 @@ pub(crate) fn classify(lines: &[String]) -> PlaybackErrorSummary {
 
     // 順位 1: 動画側の理由（video_unavailable）
     for line in lines {
+        if re_twitch_offline.is_match(line) {
+            return PlaybackErrorSummary {
+                kind: PlaybackErrorKind::VideoUnavailable,
+                detail: Some("twitch_offline".to_string()),
+            };
+        }
+        if re_twitch_sub_only.is_match(line) {
+            return PlaybackErrorSummary {
+                kind: PlaybackErrorKind::VideoUnavailable,
+                detail: Some("twitch_subscriber_only".to_string()),
+            };
+        }
+        if re_geo_blocked.is_match(line) {
+            return PlaybackErrorSummary {
+                kind: PlaybackErrorKind::VideoUnavailable,
+                detail: Some("geo_blocked".to_string()),
+            };
+        }
         if re_private.is_match(line) {
             return PlaybackErrorSummary {
                 kind: PlaybackErrorKind::VideoUnavailable,
@@ -887,5 +920,39 @@ mod tests {
         // 既存の FR-95 用 sanitize_line は 200 文字上限を維持すること
         let fr95_sanitized = sanitize_line(&long_line);
         assert_eq!(fr95_sanitized.chars().count(), 200);
+    }
+
+    #[test]
+    fn twitch_ytdl_errors_classify_offline_subscriber_and_geo_blocked() {
+        for (line, expected_detail) in [
+            (
+                "ERROR: [twitch:stream] shroud: The channel is not currently live\n",
+                "twitch_offline",
+            ),
+            (
+                "ERROR: [twitch:stream] foo: channel is offline\n",
+                "twitch_offline",
+            ),
+            (
+                "ERROR: [twitch:vod] 123456: This video is only available to subscribers\n",
+                "twitch_subscriber_only",
+            ),
+            (
+                "ERROR: [twitch:vod] 987654: subscriber-only VOD\n",
+                "twitch_subscriber_only",
+            ),
+            (
+                "ERROR: [twitch:vod] 111222: This video is not available in your country\n",
+                "geo_blocked",
+            ),
+            (
+                "ERROR: [twitch:stream] bar: geo-restricted content\n",
+                "geo_blocked",
+            ),
+        ] {
+            let (_, s) = feed_and_classify(&[("ytdl_hook", line)]);
+            assert_eq!(s.kind, PlaybackErrorKind::VideoUnavailable, "line={line}");
+            assert_eq!(s.detail.as_deref(), Some(expected_detail), "line={line}");
+        }
     }
 }

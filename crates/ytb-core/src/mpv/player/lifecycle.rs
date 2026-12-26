@@ -147,12 +147,8 @@ impl MpvPlayer {
         let (ended_tx, _) = broadcast::channel(8);
         let (ytdl_signal_tx, _) = watch::channel(0u64);
         let (file_loaded_tx, _) = watch::channel(0u64);
-        let normalized_po_token = opts
-            .po_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let normalized_po_token =
+            crate::mpv::effective_po_token_for_video(&opts.video_id, opts.po_token.as_deref());
         let prefetch = PrefetchController::new(
             opts.backend,
             prefetch_ctx,
@@ -265,17 +261,20 @@ impl MpvPlayer {
         backend: PlayerBackend,
         start_sec: f64,
     ) -> Result<(), MpvError> {
-        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        let video_id = self.video_id();
+        let url = crate::mpv::watch_url_for_playback(&video_id);
         let options = json!({ "start": format!("{start_sec}") });
         if backend == PlayerBackend::YtbPlayer {
             let explicit_fmt = lock(&self.explicit_format).clone();
             let params = self
                 .prefetch
                 .resolve_effective_params(explicit_fmt.as_deref());
+            let effective_po =
+                crate::mpv::effective_po_token_for_video(&video_id, params.po_token.as_deref());
             let target_key = PrefetchKey {
-                video_id: self.video_id(),
+                video_id,
                 ytdl_format: params.ytdl_format.clone(),
-                po_token: params.po_token.clone(),
+                po_token: effective_po,
                 ytdlp_program: params.ytdlp_program,
                 js_runtime_deno: params.js_runtime_deno,
             };
@@ -459,7 +458,7 @@ impl MpvPlayer {
             ((), changed)
         });
 
-        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        let url = crate::mpv::watch_url_for_playback(&self.video_id());
         let options = json!({ "start": format!("{}", snap.position) });
         self.arm_load(&url, options.clone());
         if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {

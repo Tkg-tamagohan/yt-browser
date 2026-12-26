@@ -251,7 +251,7 @@ impl MpvPlayer {
         self.set_property_ipc("ytdl-format", json!(format)).await?;
         *lock(&self.applied_ytdl_format) = format.to_string();
         let pos = self.snapshot().position;
-        let url = format!("https://www.youtube.com/watch?v={}", self.video_id());
+        let url = crate::mpv::watch_url_for_playback(&self.video_id());
         // 未アンロード時だけ replace 予約を張り、既に end-file(error) 済みの場合は
         // ended_reason のみ解除して新ロードの失敗が飲み込まれるのを防ぐ（FR-95）
         let armed_replace = self.terminal.prepare_replace();

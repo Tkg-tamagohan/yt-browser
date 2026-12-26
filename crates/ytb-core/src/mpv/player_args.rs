@@ -207,7 +207,8 @@ pub(super) fn format_ytdl_path_script_opt(path: &str) -> Option<String> {
 }
 
 fn ytdl_raw_options_value(opts: &SpawnOptions) -> Option<String> {
-    combine_ytdl_raw_options(opts.po_token.as_deref(), opts.js_runtime_deno.as_deref())
+    let po_token = super::effective_po_token_for_video(&opts.video_id, opts.po_token.as_deref());
+    combine_ytdl_raw_options(po_token.as_deref(), opts.js_runtime_deno.as_deref())
 }
 
 /// `po_token` と `js_runtime_deno` を結合して `--ytdl-raw-options` の単一値を構築する。
@@ -912,5 +913,35 @@ mod tests {
         assert!(bad_args
             .iter()
             .any(|a| a == "--script-opts=wheel-volume_delta=5"));
+    }
+
+    #[test]
+    fn ytdl_raw_options_omits_po_token_for_twitch() {
+        let opts = SpawnOptions {
+            backend: PlayerBackend::Mpv,
+            worker_program: "mpv".into(),
+            video_id: "tw:live:shroud".into(),
+            start_sec: 0.0,
+            ytdl_format: "best".into(),
+            ytdlp_path: None,
+            po_token: Some("web.gvs+SECRET".into()),
+            js_runtime_deno: None,
+            wheel_script: None,
+            wheel_volume_delta: None,
+            window_geometry: "640x360+0+0".into(),
+            tone_mapping: None,
+            hdr_compute_peak: None,
+            extra_args: None,
+            screen: None,
+            network_timeout_ms: 0,
+            hwdec: "auto-safe".into(),
+            demuxer_max_bytes: None,
+            demuxer_max_back_bytes: None,
+            log_dir: None,
+            initial_speed: 1.0,
+            initial_volume: 100.0,
+            smtc_enabled: true,
+        };
+        assert_eq!(ytdl_raw_options_value(&opts), None);
     }
 }

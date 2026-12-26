@@ -155,8 +155,16 @@ impl PlayerManager {
         player: Arc<MpvPlayer>,
         video_id: String,
     ) {
-        let http = http.clone();
         let gen = player.sponsor_generation();
+        if !crate::mpv::supports_sponsorblock_for_video(&video_id) {
+            if player.set_sponsor_segments_if_current(gen, &video_id, Vec::new()) {
+                let payload =
+                    crate::sponsor::segments_payload(player.instance_id(), &video_id, &[]);
+                emit_event(player.events().as_ref(), AppEvent::SponsorSegments(payload));
+            }
+            return;
+        }
+        let http = http.clone();
         let categories = db
             .setting_get(crate::sponsor::SETTING_CATEGORIES)
             .ok()

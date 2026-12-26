@@ -192,14 +192,16 @@ impl MpvPlayer {
         if immediate_manifest_fallback {
             let explicit = lock(&self.explicit_format).clone();
             let params = self.prefetch.resolve_effective_params(explicit.as_deref());
-            let sync_cmds = self
-                .build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
+            let effective_po =
+                crate::mpv::effective_po_token_for_video(&self.video_id(), params.po_token.as_deref());
+            let sync_cmds =
+                self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
             if !sync_cmds.is_empty() {
                 if let Ok(sync_res) = ipc.command_batch(sync_cmds).await {
                     if sync_res.iter().all(Result::is_ok) {
                         self.record_worker_ytdl_applied(
                             &params.ytdl_format,
-                            params.po_token.as_deref(),
+                            effective_po.as_deref(),
                         );
                     }
                 }
@@ -539,8 +541,10 @@ impl MpvPlayer {
             .prefetch
             .resolve_effective_params(explicit_format.as_deref());
 
-        let url = format!("https://www.youtube.com/watch?v={video_id}");
+        let url = crate::mpv::watch_url_for_playback(video_id);
         let options = json!({ "start": format!("{start_sec}") });
+        let effective_po =
+            crate::mpv::effective_po_token_for_video(video_id, params.po_token.as_deref());
 
         // `ytb-player` 時は一致する `Ready` 即時消費または `InFlight` 完了への合流を試みる。
         // 失敗・期限切れ・256 KiB 超過時は既存の `loadfile` 経路へ安全にフォールバックする。
@@ -550,7 +554,7 @@ impl MpvPlayer {
                 &url,
                 start_sec,
                 &params.ytdl_format,
-                params.po_token.as_deref(),
+                effective_po.as_deref(),
                 &params.ytdlp_program,
                 params.js_runtime_deno.as_deref(),
             )
@@ -569,7 +573,7 @@ impl MpvPlayer {
         // 再生途中の HTTP 403 ワーカー内再解決でも最新の画質式・PO Token が使われるよう
         // 差分があればロード前に同期コマンドを積む（未変更時は 0 件で往復増なし）。
         let sync_cmds =
-            self.build_worker_ytdl_sync_commands(&params.ytdl_format, params.po_token.as_deref());
+            self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
 
         match self.backend {
             PlayerBackend::YtbPlayer => {
@@ -590,7 +594,7 @@ impl MpvPlayer {
                         armed_replace,
                         video_id,
                         &params.ytdl_format,
-                        params.po_token.as_deref(),
+                        effective_po.as_deref(),
                     )
                     .await?;
                 } else {
@@ -617,7 +621,7 @@ impl MpvPlayer {
                         armed_replace,
                         video_id,
                         &params.ytdl_format,
-                        params.po_token.as_deref(),
+                        effective_po.as_deref(),
                     )
                     .await?;
                 }
@@ -635,7 +639,7 @@ impl MpvPlayer {
                     reassert_fs,
                     armed_replace,
                     &params.ytdl_format,
-                    params.po_token.as_deref(),
+                    effective_po.as_deref(),
                 )
                 .await?;
             }

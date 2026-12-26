@@ -122,6 +122,15 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     ("player.failed.reason.unavailable", "利用不可または削除済み"),
     ("player.failed.reason.membersOnly", "メンバー限定動画"),
     ("player.failed.reason.upcoming", "公開前のプレミア・待機枠"),
+    ("player.failed.reason.twitchOffline", "チャンネルは現在オフラインです"),
+    (
+        "player.failed.reason.twitchSubscriberOnly",
+        "サブスクライバー限定コンテンツ",
+    ),
+    (
+        "player.failed.reason.geoBlocked",
+        "お住まいの地域からは視聴できません",
+    ),
     ("player.failed.reason.other", "視聴制限または取得不可"),
     (
         "player.failed.cookieFailed",

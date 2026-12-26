@@ -122,6 +122,15 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     ("player.failed.reason.unavailable", "Unavailable or removed"),
     ("player.failed.reason.membersOnly", "Members-only video"),
     ("player.failed.reason.upcoming", "Upcoming premiere / live"),
+    ("player.failed.reason.twitchOffline", "Channel is currently offline"),
+    (
+        "player.failed.reason.twitchSubscriberOnly",
+        "Subscriber-only content",
+    ),
+    (
+        "player.failed.reason.geoBlocked",
+        "Not available in your region",
+    ),
     ("player.failed.reason.other", "Restricted or unreachable"),
     (
         "player.failed.cookieFailed",

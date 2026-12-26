@@ -734,3 +734,32 @@ fn history_stats_matches_three_query_sql_oracle() {
     assert!(null_pos < tie_a_pos);
     assert_eq!(got.by_channel[null_pos].channel_title, None);
 }
+
+#[test]
+fn twitch_live_history_keeps_single_row_at_zero_and_never_completes() {
+    let db = Db::connect_in_memory().unwrap();
+    db.history_upsert("tw:live:shroud").unwrap();
+    db.history_update_progress("tw:live:shroud", "Stream A", 1234.0, Some(7200), false)
+        .unwrap();
+    db.history_update_progress("tw:live:shroud", "Stream B", 5678.0, Some(9999), true)
+        .unwrap();
+    let row = db.history_get("tw:live:shroud").unwrap().unwrap();
+    assert_eq!(row.title, "Stream B");
+    assert_eq!(row.position_sec, 0);
+    assert_eq!(row.duration_sec, None);
+    assert!(!row.completed);
+
+    // Twitch アーカイブ VOD とクリップは通常どおり位置・完了フラグを保持する
+    db.history_update_progress("tw:vod:123456789", "VOD 1", 420.0, Some(3600), false)
+        .unwrap();
+    let vod = db.history_get("tw:vod:123456789").unwrap().unwrap();
+    assert_eq!(vod.position_sec, 420);
+    assert_eq!(vod.duration_sec, Some(3600));
+    assert!(!vod.completed);
+    db.history_update_progress("tw:clip:FunSlug-1", "Clip 1", 15.0, Some(30), true)
+        .unwrap();
+    let clip = db.history_get("tw:clip:FunSlug-1").unwrap().unwrap();
+    assert_eq!(clip.position_sec, 0);
+    assert_eq!(clip.duration_sec, Some(30));
+    assert!(clip.completed);
+}

@@ -30,6 +30,11 @@ pub async fn bookmark_add(
     db: &Db,
 ) -> Result<Option<VideoBookmark>, WorkflowError> {
     let id = parse_video_id(video_id)?;
+    if crate::model::MediaId::parse(&id).is_some_and(|m| m.is_live_id()) {
+        return Err(WorkflowError::invalid_input(
+            "ライブ配信はブックマークできません",
+        ));
+    }
     // NaN は max(0.0) が 0.0 を返して吸収する。負値も 0 に揃える
     let pos = if position_sec.is_finite() {
         position_sec.max(0.0).floor() as i64
@@ -124,5 +129,24 @@ mod tests {
         bookmark_remove(saved.id, &db).await.unwrap();
         bookmark_remove(saved.id, &db).await.unwrap();
         assert!(bookmark_list(&db).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn twitch_live_bookmark_rejected_and_vod_clip_allowed() {
+        let db = Db::connect_in_memory().unwrap();
+        assert!(bookmark_add("tw:live:shroud", 10.0, &db).await.is_err());
+        assert!(bookmark_add("https://www.twitch.tv/shroud", 10.0, &db)
+            .await
+            .is_err());
+        let vod = bookmark_add("tw:vod:123456789", 65.8, &db)
+            .await
+            .unwrap()
+            .expect("vod bookmark inserted");
+        assert_eq!(vod.position_sec, 65);
+        let clip = bookmark_add("tw:clip:FunSlug-1", 12.2, &db)
+            .await
+            .unwrap()
+            .expect("clip bookmark inserted");
+        assert_eq!(clip.position_sec, 12);
     }
 }

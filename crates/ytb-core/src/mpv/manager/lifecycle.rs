@@ -118,9 +118,11 @@ impl PlayerManager {
             start_sec,
             ytdl_format: ytdl_format.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string()),
             ytdlp_path,
-            // PO Token（FR-86、仕様決定 DK）。起動引数へ載せるため
-            // 変更は次回の再生開始から有効（ytdlp.path と同じ有効化経路）
-            po_token: crate::yt::po_token_setting(&self.db),
+            // PO Token（FR-86、仕様決定 DK）。Twitch 等の非対応サービスには付与しない。
+            po_token: crate::mpv::effective_po_token_for_video(
+                video_id,
+                crate::yt::po_token_setting(&self.db).as_deref(),
+            ),
             js_runtime_deno,
             wheel_script,
             wheel_volume_delta,

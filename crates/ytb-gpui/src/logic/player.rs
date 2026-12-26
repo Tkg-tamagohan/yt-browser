@@ -54,7 +54,13 @@ pub fn resolve_bookmark_position_for_card(
     expected_video_id: &str,
 ) -> Option<f64> {
     state
-        .filter(|st| st.video_id == expected_video_id)
+        .filter(|st| {
+            st.video_id == expected_video_id
+                && !ytb_core::model::MediaId::parse(&st.video_id).is_some_and(|id| {
+                    id.is_live_id()
+                        || (id.service() == ytb_core::model::ServiceKind::Twitch && st.is_live)
+                })
+        })
         .map(|st| st.position)
 }
 
@@ -448,5 +454,30 @@ mod tests {
             None
         );
         assert_eq!(resolve_bookmark_position_for_card(Some(&state), ""), None);
+
+        // Twitch ライブおよび配信中 VOD はブックマーク対象外、アーカイブ VOD は許可
+        let mut tw_live = sample_player_state(true, PlayStatus::Playing);
+        tw_live.video_id = "tw:live:shroud".to_string();
+        tw_live.position = 50.0;
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&tw_live), "tw:live:shroud"),
+            None
+        );
+
+        let mut tw_vod_live = sample_player_state(true, PlayStatus::Playing);
+        tw_vod_live.video_id = "tw:vod:123456789".to_string();
+        tw_vod_live.position = 50.0;
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&tw_vod_live), "tw:vod:123456789"),
+            None
+        );
+
+        let mut tw_vod_arch = sample_player_state(false, PlayStatus::Playing);
+        tw_vod_arch.video_id = "tw:vod:123456789".to_string();
+        tw_vod_arch.position = 50.0;
+        assert_eq!(
+            resolve_bookmark_position_for_card(Some(&tw_vod_arch), "tw:vod:123456789"),
+            Some(50.0)
+        );
     }
 }

@@ -496,9 +496,13 @@ impl MpvPlayer {
             // 同一 `load_retry` ロック内で失敗対象動画 ID を抽出し、
             // 並行切替時の TOCTOU による別動画の誤 Evict を防ぐ。
             let failed_video_id = retry.spec_for(gen).and_then(|(url, _)| {
-                url.strip_prefix("https://www.youtube.com/watch?v=")
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string)
+                crate::model::MediaId::parse_url(&url)
+                    .map(|id| id.to_string())
+                    .or_else(|| {
+                        url.strip_prefix("https://www.youtube.com/watch?v=")
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                    })
             });
             // `loadfile` フォールバック時は古い先読みキャッシュを破棄し、
             // 以降の FR-95 診断を `loadfile` 側の fresh yt-dlp 出力で分類する。

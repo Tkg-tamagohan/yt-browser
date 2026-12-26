@@ -22,7 +22,7 @@ pub mod system;
 use thiserror::Error;
 
 use crate::db::Db;
-use crate::model::{normalize_video_id, VideoRef, MAX_PLAYLIST_NAME_LEN};
+use crate::model::{VideoRef, MAX_PLAYLIST_NAME_LEN};
 
 /// 動画フィールド文字列（タイトル等）の上限文字数。
 pub const MAX_VIDEO_FIELD_LEN: usize = 1024;
@@ -70,13 +70,23 @@ where
         .map_err(|e| WorkflowError::internal(format!("ワーカーが中断しました: {e}")))?
 }
 
-/// 入力（URL 各形式または動画 ID）を 11 文字の動画 ID へ正規化する。
+/// 入力（YouTube / Twitch の URL または正規化済みメディア ID）を永続化 ID へ正規化する。
 pub fn parse_video_id(input: &str) -> Result<String, WorkflowError> {
-    normalize_video_id(input).ok_or_else(|| {
-        WorkflowError::invalid_input(
-            "YouTube の動画 URL または 11 文字の動画 ID を入力してください",
-        )
-    })
+    let trimmed = input.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err(WorkflowError::invalid_input(
+            "YouTube / Twitch の動画 URL または有効なメディア ID を入力してください",
+        ));
+    }
+    if let Some(id) = crate::model::MediaId::parse(trimmed) {
+        return Ok(id.to_string());
+    }
+    if let Some(id) = crate::model::MediaId::parse_url(trimmed) {
+        return Ok(id.to_string());
+    }
+    Err(WorkflowError::invalid_input(
+        "YouTube / Twitch の動画 URL または有効なメディア ID を入力してください",
+    ))
 }
 
 /// プレイリスト名の検証（トリム・非空・長さ）。

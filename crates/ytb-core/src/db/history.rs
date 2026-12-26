@@ -93,10 +93,13 @@ impl Db {
         duration_sec: Option<i64>,
         completed: bool,
     ) -> Result<(), DbError> {
-        let position = if completed {
-            0
+        let is_live_id = crate::model::MediaId::parse(video_id).is_some_and(|id| id.is_live_id());
+        let (position, duration_sec, completed) = if is_live_id {
+            (0, None, false)
+        } else if completed {
+            (0, duration_sec, true)
         } else {
-            position_sec.max(0.0) as i64
+            (position_sec.max(0.0) as i64, duration_sec, false)
         };
         // 抑止確認と書き込みは conn ロックの同一排他区間に置く。
         // ここで先に確認してからロックを取ると、間に割り込んだ削除が

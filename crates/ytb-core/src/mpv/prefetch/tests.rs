@@ -1455,3 +1455,83 @@ async fn cr02_take_or_await_for_load_clears_same_key_on_sender_drop() {
         PrefetchSlot::InFlight { key, .. } if key == &other_key
     ));
 }
+
+#[test]
+fn twitch_capabilities_control_url_po_token_and_live_prefetch() {
+    let live_key = PrefetchKey {
+        video_id: "tw:live:shroud".to_string(),
+        ytdl_format: "best".to_string(),
+        po_token: Some("web.gvs+SECRET".to_string()),
+        ytdlp_program: "yt-dlp".to_string(),
+        js_runtime_deno: None,
+    };
+    let live_args = build_prefetch_ytdlp_args(&live_key, 15_000);
+    assert!(!live_args.iter().any(|a| a.contains("po_token")));
+    assert_eq!(
+        live_args.last().map(String::as_str),
+        Some("https://www.twitch.tv/shroud")
+    );
+
+    let vod_key = PrefetchKey {
+        video_id: "tw:vod:123456789".to_string(),
+        ytdl_format: "best".to_string(),
+        po_token: Some("web.gvs+SECRET".to_string()),
+        ytdlp_program: "yt-dlp".to_string(),
+        js_runtime_deno: None,
+    };
+    let vod_args = build_prefetch_ytdlp_args(&vod_key, 15_000);
+    assert!(!vod_args.iter().any(|a| a.contains("po_token")));
+    assert_eq!(
+        vod_args.last().map(String::as_str),
+        Some("https://www.twitch.tv/videos/123456789")
+    );
+
+    let clip_key = PrefetchKey {
+        video_id: "tw:clip:FunSlug-1".to_string(),
+        ytdl_format: "best".to_string(),
+        po_token: Some("web.gvs+SECRET".to_string()),
+        ytdlp_program: "yt-dlp".to_string(),
+        js_runtime_deno: None,
+    };
+    let clip_args = build_prefetch_ytdlp_args(&clip_key, 15_000);
+    assert!(!clip_args.iter().any(|a| a.contains("po_token")));
+    assert_eq!(
+        clip_args.last().map(String::as_str),
+        Some("https://clips.twitch.tv/FunSlug-1")
+    );
+
+    assert!(crate::mpv::should_skip_prefetch_for_video("tw:live:shroud"));
+    assert!(!crate::mpv::should_skip_prefetch_for_video("tw:vod:123456789"));
+    assert!(!crate::mpv::should_skip_prefetch_for_video("tw:clip:FunSlug-1"));
+    assert!(!crate::mpv::should_skip_prefetch_for_video("dQw4w9WgXcQ"));
+    assert!(!crate::mpv::supports_sponsorblock_for_video("tw:vod:123456789"));
+    assert!(crate::mpv::supports_sponsorblock_for_video("dQw4w9WgXcQ"));
+    assert_eq!(crate::mpv::watch_url_for_playback("tw:live:BAD"), "");
+}
+
+#[tokio::test]
+async fn prefetch_controller_skips_twitch_live_head() {
+    use std::sync::atomic::AtomicUsize;
+
+    let called = Arc::new(AtomicUsize::new(0));
+    let called_clone = Arc::clone(&called);
+    let hook: PrefetchResolverHook = Arc::new(move |_key, _timeout| {
+        called_clone.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(PrefetchError::Spawn("should not be called".to_string())) })
+    });
+    let ctrl = Arc::new(PrefetchController::new(
+        PlayerBackend::YtbPlayer,
+        None,
+        "best".to_string(),
+        Some("web.gvs+SECRET".to_string()),
+        15_000,
+        Some("yt-dlp".to_string()),
+        None,
+        Some(hook),
+        Arc::new(ManifestCache::default()),
+    ));
+    ctrl.sync_queue_head(true, Some("tw:live:shroud"), None);
+    tokio::task::yield_now().await;
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert!(matches!(*ctrl.slot.lock().unwrap(), PrefetchSlot::Empty));
+}

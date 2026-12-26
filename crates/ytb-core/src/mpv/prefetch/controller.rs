@@ -210,7 +210,10 @@ impl PrefetchController {
         if self.backend != PlayerBackend::YtbPlayer {
             return;
         }
-        let Some(head_vid) = head_video_id else {
+        let Some(head_vid) = head_video_id.filter(|vid| {
+            !crate::mpv::should_skip_prefetch_for_video(vid)
+                && (!vid.starts_with("tw:") || crate::model::MediaId::parse(vid).is_some())
+        }) else {
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(
                 *slot,
@@ -227,10 +230,12 @@ impl PrefetchController {
             return;
         };
         let params = self.resolve_effective_params(explicit_format);
+        let po_token =
+            crate::mpv::effective_po_token_for_video(head_vid, params.po_token.as_deref());
         let desired_key = PrefetchKey {
             video_id: head_vid.to_string(),
             ytdl_format: params.ytdl_format,
-            po_token: params.po_token,
+            po_token,
             ytdlp_program: params.ytdlp_program,
             js_runtime_deno: params.js_runtime_deno,
         };
