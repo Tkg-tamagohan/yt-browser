@@ -198,6 +198,20 @@ fn redact_url_path(rest: &str) -> String {
         search_from = delim_pos;
     }
 
+    // Twitch ライブ署名 HLS パス（/v1/playlist/<token>.m3u8 等）を丸ごと伏せる。
+    for playlist_prefix in ["/v1/playlist", "/v1%2fplaylist"] {
+        let mut playlist_search_from = 0;
+        while let Some(rel) = lower[playlist_search_from..].find(playlist_prefix) {
+            let pos = playlist_search_from + rel;
+            let delim_pos = pos + playlist_prefix.len();
+            if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
+                let keep_end = delim_pos + sep_len;
+                return format!("{authority}{}<redacted>", &path[..keep_end]);
+            }
+            playlist_search_from = delim_pos;
+        }
+    }
+
     // 汎用 CDN 署名パス（/<key>/<value>）の値を伏せる。
     let segments: Vec<&str> = path.split('/').collect();
     let mut output = String::with_capacity(rest.len());
@@ -740,5 +754,45 @@ mod tests {
         assert!(
             redacted.contains("https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist")
         );
+    }
+
+    #[test]
+    fn twitch_redact_01_masks_live_signed_hls_playlist_path() {
+        let raw_tok = ["FAKE_TWITCH_PLAYLIST_", "TOKEN_0123456789"].concat();
+        let enc_tok = ["FAKE_ENCODED_", "TOKEN_9876543210"].concat();
+        let enc_both_tok = ["FAKE_BOTH_ENC_", "TOKEN_5555555555"].concat();
+        let query_sig = ["FAKE_SIG_", "ABCDEF"].concat();
+        let query_tok = ["FAKE_QTOK_", "GHIJKL"].concat();
+        let raw = format!(
+            "Opening 'https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist/{raw_tok}.m3u8' \
+             https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist/{raw_tok}.m3u8?sig={query_sig}&token={query_tok} \
+             https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist%2F{enc_tok}.m3u8 \
+             https://video-weaver.nrt02.hls.ttvnw.net/v1%2fplaylist%2f{enc_both_tok}.m3u8 \
+             https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/keep.m3u8 \
+             https://usher.ttvnw.net/api/channel/hls/sample_channel.m3u8?sig={query_sig}&token={query_tok}"
+        );
+        let redacted = redact_manifest_error_text(&raw);
+        for secret in [&raw_tok, &enc_tok, &enc_both_tok, &query_sig, &query_tok] {
+            assert!(
+                !redacted.contains(secret),
+                "秘匿値が残存しています ({secret}): {redacted}"
+            );
+        }
+        assert!(
+            redacted.contains("https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist/<redacted>")
+        );
+        assert!(redacted.contains(
+            "https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist/<redacted>?<redacted>"
+        ));
+        assert!(
+            redacted.contains("https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist%2F<redacted>")
+        );
+        assert!(redacted
+            .contains("https://video-weaver.nrt02.hls.ttvnw.net/v1%2fplaylist%2f<redacted>"));
+        assert!(
+            redacted.contains("https://video-weaver.nrt02.hls.ttvnw.net/v1/playlist2/keep.m3u8")
+        );
+        assert!(redacted
+            .contains("https://usher.ttvnw.net/api/channel/hls/sample_channel.m3u8?<redacted>"));
     }
 }
