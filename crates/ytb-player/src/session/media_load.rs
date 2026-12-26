@@ -458,10 +458,13 @@ fn load_resolved_media_once(
 }
 
 pub(super) fn should_resolve_with_ytdl(url: &str, enabled: bool) -> bool {
-    enabled && youtube_url_kind(url).is_some()
+    enabled && (youtube_url_kind(url).is_some() || twitch_url_kind(url).is_some())
 }
 
-fn youtube_url_kind(url: &str) -> Option<()> {
+fn parse_http_url_host_and_path(url: &str) -> Option<(String, &str)> {
+    if url.chars().any(char::is_control) {
+        return None;
+    }
     let bytes = url.as_bytes();
     let rest = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
         &url[8..]
@@ -476,7 +479,11 @@ fn youtube_url_kind(url: &str) -> Option<()> {
         return None;
     }
     let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
-    if authority.contains(':') && (port.is_empty() || !port.chars().all(|c| c.is_ascii_digit())) {
+    if authority.contains(':')
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(port.parse::<u16>(), Ok(1..=u16::MAX)))
+    {
         return None;
     }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -488,6 +495,11 @@ fn youtube_url_kind(url: &str) -> Option<()> {
         return None;
     }
     let path = rest[end..].split(['?', '#']).next().unwrap_or("");
+    Some((host, path))
+}
+
+fn youtube_url_kind(url: &str) -> Option<()> {
+    let (host, path) = parse_http_url_host_and_path(url)?;
     let youtube_host = host == "youtube.com" || host.ends_with(".youtube.com");
     let shorts_path = path.starts_with("/shorts/") && path.len() > "/shorts/".len();
     if youtube_host && (path == "/watch" || path.starts_with("/watch/") || shorts_path) {
@@ -495,6 +507,104 @@ fn youtube_url_kind(url: &str) -> Option<()> {
     }
     if host == "youtu.be" && path.len() > 1 && path.starts_with('/') {
         return Some(());
+    }
+    None
+}
+
+fn twitch_url_kind(url: &str) -> Option<()> {
+    const TWITCH_RESERVED_PATHS: &[&str] = &[
+        "directory",
+        "downloads",
+        "settings",
+        "search",
+        "subscriptions",
+        "inventory",
+        "wallet",
+        "drops",
+        "p",
+        "u",
+        "popout",
+        "videos",
+        "clip",
+        "clips",
+        "embed",
+        "following",
+        "browse",
+        "dashboard",
+        "moderator",
+        "login",
+        "signup",
+        "logout",
+        "activate",
+        "payments",
+        "friends",
+        "messages",
+        "turbo",
+        "prime",
+        "jobs",
+        "store",
+        "team",
+        "collections",
+        "subs",
+        "security",
+    ];
+    const CLIPS_RESERVED_PATHS: &[&str] = &[
+        "embed",
+        "create",
+        "directory",
+        "settings",
+        "search",
+        "login",
+        "signup",
+        "logout",
+    ];
+
+    let (host, path) = parse_http_url_host_and_path(url)?;
+    let path_no_trailing = path.strip_suffix('/').unwrap_or(path);
+    if !path_no_trailing.starts_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = path_no_trailing[1..].split('/').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+
+    let is_valid_login = |login: &str| {
+        !login.is_empty()
+            && login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !TWITCH_RESERVED_PATHS
+                .iter()
+                .any(|reserved| login.eq_ignore_ascii_case(reserved))
+    };
+    let is_valid_slug = |slug: &str| {
+        !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+
+    if matches!(host.as_str(), "twitch.tv" | "www.twitch.tv" | "m.twitch.tv") {
+        return match segments.as_slice() {
+            [login] if is_valid_login(login) => Some(()),
+            ["videos", id] if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => Some(()),
+            [login, "clip", slug] if is_valid_login(login) && is_valid_slug(slug) => Some(()),
+            _ => None,
+        };
+    }
+    if host == "clips.twitch.tv" {
+        return match segments.as_slice() {
+            [slug]
+                if is_valid_slug(slug)
+                    && !CLIPS_RESERVED_PATHS
+                        .iter()
+                        .any(|reserved| slug.eq_ignore_ascii_case(reserved)) =>
+            {
+                Some(())
+            }
+            _ => None,
+        };
     }
     None
 }
@@ -900,5 +1010,89 @@ mod tests {
         let err_audio: Result<(u64, u64), &'static str> =
             seek_separate_demuxers_in_parallel(|| Ok(1), || Err("audio_err"), |msg| msg);
         assert_eq!(err_audio, Err("audio_err"));
+    }
+
+    #[test]
+    fn twitch_url_01_should_resolve_live_vod_and_clips_and_reject_reserved_or_malformed() {
+        for url in [
+            "https://twitch.tv/shroud",
+            "https://www.twitch.tv/shroud",
+            "https://m.twitch.tv/shroud/",
+            "https://www.twitch.tv/foo_bar123?referrer=raid",
+            "https://twitch.tv/videos/123456789",
+            "https://www.twitch.tv/videos/123456789/",
+            "https://m.twitch.tv/videos/987654321?t=0h10m0s",
+            "https://www.twitch.tv/shroud/clip/FunSlug-abc123_XYZ",
+            "https://m.twitch.tv/shroud/clip/FunSlug-abc123_XYZ/",
+            "https://clips.twitch.tv/FunSlug-abc123_XYZ",
+            "https://clips.twitch.tv/FunSlug-abc123_XYZ/?range=7d",
+            "https://www.twitch.tv:443/shroud",
+            "http://www.twitch.tv/shroud",
+            "HTTPS://WWW.TWITCH.TV/Shroud/",
+        ] {
+            assert!(should_resolve_with_ytdl(url, true), "受理対象: {url}");
+            assert!(
+                !should_resolve_with_ytdl(url, false),
+                "enabled=false 時は拒否: {url}"
+            );
+        }
+
+        for url in [
+            // ルート・予約パス
+            "https://www.twitch.tv/",
+            "https://www.twitch.tv",
+            "https://www.twitch.tv/directory",
+            "https://www.twitch.tv/directory/",
+            "https://www.twitch.tv/directory/following",
+            "https://www.twitch.tv/downloads",
+            "https://www.twitch.tv/settings",
+            "https://www.twitch.tv/search",
+            "https://www.twitch.tv/subscriptions",
+            "https://www.twitch.tv/inventory",
+            "https://www.twitch.tv/wallet",
+            "https://www.twitch.tv/drops",
+            "https://www.twitch.tv/drops/campaigns",
+            "https://www.twitch.tv/p/about",
+            "https://www.twitch.tv/u/someone/profile",
+            "https://www.twitch.tv/popout/shroud/chat",
+            "https://www.twitch.tv/videos",
+            "https://www.twitch.tv/videos/",
+            "https://www.twitch.tv/videos/notdigits",
+            "https://www.twitch.tv/shroud/clip",
+            "https://www.twitch.tv/shroud/clip/",
+            "https://www.twitch.tv/shroud/clip/slug/extra",
+            "https://www.twitch.tv/shroud/videos",
+            "https://www.twitch.tv/shroud/about",
+            "https://www.twitch.tv/p/clip/slug",
+            "https://www.twitch.tv/SETTINGS",
+            "https://clips.twitch.tv/",
+            "https://clips.twitch.tv/embed",
+            "https://clips.twitch.tv/Embed?clip=abc",
+            "https://clips.twitch.tv/create",
+            "https://clips.twitch.tv/slug/extra",
+            // 二重スラッシュ・不正ホスト・スキーム
+            "https://www.twitch.tv/shroud//",
+            "https://www.twitch.tv//shroud",
+            "https://evil-twitch.tv/shroud",
+            "https://twitch.tv.evil/shroud",
+            "https://clips.twitch.tv.evil/slug",
+            "https://dashboard.twitch.tv/u/foo",
+            "ftp://www.twitch.tv/shroud",
+            "https://evil.example\\.twitch.tv/shroud",
+            // 制御文字・userinfo(@)・不正ポート
+            "https://www.twitch.tv/shroud\n",
+            "https://www.twitch.tv/shroud\r\n",
+            "https://www.twitch.tv/shroud\0",
+            "https://www.twitch.tv/shroud?a=1\tb=2",
+            "https://user@www.twitch.tv/shroud",
+            "https://user:pass@clips.twitch.tv/slug",
+            "https://www.twitch.tv:/shroud",
+            "https://www.twitch.tv:abc/shroud",
+            "https://www.twitch.tv:0/shroud",
+            "https://www.twitch.tv:65536/shroud",
+            "https://www.twitch.tv:99999/shroud",
+        ] {
+            assert!(!should_resolve_with_ytdl(url, true), "拒否対象: {url}");
+        }
     }
 }

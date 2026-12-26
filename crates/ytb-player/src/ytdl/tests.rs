@@ -525,6 +525,152 @@ fn live_01_stream_manifest_derives_is_live_from_ytdlp_metadata() {
 }
 
 #[test]
+fn twitch_manifest_01_accepts_codeless_single_url_and_rejects_explicit_none() {
+    let url = "https://production.assets.clips.twitchcdn.net/sample-clip.mp4";
+
+    // 1. vcodec / acodec 双方がキー欠落の単一 URL（Twitch クリップ形式）は muxed 受理
+    let both_missing = serde_json::json!({
+        "title": "Clip Missing Codecs",
+        "duration": 30.0,
+        "url": url,
+        "ext": "mp4"
+    });
+    let manifest = parse_stream_manifest(
+        serde_json::to_vec(&both_missing).unwrap().as_slice(),
+        "https://clips.twitch.tv/SampleSlug",
+        "best",
+        vec![],
+    )
+    .expect("both missing codecs accepted");
+    assert!(!manifest.is_live);
+    assert_eq!(manifest.video.as_ref().map(|s| s.url.as_str()), Some(url));
+    assert_eq!(manifest.audio.as_ref().map(|s| s.url.as_str()), Some(url));
+
+    // 2. vcodec / acodec 双方が null も muxed 受理
+    let both_null = serde_json::json!({
+        "title": "Clip Null Codecs",
+        "duration": 15.0,
+        "url": url,
+        "vcodec": null,
+        "acodec": null
+    });
+    let manifest = parse_stream_manifest(
+        serde_json::to_vec(&both_null).unwrap().as_slice(),
+        "https://www.twitch.tv/streamer/clip/SampleSlug",
+        "best",
+        vec![],
+    )
+    .expect("both null codecs accepted");
+    assert_eq!(manifest.video.as_ref().map(|s| s.url.as_str()), Some(url));
+    assert_eq!(manifest.audio.as_ref().map(|s| s.url.as_str()), Some(url));
+
+    // 3. 片方欠落・片方 null も muxed 受理
+    let mixed_missing_null = serde_json::json!({
+        "title": "Clip Mixed Missing And Null",
+        "duration": 12.0,
+        "url": url,
+        "acodec": null
+    });
+    let manifest = parse_stream_manifest(
+        serde_json::to_vec(&mixed_missing_null).unwrap().as_slice(),
+        "https://clips.twitch.tv/SampleSlug",
+        "best",
+        vec![],
+    )
+    .expect("mixed missing and null accepted");
+    assert!(manifest.video.is_some() && manifest.audio.is_some());
+
+    // 4. Twitch VOD ストーリーボード（vcodec="none", acodec="none"）や片側 "none"/空文字は拒否
+    for rejected in [
+        serde_json::json!({
+            "title": "Storyboard sb0",
+            "format_id": "sb0",
+            "duration": 3600.0,
+            "url": "https://vod-storyboards.twitch.tv/sample.mhtml",
+            "vcodec": "none",
+            "acodec": "none"
+        }),
+        serde_json::json!({
+            "title": "Video none and audio null",
+            "duration": 10.0,
+            "url": url,
+            "vcodec": "none",
+            "acodec": null
+        }),
+        serde_json::json!({
+            "title": "Video missing and audio none",
+            "duration": 10.0,
+            "url": url,
+            "acodec": "none"
+        }),
+        serde_json::json!({
+            "title": "Empty string codecs",
+            "duration": 10.0,
+            "url": url,
+            "vcodec": "",
+            "acodec": ""
+        }),
+        serde_json::json!({
+            "title": "requested_formats without codecs must not be inferred as muxed",
+            "duration": 10.0,
+            "requested_formats": [
+                { "url": url, "vcodec": null, "acodec": null }
+            ]
+        }),
+    ] {
+        assert!(
+            parse_stream_manifest(
+                serde_json::to_vec(&rejected).unwrap().as_slice(),
+                "https://www.twitch.tv/videos/123456",
+                "best",
+                vec![],
+            )
+            .is_err(),
+            "拒否されるべき JSON が受理されました: {rejected}"
+        );
+    }
+
+    // 5. Audio_Only（vcodec="none", acodec="mp4a.40.2"）は音声のみとして維持
+    let audio_only = serde_json::json!({
+        "title": "Twitch Audio Only",
+        "format_id": "Audio_Only",
+        "duration": 0.0,
+        "is_live": true,
+        "url": "https://video-weaver.example/audio.m3u8",
+        "vcodec": "none",
+        "acodec": "mp4a.40.2"
+    });
+    let manifest = parse_stream_manifest(
+        serde_json::to_vec(&audio_only).unwrap().as_slice(),
+        "https://www.twitch.tv/streamer",
+        "Audio_Only",
+        vec![],
+    )
+    .expect("audio only accepted");
+    assert!(manifest.video.is_none());
+    assert!(manifest.audio.is_some());
+    assert!(manifest.is_live);
+
+    // 6. 映像のみ（vcodec 有効・acodec=null）は video のみとして維持
+    let video_only = serde_json::json!({
+        "title": "Video Only",
+        "duration": 60.0,
+        "url": url,
+        "vcodec": "avc1.640028",
+        "acodec": null
+    });
+    let manifest = parse_stream_manifest(
+        serde_json::to_vec(&video_only).unwrap().as_slice(),
+        "https://www.twitch.tv/videos/123456",
+        "bestvideo",
+        vec![],
+    )
+    .expect("video only accepted");
+    assert!(manifest.video.is_some());
+    assert!(manifest.audio.is_none());
+}
+
+#[test]
 fn cancel_token_wakes_waiters_immediately_and_supports_external_atomic() {
     let token = CancelToken::new();
     assert!(!token.is_cancelled());

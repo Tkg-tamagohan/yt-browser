@@ -158,10 +158,19 @@ pub fn parse_stream_manifest(
     }
     if video.is_none() && audio.is_none() && root.get("url").and_then(Value::as_str).is_some() {
         let source = stream_source(&root, &BTreeMap::new())?;
-        if codec_present(&root, "vcodec") {
+        let has_video = codec_present(&root, "vcodec");
+        let has_audio = codec_present(&root, "acodec");
+        if has_video && has_audio {
             video = Some(source.clone());
-        }
-        if codec_present(&root, "acodec") {
+            audio = Some(source);
+        } else if has_video {
+            video = Some(source);
+        } else if has_audio {
+            audio = Some(source);
+        } else if codec_missing_or_null(&root, "vcodec") && codec_missing_or_null(&root, "acodec") {
+            // Twitch クリップのように単一 URL で vcodec/acodec 双方が欠落または null の場合のみ
+            // muxed とみなし、ストーリーボード等の明示的 "none" は誤受理しない。
+            video = Some(source.clone());
             audio = Some(source);
         }
     }
@@ -236,6 +245,10 @@ fn codec_present(format: &Value, key: &str) -> bool {
         .get(key)
         .and_then(Value::as_str)
         .is_some_and(|codec| !codec.is_empty() && codec != "none")
+}
+
+fn codec_missing_or_null(format: &Value, key: &str) -> bool {
+    matches!(format.get(key), None | Some(Value::Null))
 }
 
 fn stream_source(

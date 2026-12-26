@@ -22,6 +22,7 @@ struct AudioDecoderCore {
     resampler: ffmpeg::software::resampling::Context,
     output_spec: AudioSpec,
     output_layout: ChannelLayout,
+    input_format: Sample,
     input_layout: ChannelLayout,
     extract_front_channels: bool,
     input_rate: u32,
@@ -91,8 +92,9 @@ impl PreparedAudioDecoder {
         let (input_layout, output_layout, output_spec) =
             effective_channel_layouts(decoder.channel_layout(), input_channels, output_spec);
         let output_format = Sample::F32(SampleType::Packed);
+        let input_format = decoder.format();
         let resampler = ffmpeg::software::resampler(
-            (decoder.format(), input_layout, input_rate),
+            (input_format, input_layout, input_rate),
             (output_format, output_layout, output_spec.sample_rate),
         )?;
         Ok(Self {
@@ -101,6 +103,7 @@ impl PreparedAudioDecoder {
                 resampler,
                 output_spec,
                 output_layout,
+                input_format,
                 input_layout,
                 extract_front_channels,
                 input_rate,
@@ -116,6 +119,7 @@ impl PreparedAudioDecoder {
 }
 
 const LIVE_AUDIO_TRIM_MAX_SKIP_SECONDS: f64 = 5.0;
+const LIVE_AUDIO_BACKWARD_DISCONTINUITY_CONFIRM_FRAMES: u8 = 2;
 const AUDIO_OVERLAP_TOLERANCE_SECONDS: f64 = 0.005;
 const AUDIO_FORWARD_GAP_THRESHOLD_SECONDS: f64 = 0.100;
 const AUDIO_FORWARD_GAP_MAX_SECONDS: f64 = 3600.0;
@@ -259,8 +263,11 @@ struct AudioPtsContinuityState {
     last_anchor_epoch: Option<u64>,
     last_pushed_end_pts: Option<f64>,
     deferred_delta_ns: i64,
+    backward_discontinuity_streak: u8,
+    pending_backward_pts: Option<(f64, f64)>,
     overlap_log: crate::model::AvSyncLogRateLimiter,
     gap_log: crate::model::AvSyncLogRateLimiter,
+    backward_discontinuity_log: crate::model::AvSyncLogRateLimiter,
     missing_pts_log: crate::model::AvSyncLogRateLimiter,
 }
 
@@ -270,8 +277,11 @@ impl AudioPtsContinuityState {
             last_anchor_epoch: None,
             last_pushed_end_pts: None,
             deferred_delta_ns: 0,
+            backward_discontinuity_streak: 0,
+            pending_backward_pts: None,
             overlap_log: crate::model::AvSyncLogRateLimiter::default(),
             gap_log: crate::model::AvSyncLogRateLimiter::default(),
+            backward_discontinuity_log: crate::model::AvSyncLogRateLimiter::default(),
             missing_pts_log: crate::model::AvSyncLogRateLimiter::default(),
         }
     }
@@ -288,10 +298,16 @@ impl AudioPtsContinuityState {
         self.deferred_delta_ns = delta_ns;
     }
 
+    fn clear_backward_discontinuity_candidate(&mut self) {
+        self.backward_discontinuity_streak = 0;
+        self.pending_backward_pts = None;
+    }
+
     fn reset(&mut self) {
         self.last_anchor_epoch = None;
         self.last_pushed_end_pts = None;
         self.deferred_delta_ns = 0;
+        self.clear_backward_discontinuity_candidate();
     }
 
     fn process_frame<'a>(
@@ -311,6 +327,7 @@ impl AudioPtsContinuityState {
         }
         let sample_rate = f64::from(output_spec.sample_rate.max(1));
         let Some(pts) = frame_pts.filter(|v| v.seconds.is_finite()) else {
+            self.clear_backward_discontinuity_candidate();
             if self.last_pushed_end_pts.is_some() {
                 if let Some(suppressed) = self.missing_pts_log.check(now) {
                     tracing::info!(
@@ -328,6 +345,7 @@ impl AudioPtsContinuityState {
                 // 共有 LivePtsAnchor のエポック切替時は旧エポック由来の重複・ギャップ基準を破棄する。
                 self.last_pushed_end_pts = None;
                 self.deferred_delta_ns = 0;
+                self.clear_backward_discontinuity_candidate();
             }
             self.last_anchor_epoch = pts.epoch;
         }
@@ -337,6 +355,48 @@ impl AudioPtsContinuityState {
             let diff = start - last_end;
             if diff < -AUDIO_OVERLAP_TOLERANCE_SECONDS {
                 if frame_end <= last_end + AUDIO_OVERLAP_TOLERANCE_SECONDS {
+                    if pts.epoch.is_some() && diff < -LIVE_AUDIO_TRIM_MAX_SKIP_SECONDS {
+                        // MPEG-TS 等でサンプルレート切替直後にパケット PTS 刻みがフレーム長より短く
+                        // （例: 48kHz->24kHz で 21.3ms 刻み / 42.7ms 長）外挿される場合もあるため、
+                        // 前候補の開始 PTS より厳密に進みつつ終了 PTS からの前方ギャップ上限以内なら連続とみなす。
+                        let continues_pending =
+                            self.pending_backward_pts
+                                .is_some_and(|(prev_start, prev_end)| {
+                                    start > prev_start
+                                        && start - prev_end <= AUDIO_FORWARD_GAP_THRESHOLD_SECONDS
+                                });
+                        if continues_pending {
+                            self.backward_discontinuity_streak =
+                                self.backward_discontinuity_streak.saturating_add(1);
+                        } else {
+                            self.backward_discontinuity_streak = 1;
+                        }
+                        self.pending_backward_pts = Some((start, frame_end));
+                        if self.backward_discontinuity_streak
+                            >= LIVE_AUDIO_BACKWARD_DISCONTINUITY_CONFIRM_FRAMES
+                        {
+                            // ライブ配信（SSAI 広告境界等）の大幅な後方不連続は、音声スレッドから
+                            // 共有 LivePtsAnchor を書き換えず（先行デコード分による A/V ズレとピンポン防止）、
+                            // 連続性確認後に基準 PTS のみ更新して素通しする。
+                            self.clear_backward_discontinuity_candidate();
+                            self.last_pushed_end_pts = Some(frame_end);
+                            if let Some(suppressed) = self.backward_discontinuity_log.check(now) {
+                                tracing::warn!(
+                                    target: "yb_av_sync",
+                                    last_end,
+                                    frame_start = start,
+                                    frame_end,
+                                    backward_seconds = -diff,
+                                    applied = false,
+                                    suppressed,
+                                    "ライブ音声 PTS の大幅な後方不連続を検出しパススルー"
+                                );
+                            }
+                            return (slice, 0);
+                        }
+                    } else {
+                        self.clear_backward_discontinuity_candidate();
+                    }
                     if let Some(suppressed) = self.overlap_log.check(now) {
                         tracing::info!(
                             target: "yb_av_sync",
@@ -350,6 +410,7 @@ impl AudioPtsContinuityState {
                     }
                     return (&[], 0);
                 }
+                self.clear_backward_discontinuity_candidate();
                 let skip_frames = ((last_end - start) * sample_rate).round() as usize;
                 if skip_frames >= output_frames {
                     return (&[], 0);
@@ -368,6 +429,7 @@ impl AudioPtsContinuityState {
                 }
                 return (&slice[skip_frames * channels..], 0);
             }
+            self.clear_backward_discontinuity_candidate();
             if diff > AUDIO_FORWARD_GAP_THRESHOLD_SECONDS {
                 self.last_pushed_end_pts = Some(frame_end);
                 if diff <= AUDIO_FORWARD_GAP_MAX_SECONDS {
@@ -400,6 +462,7 @@ impl AudioPtsContinuityState {
                 return (slice, 0);
             }
         }
+        self.clear_backward_discontinuity_candidate();
         self.last_pushed_end_pts = Some(frame_end);
         (slice, 0)
     }
@@ -504,9 +567,42 @@ fn drain_decoder(
                 if core.decoded_frame.samples() == 0 {
                     continue;
                 }
+                let frame_rate = if core.decoded_frame.rate() == 0 {
+                    core.input_rate
+                } else {
+                    core.decoded_frame.rate()
+                };
                 if core.decoded_frame.rate() == 0 {
-                    core.decoded_frame.set_rate(core.input_rate);
+                    core.decoded_frame.set_rate(frame_rate);
                 }
+                let frame_channels = core.decoded_frame.channels();
+                if frame_channels == 0 {
+                    return Err(AudioDecodeError::from_ytb(YtbError::InvalidInput(
+                        "音声フレームのチャンネル数が不正です".to_string(),
+                    )));
+                }
+                let frame_layout = core.decoded_frame.channel_layout();
+                let needs_front_extraction =
+                    input_layout_needs_front_extraction(frame_layout, frame_channels);
+                let effective_input_layout = if needs_front_extraction {
+                    ChannelLayout::STEREO
+                } else if !frame_layout.is_empty() {
+                    frame_layout
+                } else {
+                    ChannelLayout::default(i32::from(frame_channels))
+                };
+                let frame_format = core.decoded_frame.format();
+                rebuild_resampler_if_needed(
+                    core,
+                    frame_format,
+                    effective_input_layout,
+                    frame_rate,
+                    needs_front_extraction,
+                    trim.reached_target,
+                    continuity,
+                    output,
+                )
+                .map_err(AudioDecodeError::from_ytb)?;
                 if core.extract_front_channels {
                     let extracted = extract_front_channel_frame(&core.decoded_frame)
                         .map_err(AudioDecodeError::from_ytb)?;
@@ -679,6 +775,61 @@ fn ensure_converted_capacity(
     } else {
         converted_frame.set_samples(*converted_capacity);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_resampler_if_needed(
+    core: &mut AudioDecoderCore,
+    frame_format: Sample,
+    effective_input_layout: ChannelLayout,
+    frame_rate: u32,
+    needs_front_extraction: bool,
+    flush_old: bool,
+    continuity: &mut AudioPtsContinuityState,
+    output: &mut AudioChunkSink<'_>,
+) -> Result<bool, YtbError> {
+    if frame_format == core.input_format
+        && effective_input_layout == core.input_layout
+        && frame_rate == core.input_rate
+    {
+        core.extract_front_channels = needs_front_extraction;
+        return Ok(false);
+    }
+    let new_resampler = ffmpeg::software::resampler(
+        (frame_format, effective_input_layout, frame_rate),
+        (
+            Sample::F32(SampleType::Packed),
+            core.output_layout,
+            core.output_spec.sample_rate,
+        ),
+    )?;
+    if flush_old {
+        flush_resampler(core, &mut |chunk| {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let mut deferred = continuity.deferred_delta_ns();
+            let res = output(chunk, 0, &mut deferred);
+            continuity.set_deferred_delta_ns(deferred);
+            res
+        })?;
+    }
+    tracing::info!(
+        target: "yb_av_sync",
+        old_format = ?core.input_format,
+        new_format = ?frame_format,
+        old_channels = core.input_layout.channels(),
+        new_channels = effective_input_layout.channels(),
+        old_rate = core.input_rate,
+        new_rate = frame_rate,
+        "音声入力仕様変化を検出しリサンプラを再構築"
+    );
+    core.resampler = new_resampler;
+    core.input_format = frame_format;
+    core.input_layout = effective_input_layout;
+    core.input_rate = frame_rate;
+    core.extract_front_channels = needs_front_extraction;
+    Ok(true)
 }
 
 fn resample_frame_into(decoded: &Audio, core: &mut AudioDecoderCore) -> Result<(), YtbError> {
@@ -1807,5 +1958,594 @@ mod tests {
         assert_eq!(delta, 0);
         assert_eq!(continuity.deferred_delta_ns(), 0);
         assert!((continuity.last_pushed_end_pts().unwrap() - 100.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn audcont_03_live_backward_discontinuity_passthrough_and_non_regression() {
+        use std::time::Instant;
+
+        let spec = AudioSpec {
+            sample_rate: 1000,
+            channels: 2,
+        };
+        let t0 = Instant::now();
+        let frame_100ms = vec![1.0_f32; 200]; // 100 frames = 0.100s
+        let anchor = LivePtsAnchor::new(540.0);
+        let (ep0, base_norm) = anchor.normalize(540.0).expect("anchor init");
+        assert_eq!(ep0, 0);
+        assert!((base_norm - 540.0).abs() < 1e-9);
+
+        let live_pts = |epoch, seconds| {
+            Some(AudioFramePts {
+                epoch: Some(epoch),
+                seconds,
+            })
+        };
+        let vod_pts = |seconds| {
+            Some(AudioFramePts {
+                epoch: None,
+                seconds,
+            })
+        };
+
+        let mut continuity = AudioPtsContinuityState::new();
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, base_norm), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 540.1).abs() < 1e-9);
+
+        // 1. 単発の後方ジャンプ（-10.0s）は 1 フレーム目では破棄され、次フレームで疑似前方ジャンプを起こさない
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 530.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 540.1).abs() < 1e-9);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 540.1), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 540.2).abs() < 1e-9);
+
+        // 1b. 無関係な大幅後方異常フレームの 2 連続（-10s の直後に -500s、または同位置の重複異常）は
+        // フレーム間連続性を満たさないため確定せず、直後の通常フレームで疑似前方ジャンプを起こさない
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 530.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 40.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 540.2).abs() < 1e-9);
+        // 同一 PTS の重複異常も連続確認とみなさない
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 40.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 540.2), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!(continuity.pending_backward_pts.is_none());
+        assert!((continuity.last_pushed_end_pts().unwrap() - 540.3).abs() < 1e-9);
+
+        // 1c. 単発異常（530.0）に続いて別位置の実ジャンプ先が 2 フレーム連続した場合（510.0 -> 510.1）は
+        // 510.0 を候補起点に差し替え、510.1 で確定通過する
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 530.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 510.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 510.1), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!(continuity.pending_backward_pts.is_none());
+        assert!((continuity.last_pushed_end_pts().unwrap() - 510.2).abs() < 1e-9);
+
+        // 1d. PTS 刻みがフレーム長より短い後方ジャンプ（例: 48kHz->24kHz で +21.3ms 刻み / 100ms 長）でも
+        // start > prev_start かつ gap <= 100ms を満たすため 2 フレーム目で確定通過する
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 490.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, 490.0213), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!(continuity.pending_backward_pts.is_none());
+        assert!((continuity.last_pushed_end_pts().unwrap() - 490.1213).abs() < 1e-9);
+
+        // 2. 連続した大幅後方ジャンプ（遷移 #3 相当 -30.19s）は 2 フレーム目でパススルーし基準 PTS を更新
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 480.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 480.1), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 480.2).abs() < 1e-9);
+        // 3 フレーム目以降は通常連続
+        let (out, delta) = continuity.process_frame(t0, live_pts(ep0, 480.2), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 480.3).abs() < 1e-9);
+
+        // 3. 遷移 #2 相当の極端な後方ジャンプ（-71680s）でも同様に通過し、LivePtsAnchor は書き換えない
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, -71169.8), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, -71169.7), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - (-71169.6)).abs() < 1e-9);
+        let (anchor_ep, anchor_norm) = anchor.normalize(540.0).expect("anchor unchanged");
+        assert_eq!(anchor_ep, ep0);
+        assert!((anchor_norm - base_norm).abs() < 1e-9);
+
+        // 4. ライブでも閾値以内（-4.9s）の重複は従来通り破棄され、連続回数もリセットされる
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, -71174.5), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - (-71169.6)).abs() < 1e-9);
+        // 間に小さな重複が挟まると直後の大幅後方 1 フレーム目だけでは通過しない
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, -71200.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+
+        // 5. 欠落 PTS を挟んだ場合は streak がリセットされる
+        let (out, delta) = continuity.process_frame(t0, None, spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0, -71200.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+
+        // 5b. 既に streak=1 の状態でエポック切替が起きても streak がリセットされる
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0 + 1, 100.0), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 100.1).abs() < 1e-9);
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0 + 1, 50.0), spec, &frame_100ms);
+        assert!(out.is_empty());
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 1);
+        let (out, delta) =
+            continuity.process_frame(t0, live_pts(ep0 + 1, 50.1), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        assert_eq!(continuity.backward_discontinuity_streak, 0);
+        assert!((continuity.last_pushed_end_pts().unwrap() - 50.2).abs() < 1e-9);
+
+        // 6. 非ライブ（epoch == None）は連続した大幅後方ジャンプでもパススルーしない
+        let mut vod_continuity = AudioPtsContinuityState::new();
+        let (out, delta) = vod_continuity.process_frame(t0, vod_pts(540.0), spec, &frame_100ms);
+        assert_eq!(out.len(), 200);
+        assert_eq!(delta, 0);
+        for step in 0..3 {
+            let (out, delta) = vod_continuity.process_frame(
+                t0,
+                vod_pts(500.0 + step as f64 * 0.1),
+                spec,
+                &frame_100ms,
+            );
+            assert!(out.is_empty(), "非ライブ step={step} は重複破棄のまま");
+            assert_eq!(delta, 0);
+        }
+        assert!((vod_continuity.last_pushed_end_pts().unwrap() - 540.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn audresamp_01_dynamic_resampler_rebuild_handles_rate_channel_format_and_errors() {
+        use std::process::Command;
+
+        ffmpeg::init().expect("ffmpeg init");
+        let path = std::env::temp_dir().join(format!("ytb-audresamp01-{}.m4a", std::process::id()));
+        let status = Command::new(crate::demux::ffmpeg_executable_for_test())
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg を実行できること");
+        assert!(status.success(), "AAC テストクリップ生成に失敗しました");
+
+        let ictx = ffmpeg::format::input(&path).expect("open aac");
+        let stream_info = ictx
+            .streams()
+            .best(ffmpeg::media::Type::Audio)
+            .expect("audio stream exists");
+        let time_base = stream_info.time_base();
+        let decoder = ffmpeg::codec::context::Context::from_parameters(stream_info.parameters())
+            .expect("codec ctx")
+            .decoder()
+            .audio()
+            .expect("audio decoder");
+        drop(ictx);
+        let _ = std::fs::remove_file(&path);
+
+        let output_spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let mut prepared = PreparedAudioDecoder::new(decoder, output_spec, time_base, 0.0, None)
+            .expect("prepared audio decoder");
+        let mut continuity = AudioPtsContinuityState::new();
+        let initial_format = prepared.core.input_format;
+        let initial_layout = prepared.core.input_layout;
+        let initial_rate = prepared.core.input_rate;
+        let flushed_samples = std::cell::Cell::new(0usize);
+        let mut sink = |chunk: &[f32], _delta: i64, _deferred: &mut i64| {
+            flushed_samples.set(flushed_samples.get() + chunk.len());
+            Ok(())
+        };
+
+        // 1. 同一仕様は再構築しない
+        assert!(!rebuild_resampler_if_needed(
+            &mut prepared.core,
+            initial_format,
+            initial_layout,
+            initial_rate,
+            false,
+            true,
+            &mut continuity,
+            &mut sink,
+        )
+        .expect("same spec"));
+
+        // 2. サンプルレート変化（48kHz -> 44.1kHz）で再構築して変換できる
+        let mut frame_44k = Audio::new(Sample::F32(SampleType::Packed), 441, ChannelLayout::STEREO);
+        frame_44k.set_rate(44_100);
+        for sample in frame_44k.plane_mut::<f32>(0).iter_mut() {
+            *sample = 0.25;
+        }
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            frame_44k.format(),
+            frame_44k.channel_layout(),
+            frame_44k.rate(),
+            false,
+            false,
+            &mut continuity,
+            &mut sink,
+        )
+        .expect("rebuild 44.1k"));
+        assert_eq!(
+            flushed_samples.get(),
+            0,
+            "flush_old=false ではフラッシュしないこと"
+        );
+        assert_eq!(prepared.core.input_rate, 44_100);
+        assert_eq!(prepared.core.output_spec, output_spec);
+        resample_frame_into(&frame_44k, &mut prepared.core).expect("resample 44.1k");
+        let out_44k = converted_frame_slice(&prepared.core.converted_frame, output_spec);
+        assert!(!out_44k.is_empty());
+        assert!(out_44k.iter().all(|v| v.is_finite()));
+
+        // 3. チャンネル数変化（STEREO -> MONO、44.1kHz -> 48kHz）と flush_old=true のフラッシュ
+        let pending_before_flush = prepared
+            .core
+            .resampler
+            .delay()
+            .is_some_and(|delay| delay.output > 0);
+        assert!(
+            pending_before_flush,
+            "44.1kHz->48kHz 変換直後はリサンプラ内部に遅延サンプルが残ること"
+        );
+        let mut frame_mono = Audio::new(Sample::F32(SampleType::Packed), 480, ChannelLayout::MONO);
+        frame_mono.set_rate(48_000);
+        frame_mono.plane_mut::<f32>(0).fill(0.5);
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            frame_mono.format(),
+            frame_mono.channel_layout(),
+            frame_mono.rate(),
+            false,
+            true,
+            &mut continuity,
+            &mut sink,
+        )
+        .expect("rebuild mono"));
+        assert_eq!(prepared.core.input_layout, ChannelLayout::MONO);
+        assert_eq!(prepared.core.input_rate, 48_000);
+        assert_eq!(prepared.core.output_spec, output_spec);
+        resample_frame_into(&frame_mono, &mut prepared.core).expect("resample mono");
+        let out_mono = converted_frame_slice(&prepared.core.converted_frame, output_spec);
+        assert_eq!(out_mono.len(), 480 * 2);
+        assert!(out_mono.iter().any(|&v| v.abs() > 0.1));
+        assert!(out_mono.iter().all(|v| v.is_finite()));
+        assert!(
+            flushed_samples.get() > 0,
+            "flush_old=true 時は旧リサンプラの遅延サンプルが出力されること"
+        );
+
+        // 4. サンプル形式＋多チャンネル変化（S16 Packed, 5.1, 48kHz）
+        let mut frame_51 = Audio::new(
+            Sample::I16(SampleType::Packed),
+            256,
+            ChannelLayout::_5POINT1,
+        );
+        frame_51.set_rate(48_000);
+        frame_51.plane_mut::<i16>(0).fill(4_000);
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            frame_51.format(),
+            frame_51.channel_layout(),
+            frame_51.rate(),
+            false,
+            true,
+            &mut continuity,
+            &mut sink,
+        )
+        .expect("rebuild 5.1 i16"));
+        assert_eq!(prepared.core.input_format, Sample::I16(SampleType::Packed));
+        assert_eq!(prepared.core.input_layout, ChannelLayout::_5POINT1);
+        resample_frame_into(&frame_51, &mut prepared.core).expect("resample 5.1 i16");
+        let out_51 = converted_frame_slice(&prepared.core.converted_frame, output_spec);
+        assert_eq!(out_51.len(), 256 * 2);
+        assert!(out_51.iter().any(|&v| v.abs() > 0.01));
+
+        // 5. 未指定 9ch への切替で extract_front_channels が有効化され抽出＋変換できる
+        let layout_9ch = unspecified_layout(9);
+        let mut frame_9ch = Audio::new(Sample::F32(SampleType::Packed), 64, layout_9ch);
+        frame_9ch.set_rate(48_000);
+        let data_9ch = frame_9ch.plane_mut::<f32>(0);
+        for i in 0..64 {
+            for ch in 0..9 {
+                data_9ch[i * 9 + ch] = if ch < 2 { 0.25 } else { 0.0 };
+            }
+        }
+        assert!(input_layout_needs_front_extraction(
+            frame_9ch.channel_layout(),
+            frame_9ch.channels()
+        ));
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            frame_9ch.format(),
+            ChannelLayout::STEREO,
+            frame_9ch.rate(),
+            true,
+            true,
+            &mut continuity,
+            &mut sink,
+        )
+        .expect("rebuild 9ch unspecified"));
+        assert!(prepared.core.extract_front_channels);
+        let extracted = extract_front_channel_frame(&frame_9ch).expect("extract 9ch");
+        resample_frame_into(&extracted, &mut prepared.core).expect("resample 9ch");
+        assert_eq!(
+            converted_frame_slice(&prepared.core.converted_frame, output_spec).len(),
+            64 * 2
+        );
+
+        // 6. 不正フォーマットは失敗し、既存の resampler 仕様を破壊しない
+        let saved_format = prepared.core.input_format;
+        let saved_layout = prepared.core.input_layout;
+        let saved_rate = prepared.core.input_rate;
+        let saved_extract = prepared.core.extract_front_channels;
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            Sample::None,
+            ChannelLayout::MONO,
+            44_100,
+            false,
+            true,
+            &mut continuity,
+            &mut sink,
+        )
+        .is_err());
+        assert_eq!(prepared.core.input_format, saved_format);
+        assert_eq!(prepared.core.input_layout, saved_layout);
+        assert_eq!(prepared.core.input_rate, saved_rate);
+        assert_eq!(prepared.core.extract_front_channels, saved_extract);
+
+        // 7. flush_old=true で deferred_delta_ns が非 0 の場合もフラッシュ時に渡される
+        let mut frame_44k_retry =
+            Audio::new(Sample::F32(SampleType::Packed), 441, ChannelLayout::STEREO);
+        frame_44k_retry.set_rate(44_100);
+        frame_44k_retry.plane_mut::<f32>(0).fill(0.1);
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            frame_44k_retry.format(),
+            frame_44k_retry.channel_layout(),
+            frame_44k_retry.rate(),
+            false,
+            false,
+            &mut continuity,
+            &mut sink,
+        )
+        .expect("rebuild back to 44.1k"));
+        resample_frame_into(&frame_44k_retry, &mut prepared.core).expect("resample 44.1k again");
+        continuity.set_deferred_delta_ns(123_456);
+        let mut seen_deferred = None;
+        let mut deferred_sink = |_chunk: &[f32], delta: i64, deferred: &mut i64| {
+            assert_eq!(delta, 0);
+            seen_deferred = Some(*deferred);
+            *deferred = 0;
+            Ok(())
+        };
+        assert!(rebuild_resampler_if_needed(
+            &mut prepared.core,
+            Sample::F32(SampleType::Packed),
+            ChannelLayout::MONO,
+            48_000,
+            false,
+            true,
+            &mut continuity,
+            &mut deferred_sink,
+        )
+        .expect("rebuild with deferred flush"));
+        assert_eq!(seen_deferred, Some(123_456));
+        assert_eq!(continuity.deferred_delta_ns(), 0);
+    }
+
+    #[test]
+    fn audresamp_02_drain_decoder_rebuilds_resampler_on_midstream_mpegts_changes() {
+        use std::process::Command;
+
+        ffmpeg::init().expect("ffmpeg init");
+        let ffmpeg_bin = crate::demux::ffmpeg_executable_for_test();
+        let dir = std::env::temp_dir().join(format!("ytb-audresamp02-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let seg_specs: &[(&str, &str, &str)] = &[
+            ("seg0.ts", "48000", "stereo"),
+            ("seg1.ts", "44100", "mono"),
+            ("seg2.ts", "48000", "5.1"),
+            ("seg3.ts", "24000", "stereo"),
+        ];
+        let build_combined = |out_name: &str, offsets: &[f64]| {
+            let mut combined = Vec::new();
+            for ((name, rate, layout), offset) in seg_specs.iter().zip(offsets.iter()) {
+                let seg_path = dir.join(format!("{out_name}_{name}"));
+                let status = Command::new(&ffmpeg_bin)
+                    .args([
+                        "-y",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("sine=frequency=440:sample_rate={rate}:duration=0.3"),
+                        "-af",
+                        &format!("aformat=channel_layouts={layout}"),
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "96k",
+                        "-output_ts_offset",
+                        &format!("{offset:.3}"),
+                        "-f",
+                        "mpegts",
+                    ])
+                    .arg(&seg_path)
+                    .status()
+                    .expect("ffmpeg seg 生成");
+                assert!(status.success(), "{name} の生成に失敗しました");
+                combined.extend_from_slice(&std::fs::read(&seg_path).expect("read seg"));
+            }
+            let combined_path = dir.join(out_name);
+            std::fs::write(&combined_path, &combined).expect("write combined");
+            combined_path
+        };
+
+        let run_case = |combined_path: &std::path::Path,
+                        live_anchor: Option<Arc<LivePtsAnchor>>| {
+            let mut ictx = ffmpeg::format::input(combined_path).expect("open combined.ts");
+            let stream = ictx
+                .streams()
+                .best(ffmpeg::media::Type::Audio)
+                .expect("audio stream exists");
+            let stream_index = stream.index();
+            let time_base = stream.time_base();
+            let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+                .expect("codec ctx")
+                .decoder()
+                .audio()
+                .expect("audio decoder");
+            let output_spec = AudioSpec {
+                sample_rate: 48_000,
+                channels: 2,
+            };
+            let mut prepared =
+                PreparedAudioDecoder::new(decoder, output_spec, time_base, 0.0, live_anchor)
+                    .expect("prepared decoder");
+            let mut trim = AudioTrimState::pass_through();
+            let mut continuity = AudioPtsContinuityState::new();
+            let total_samples = std::cell::Cell::new(0usize);
+            let mut spec_samples = std::collections::BTreeMap::<(u32, i32), usize>::new();
+            let non_finite = std::cell::Cell::new(0usize);
+            let mut sink = |chunk: &[f32], _delta: i64, _deferred: &mut i64| {
+                total_samples.set(total_samples.get() + chunk.len());
+                non_finite.set(non_finite.get() + chunk.iter().filter(|v| !v.is_finite()).count());
+                Ok(())
+            };
+
+            for (pkt_stream, packet) in ictx.packets() {
+                if pkt_stream.index() != stream_index {
+                    continue;
+                }
+                if prepared.core.decoder.send_packet(&packet).is_err() {
+                    continue;
+                }
+                let before_samples = total_samples.get();
+                drain_decoder(&mut prepared.core, &mut trim, &mut continuity, &mut sink)
+                    .unwrap_or_else(|e| panic!("drain_decoder failed: {}", e.error));
+                let cur_spec = (
+                    prepared.core.input_rate,
+                    prepared.core.input_layout.channels(),
+                );
+                *spec_samples.entry(cur_spec).or_insert(0) +=
+                    total_samples.get().saturating_sub(before_samples);
+            }
+            let before_eof = total_samples.get();
+            prepared.core.decoder.send_eof().expect("send_eof");
+            drain_decoder(&mut prepared.core, &mut trim, &mut continuity, &mut sink)
+                .unwrap_or_else(|e| panic!("drain_decoder eof failed: {}", e.error));
+            let cur_spec = (
+                prepared.core.input_rate,
+                prepared.core.input_layout.channels(),
+            );
+            *spec_samples.entry(cur_spec).or_insert(0) +=
+                total_samples.get().saturating_sub(before_eof);
+            flush_resampler(&mut prepared.core, &mut |chunk| {
+                total_samples.set(total_samples.get() + chunk.len());
+                non_finite.set(non_finite.get() + chunk.iter().filter(|v| !v.is_finite()).count());
+                Ok(())
+            })
+            .expect("flush_resampler");
+            let total_frames = total_samples.get() / usize::from(output_spec.channels);
+            let duration_sec = total_frames as f64 / f64::from(output_spec.sample_rate);
+            (duration_sec, spec_samples, non_finite.get())
+        };
+
+        // Case A: 連続 PTS で 48k stereo -> 44.1k mono -> 48k 5.1 -> 24k stereo
+        let continuous_path = build_combined("continuous.ts", &[0.0, 0.3, 0.6, 0.9]);
+        let (dur_a, specs_a, non_finite_a) = run_case(&continuous_path, None);
+
+        // Case B: ライブ配信（anchor あり）で大幅な後方ジャンプ（-10s/-15s）と前方ジャンプ（+20s）を伴う仕様変化
+        let reset_pts_path = build_combined("live_jump.ts", &[10.0, 0.0, 20.0, 5.0]);
+        let live_anchor = Arc::new(LivePtsAnchor::new(10.0));
+        let (dur_b, specs_b, non_finite_b) = run_case(&reset_pts_path, Some(live_anchor));
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (label, dur, spec_samples, non_finite) in [
+            ("continuous", dur_a, specs_a, non_finite_a),
+            ("live_reset_pts", dur_b, specs_b, non_finite_b),
+        ] {
+            assert_eq!(non_finite, 0, "{label}: 非有限サンプルが出力されました");
+            for expected in [(48_000, 2), (44_100, 1), (48_000, 6), (24_000, 2)] {
+                let count = spec_samples.get(&expected).copied().unwrap_or(0);
+                assert!(
+                    count > 0,
+                    "{label}: {expected:?} から音声サンプルが出力されませんでした: {spec_samples:?}"
+                );
+            }
+            assert!(
+                dur > 1.0 && dur < 1.5,
+                "{label}: 合計再生時間が期待範囲外: {dur:.3}s (spec_samples={spec_samples:?})"
+            );
+        }
     }
 }
