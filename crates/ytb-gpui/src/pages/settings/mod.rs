@@ -15,7 +15,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, Entity, IntoElement, ScrollHandle, SharedString, Window,
 };
 use ytb_core::deps::managed::ManagedTool;
-use ytb_core::model::{DepStatus, MonitorInfo, YtApiStatus, YtApiTestOutcome};
+use ytb_core::model::{DepStatus, MonitorInfo, TwitchAuthStatus, YtApiStatus, YtApiTestOutcome};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::scrollbar::{
@@ -39,7 +39,7 @@ use crate::theme::{Density, Theme};
 
 pub use sections_shortcuts_and_data::render_unsaved_leave_modal;
 
-/// `/settings` ページが保持する全 17 個の `TextInput` スロット列挙と固定長テーブル `ALL` を単一リストから同時生成する。
+/// `/settings` ページが保持する全 18 個の `TextInput` スロット列挙と固定長テーブル `ALL` を単一リストから同時生成する。
 ///
 /// 列挙バリアント追加時に `ALL` 配列への登録漏れが構文上起こらないことを保証し、
 /// あわせて [`SettingsPageState::text_input`]・[`SettingsPageState::is_text_input_visible`] の
@@ -59,7 +59,7 @@ macro_rules! define_settings_text_input_slots {
 }
 
 define_settings_text_input_slots!(
-    17;
+    18;
     Filter,
     CustomFormat,
     WheelDelta,
@@ -75,6 +75,7 @@ define_settings_text_input_slots!(
     DenoPath,
     PoToken,
     YoutubeApiKey,
+    TwitchClientId,
     MgmtFilterPattern,
     MgmtNgUserPattern,
 );
@@ -186,7 +187,39 @@ impl SettingsVisibleMemo {
     }
 }
 
-/// `/settings` ページが所有するフォーム状態・管理状態と 16 個の `TextInput` エンティティ。
+/// Twitch Device Code ログインの UI 進行状態（`user_code` は `Debug` で伏せ字化）。
+#[derive(Clone, PartialEq, Eq, Default)]
+pub enum TwitchLoginPhase {
+    #[default]
+    Idle,
+    Starting,
+    Polling {
+        user_code: String,
+        verification_uri: String,
+        expires_in: u64,
+    },
+}
+
+impl std::fmt::Debug for TwitchLoginPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::Starting => f.write_str("Starting"),
+            Self::Polling {
+                verification_uri,
+                expires_in,
+                ..
+            } => f
+                .debug_struct("Polling")
+                .field("user_code", &"***")
+                .field("verification_uri", verification_uri)
+                .field("expires_in", expires_in)
+                .finish(),
+        }
+    }
+}
+
+/// `/settings` ページが所有するフォーム状態・管理状態と 18 個の `TextInput` エンティティ。
 pub struct SettingsPageState {
     pub initialized: bool,
     pub loading: bool,
@@ -203,6 +236,15 @@ pub struct SettingsPageState {
     pub ytapi_test_result: Option<(String, YtApiTestOutcome)>,
     pub show_po_token: bool,
     pub show_api_key: bool,
+    pub twitch_auth_status: Option<TwitchAuthStatus>,
+    pub show_twitch_client_id: bool,
+    pub twitch_login_phase: TwitchLoginPhase,
+    pub twitch_login_req: RequestGeneration,
+    pub twitch_login_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    pub twitch_signing_out: bool,
+    pub twitch_validating: bool,
+    pub twitch_login_error: Option<String>,
+    pub twitch_code_copied: bool,
     /// 復号不能（`Unreadable`）な機微設定キー名のみを保持する（値や暗号文断片は保持しない）。
     pub unreadable_secrets: BTreeSet<String>,
     /// 破棄処理中の機微設定キー名のみを保持する（値や暗号文断片は保持しない）。
@@ -233,6 +275,7 @@ pub struct SettingsPageState {
     pub deno_path_input: Entity<TextInput>,
     pub po_token_input: Entity<TextInput>,
     pub youtube_api_key_input: Entity<TextInput>,
+    pub twitch_client_id_input: Entity<TextInput>,
 }
 
 impl SettingsPageState {
@@ -297,6 +340,14 @@ impl SettingsPageState {
             )
             .with_masked(true)
         });
+        let twitch_client_id_input = cx.new(|cx| {
+            TextInput::new_disabled(
+                cx,
+                t(lang, "settings.twitch.clientId.placeholder").to_string(),
+                theme,
+            )
+            .with_masked(true)
+        });
 
         let mgmt = SettingsMgmtState::new(theme, lang, cx);
 
@@ -318,6 +369,15 @@ impl SettingsPageState {
             ytapi_test_result: None,
             show_po_token: false,
             show_api_key: false,
+            twitch_auth_status: None,
+            show_twitch_client_id: false,
+            twitch_login_phase: TwitchLoginPhase::Idle,
+            twitch_login_req: RequestGeneration::new(),
+            twitch_login_cancel: None,
+            twitch_signing_out: false,
+            twitch_validating: false,
+            twitch_login_error: None,
+            twitch_code_copied: false,
             unreadable_secrets: BTreeSet::new(),
             discarding_secret_keys: BTreeSet::new(),
             filter_query: String::new(),
@@ -344,6 +404,7 @@ impl SettingsPageState {
             deno_path_input,
             po_token_input,
             youtube_api_key_input,
+            twitch_client_id_input,
         }
     }
 
@@ -372,6 +433,7 @@ impl SettingsPageState {
             SettingsTextInputSlot::DenoPath => &self.deno_path_input,
             SettingsTextInputSlot::PoToken => &self.po_token_input,
             SettingsTextInputSlot::YoutubeApiKey => &self.youtube_api_key_input,
+            SettingsTextInputSlot::TwitchClientId => &self.twitch_client_id_input,
             SettingsTextInputSlot::MgmtFilterPattern => &self.mgmt.filter_pattern_input,
             SettingsTextInputSlot::MgmtNgUserPattern => &self.mgmt.nguser_pattern_input,
         }
@@ -413,17 +475,18 @@ impl SettingsPageState {
             | SettingsTextInputSlot::DenoPath
             | SettingsTextInputSlot::PoToken
             | SettingsTextInputSlot::YoutubeApiKey => vis(SettingsSectionId::Deps),
+            SettingsTextInputSlot::TwitchClientId => vis(SettingsSectionId::Twitch),
             SettingsTextInputSlot::MgmtFilterPattern => vis(SettingsSectionId::Filters),
             SettingsTextInputSlot::MgmtNgUserPattern => vis(SettingsSectionId::NgUsers),
         }
     }
 
-    /// 全 17 個の `TextInput` への参照一覧（購読登録・テーマ同期用）。
-    pub fn all_inputs(&self) -> [&Entity<TextInput>; 17] {
+    /// 全 18 個の `TextInput` への参照一覧（購読登録・テーマ同期用）。
+    pub fn all_inputs(&self) -> [&Entity<TextInput>; 18] {
         SettingsTextInputSlot::ALL.map(|slot| self.text_input(slot))
     }
 
-    /// フォーム入力 14 個（節検索入力を除く）の有効/無効状態を一括切替する（保存中相互排他用）。
+    /// フォーム入力 15 個（節検索入力を除く）の有効/無効状態を一括切替する（保存中相互排他用）。
     pub fn set_form_inputs_disabled(&self, disabled: bool, cx: &mut App) {
         for input in [
             &self.custom_format_input,
@@ -440,19 +503,20 @@ impl SettingsPageState {
             &self.deno_path_input,
             &self.po_token_input,
             &self.youtube_api_key_input,
+            &self.twitch_client_id_input,
         ] {
             input.update(cx, |i, cx| i.set_disabled(disabled, cx));
         }
     }
 
-    /// 全 17 入力欄へテーマを反映する。
+    /// 全 18 入力欄へテーマを反映する。
     pub fn sync_theme(&self, theme: Theme, cx: &mut App) {
         for input in self.all_inputs() {
             input.update(cx, |i, cx| i.set_theme(theme, cx));
         }
     }
 
-    /// 全 17 入力欄へテーマと言語別プレースホルダを反映する。
+    /// 全 18 入力欄へテーマと言語別プレースホルダを反映する。
     pub fn sync_theme_and_lang(&self, theme: Theme, lang: Language, cx: &mut App) {
         self.sync_theme(theme, cx);
         let filter_ph = t(lang, "settings.filter.placeholder").to_string();
@@ -470,12 +534,15 @@ impl SettingsPageState {
         let api_ph = t(lang, "settings.deps.youtubeApiKeyPlaceholder").to_string();
         self.youtube_api_key_input
             .update(cx, |i, cx| i.set_placeholder(api_ph, cx));
+        let twitch_cid_ph = t(lang, "settings.twitch.clientId.placeholder").to_string();
+        self.twitch_client_id_input
+            .update(cx, |i, cx| i.set_placeholder(twitch_cid_ph, cx));
         self.mgmt.sync_placeholders(lang, cx);
     }
 
-    /// `self.form` の各フィールド値を 14 フォーム `TextInput` へ反映する。
+    /// `self.form` の各フィールド値を 15 フォーム `TextInput` へ反映する。
     pub fn sync_inputs_from_form(&self, cx: &mut App) {
-        let pairs: [(&Entity<TextInput>, &str); 14] = [
+        let pairs: [(&Entity<TextInput>, &str); 15] = [
             (&self.custom_format_input, &self.form.custom_format),
             (&self.wheel_delta_input, &self.form.wheel_delta),
             (&self.initial_speed_input, &self.form.initial_speed),
@@ -496,6 +563,7 @@ impl SettingsPageState {
             (&self.deno_path_input, &self.form.deno_path),
             (&self.po_token_input, &self.form.po_token),
             (&self.youtube_api_key_input, &self.form.youtube_api_key),
+            (&self.twitch_client_id_input, &self.form.twitch_client_id),
         ];
         for (entity, val) in pairs {
             if entity.read(cx).text() != val {
@@ -565,6 +633,13 @@ pub struct SettingsCallbacks {
     pub on_clear_api_key: UnitCb,
     pub on_discard_unreadable_secret: StrCb,
     pub on_test_ytapi: UnitCb,
+    pub on_toggle_show_twitch_client_id: UnitCb,
+    pub on_clear_twitch_client_id: UnitCb,
+    pub on_twitch_start_login: UnitCb,
+    pub on_twitch_cancel_login: UnitCb,
+    pub on_twitch_copy_code: UnitCb,
+    pub on_twitch_open_verification: UnitCb,
+    pub on_twitch_sign_out: UnitCb,
     pub on_refresh_deps: UnitCb,
     pub on_install_managed_tool: ManagedToolCb,
     pub on_cancel_managed_tool: ManagedToolCb,
@@ -1189,13 +1264,13 @@ mod tests {
 
     use super::*;
 
-    /// TIR-01: マクロ生成された `SettingsTextInputSlot::ALL` に重複がなく全 17 バリアントを網羅していることを検証する。
+    /// TIR-01: マクロ生成された `SettingsTextInputSlot::ALL` に重複がなく全 18 バリアントを網羅していることを検証する。
     #[test]
     fn tir_01_settings_text_input_slot_all_is_unique_and_exhaustive() {
         let unique: HashSet<SettingsTextInputSlot> =
             SettingsTextInputSlot::ALL.into_iter().collect();
         assert_eq!(unique.len(), SettingsTextInputSlot::ALL.len());
-        assert_eq!(SettingsTextInputSlot::ALL.len(), 17);
+        assert_eq!(SettingsTextInputSlot::ALL.len(), 18);
     }
 
     /// SET-MEMO-01: `SettingsChangesMemo` が既存 `diff_settings_form_state` と完全一致し、

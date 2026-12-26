@@ -1484,3 +1484,90 @@ fn validate_dump_accepts_twitch_ids_under_format_v1_and_rejects_invalid_keys() {
         );
     }
 }
+
+/// DB-LD-43: Twitch 保護 6 キーが `export_dump` から除外され、`import_dump` で
+/// ローカル既存値が保持される（ダンプ注入は無視される）ことを検証する（Issue #674）。
+#[test]
+fn db_ld_43_twitch_protected_settings_excluded_and_preserved() {
+    let local_cid = ["tw_local_", "cid"].concat();
+    let local_at = ["tw_local_", "access_tok"].concat();
+    let local_rt = ["tw_local_", "refresh_tok"].concat();
+    let dump_cid = ["tw_dump_", "cid"].concat();
+    let dump_at = ["tw_dump_", "access_tok"].concat();
+    let dump_rt = ["tw_dump_", "refresh_tok"].concat();
+
+    let db = Db::connect_in_memory().unwrap();
+    db.setting_set("twitch.client_id", &local_cid).unwrap();
+    db.setting_set("twitch.access_token", &local_at).unwrap();
+    db.setting_set("twitch.refresh_token", &local_rt).unwrap();
+    db.setting_set("twitch.token_expires_at", "1900000000")
+        .unwrap();
+    db.setting_set("twitch.user_id", "12345").unwrap();
+    db.setting_set("twitch.user_login", "local_tw").unwrap();
+    db.setting_set("ui.theme", "dark").unwrap();
+
+    let dump = db.export_dump().unwrap();
+    let exported_keys: Vec<&str> = dump.settings.iter().map(|s| s.key.as_str()).collect();
+    assert_eq!(exported_keys, vec!["ui.theme"]);
+    let json = serde_json::to_string(&dump).unwrap();
+    for secret in [&local_cid, &local_at, &local_rt, "local_tw", "12345"] {
+        assert!(!json.contains(secret), "leaked {secret} in export JSON");
+    }
+
+    let mut malicious = dump;
+    for (k, v) in [
+        ("twitch.client_id", dump_cid.as_str()),
+        ("twitch.access_token", dump_at.as_str()),
+        ("twitch.refresh_token", dump_rt.as_str()),
+        ("twitch.token_expires_at", "9999"),
+        ("twitch.user_id", "99999"),
+        ("twitch.user_login", "attacker"),
+    ] {
+        malicious.settings.push(ExportSetting {
+            key: k.to_string(),
+            value: v.to_string(),
+        });
+    }
+    let changed = db.import_dump(&malicious).unwrap();
+    assert!(changed.is_empty());
+    assert_eq!(
+        db.setting_get("twitch.client_id").unwrap().as_deref(),
+        Some(local_cid.as_str())
+    );
+    assert_eq!(
+        db.setting_get("twitch.access_token").unwrap().as_deref(),
+        Some(local_at.as_str())
+    );
+    assert_eq!(
+        db.setting_get("twitch.refresh_token").unwrap().as_deref(),
+        Some(local_rt.as_str())
+    );
+    assert_eq!(
+        db.setting_get("twitch.token_expires_at")
+            .unwrap()
+            .as_deref(),
+        Some("1900000000")
+    );
+    assert_eq!(
+        db.setting_get("twitch.user_id").unwrap().as_deref(),
+        Some("12345")
+    );
+    assert_eq!(
+        db.setting_get("twitch.user_login").unwrap().as_deref(),
+        Some("local_tw")
+    );
+
+    // 未設定のクリーン DB へインポートしても Twitch 6 キーが注入されないこと
+    let clean = Db::connect_in_memory().unwrap();
+    clean.import_dump(&malicious).unwrap();
+    for k in [
+        "twitch.client_id",
+        "twitch.access_token",
+        "twitch.refresh_token",
+        "twitch.token_expires_at",
+        "twitch.user_id",
+        "twitch.user_login",
+    ] {
+        assert_eq!(clean.setting_get(k).unwrap(), None, "{k} must stay unset");
+    }
+}

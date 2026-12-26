@@ -887,6 +887,71 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
         "settings.deps.unsaved",
         "Dependent commands changed while saving (save again)",
     ),
+    // ---- External Service Integration (Twitch, Issue #674) ----
+    ("settings.twitch.title", "External Service (Twitch)"),
+    (
+        "settings.twitch.desc",
+        "Optional OAuth 2.0 (Device Code Grant, no client secret, read-only scope user:read:follows). Tokens are encrypted via Windows DPAPI and excluded from exports and diagnostics",
+    ),
+    ("settings.twitch.clientId", "Client ID (optional override)"),
+    (
+        "settings.twitch.clientId.placeholder",
+        "Unset (uses build default)",
+    ),
+    (
+        "settings.twitch.clientId.desc",
+        "Only fill this to override the official build's default Client ID. For custom builds without a default, enter your Twitch public Client ID and save first",
+    ),
+    (
+        "settings.twitch.clientId.missing",
+        "Client ID is not configured. Enter your Client ID above and save, or use an official build with YTB_TWITCH_CLIENT_ID set",
+    ),
+    (
+        "settings.twitch.clientId.unsaved",
+        "Client ID has unsaved changes. Click Save before logging in",
+    ),
+    ("settings.twitch.status.label", "Connection status"),
+    ("settings.twitch.status.disconnected", "Disconnected"),
+    ("settings.twitch.status.connected", "Connected ({login})"),
+    ("settings.twitch.status.connectedAnon", "Connected"),
+    ("settings.twitch.status.unreadable", "Unreadable (discard required)"),
+    ("settings.twitch.login", "Log in with Twitch"),
+    ("settings.twitch.starting", "Requesting code…"),
+    ("settings.twitch.cancel", "Cancel"),
+    ("settings.twitch.signOut", "Sign out"),
+    ("settings.twitch.signingOut", "Signing out…"),
+    ("settings.twitch.codeLabel", "User code"),
+    ("settings.twitch.copyCode", "Copy code"),
+    ("settings.twitch.copied", "Copied"),
+    ("settings.twitch.openBrowser", "Open verification page"),
+    (
+        "settings.twitch.polling",
+        "Open the verification page in your browser, enter the code above, and approve (waiting automatically)",
+    ),
+    (
+        "settings.twitch.loginOk",
+        "Connected to Twitch ({login})",
+    ),
+    ("settings.twitch.loginCancelled", "Twitch login cancelled"),
+    (
+        "settings.twitch.loginFailed",
+        "Twitch login failed: {message}",
+    ),
+    ("settings.twitch.codeCopied", "User code copied"),
+    ("settings.twitch.openFailed", "Failed to open verification page: {message}"),
+    ("settings.twitch.signedOut", "Signed out from Twitch"),
+    (
+        "settings.twitch.signOutRevokeWarn",
+        "Local Twitch credentials were cleared, but server-side revocation failed ({reason})",
+    ),
+    (
+        "settings.twitch.signOutFailed",
+        "Twitch sign out failed: {message}",
+    ),
+    (
+        "settings.twitch.unreadableKeyLabel",
+        "Saved {key} could not be decrypted. The original ciphertext is preserved",
+    ),
     ("settings.diag.title", "Diagnostics"),
     ("settings.notices.title", "Notification history"),
     // ---- Phase 4-8b Management & Operations 6 sections ----

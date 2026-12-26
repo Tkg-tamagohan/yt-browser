@@ -120,6 +120,8 @@ fn encrypted_local_settings_is_strict_subset_of_local_protected_settings() {
     }
     assert!(ENCRYPTED_LOCAL_SETTINGS.contains(&"ytdlp.po_token"));
     assert!(ENCRYPTED_LOCAL_SETTINGS.contains(&"youtube.api_key"));
+    assert!(ENCRYPTED_LOCAL_SETTINGS.contains(&"twitch.access_token"));
+    assert!(ENCRYPTED_LOCAL_SETTINGS.contains(&"twitch.refresh_token"));
 }
 
 #[test]

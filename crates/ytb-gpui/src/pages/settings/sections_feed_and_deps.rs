@@ -4,7 +4,7 @@ use std::path::Path;
 
 use gpui::{div, prelude::*, px, AnyElement};
 use ytb_core::deps::managed::ManagedInstallPhase;
-use ytb_core::model::{YtApiAvailability, YtApiStatus};
+use ytb_core::model::{TwitchConnectionState, YtApiAvailability, YtApiStatus};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::toggle::toggle;
@@ -22,7 +22,9 @@ use crate::logic::settings_mgmt::can_start_settings_ops;
 use crate::pages::settings_mgmt::render_categories_section;
 use crate::theme::Theme;
 
-use super::{chip_select, field_block, section_card, SettingsSectionRenderCtx, StrCb};
+use super::{
+    chip_select, field_block, section_card, SettingsSectionRenderCtx, StrCb, TwitchLoginPhase,
+};
 
 fn unreadable_secret_notice(
     id: &'static str,
@@ -468,6 +470,334 @@ pub(super) fn push_deps_and_diag_sections(
                 };
                 card = card.child(div().text_xs().text_color(color).child(msg));
             }
+        }
+
+        cards.push(card.into_any_element());
+    }
+
+    // ---- 18. twitch（外部サービス連携：Twitch 任意 OAuth 2.0 Device Code Grant） ----
+    if visible.contains(&SettingsSectionId::Twitch) {
+        let on_toggle_cid = cb.on_toggle_show_twitch_client_id.clone();
+        let on_clear_cid = cb.on_clear_twitch_client_id.clone();
+        let on_login = cb.on_twitch_start_login.clone();
+        let on_cancel = cb.on_twitch_cancel_login.clone();
+        let on_copy_code = cb.on_twitch_copy_code.clone();
+        let on_open_uri = cb.on_twitch_open_verification.clone();
+        let on_sign_out = cb.on_twitch_sign_out.clone();
+        let on_discard_secret = cb.on_discard_unreadable_secret.clone();
+
+        let status = state.twitch_auth_status.as_ref();
+        let conn_state = status
+            .map(|s| s.state)
+            .unwrap_or(TwitchConnectionState::Disconnected);
+        let twitch_unreadable_keys: Vec<&'static str> = [
+            ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN,
+            ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN,
+        ]
+        .into_iter()
+        .filter(|k| state.unreadable_secrets.contains(*k))
+        .collect();
+        let has_unreadable =
+            conn_state == TwitchConnectionState::Unreadable || !twitch_unreadable_keys.is_empty();
+        let client_id_configured = status.is_some_and(|s| s.client_id_configured);
+        let client_id_dirty =
+            state.form.twitch_client_id.trim() != state.saved_snapshot.twitch_client_id.trim();
+
+        let (status_label, status_color) = if has_unreadable {
+            (
+                t(lang, "settings.twitch.status.unreadable").to_string(),
+                theme.warn,
+            )
+        } else {
+            match conn_state {
+                TwitchConnectionState::Connected => {
+                    let label = status
+                        .and_then(|s| s.user_login.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .map(|login| {
+                            t_fmt(
+                                lang,
+                                "settings.twitch.status.connected",
+                                &[("login", login)],
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            t(lang, "settings.twitch.status.connectedAnon").to_string()
+                        });
+                    (label, theme.success)
+                }
+                TwitchConnectionState::Unreadable => (
+                    t(lang, "settings.twitch.status.unreadable").to_string(),
+                    theme.warn,
+                ),
+                TwitchConnectionState::Disconnected => (
+                    t(lang, "settings.twitch.status.disconnected").to_string(),
+                    theme.fg_muted,
+                ),
+            }
+        };
+
+        let mut card = section_card(
+            t(lang, "settings.twitch.title"),
+            Some(t(lang, "settings.twitch.desc").to_string().into()),
+            theme,
+            pad,
+        )
+        .child(field_block(
+            t(lang, "settings.twitch.clientId"),
+            Some(t(lang, "settings.twitch.clientId.desc").to_string().into()),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(state.twitch_client_id_input.clone()),
+                )
+                .child(button(
+                    "set-twitch-cid-toggle-vis",
+                    if state.show_twitch_client_id {
+                        t(lang, "settings.deps.youtubeApiKeyHide")
+                    } else {
+                        t(lang, "settings.deps.youtubeApiKeyShow")
+                    },
+                    ButtonVariant::Default,
+                    false,
+                    theme,
+                    move |_, win, cx| on_toggle_cid(win, cx),
+                ))
+                .child(button(
+                    "set-twitch-cid-clear",
+                    t(lang, "settings.deps.clear"),
+                    ButtonVariant::Default,
+                    busy || state.form.twitch_client_id.is_empty(),
+                    theme,
+                    move |_, win, cx| on_clear_cid(win, cx),
+                ))
+                .into_any_element(),
+            theme,
+        ));
+
+        let mut status_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(t(lang, "settings.twitch.status.label").to_string()),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(theme.bg_subtle)
+                    .border_1()
+                    .border_color(theme.border_row)
+                    .text_xs()
+                    .text_color(status_color)
+                    .child(status_label),
+            );
+
+        let is_logging_in = !matches!(state.twitch_login_phase, TwitchLoginPhase::Idle);
+        match &state.twitch_login_phase {
+            TwitchLoginPhase::Idle => {
+                if !has_unreadable && conn_state == TwitchConnectionState::Connected {
+                    let sign_out_label = if state.twitch_signing_out {
+                        t(lang, "settings.twitch.signingOut")
+                    } else {
+                        t(lang, "settings.twitch.signOut")
+                    };
+                    status_row = status_row.child(button(
+                        "set-twitch-signout-btn",
+                        sign_out_label,
+                        ButtonVariant::Danger,
+                        busy || state.twitch_signing_out,
+                        theme,
+                        move |_, win, cx| on_sign_out(win, cx),
+                    ));
+                } else {
+                    let login_disabled = busy
+                        || has_unreadable
+                        || !client_id_configured
+                        || client_id_dirty
+                        || state.twitch_signing_out;
+                    status_row = status_row.child(button(
+                        "set-twitch-login-btn",
+                        t(lang, "settings.twitch.login"),
+                        ButtonVariant::Primary,
+                        login_disabled,
+                        theme,
+                        move |_, win, cx| on_login(win, cx),
+                    ));
+                }
+            }
+            TwitchLoginPhase::Starting => {
+                status_row = status_row
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .child(t(lang, "settings.twitch.starting").to_string()),
+                    )
+                    .child(button(
+                        "set-twitch-cancel-btn",
+                        t(lang, "settings.twitch.cancel"),
+                        ButtonVariant::Default,
+                        false,
+                        theme,
+                        move |_, win, cx| on_cancel(win, cx),
+                    ));
+            }
+            TwitchLoginPhase::Polling { .. } => {
+                status_row = status_row.child(button(
+                    "set-twitch-cancel-btn",
+                    t(lang, "settings.twitch.cancel"),
+                    ButtonVariant::Default,
+                    false,
+                    theme,
+                    move |_, win, cx| on_cancel(win, cx),
+                ));
+            }
+        }
+        card = card.child(status_row);
+
+        if !has_unreadable && conn_state != TwitchConnectionState::Connected && !is_logging_in {
+            if client_id_dirty {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warn)
+                        .child(t(lang, "settings.twitch.clientId.unsaved").to_string()),
+                );
+            } else if !client_id_configured {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warn)
+                        .child(t(lang, "settings.twitch.clientId.missing").to_string()),
+                );
+            }
+        }
+
+        if let TwitchLoginPhase::Polling {
+            user_code,
+            verification_uri,
+            ..
+        } = &state.twitch_login_phase
+        {
+            let copy_label = if state.twitch_code_copied {
+                t(lang, "settings.twitch.copied")
+            } else {
+                t(lang, "settings.twitch.copyCode")
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(theme.bg_subtle)
+                    .border_1()
+                    .border_color(theme.accent)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.fg_muted)
+                                    .child(t(lang, "settings.twitch.codeLabel").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(theme.bg_panel)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme.fg_strong)
+                                    .child(user_code.clone()),
+                            )
+                            .child(button(
+                                "set-twitch-copy-code",
+                                copy_label,
+                                ButtonVariant::Default,
+                                false,
+                                theme,
+                                move |_, win, cx| on_copy_code(win, cx),
+                            ))
+                            .child(button(
+                                "set-twitch-open-browser",
+                                t(lang, "settings.twitch.openBrowser"),
+                                ButtonVariant::Primary,
+                                false,
+                                theme,
+                                move |_, win, cx| on_open_uri(win, cx),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .child(verification_uri.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .child(t(lang, "settings.twitch.polling").to_string()),
+                    ),
+            );
+        }
+
+        if let Some(err_msg) = &state.twitch_login_error {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(err_msg.clone()),
+            );
+        }
+
+        for (idx, secret_key) in twitch_unreadable_keys.into_iter().enumerate() {
+            let discard_id = if idx == 0 {
+                "set-twitch-discard-unreadable-0"
+            } else {
+                "set-twitch-discard-unreadable-1"
+            };
+            let discard_disabled = busy || state.discarding_secret_keys.contains(secret_key);
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme.warn).child(t_fmt(
+                        lang,
+                        "settings.twitch.unreadableKeyLabel",
+                        &[("key", secret_key)],
+                    )))
+                    .child(unreadable_secret_notice(
+                        discard_id,
+                        secret_key,
+                        discard_disabled,
+                        theme,
+                        lang,
+                        on_discard_secret.clone(),
+                    )),
+            );
         }
 
         cards.push(card.into_any_element());

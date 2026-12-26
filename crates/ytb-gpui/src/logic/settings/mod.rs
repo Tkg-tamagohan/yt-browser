@@ -124,8 +124,8 @@ pub const LIVE_WAIT_ACTIONS: &[&str; 2] = &["play", "notify"];
 /// 再生バックエンド（`player.backend`）の選択肢。
 pub const PLAYER_BACKEND_OPTIONS: &[&str; 2] = &["ytb-player", "mpv"];
 
-/// `/settings` で読み書きする全 39 設定キー。
-pub const SETTING_KEYS: &[&str; 39] = &[
+/// `/settings` で読み書きする全 42 設定キー（`ENCRYPTED_LOCAL_SETTINGS` 4 キーを含む）。
+pub const SETTING_KEYS: &[&str; 42] = &[
     "quality.format",
     "quality.custom_format",
     "sponsor.categories",
@@ -165,6 +165,9 @@ pub const SETTING_KEYS: &[&str; 39] = &[
     "deno.path",
     "ytdlp.po_token",
     "youtube.api_key",
+    ytb_core::twitch::auth::SETTING_TWITCH_CLIENT_ID,
+    ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN,
+    ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN,
 ];
 
 /// トーンマッピング選択肢 ID を mpv の `--tone-mapping` 実値へ変換する。
@@ -301,7 +304,7 @@ pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 184.0;
 /// `/settings` 有効幅計算で差し引く `QueuePanel` 幅（px）。
 pub const SETTINGS_QUEUE_PANEL_WIDTH_PX: f32 = 340.0;
 
-/// `/settings` 設定画面の 20 節識別子。
+/// `/settings` 設定画面の 21 節識別子。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingsSectionId {
     Quality,
@@ -320,6 +323,7 @@ pub enum SettingsSectionId {
     Filters,
     NgUsers,
     Deps,
+    Twitch,
     Diag,
     Ops,
     Notices,
@@ -339,14 +343,14 @@ impl SettingsSectionId {
             Self::Feed | Self::Categories | Self::LiveWait => SettingsCategory::FeedAndLive,
             Self::Shortcuts | Self::ChatPopup | Self::Ui => SettingsCategory::DisplayAndControls,
             Self::Blocked | Self::Filters | Self::NgUsers => SettingsCategory::Filters,
-            Self::Deps | Self::Diag | Self::Ops | Self::Notices | Self::Update => {
+            Self::Deps | Self::Twitch | Self::Diag | Self::Ops | Self::Notices | Self::Update => {
                 SettingsCategory::DepsAndData
             }
         }
     }
 }
 
-/// 節検索定義（`src/lib/settings-filter.ts` の全 21 節）。
+/// 節検索定義。
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsSectionDef {
     pub id: SettingsSectionId,
@@ -354,8 +358,8 @@ pub struct SettingsSectionDef {
     pub extra_labels: &'static [&'static str],
 }
 
-/// `/settings` の全 20 節定義一覧（画面表示順）。
-pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
+/// `/settings` の全 21 節定義一覧（画面表示順）。
+pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
     SettingsSectionDef {
         id: SettingsSectionId::Quality,
         label_keys: &[
@@ -510,6 +514,17 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 20] = &[
             "api key",
             "youtube data api",
         ],
+    },
+    SettingsSectionDef {
+        id: SettingsSectionId::Twitch,
+        label_keys: &[
+            "settings.twitch.title",
+            "settings.twitch.clientId",
+            "settings.twitch.status.label",
+            "settings.twitch.login",
+            "settings.twitch.signOut",
+        ],
+        extra_labels: &["twitch", "twitch.client_id", "oauth", "device code"],
     },
     SettingsSectionDef {
         id: SettingsSectionId::Diag,

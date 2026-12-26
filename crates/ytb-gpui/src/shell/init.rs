@@ -147,6 +147,12 @@ impl ShellView {
             this.settings.form.youtube_api_key = v;
             this.settings.invalidate_ytapi_test();
         });
+        sub_settings_input!(
+            settings_page.twitch_client_id_input,
+            |this: &mut Self, v| {
+                this.settings.form.twitch_client_id = v;
+            }
+        );
         cx.subscribe(
             &settings_page.mgmt.filter_pattern_input,
             |this, _, event: &TextInputEvent, cx| match event {
@@ -553,6 +559,8 @@ impl ShellView {
         // 既存プレイヤー一覧を初期同期する
         let initial_players = init.players.list();
 
+        let twitch_auth =
+            ytb_core::twitch::auth::TwitchAuthClient::new(init.http_clients.no_redirect.clone());
         let mut view = Self {
             main_window_handle: window.window_handle(),
             db: init.db,
@@ -565,6 +573,7 @@ impl ShellView {
             subscribe_events: init.subscribe_events,
             ytdlp_resolver: init.ytdlp_resolver,
             ytapi: init.ytapi,
+            twitch_auth,
             innertube: init.innertube,
             ng: init.ng,
             feed_poller: init.feed_poller,

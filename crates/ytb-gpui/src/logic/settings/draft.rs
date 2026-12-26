@@ -61,6 +61,7 @@ pub struct SettingsFormState {
     pub deno_path: String,
     pub po_token: String,
     pub youtube_api_key: String,
+    pub twitch_client_id: String,
 }
 
 /// 既定値で初期化した設定フォーム状態を返す。
@@ -110,6 +111,7 @@ pub fn default_settings_form_state() -> SettingsFormState {
         deno_path: String::new(),
         po_token: String::new(),
         youtube_api_key: String::new(),
+        twitch_client_id: String::new(),
     }
 }
 
@@ -244,6 +246,9 @@ pub fn parse_settings_form_state(values: &HashMap<String, Option<String>>) -> Se
     if let Some(api_key) = raw("youtube.api_key") {
         next.youtube_api_key = api_key.trim().to_string();
     }
+    if let Some(cid) = raw(ytb_core::twitch::auth::SETTING_TWITCH_CLIENT_ID) {
+        next.twitch_client_id = cid.trim().to_string();
+    }
 
     if let Some(w_raw) = raw("wheel.volume_delta").map(str::trim) {
         if let Ok(n) = w_raw.parse::<f64>() {
@@ -319,6 +324,7 @@ pub enum CommittedField {
     DenoPath(String),
     PoToken(String),
     YoutubeApiKey(String),
+    TwitchClientId(String),
 }
 
 /// DB へ書き込む 1 エントリ。
@@ -749,6 +755,14 @@ pub fn build_save_plan(saved: &SettingsFormState, form: &SettingsFormState) -> S
             committed: CommittedField::YoutubeApiKey(v),
         });
     }
+    if form.twitch_client_id.trim() != saved.twitch_client_id.trim() {
+        let v = form.twitch_client_id.trim().to_string();
+        plan.ops.push(SettingsWriteOp {
+            db_key: ytb_core::twitch::auth::SETTING_TWITCH_CLIENT_ID,
+            write_value: v.clone(),
+            committed: CommittedField::TwitchClientId(v),
+        });
+    }
 
     plan
 }
@@ -815,6 +829,7 @@ pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedFie
         CommittedField::DenoPath(v) => saved.deno_path = v.clone(),
         CommittedField::PoToken(v) => saved.po_token = v.clone(),
         CommittedField::YoutubeApiKey(v) => saved.youtube_api_key = v.clone(),
+        CommittedField::TwitchClientId(v) => saved.twitch_client_id = v.clone(),
     }
 }
 

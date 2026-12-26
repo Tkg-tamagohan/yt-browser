@@ -18,6 +18,7 @@ pub mod player;
 pub mod playlist;
 pub mod queue;
 pub mod system;
+pub mod twitch;
 
 use thiserror::Error;
 
@@ -44,6 +45,8 @@ pub enum WorkflowError {
     InnerTube(#[from] crate::innertube::InnerTubeError),
     #[error(transparent)]
     Diag(#[from] crate::diag::DiagError),
+    #[error(transparent)]
+    TwitchAuth(#[from] crate::twitch::auth::TwitchAuthError),
     #[error("{0}")]
     Internal(String),
 }
@@ -55,6 +58,15 @@ impl WorkflowError {
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
+    }
+}
+
+/// `settings://changed` イベント送出時に暗号化対象のローカル機微設定キーを空文字へ伏せる。
+pub(crate) fn mask_setting_event_value(key: &str, value: String) -> String {
+    if crate::db::export::is_encrypted_local_setting(key) {
+        String::new()
+    } else {
+        value
     }
 }
 

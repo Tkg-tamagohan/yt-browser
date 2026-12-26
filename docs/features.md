@@ -142,9 +142,9 @@
 
 - **自動更新**：Windows NSIS 版は起動時に更新を確認し、手動の確認ボタンもある。
   承認でダウンロードと minisign 署名検証と適用と再起動を行う。
-- **ローカル完結とデータ移行**：設定、履歴、購読、キューはローカルの SQLite に保存し、アカウント連携はない。
-  購読やプレイリスト（取り込み元 ID と同期日時を含む）や設定は JSON でエクスポートとインポートができ、ローカル保護 6 キー（`ytdlp.po_token`、`ytdlp.path`、`deno.path`、`mpv.extra_args`、`setup.deps_shown`、`youtube.api_key`）を除外および保持しつつ、インポート直後にランタイムと UI を再同期する。
-  ローカル保護 6 キーのうち `ENCRYPTED_LOCAL_SETTINGS` 2 キー（`ytdlp.po_token`、`youtube.api_key`）は、Windows では SQLite 保管時に DPAPI（`dpapi:v1:` 形式）で暗号化され、既存平文は起動時に自動移行する。
+- **ローカル完結とデータ移行**：設定、履歴、購読、キューはローカルの SQLite に保存し、YouTube のアカウント連携はない（Twitch は任意の OAuth 2.0 Device Code Grant 連携に対応する）。
+  購読やプレイリスト（取り込み元 ID と同期日時を含む）や設定は JSON でエクスポートとインポートができ、ローカル保護 12 キー（`ytdlp.po_token`、`ytdlp.path`、`deno.path`、`mpv.extra_args`、`setup.deps_shown`、`youtube.api_key`、`twitch.client_id`、`twitch.access_token`、`twitch.refresh_token`、`twitch.token_expires_at`、`twitch.user_id`、`twitch.user_login`）を除外および保持しつつ、インポート直後にランタイムと UI を再同期する。
+  ローカル保護 12 キーのうち `ENCRYPTED_LOCAL_SETTINGS` 4 キー（`ytdlp.po_token`、`youtube.api_key`、`twitch.access_token`、`twitch.refresh_token`）は、Windows では SQLite 保管時に DPAPI（`dpapi:v1:` 形式）で暗号化され、既存平文は起動時に自動移行する。
   復号不能な暗号文は値を温存したまま未設定扱いとして起動を継続し、キー名を診断 zip の `environment.json`（`unreadableSecretSettings`）へ記録する（非 Windows 既定実装は平文パススルーで、`dpapi:v1:` 値の復号は拒否する）。
   運用節から DB サイズ確認、VACUUM、孤児行整理を実行できる。
 - **サムネイル L2 ディスクキャッシュとクリア UI**：サムネイル画像はメモリキャッシュに加えて上限 64 MiB（2,000 枚）のディスクキャッシュへ保存する。
@@ -157,7 +157,7 @@
   初回起動時はセットアップウィザードを表示する。
 - **YouTube Data API v3 任意キー設定とハイブリッド優先利用**：設定画面の依存コマンド節で任意の API キー（`youtube.api_key`）を設定でき、保存済みキーの状態バッジ（未設定、有効、キー無効、共通クォータ上限、検索クォータ上限および次回リセット時刻）表示と `videos.list` 1 unit による接続テストを実行できる。
   キーが有効なときはキーワード検索（検索専用枠 100 回/日の `search.list` と `videos.list` の併用、条件付き説明文 NG 評価）、メタ遅延解決（放送状態再確認と合算し最大 50 件を 1 バッチで照会）、ライブ待機巡回、概要欄、動画メタ補完、チャンネル解決、@handle チャンネル購読、標準プレイリストの取り込みと差分同期で公式 API を優先し、未設定や無効キーやクォータ上限時は従来の `InnerTube` と `yt-dlp` へ自動でフォールバックする。
-  API キーはローカル保護 6 キー、`ENCRYPTED_LOCAL_SETTINGS` 2 キー（Windows DPAPI 暗号化保管）、および診断マスク対象（`dpapi:v1:` 値を含む）として秘匿する。
+  API キーはローカル保護 12 キー、`ENCRYPTED_LOCAL_SETTINGS` 4 キー（Windows DPAPI 暗号化保管）、および診断マスク対象（`dpapi:v1:` 値を含む）として秘匿する。
 - **診断情報出力と通知履歴**：ログやマスク済み設定を zip 形式でエクスポートでき、通知履歴を設定画面で一覧と消去できる。
 - **再生開始失敗の原因別通知とログ診断**：再生開始前に失敗したとき `ytdl_hook` の出力を秘匿伏せ字付きで 7 カテゴリへ分類し、日英の推定案内と手動閉じるボタン付きトースト（12 秒）を表示する。
   原因に応じて設定画面の依存コマンド節またはアプリログフォルダを開くボタンを出し、再生できない動画では不要な自動再送を省く。
