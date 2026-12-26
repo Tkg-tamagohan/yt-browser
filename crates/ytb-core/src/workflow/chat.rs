@@ -12,16 +12,16 @@ use super::{parse_video_id, WorkflowError};
 
 /// `chat_start` の共通ワークフロー。
 /// 動画 ID（または URL）を正規化し、埋め込みパネルの利用者（`panel:<id>`）を登録して
-/// 共有ポーラーを開始する。戻り値は正規化済みの 11 文字動画 ID。
+/// 共有ポーラーを開始する。戻り値は正規化済みのメディア ID（YouTube 11 文字動画 ID または `tw:live:<login>`）。
 pub fn chat_start(
     video_id: &str,
     instance_id: Option<u32>,
     poller: &Arc<ChatPoller>,
 ) -> Result<String, WorkflowError> {
     let id = parse_video_id(video_id)?;
-    if crate::model::service_kind_for_media_id(&id) != Some(crate::model::ServiceKind::YouTube) {
+    if !crate::model::supports_live_chat(&id) {
         return Err(WorkflowError::invalid_input(
-            "YouTube 以外のライブチャットは未対応です",
+            "このメディアのライブチャットは未対応です",
         ));
     }
     poller.acquire(&id, &panel_consumer(instance_id), instance_id);
@@ -69,9 +69,9 @@ where
     F: FnOnce(u32, &str) -> bool,
 {
     let id = parse_video_id(video_id)?;
-    if crate::model::service_kind_for_media_id(&id) != Some(crate::model::ServiceKind::YouTube) {
+    if !crate::model::supports_live_chat(&id) {
         return Err(WorkflowError::invalid_input(
-            "YouTube 以外のライブチャットは未対応です",
+            "このメディアのライブチャットは未対応です",
         ));
     }
     if !has_matching_player(instance_id, &id) {
@@ -248,16 +248,36 @@ mod tests {
         assert_eq!(rst_back, rst);
     }
 
-    /// WCH-04: Twitch メディアは YouTube ライブチャット開始・復帰を拒否し、`chat_stop` は安全に no-op になる。
+    /// WCH-04: Twitch ライブはチャット開始・復帰を許可して正規化し、VOD・クリップは拒否する（`chat_stop` は安全に no-op）。
     #[tokio::test]
-    async fn wch_04_chat_start_and_return_reject_twitch_without_acquiring() {
+    async fn wch_04_chat_start_and_return_allow_twitch_live_and_reject_vod_clip() {
         let (poller, _players) = test_poller_and_players();
 
+        // Twitch ライブ（ID / URL）は受理・小文字正規化され panel:1 が登録される
+        let live_id = chat_start("https://www.twitch.tv/Shroud", Some(1), &poller)
+            .expect("twitch live url allowed");
+        assert_eq!(live_id, "tw:live:shroud");
+        assert!(poller.has_consumer("tw:live:shroud", &panel_consumer(Some(1))));
+
+        let ret_id = chat_popup_return_prepare_with("tw:live:shroud", 2, &poller, |inst, vid| {
+            inst == 2 && vid == "tw:live:shroud"
+        })
+        .expect("twitch live return allowed");
+        assert_eq!(ret_id, "tw:live:shroud");
+        assert!(poller.has_consumer("tw:live:shroud", &panel_consumer(Some(2))));
+
+        chat_stop("tw:live:shroud", Some(1), &poller).expect("chat_stop live panel:1");
+        assert!(!poller.has_consumer("tw:live:shroud", &panel_consumer(Some(1))));
+        assert!(poller.has_consumer("tw:live:shroud", &panel_consumer(Some(2))));
+        poller.stop_all();
+        assert_eq!(poller.consumer_count("tw:live:shroud"), 0);
+
+        // Twitch VOD・クリップは引き続き拒否し、利用者登録しない
         for input in [
-            "tw:live:shroud",
             "tw:vod:123456789",
             "tw:clip:FunSlug-1",
-            "https://www.twitch.tv/shroud",
+            "https://www.twitch.tv/videos/123456789",
+            "https://clips.twitch.tv/FunSlug-1",
         ] {
             let err = chat_start(input, Some(1), &poller).unwrap_err();
             assert!(matches!(err, WorkflowError::InvalidInput(_)));
@@ -266,10 +286,9 @@ mod tests {
                 chat_popup_return_prepare_with(input, 1, &poller, |_, _| true).unwrap_err();
             assert!(matches!(ret_err, WorkflowError::InvalidInput(_)));
 
-            chat_stop(input, Some(1), &poller).expect("chat_stop stays safe for twitch");
+            chat_stop(input, Some(1), &poller).expect("chat_stop stays safe for twitch vod/clip");
         }
 
-        assert_eq!(poller.consumer_count("tw:live:shroud"), 0);
         assert_eq!(poller.consumer_count("tw:vod:123456789"), 0);
         assert_eq!(poller.consumer_count("tw:clip:FunSlug-1"), 0);
     }

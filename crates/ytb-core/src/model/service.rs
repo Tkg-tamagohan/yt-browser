@@ -190,6 +190,12 @@ impl MediaId {
         matches!(self, Self::TwitchLive(_))
     }
 
+    /// ライブチャット取得に対応するか判定する（YouTube と Twitch ライブのみ対応）。
+    /// Twitch VOD・クリップは非対応。
+    pub const fn supports_live_chat(&self) -> bool {
+        matches!(self, Self::YouTube(_) | Self::TwitchLive(_))
+    }
+
     /// サービス内の素の識別子（動画 ID・login・VOD 数字 ID・clip slug）を返す。
     pub fn raw_part(&self) -> &str {
         match self {
@@ -287,6 +293,11 @@ pub fn watch_url_for_id(video_id: &str) -> Option<String> {
 /// メディア ID 文字列のサービス種別を返す（不正 ID は `None`）。
 pub fn service_kind_for_media_id(video_id: &str) -> Option<ServiceKind> {
     MediaId::parse(video_id).map(|id| id.service())
+}
+
+/// メディア ID 文字列がライブチャット取得に対応するか判定する（不正 ID は `false`）。
+pub fn supports_live_chat(video_id: &str) -> bool {
+    MediaId::parse(video_id).is_some_and(|id| id.supports_live_chat())
 }
 
 /// HTTP(S) URL の制御文字・userinfo・不正ポートを検証し、`(正規化済みホスト, パス)` を返す。
