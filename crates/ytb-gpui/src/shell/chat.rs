@@ -333,6 +333,21 @@ impl ShellView {
             self.cleanup_chat_panel(instance_id, Some(&prev_vid), cx);
         }
 
+        if ytb_core::model::service_kind_for_media_id(&target_vid)
+            != Some(ytb_core::model::ServiceKind::YouTube)
+        {
+            self.push_toast(
+                t_fmt(
+                    self.lang,
+                    "player.error",
+                    &[("message", t(self.lang, "chat.unsupportedService"))],
+                ),
+                ToastKind::Danger,
+                cx,
+            );
+            return;
+        }
+
         let start_res = {
             let _enter = self.rt_handle.enter();
             workflow::chat::chat_start(&target_vid, Some(instance_id), &self.chat_poller)
@@ -390,6 +405,20 @@ impl ShellView {
                 return;
             }
         };
+        if ytb_core::model::service_kind_for_media_id(&vid)
+            != Some(ytb_core::model::ServiceKind::YouTube)
+        {
+            self.push_toast(
+                t_fmt(
+                    self.lang,
+                    "player.error",
+                    &[("message", t(self.lang, "chat.unsupportedService"))],
+                ),
+                ToastKind::Danger,
+                cx,
+            );
+            return;
+        }
 
         // 起票元インスタンスが実際にこの動画を再生中か PlayerManager で検証する
         if !self.cards.contains_key(&instance_id)

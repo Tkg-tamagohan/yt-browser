@@ -50,6 +50,16 @@ impl ShellView {
             self.shortcut_selected = None;
         }
 
+        let supports_related = ytb_core::model::MediaId::parse(&video_id)
+            .is_some_and(|m| m.capabilities().supports_innertube_related);
+        if !supports_related {
+            if let Some(entry) = self.cards.get_mut(&instance_id) {
+                let _ = entry.related.apply_fetch_ok(gen, Vec::new());
+            }
+            cx.notify();
+            return;
+        }
+
         // パネル開時に行アクション状態（お気に入り・プレイリスト・あとで見る）を同期する
         self.refresh_video_action_snapshots(vec![instance_id], false, false, false, cx);
 

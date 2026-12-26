@@ -185,7 +185,17 @@ impl ShellView {
 
         let mut need_channel_fetch = false;
         let mut need_desc_fetch = false;
+        let mut need_related_prune = false;
         let mut prev_video_for_chat: Option<String> = None;
+        let media_id = ytb_core::model::MediaId::parse(&video_id);
+        let supports_channel_resolve =
+            media_id.as_ref().map(|m| m.service()) == Some(ytb_core::model::ServiceKind::YouTube);
+        let supports_desc_resolve = media_id
+            .as_ref()
+            .is_some_and(|m| m.capabilities().supports_video_desc_resolve);
+        let supports_related_resolve = media_id
+            .as_ref()
+            .is_some_and(|m| m.capabilities().supports_innertube_related);
 
         let (is_new_card, display_changed) = if let Some(entry) = self.cards.get_mut(&instance_id) {
             if player_state_unchanged(&entry.state, &state) {
@@ -239,10 +249,26 @@ impl ShellView {
                 entry.channel_video_id = video_id.clone();
                 entry.channel = None;
                 entry.subscribing = false;
-                need_channel_fetch = true;
+                need_channel_fetch = supports_channel_resolve;
             }
             if entry.desc_open && entry.desc_video_id != video_id {
-                need_desc_fetch = true;
+                if supports_desc_resolve {
+                    need_desc_fetch = true;
+                } else {
+                    entry.desc_req = entry.desc_req.saturating_add(1);
+                    entry.desc_loading = false;
+                    entry.desc_text = None;
+                    entry.desc_parsed = None;
+                    entry.desc_error = None;
+                    entry.desc_video_id = video_id.clone();
+                }
+            }
+            if video_changed && entry.related.open && !supports_related_resolve {
+                entry.related.generation = entry.related.generation.wrapping_add(1);
+                entry.related.loading = false;
+                entry.related.items.clear();
+                entry.related.prefetch_guard.clear();
+                need_related_prune = true;
             }
             (false, display_changed)
         } else {
@@ -300,7 +326,7 @@ impl ShellView {
                     related: RelatedPanelState::new_with_scrollbar(cx),
                 },
             );
-            need_channel_fetch = true;
+            need_channel_fetch = supports_channel_resolve;
             if !self.audio_devices_loaded && !self.audio_devices_loading {
                 self.refresh_audio_devices(cx);
             }
@@ -317,6 +343,10 @@ impl ShellView {
         let chat_panel_changed = had_panel != self.chat_panels.contains_key(&instance_id);
         if prev_video_for_chat.is_some() {
             self.close_play_dropdown_for_instance(instance_id, cx);
+        }
+        if need_related_prune {
+            self.close_context_menu_if_source_card(instance_id, cx);
+            self.prune_shortcut_selection();
         }
 
         if need_channel_fetch {

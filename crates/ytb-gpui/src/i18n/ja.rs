@@ -219,6 +219,7 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     // ---- Phase 4-7 ライブチャット（埋め込みパネル・別ウィンドウ /chat） ----
     ("chat.show", "チャットを表示"),
     ("chat.hide", "チャットを閉じる"),
+    ("chat.unsupportedService", "YouTube 以外のライブチャットは未対応です"),
     ("chat.popup", "ポップアップ"),
     ("chat.popup.hint", "別窓で開く（このパネルは閉じます）"),
     ("chat.pin", "最前面"),

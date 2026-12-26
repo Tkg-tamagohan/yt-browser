@@ -219,6 +219,10 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     // ---- Phase 4-7 Live chat (embedded panel & popup window /chat) ----
     ("chat.show", "Show chat"),
     ("chat.hide", "Close chat"),
+    (
+        "chat.unsupportedService",
+        "Live chat is currently only supported for YouTube",
+    ),
     ("chat.popup", "Popup"),
     ("chat.popup.hint", "Open in a separate window (closes this panel)"),
     ("chat.pin", "Always on top"),

@@ -5,7 +5,10 @@ use std::time::Duration;
 use crate::db::{Db, NewVideo, SubscribeArgs};
 use crate::feed::{self, FeedError, FeedPoller};
 use crate::innertube::InnerTube;
-use crate::model::{is_channel_id, parse_channel_ref, Channel, ChannelRef, PlayingChannel};
+use crate::model::{
+    is_channel_id, parse_channel_ref, service_kind_for_media_id, Channel, ChannelRef,
+    PlayingChannel, ServiceKind,
+};
 use crate::yt::{self, YtDlpResolver};
 use crate::ytapi::{QuotaBucket, YtApi, YtApiError};
 
@@ -54,6 +57,9 @@ pub async fn resolve_video_channel_with_timeout(
     resolver: &YtDlpResolver,
     fallback_timeout: Duration,
 ) -> ResolvedVideoChannel {
+    if service_kind_for_media_id(video_id) != Some(ServiceKind::YouTube) {
+        return ResolvedVideoChannel::default();
+    }
     let mut channel_title: Option<String> = None;
     let mut title: Option<String> = None;
     if ytapi.can_use(QuotaBucket::Shared) {
@@ -336,7 +342,8 @@ pub async fn playing_channel(
     })
     .await?;
 
-    if input.is_none() {
+    let is_youtube = service_kind_for_media_id(&id) == Some(ServiceKind::YouTube);
+    if input.is_none() && is_youtube {
         let resolved = resolve_video_channel(&id, db, ytapi, innertube, resolver).await;
         input = resolved.input;
         if title.is_none() {
@@ -360,6 +367,14 @@ pub async fn playing_channel(
             })
             .await?;
         }
+    }
+
+    if !is_youtube {
+        return Ok(PlayingChannel {
+            input: None,
+            title,
+            subscribed: false,
+        });
     }
 
     let cid_opt = input
@@ -394,6 +409,9 @@ pub async fn backfill_history_channel_if_missing(
     innertube: &InnerTube,
     resolver: &YtDlpResolver,
 ) {
+    if service_kind_for_media_id(video_id) != Some(ServiceKind::YouTube) {
+        return;
+    }
     let vid = video_id.to_string();
     let check_vid = vid.clone();
     let should_skip = match run_db(db, move |db| {
@@ -437,5 +455,84 @@ pub async fn backfill_history_channel_if_missing(
         {
             tracing::warn!(video_id = %vid, error = %e, "履歴チャンネルの書き戻しに失敗");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn twitch_media_skips_youtube_channel_resolution_and_backfill() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let db = Db::connect_in_memory().unwrap();
+        let ytapi = YtApi::with_test_base_url(
+            Some("dummy-api-key-for-unit-test".to_string()),
+            format!("http://{addr}"),
+        );
+        assert!(ytapi.can_use(QuotaBucket::Shared));
+        let tube = InnerTube::with_test_urls(
+            format!("http://{addr}/watch"),
+            format!("http://{addr}/api"),
+            Duration::from_secs(2),
+        );
+        let resolver = YtDlpResolver::new(None);
+
+        for tw_id in ["tw:live:shroud", "tw:vod:123456789", "tw:clip:FunSlug-1"] {
+            db.history_upsert(tw_id).unwrap();
+
+            let resolved = resolve_video_channel_with_timeout(
+                tw_id,
+                &db,
+                &ytapi,
+                &tube,
+                &resolver,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(resolved, ResolvedVideoChannel::default());
+
+            let ch = playing_channel(tw_id, &db, &ytapi, &tube, &resolver)
+                .await
+                .unwrap();
+            assert_eq!(ch.input, None);
+            assert_eq!(ch.title, None);
+            assert!(!ch.subscribed);
+
+            backfill_history_channel_if_missing(tw_id, &db, &ytapi, &tube, &resolver).await;
+        }
+
+        // DB に Twitch チャンネル情報が既にあっても購読ボタン用 input は返さない。
+        db.history_set_channel(
+            "tw:vod:123456789",
+            Some("tw:u:37402112"),
+            Some("shroud"),
+            None,
+        )
+        .unwrap();
+        let ch = playing_channel("tw:vod:123456789", &db, &ytapi, &tube, &resolver)
+            .await
+            .unwrap();
+        assert_eq!(ch.input, None);
+        assert_eq!(ch.title.as_deref(), Some("shroud"));
+        assert!(!ch.subscribed);
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
     }
 }
