@@ -933,4 +933,113 @@ mod tests {
         );
         srv.abort();
     }
+
+    /// WFCH-02: 非 YouTube / 不正 ID では `SETTING_YTDLP_PATH` に設定したダミースクリプトが
+    /// 起動しないことをマーカーファイル非生成で実証する（YouTube ID 側では同スクリプトが起動することも確認）。
+    #[tokio::test]
+    async fn wfch_02_resolve_video_channel_does_not_spawn_ytdlp_for_non_youtube() {
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let marker_path = std::env::temp_dir().join(format!("ytb_wfch02_marker_{pid}_{nonce}.txt"));
+        let _ = std::fs::remove_file(&marker_path);
+        let _marker_guard = TempFile(marker_path.clone());
+
+        #[cfg(windows)]
+        let script_path = std::env::temp_dir().join(format!("ytb_wfch02_ytdlp_{pid}_{nonce}.cmd"));
+        #[cfg(not(windows))]
+        let script_path = std::env::temp_dir().join(format!("ytb_wfch02_ytdlp_{pid}_{nonce}.sh"));
+
+        #[cfg(windows)]
+        {
+            let body = format!(
+                "@echo off\r\necho ran>\"{}\"\r\nexit /b 1\r\n",
+                marker_path.display()
+            );
+            std::fs::write(&script_path, body).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let body = format!(
+                "#!/bin/sh\necho ran > \"{}\"\nexit 1\n",
+                marker_path.display()
+            );
+            std::fs::write(&script_path, body).unwrap();
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _script_guard = TempFile(script_path.clone());
+
+        let db = Db::connect_in_memory().unwrap();
+        db.setting_set(crate::yt::SETTING_YTDLP_PATH, script_path.to_str().unwrap())
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let ytapi = YtApi::with_test_base_url(None, format!("http://{addr}"));
+        let tube = InnerTube::with_test_urls(
+            format!("http://{addr}/watch"),
+            format!("http://{addr}/api"),
+            Duration::from_secs(2),
+        );
+        let resolver = YtDlpResolver::new(None);
+
+        for id in [
+            "tw:live:shroud",
+            "tw:vod:123456789",
+            "tw:clip:FunSlug-1",
+            "invalid",
+        ] {
+            let resolved = resolve_video_channel_with_timeout(
+                id,
+                &db,
+                &ytapi,
+                &tube,
+                &resolver,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(resolved, ResolvedVideoChannel::default(), "{id}");
+            assert!(
+                !marker_path.exists(),
+                "yt-dlp must not be spawned for non-YouTube id: {id}"
+            );
+        }
+
+        // 対照確認: YouTube ID では InnerTube 失敗時に同スクリプトが実際に起動すること
+        let _ = resolve_video_channel_with_timeout(
+            "dQw4w9WgXcQ",
+            &db,
+            &ytapi,
+            &tube,
+            &resolver,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            marker_path.exists(),
+            "control check: fake yt-dlp script should have been spawned for YouTube ID"
+        );
+        srv.abort();
+    }
 }

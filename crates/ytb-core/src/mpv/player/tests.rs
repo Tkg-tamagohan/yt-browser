@@ -3642,13 +3642,14 @@ async fn mpv_mc_03_runtime_error_and_manifest_fallback_evict_target_video() {
         srv.abort();
     }
 
-    // ケース B: file-loaded 前の load-manifest 403 失敗 (ManifestFallbackToLoadfile) で VID_B を Evict
+    // ケース B: file-loaded 前の load-manifest 403 失敗 (ManifestFallbackToLoadfile) で対象動画を Evict
     {
+        let vid_b = "dQw4w9WgXcQ";
         let now = Instant::now();
         let shared_cache =
             std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
         let k_a = make_vod_cache_key("VID_A", super::super::DEFAULT_YTDL_FORMAT);
-        let k_b = make_vod_cache_key("VID_B", super::super::DEFAULT_YTDL_FORMAT);
+        let k_b = make_vod_cache_key(vid_b, super::super::DEFAULT_YTDL_FORMAT);
         let k_other = make_vod_cache_key("VID_OTHER", super::super::DEFAULT_YTDL_FORMAT);
         assert!(shared_cache.insert_at(
             k_a.clone(),
@@ -3657,7 +3658,7 @@ async fn mpv_mc_03_runtime_error_and_manifest_fallback_evict_target_video() {
         ));
         assert!(shared_cache.insert_at(
             k_b.clone(),
-            make_vod_cache_entry("VID_B", Duration::from_secs(600)),
+            make_vod_cache_entry(vid_b, Duration::from_secs(600)),
             now,
         ));
         assert!(shared_cache.insert_at(
@@ -3680,7 +3681,7 @@ async fn mpv_mc_03_runtime_error_and_manifest_fallback_evict_target_video() {
         let mut loaded_rx = player.subscribe_file_loaded();
 
         player
-            .switch_video("VID_B", 0.0)
+            .switch_video(vid_b, 0.0)
             .await
             .expect("switch_video sends load-manifest");
         tokio::time::timeout(Duration::from_millis(900), async {
@@ -3703,24 +3704,26 @@ async fn mpv_mc_03_runtime_error_and_manifest_fallback_evict_target_video() {
         srv.abort();
     }
 
-    // ケース C: try_begin_load_retry 直後に別動画へ arm_load されても failed_video_id は元の VID_B を保持する（TOCTOU 解消）
+    // ケース C: try_begin_load_retry 直後に別動画へ arm_load されても failed_video_id は元の動画 ID を保持する（TOCTOU 解消）
     {
         use super::state::RetryAttempt;
         use std::sync::atomic::Ordering;
 
+        let vid_b = "dQw4w9WgXcQ";
+        let vid_c = "aqz-KE-bpKQ";
         let now = Instant::now();
         let shared_cache =
             std::sync::Arc::new(super::super::manifest_cache::ManifestCache::default());
-        let k_b = make_vod_cache_key("VID_B", super::super::DEFAULT_YTDL_FORMAT);
-        let k_c = make_vod_cache_key("VID_C", super::super::DEFAULT_YTDL_FORMAT);
+        let k_b = make_vod_cache_key(vid_b, super::super::DEFAULT_YTDL_FORMAT);
+        let k_c = make_vod_cache_key(vid_c, super::super::DEFAULT_YTDL_FORMAT);
         assert!(shared_cache.insert_at(
             k_b.clone(),
-            make_vod_cache_entry("VID_B", Duration::from_secs(600)),
+            make_vod_cache_entry(vid_b, Duration::from_secs(600)),
             now,
         ));
         assert!(shared_cache.insert_at(
             k_c.clone(),
-            make_vod_cache_entry("VID_C", Duration::from_secs(600)),
+            make_vod_cache_entry(vid_c, Duration::from_secs(600)),
             now,
         ));
 
@@ -3735,7 +3738,10 @@ async fn mpv_mc_03_runtime_error_and_manifest_fallback_evict_target_video() {
             std::sync::Arc::clone(&shared_cache),
         )
         .await;
-        player.arm_load_manifest("https://www.youtube.com/watch?v=VID_B", json!({}));
+        player.arm_load_manifest(
+            &format!("https://www.youtube.com/watch?v={vid_b}"),
+            json!({}),
+        );
         let load_gen = player.load_gen.load(Ordering::SeqCst);
         let failed_video_id = match player.try_begin_load_retry(load_gen) {
             RetryAttempt::ManifestFallbackToLoadfile {
@@ -3743,13 +3749,16 @@ async fn mpv_mc_03_runtime_error_and_manifest_fallback_evict_target_video() {
             } => failed_video_id,
             other => panic!("ManifestFallbackToLoadfile を期待したが {other:?}"),
         };
-        // 別タスクがロック解放直後に VID_C へ切替（arm_load）した状況を再現
-        player.arm_load("https://www.youtube.com/watch?v=VID_C", json!({}));
+        // 別タスクがロック解放直後に別動画へ切替（arm_load）した状況を再現
+        player.arm_load(
+            &format!("https://www.youtube.com/watch?v={vid_c}"),
+            json!({}),
+        );
         player.mutate_state(|st| {
-            st.video_id = "VID_C".to_string();
+            st.video_id = vid_c.to_string();
             ((), true)
         });
-        assert_eq!(failed_video_id.as_deref(), Some("VID_B"));
+        assert_eq!(failed_video_id.as_deref(), Some(vid_b));
         player
             .prefetch
             .evict_cached_video(failed_video_id.as_deref().unwrap());

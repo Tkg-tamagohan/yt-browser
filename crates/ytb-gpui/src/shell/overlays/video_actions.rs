@@ -50,8 +50,8 @@ impl ShellView {
             self.shortcut_selected = None;
         }
 
-        let supports_related = ytb_core::model::MediaId::parse(&video_id)
-            .is_some_and(|m| m.capabilities().supports_innertube_related);
+        let supports_related =
+            crate::logic::player::resolve_media_panel_guards(&video_id).related_resolve;
         if !supports_related {
             if let Some(entry) = self.cards.get_mut(&instance_id) {
                 let _ = entry.related.apply_fetch_ok(gen, Vec::new());

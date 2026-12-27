@@ -26,8 +26,8 @@ use crate::logic::format::{
     selected_speed_preset, selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::player::{
-    player_dropdown_max_widths, player_is_narrow_layout, resolve_bookmark_position_for_card,
-    should_show_jump_to_live_button,
+    is_chat_button_disabled, player_dropdown_max_widths, player_is_narrow_layout,
+    resolve_bookmark_position_for_card, should_show_jump_to_live_button,
 };
 use crate::logic::queue::LoopMode;
 use crate::platform;
@@ -264,6 +264,18 @@ impl ShellView {
         let vid_for_popout = st.video_id.clone();
         let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
         let chat_popup_open = self.has_open_chat_popup(&st.video_id);
+        let chat_btn_disabled = is_chat_button_disabled(&st.video_id, chat_open);
+        let chat_popout_disabled = is_chat_button_disabled(&st.video_id, chat_popup_open);
+        let chat_tooltip_key = if chat_btn_disabled {
+            "chat.unsupportedService"
+        } else {
+            "player.chat.tooltip"
+        };
+        let chat_popout_tooltip_key = if chat_popout_disabled {
+            "chat.unsupportedService"
+        } else {
+            "player.chatPopout.tooltip"
+        };
 
         let extra_actions_row = div()
             .flex()
@@ -356,13 +368,13 @@ impl ShellView {
                     } else {
                         ButtonVariant::Default
                     },
-                    false,
+                    chat_btn_disabled,
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         this.toggle_chat_panel(instance_id, vid_for_chat.clone(), cx);
                     }),
                 )
-                .tooltip(text_tooltip(t(lang, "player.chat.tooltip"), theme)),
+                .tooltip(text_tooltip(t(lang, chat_tooltip_key), theme)),
             );
 
         let narrow_card = player_is_narrow_layout(viewport_width, self.queue_store.panel_open);
@@ -550,13 +562,13 @@ impl ShellView {
                             } else {
                                 ButtonVariant::Default
                             },
-                            false,
+                            chat_popout_disabled,
                             theme,
                             cx.listener(move |this, _, _, cx| {
                                 this.open_chat_popup(instance_id, vid_for_popout.clone(), cx);
                             }),
                         )
-                        .tooltip(text_tooltip(t(lang, "player.chatPopout.tooltip"), theme)),
+                        .tooltip(text_tooltip(t(lang, chat_popout_tooltip_key), theme)),
                     )
                     .child(
                         button(

@@ -17,7 +17,9 @@ use crate::components::toast::{ToastAction, ToastKind};
 use crate::i18n::{t, t_fmt};
 use crate::logic::format::fmt_duration;
 use crate::logic::playback_error::PLAYBACK_ERROR_TOAST_DURATION;
-use crate::logic::player::{player_card_display_changed, player_state_unchanged};
+use crate::logic::player::{
+    player_card_display_changed, player_state_unchanged, resolve_media_panel_guards,
+};
 use crate::logic::queue::apply_player_media_title_to_queue;
 use crate::logic::shell_notify::{should_notify_shell_on_player_state, PlayerStateNotifyInput};
 
@@ -187,16 +189,10 @@ impl ShellView {
         let mut need_desc_fetch = false;
         let mut need_related_prune = false;
         let mut prev_video_for_chat: Option<String> = None;
-        let media_id = ytb_core::model::MediaId::parse(&video_id);
-        // Twitch は workflow::channel::playing_channel 側で外部 YouTube 解決を抑止し、
-        // ローカル DB にある既存 channel_title のみ返すため取得自体は起動する。
-        let need_channel_lookup = media_id.is_some();
-        let supports_desc_resolve = media_id
-            .as_ref()
-            .is_some_and(|m| m.capabilities().supports_video_desc_resolve);
-        let supports_related_resolve = media_id
-            .as_ref()
-            .is_some_and(|m| m.capabilities().supports_innertube_related);
+        let panel_guards = resolve_media_panel_guards(&video_id);
+        let need_channel_lookup = panel_guards.channel_lookup;
+        let supports_desc_resolve = panel_guards.desc_resolve;
+        let supports_related_resolve = panel_guards.related_resolve;
 
         let (is_new_card, display_changed) = if let Some(entry) = self.cards.get_mut(&instance_id) {
             if player_state_unchanged(&entry.state, &state) {
