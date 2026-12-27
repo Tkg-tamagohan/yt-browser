@@ -70,7 +70,7 @@ pub(super) fn push_management_sections(
     let mgmt_busy = !can_start_settings_ops(
         state.mgmt.ops_busy.is_active(),
         state.mgmt.ops_dialog_open,
-        state.saving,
+        state.saving || state.twitch_importing_follows,
     );
     // ---- 14. blocked（ブロック中チャンネル） ----
     if visible.contains(&SettingsSectionId::Blocked) {
@@ -135,7 +135,7 @@ pub(super) fn push_ops_notices_update_sections(
     if visible.contains(&SettingsSectionId::Ops) {
         cards.push(render_ops_section(
             &state.mgmt,
-            state.saving,
+            state.saving || state.twitch_importing_follows,
             theme,
             pad,
             lang,

@@ -620,6 +620,23 @@ pub async fn twitch_import_followed_channels(
     category_id: Option<i64>,
     feed_poller: &crate::feed::FeedPoller,
 ) -> Result<FollowedImportOutcome, WorkflowError> {
+    let (initial_cid, initial_uid) = run_db(db, |db| {
+        let status = twitch_auth_status_sync(db)?;
+        match status.state {
+            TwitchConnectionState::Connected => {
+                let cid = resolve_effective_client_id_sync(db)?;
+                Ok((cid, status.user_id))
+            }
+            TwitchConnectionState::Unreadable => Err(WorkflowError::TwitchSession(
+                crate::twitch_session::TwitchSessionError::Unreadable,
+            )),
+            TwitchConnectionState::Disconnected => Err(WorkflowError::TwitchSession(
+                crate::twitch_session::TwitchSessionError::NotConnected,
+            )),
+        }
+    })
+    .await?;
+
     let followed = session
         .call_with_user_and_refresh(|helix, auth, user_id| async move {
             helix
@@ -677,9 +694,36 @@ pub async fn twitch_import_followed_channels(
         .unwrap_or_default();
 
     let (imported, skipped_late) = run_db(db, move |db| {
+        let ensure_session_unchanged = || -> Result<(), WorkflowError> {
+            let cur_status = twitch_auth_status_sync(db)?;
+            match cur_status.state {
+                TwitchConnectionState::Connected => {}
+                TwitchConnectionState::Unreadable => {
+                    return Err(WorkflowError::TwitchSession(
+                        crate::twitch_session::TwitchSessionError::Unreadable,
+                    ));
+                }
+                TwitchConnectionState::Disconnected => {
+                    return Err(WorkflowError::TwitchSession(
+                        crate::twitch_session::TwitchSessionError::NotConnected,
+                    ));
+                }
+            }
+            let cur_cid = resolve_effective_client_id_sync(db)?;
+            if cur_cid != initial_cid
+                || (initial_uid.is_some() && cur_status.user_id != initial_uid)
+            {
+                return Err(WorkflowError::TwitchSession(
+                    crate::twitch_session::TwitchSessionError::NotConnected,
+                ));
+            }
+            Ok(())
+        };
+        ensure_session_unchanged()?;
         let mut count = 0usize;
         let mut skipped = 0usize;
         for ch in to_import {
+            ensure_session_unchanged()?;
             let ch_key = ch.channel_key().to_string();
             // `/users` 取得中に別経路で購読されたチャンネルはタイトル・カテゴリを上書きせずスキップする
             if db.channel_get(&ch_key)?.is_some() {
@@ -1812,6 +1856,117 @@ mod tests {
             db.channel_get("tw:u:222").unwrap().unwrap().title,
             "Race Custom Title"
         );
+        srv.abort();
+    }
+
+    /// WFTW-03: `/users` 通信中にサインアウト（または Client ID 変更）が起きた場合、
+    /// DB 書込を中断し切断済みセッションのフォロー行を混入させない。
+    #[tokio::test]
+    async fn wftw_03_import_followed_aborts_when_session_changes_during_users_fetch() {
+        let db = Db::connect_in_memory().unwrap();
+        let cid = format!("{}{}", "cid_", "wftw03");
+        let tok = format!("{}{}", "at_", "wftw03");
+        let rt = format!("{}{}", "rt_", "wftw03");
+        let exp = (crate::twitch::auth::now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (SETTING_TWITCH_USER_ID, "999"),
+            (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let db_srv = db.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let db_req = db_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = if path.starts_with("/channels/followed") {
+                        serde_json::json!({
+                            "data": [{
+                                "broadcaster_id": "333",
+                                "broadcaster_login": "three",
+                                "broadcaster_name": "Three",
+                                "followed_at": "2026-12-01T00:00:00Z"
+                            }],
+                            "pagination": {}
+                        })
+                        .to_string()
+                    } else if path.starts_with("/users") {
+                        // /users 待機中に別経路で Client ID 変更（切断）された競合を再現
+                        db_req
+                            .setting_set(SETTING_TWITCH_CLIENT_ID, "cid_changed")
+                            .unwrap();
+                        serde_json::json!({
+                            "data": [{
+                                "id": "333",
+                                "login": "three",
+                                "display_name": "Three"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        crate::util::http::ensure_rustls_provider();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth = TwitchAuthClient::with_endpoints(
+            http.clone(),
+            TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            http,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let sink = Arc::new(crate::ports::NoopEventSink);
+        let session = crate::twitch_session::TwitchHelixSession::new(db.clone(), auth, helix, sink);
+        let poller = crate::feed::FeedPoller::new_test(db.clone());
+
+        let err = twitch_import_followed_channels(&db, session.as_ref(), None, &poller)
+            .await
+            .expect_err("import must abort after sign-out");
+        assert!(matches!(
+            err,
+            WorkflowError::TwitchSession(crate::twitch_session::TwitchSessionError::NotConnected)
+        ));
+        assert!(db.channel_get("tw:u:333").unwrap().is_none());
         srv.abort();
     }
 }

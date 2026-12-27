@@ -918,7 +918,8 @@ pub fn render_settings_page(
     let pad = metrics.row_pad_y + 6.0;
     let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving)
         || state.mgmt.ops_busy.is_active()
-        || state.mgmt.ops_dialog_open;
+        || state.mgmt.ops_dialog_open
+        || state.twitch_importing_follows;
     let changes = if state.initialized {
         state.changes(lang)
     } else {

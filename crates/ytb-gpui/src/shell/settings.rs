@@ -245,6 +245,7 @@ impl ShellView {
             self.settings.saving,
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
         {
             return;
         }
@@ -328,6 +329,7 @@ impl ShellView {
             self.settings.saving,
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
         {
             return;
         }
@@ -740,6 +742,7 @@ impl ShellView {
         if self.settings.saving
             || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
         {
             return;
         }
@@ -1350,7 +1353,11 @@ impl ShellView {
     }
 
     fn settings_twitch_import_follows(&mut self, cx: &mut Context<Self>) {
-        if self.settings.mgmt.ops_busy.is_active()
+        if !can_edit_or_save_settings(
+            self.settings.initialized,
+            self.settings.loading,
+            self.settings.saving,
+        ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
             || self.settings.twitch_importing_follows
             || self.settings.twitch_signing_out
@@ -1380,6 +1387,7 @@ impl ShellView {
         if has_unreadable || !is_connected {
             return;
         }
+        let import_gen = self.settings.mgmt.import_gen.current();
         self.settings.twitch_importing_follows = true;
         cx.notify();
 
@@ -1401,6 +1409,10 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.settings.twitch_importing_follows = false;
+                if !view.settings.mgmt.import_gen.is_current(import_gen) {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(Ok(out)) => {
                         if out.imported > 0 {

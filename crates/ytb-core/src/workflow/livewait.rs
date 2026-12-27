@@ -526,4 +526,134 @@ mod tests {
 
         srv.abort();
     }
+
+    /// WFL-04: Twitch ライブ待機登録後に配信者が `login` を変更しても、
+    /// 保存済みの `tw:u:<broadcaster_id>` で照会して配信開始を検知・元キーを解除できる。
+    #[tokio::test]
+    async fn wfl_04_twitch_live_wait_detects_start_after_login_rename() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        use crate::twitch::auth::{
+            now_utc_epoch_sec, TwitchAuthClient, TwitchEndpoints, SETTING_TWITCH_ACCESS_TOKEN,
+            SETTING_TWITCH_CLIENT_ID, SETTING_TWITCH_REFRESH_TOKEN,
+            SETTING_TWITCH_TOKEN_EXPIRES_AT, SETTING_TWITCH_USER_ID, SETTING_TWITCH_USER_LOGIN,
+        };
+        use crate::twitch::helix::TwitchHelixClient;
+        use crate::twitch_session::TwitchHelixSession;
+
+        let saw_user_id_query = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_bg = Arc::clone(&saw_user_id_query);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.starts_with("/streams") {
+                    if path.contains("user_id=37402112") {
+                        saw_bg.store(true, Ordering::SeqCst);
+                        serde_json::json!({
+                            "data": [{
+                                "id": "9002",
+                                "user_id": "37402112",
+                                "user_login": "newshroud",
+                                "user_name": "NewShroud",
+                                "type": "live",
+                                "title": "Renamed live!",
+                                "started_at": "2026-12-27T02:00:00Z"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    }
+                } else {
+                    serde_json::json!({ "data": [] }).to_string()
+                };
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(wire.as_bytes()).await;
+            }
+        });
+
+        let db = Db::connect_in_memory().unwrap();
+        let cid = format!("{}{}", "cid_", "lw04");
+        let tok = format!("{}{}", "at_", "lw04");
+        let rt = format!("{}{}", "rt_", "lw04");
+        let exp = (now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (SETTING_TWITCH_USER_ID, "100"),
+            (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .unwrap();
+        db.setting_set("live_wait.action", "notify").unwrap();
+        db.live_wait_insert(&LiveWait {
+            video_id: "tw:live:oldshroud".to_string(),
+            title: "Shroud".to_string(),
+            channel_id: Some("tw:u:37402112".to_string()),
+            channel_title: Some("Shroud".to_string()),
+            thumbnail_url: None,
+            scheduled_start_ms: None,
+            registered_ms: epoch_ms(),
+        })
+        .unwrap();
+
+        crate::util::http::ensure_rustls_provider();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+        let auth_client = TwitchAuthClient::with_endpoints(
+            client.clone(),
+            TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix_client = TwitchHelixClient::with_base_url_and_config(
+            client,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let events = Arc::new(crate::ports::NoopEventSink);
+        let session = TwitchHelixSession::new(db.clone(), auth_client, helix_client, events);
+        let ytapi = Arc::new(YtApi::with_test_base_url(
+            None,
+            "http://127.0.0.1:1".to_string(),
+        ));
+        let tube = Arc::new(InnerTube::with_test_urls(
+            "http://127.0.0.1:1/watch".to_string(),
+            "http://127.0.0.1:1/api".to_string(),
+            Duration::from_secs(1),
+        ));
+        let poller = LiveWaitPoller::new_test(db.clone(), ytapi, tube);
+        poller.set_twitch_session(session);
+
+        poller.poll_due().await;
+        assert!(saw_user_id_query.load(Ordering::SeqCst));
+        assert!(db.live_wait_get("tw:live:oldshroud").unwrap().is_none());
+        srv.abort();
+    }
 }

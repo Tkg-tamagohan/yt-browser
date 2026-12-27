@@ -426,7 +426,7 @@ impl Db {
                    channel_title = ?3,
                    title = CASE WHEN ?4 <> '' THEN ?4 ELSE title END,
                    thumbnail_url = COALESCE(?5, thumbnail_url),
-                   published_at = COALESCE(?6, published_at),
+                   published_at = ?6,
                    kind = 'live',
                    kind_state = 1,
                    is_read = 0,

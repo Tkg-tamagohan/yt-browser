@@ -1308,9 +1308,7 @@ impl ShellView {
                 }),
                 on_select_service: Rc::new(move |svc, _, cx| {
                     e_svc.update(cx, |this, cx| {
-                        if this.feed.filter_service != svc {
-                            this.feed.filter_service = svc;
-                            this.feed.close_dropdown();
+                        if this.feed.select_service_filter(svc) {
                             this.feed_load_items(cx);
                             cx.notify();
                         }

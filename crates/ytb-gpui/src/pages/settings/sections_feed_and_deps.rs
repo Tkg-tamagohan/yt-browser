@@ -167,7 +167,7 @@ pub(super) fn push_feed_sections(ctx: &SettingsSectionRenderCtx<'_>, cards: &mut
         let mgmt_busy = !can_start_settings_ops(
             state.mgmt.ops_busy.is_active(),
             state.mgmt.ops_dialog_open,
-            state.saving,
+            state.saving || state.twitch_importing_follows,
         );
         cards.push(render_categories_section(
             &state.mgmt,
