@@ -423,6 +423,9 @@ try {
 
     Write-Host "GPUI Windows ビルドと 4 点 Authenticode 署名を開始します (Version=$appVersion, Thumbprint=$thumbprint)"
     if (-not $SkipCargoBuild) {
+        # YTB_TWITCH_CLIENT_ID は yt-browser の option_env! ビルド時注入向けに消去せず引き継ぐ（値は出力しない）
+        $hasTwitchClientId = -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('YTB_TWITCH_CLIENT_ID', 'Process'))
+        Write-Host "ビルド時注入確認: YTB_TWITCH_CLIENT_ID 設定済み=$hasTwitchClientId"
         $prevFfmpegDirEnv = $env:FFMPEG_DIR
         $prevPathEnv = $env:PATH
         try {

@@ -11,6 +11,9 @@
 の実験・効果計測にも利用できる。
 -PgoDataDir を指定すると PGO（-C profile-use）を有効化し、
 -PgoGenerate を指定すると計測用バイナリ（-C profile-generate）を出力する（既存 .profraw は掃討）。
+YTB_TWITCH_CLIENT_ID は既存環境変数を最優先し、未設定（空・空白のみを含む）の場合のみ
+リポジトリ直下の .env.local（次点で .env）からビルド中だけ読み込み、finally で元の状態へ復元する
+（値はログへ出力せず、設定済み / 未設定と読込元のみ表示）。
 #>
 
 [CmdletBinding()]
@@ -34,6 +37,57 @@ $savedEnv = @{
     LIBCLANG_PATH           = $env:LIBCLANG_PATH
     RUSTFLAGS               = $env:RUSTFLAGS
     CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS
+    YTB_TWITCH_CLIENT_ID    = [Environment]::GetEnvironmentVariable("YTB_TWITCH_CLIENT_ID", "Process")
+}
+
+function Read-DotEnvValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return $null
+    }
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $lines = [System.IO.File]::ReadAllLines($FilePath, $utf8NoBom)
+    $pattern = '^\s*(?:export\s+)?' + [regex]::Escape($Name) + '\s*=\s*(.*)$'
+    $resolved = $null
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($i -eq 0 -and $line.Length -gt 0 -and $line[0] -eq [char]0xFEFF) {
+            $line = $line.Substring(1)
+        }
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#', [System.StringComparison]::Ordinal)) {
+            continue
+        }
+        if ($line -cmatch $pattern) {
+            $rawVal = $Matches[1].Trim()
+            if ($rawVal.StartsWith('"', [System.StringComparison]::Ordinal)) {
+                if ($rawVal -cmatch '^"([^"]*)"(?:\s+#.*)?$') {
+                    $val = $Matches[1]
+                } else {
+                    $val = $rawVal
+                }
+            } elseif ($rawVal.StartsWith("'", [System.StringComparison]::Ordinal)) {
+                if ($rawVal -cmatch "^'([^']*)'(?:\s+#.*)?$") {
+                    $val = $Matches[1]
+                } else {
+                    $val = $rawVal
+                }
+            } else {
+                $val = ($rawVal -replace '\s+#.*$', '').Trim()
+            }
+            $val = $val.Trim()
+            if ([string]::IsNullOrWhiteSpace($val)) {
+                $resolved = $null
+            } else {
+                $resolved = $val
+            }
+        }
+    }
+    return $resolved
 }
 
 function Find-LlvmProfdata {
@@ -149,6 +203,28 @@ try {
     } else {
         Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
         Write-Host "[build_local_native] CARGO_ENCODED_RUSTFLAGS=(unset; generic CPU)"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:YTB_TWITCH_CLIENT_ID)) {
+        Write-Host "[build_local_native] YTB_TWITCH_CLIENT_ID: 設定済み（環境変数）"
+    } else {
+        $twitchClientIdSource = $null
+        $twitchClientIdValue = $null
+        foreach ($envFileName in @(".env.local", ".env")) {
+            $envFilePath = Join-Path $RepoRoot $envFileName
+            $candidate = Read-DotEnvValue -FilePath $envFilePath -Name "YTB_TWITCH_CLIENT_ID"
+            if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+                $twitchClientIdValue = $candidate
+                $twitchClientIdSource = $envFileName
+                break
+            }
+        }
+        if ($null -ne $twitchClientIdValue) {
+            [Environment]::SetEnvironmentVariable("YTB_TWITCH_CLIENT_ID", $twitchClientIdValue, "Process")
+            Write-Host "[build_local_native] YTB_TWITCH_CLIENT_ID: 設定済み（$twitchClientIdSource）"
+        } else {
+            Write-Host "[build_local_native] YTB_TWITCH_CLIENT_ID: 未設定"
+        }
     }
 
     & cargo build --profile $Profile --locked -p ytb-player -p ytb-gpui
