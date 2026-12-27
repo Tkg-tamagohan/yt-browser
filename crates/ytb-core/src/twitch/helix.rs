@@ -92,7 +92,7 @@ impl HelixAuth {
 
     /// 保持するアクセストークンが指定値と一致するか返す（401 多重リフレッシュ防止用）。
     pub fn matches_access_token(&self, token: &str) -> bool {
-        self.access_token == token
+        self.access_token == token.trim()
     }
 
     fn build_headers(&self) -> Result<HeaderMap, HelixError> {
@@ -661,6 +661,12 @@ impl TwitchHelixClient {
         }
     }
 
+    fn record_response_success(&self) {
+        let mut st = crate::util::lock(&self.state);
+        st.consecutive_failures = 0;
+        st.circuit_open_until = None;
+    }
+
     fn record_response_headers(&self, status: StatusCode, headers: &HeaderMap) -> Option<u64> {
         let now = Instant::now();
         let remaining = parse_header_u32(headers, HEADER_RATELIMIT_REMAINING);
@@ -693,9 +699,6 @@ impl TwitchHelixClient {
             if st.consecutive_failures >= self.circuit_threshold {
                 st.circuit_open_until = Some(now + self.circuit_cooldown);
             }
-        } else {
-            st.consecutive_failures = 0;
-            st.circuit_open_until = None;
         }
         None
     }
@@ -733,9 +736,13 @@ impl TwitchHelixClient {
             return Err(HelixError::RateLimited { retry_after_secs });
         }
         if status == StatusCode::UNAUTHORIZED {
+            self.record_response_success();
             return Err(HelixError::Unauthorized);
         }
         if !status.is_success() {
+            if !status.is_server_error() {
+                self.record_response_success();
+            }
             tracing::warn!(
                 endpoint = endpoint_path,
                 status = status.as_u16(),
@@ -746,7 +753,7 @@ impl TwitchHelixClient {
             });
         }
 
-        read_bounded_bytes(resp, MAX_HELIX_BODY_BYTES)
+        let bytes = read_bounded_bytes(resp, MAX_HELIX_BODY_BYTES)
             .await
             .map_err(|err| match err {
                 BoundedReadError::Http(e) => {
@@ -754,7 +761,9 @@ impl TwitchHelixClient {
                     HelixError::Http(e.without_url())
                 }
                 BoundedReadError::TooLarge { .. } => HelixError::ResponseTooLarge,
-            })
+            })?;
+        self.record_response_success();
+        Ok(bytes)
     }
 
     /// `GET /users`（数値 `broadcaster_id` 指定、100 件超は自動チャンク分割）。
