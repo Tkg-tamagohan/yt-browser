@@ -937,6 +937,7 @@ mod tests {
         let tail_pre = ["FAKE_MANIFEST_", "TAIL_890123"].concat();
         let adj_manifest_sig = ["FAKE_MANIFEST_", "ADJ_456789"].concat();
         let adj_playback_sig = ["FAKE_PLAYBACK_", "ADJ_012345"].concat();
+        let query_sig = ["FAKE_EARLY_", "QSIG_555555"].concat();
 
         let cases = [
             (
@@ -997,6 +998,85 @@ mod tests {
                 format!("https://cdn.example.com/token/videoplayback/{adj_playback_sig}"),
                 "https://cdn.example.com/token/<redacted>/<redacted>".to_string(),
                 vec![adj_playback_sig.as_str()],
+            ),
+            // 大文字小文字混在・非区切り擬似接頭辞・連続スラッシュ・%2F・クエリ併用・非 ASCII UTF-8 の境界確認
+            (
+                format!(
+                    "https://cdn.example.com/TOKEN/{pre_manifest}/API/MANIFEST/hls_playlist/{manifest_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/TOKEN/<redacted>/API/MANIFEST/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/TOKEN/{pre_playback}/VIDEOPLAYBACK/{playback_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/TOKEN/<redacted>/VIDEOPLAYBACK/<redacted>".to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest2/api/manifest/hls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest2/api/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_playback}/videoplayback2/videoplayback/{playback_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/videoplayback2/videoplayback/<redacted>"
+                    .to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token//{pre_manifest}/api/manifest/hls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/token//<redacted>/api/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token//{pre_playback}/videoplayback/{playback_sig}"
+                ),
+                "https://cdn.example.com/token//<redacted>/videoplayback/<redacted>".to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest%2Fhls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest%2Fhls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest/hls_playlist/{manifest_sig}?sig={query_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist/<redacted>?<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str(), query_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_playback}/videoplayback/{playback_sig}?sig={query_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/videoplayback/<redacted>?<redacted>"
+                    .to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str(), query_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/動画/token/{pre_manifest}/api/manifest/hls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/動画/token/<redacted>/api/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
             ),
             // 通常パス・早期 return 非該当パスの非回帰確認
             (
