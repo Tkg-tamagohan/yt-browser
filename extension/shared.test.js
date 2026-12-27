@@ -906,12 +906,13 @@ describe("EXT-01 invoke 検証エラー応答", () => {
       assert.equal(sent.length, 0);
       assert.equal(created.length, 0);
 
-      // 正常系 3 種は { ok: true } を返し送信される
+      // 正常系 3 種は { ok: true } を返し送信される（playlist_id は playlist_add 以外へ載せない）
       assert.deepEqual(
         await harness.sendTrustedMessage({
           type: "invoke",
           url: "https://www.youtube.com/playlist?list=PL12345",
           action: "open",
+          playlistId: 9,
         }),
         { ok: true },
       );
@@ -920,6 +921,7 @@ describe("EXT-01 invoke 検証エラー応答", () => {
           type: "invoke",
           url: WATCH,
           action: "queue",
+          playlistId: 9,
         }),
         { ok: true },
       );
@@ -933,6 +935,14 @@ describe("EXT-01 invoke 検証エラー応答", () => {
         { ok: true },
       );
       assert.equal(sent.length, 3);
+      assert.deepEqual(sent[0], {
+        url: "https://www.youtube.com/playlist?list=PL12345",
+        action: "open",
+      });
+      assert.deepEqual(sent[1], {
+        url: WATCH,
+        action: "queue",
+      });
       assert.deepEqual(sent[2], {
         url: WATCH,
         action: "playlist_add",
@@ -971,8 +981,7 @@ describe("EXT-02 popup.js video_position タイムアウトと二重押下抑止
     };
   };
 
-  test("無応答タブではタイムアウトで初期 timedUrl へフォールバックし二重押下を抑止する", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+  async function mountPopup(onClickPosition) {
     const elements = new Map(
       ["open", "openWithTime", "queue", "plSelect", "plAdd", "statusMsg"].map(
         (id) => [id, makeElement(id)],
@@ -984,7 +993,6 @@ describe("EXT-02 popup.js video_position タイムアウトと二重押下抑止
     const invoked = [];
     let closedCount = 0;
     let sendMsgCount = 0;
-    let lateCb = null;
 
     globalThis.document = {
       getElementById: (id) => elements.get(id),
@@ -995,7 +1003,7 @@ describe("EXT-02 popup.js video_position タイムアウトと二重押下抑止
         closedCount += 1;
       },
     };
-    globalThis.chrome = {
+    const chromeObj = {
       runtime: {
         lastError: null,
         sendMessage(msg, cb) {
@@ -1015,43 +1023,107 @@ describe("EXT-02 popup.js video_position タイムアウトと二重押下抑止
           sendMsgCount += 1;
           if (sendMsgCount === 1) {
             cb({ position: 30.4 });
-          } else {
-            lateCb = cb;
+            return;
           }
+          onClickPosition(cb, chromeObj);
         },
       },
     };
+    globalThis.chrome = chromeObj;
+    popupImportCounter += 1;
+    await import(`./popup.js?case=${popupImportCounter}`);
+    return {
+      elements,
+      invoked,
+      getClosedCount: () => closedCount,
+      getSendMsgCount: () => sendMsgCount,
+      restore() {
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+        if (prevWin === undefined) delete globalThis.window;
+        else globalThis.window = prevWin;
+        if (prevChrome === undefined) delete globalThis.chrome;
+        else globalThis.chrome = prevChrome;
+      },
+    };
+  }
 
+  test("無応答タブではタイムアウトで初期 timedUrl へフォールバックし二重押下を抑止する", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let lateCb = null;
+    const popup = await mountPopup((cb) => {
+      lateCb = cb;
+    });
     try {
-      popupImportCounter += 1;
-      await import(`./popup.js?case=${popupImportCounter}`);
-      const openTimeBtn = elements.get("openWithTime");
+      const openTimeBtn = popup.elements.get("openWithTime");
       assert.equal(openTimeBtn.disabled, false);
 
       openTimeBtn.click();
       assert.equal(openTimeBtn.disabled, true);
       // 応答待ち中の二重押下を無視する
       openTimeBtn.click();
-      assert.equal(sendMsgCount, 2);
-      assert.equal(invoked.length, 0);
+      assert.equal(popup.getSendMsgCount(), 2);
+      assert.equal(popup.invoked.length, 0);
 
       t.mock.timers.tick(1000);
-      assert.equal(invoked.length, 1);
-      assert.equal(invoked[0].action, "open");
-      assert.equal(invoked[0].url, `${WATCH}&t=30`);
-      assert.equal(closedCount, 1);
+      assert.equal(popup.invoked.length, 1);
+      assert.equal(popup.invoked[0].action, "open");
+      assert.equal(popup.invoked[0].url, `${WATCH}&t=30`);
+      assert.equal(popup.getClosedCount(), 1);
 
       // タイムアウト後に遅延到着した応答でも再起動しない
       lateCb?.({ position: 99 });
-      assert.equal(invoked.length, 1);
-      assert.equal(closedCount, 1);
+      assert.equal(popup.invoked.length, 1);
+      assert.equal(popup.getClosedCount(), 1);
     } finally {
-      if (prevDoc === undefined) delete globalThis.document;
-      else globalThis.document = prevDoc;
-      if (prevWin === undefined) delete globalThis.window;
-      else globalThis.window = prevWin;
-      if (prevChrome === undefined) delete globalThis.chrome;
-      else globalThis.chrome = prevChrome;
+      popup.restore();
+    }
+  });
+
+  test("同期例外・lastError・無効位置では初期 timedUrl へ、有効最新位置では最新秒へ進む", async () => {
+    const cases = [
+      {
+        name: "sync throw",
+        handler: () => {
+          throw new Error("tab gone");
+        },
+        expected: `${WATCH}&t=30`,
+      },
+      {
+        name: "lastError",
+        handler: (cb, chromeObj) => {
+          chromeObj.runtime.lastError = { message: "disconnected" };
+          cb(undefined);
+          chromeObj.runtime.lastError = null;
+        },
+        expected: `${WATCH}&t=30`,
+      },
+      {
+        name: "invalid position",
+        handler: (cb) => {
+          cb({ position: Number.NaN });
+        },
+        expected: `${WATCH}&t=30`,
+      },
+      {
+        name: "fresh position",
+        handler: (cb) => {
+          cb({ position: 45.8 });
+        },
+        expected: `${WATCH}&t=45`,
+      },
+    ];
+    for (const c of cases) {
+      const popup = await mountPopup(c.handler);
+      try {
+        const openTimeBtn = popup.elements.get("openWithTime");
+        openTimeBtn.click();
+        assert.equal(popup.invoked.length, 1, c.name);
+        assert.equal(popup.invoked[0].url, c.expected, c.name);
+        assert.equal(popup.getClosedCount(), 1, c.name);
+      } finally {
+        popup.restore();
+      }
     }
   });
 });

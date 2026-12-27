@@ -57,7 +57,11 @@ function sendNativeWithTimeout(message, callback) {
 // `extra.tabId` があれば失敗バッジをそのタブ単位で表示する
 function sendToApp(targetUrl, action, extra = {}) {
   const message = { url: targetUrl, action };
-  if (Number.isInteger(extra.playlistId)) {
+  if (
+    action === "playlist_add" &&
+    Number.isInteger(extra.playlistId) &&
+    extra.playlistId > 0
+  ) {
     message.playlist_id = extra.playlistId;
   }
   sendNativeWithTimeout(message, (response, err) => {
