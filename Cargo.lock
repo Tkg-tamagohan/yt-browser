@@ -7677,7 +7677,7 @@ dependencies = [
 
 [[package]]
 name = "ytb-core"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "aho-corasick",
  "futures-util",
@@ -7707,7 +7707,7 @@ dependencies = [
 
 [[package]]
 name = "ytb-gpui"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -7729,7 +7729,7 @@ dependencies = [
 
 [[package]]
 name = "ytb-player"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "cc",
  "cpal",
