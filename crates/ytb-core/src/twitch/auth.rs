@@ -188,6 +188,19 @@ pub enum TwitchAuthError {
 }
 
 impl TwitchAuthError {
+    /// 一時的な通信障害・タイムアウト・429/5xx 応答など、再試行で回復し得るエラーか判定する。
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Http(_)
+                | Self::TimedOut
+                | Self::OAuthError {
+                    status: 429 | 500..=599,
+                    ..
+                }
+        )
+    }
+
     /// リフレッシュ不能（再認証が必要）な確定拒否エラーかどうかを判定する。
     pub fn is_invalid_grant(&self) -> bool {
         match self {

@@ -178,6 +178,27 @@ fn build_session_token_writes(
     ]
 }
 
+fn build_rotated_unvalidated_writes(
+    tokens: &TokenResponse,
+    fallback_refresh_token: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let refresh_val = tokens
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(fallback_refresh_token)
+        .unwrap_or("")
+        .to_string();
+    // validate_token 未完了の新トークンは次回無検証利用させず、
+    // ローテーション済み refresh_token を失わないよう expires_at = "0" で退避する。
+    vec![
+        (SETTING_TWITCH_ACCESS_TOKEN, tokens.access_token.clone()),
+        (SETTING_TWITCH_REFRESH_TOKEN, refresh_val),
+        (SETTING_TWITCH_TOKEN_EXPIRES_AT, "0".to_string()),
+    ]
+}
+
 fn clear_session_if_matches_sync(
     db: &Db,
     expected_at: Option<&str>,
@@ -320,7 +341,51 @@ impl TwitchHelixSession {
                             emit_setting_changes(self.events.as_ref(), writes);
                             return Err(TwitchSessionError::NotConnected);
                         }
-                        user_id = Some(val.user_id.trim().to_string());
+                        let uid = val.user_id.trim().to_string();
+                        let login = val.login.trim().to_string();
+                        let expires_at = val.expires_in.map(|secs| {
+                            now_utc_epoch_sec()
+                                .saturating_add(secs.min(i64::MAX as u64) as i64)
+                                .to_string()
+                        });
+                        let exp_at = snap.access_token.clone();
+                        let exp_rt = snap.refresh_token.clone();
+                        let expected_cid = cid.trim().to_string();
+                        let uid_db = uid.clone();
+                        let writes = run_db(&self.db, move |db| {
+                            let mut changed = vec![(SETTING_TWITCH_USER_ID, uid_db)];
+                            if !login.is_empty() {
+                                changed.push((SETTING_TWITCH_USER_LOGIN, login));
+                            }
+                            if let Some(exp) = expires_at {
+                                changed.push((SETTING_TWITCH_TOKEN_EXPIRES_AT, exp));
+                            }
+                            let refs: Vec<(&str, &str)> =
+                                changed.iter().map(|&(k, ref v)| (k, v.as_str())).collect();
+                            let committed = db.settings_set_batch_if(&refs, |get_state| {
+                                let cur_cid = effective_client_id_from_state(get_state(
+                                    SETTING_TWITCH_CLIENT_ID,
+                                ));
+                                let access_st = get_state(SETTING_TWITCH_ACCESS_TOKEN);
+                                let refresh_st = get_state(SETTING_TWITCH_REFRESH_TOKEN);
+                                !matches!(access_st, SecretSettingState::Unreadable)
+                                    && !matches!(refresh_st, SecretSettingState::Unreadable)
+                                    && cur_cid.as_deref() == Some(expected_cid.as_str())
+                                    && state_matches_opt(access_st, exp_at.as_deref())
+                                    && state_matches_opt(refresh_st, exp_rt.as_deref())
+                            })?;
+                            Ok(if committed { changed } else { Vec::new() })
+                        })
+                        .await?;
+                        if writes.is_empty() {
+                            let latest = run_db(&self.db, load_snapshot_sync).await?;
+                            if latest.unreadable {
+                                return Err(TwitchSessionError::Unreadable);
+                            }
+                            return Err(TwitchSessionError::NotConnected);
+                        }
+                        emit_setting_changes(self.events.as_ref(), writes);
+                        user_id = Some(uid);
                     }
                     Err(TwitchAuthError::Unauthorized) => {
                         drop(guard);
@@ -451,6 +516,36 @@ impl TwitchHelixSession {
                 .await?;
                 emit_setting_changes(self.events.as_ref(), writes);
                 return Err(TwitchSessionError::NotConnected);
+            }
+            Err(e) if e.is_transient() => {
+                let expected_cid = cid.trim().to_string();
+                let writes = run_db(&self.db, move |db| {
+                    let writes = build_rotated_unvalidated_writes(&new_tokens, Some(&rt));
+                    let refs: Vec<(&str, &str)> =
+                        writes.iter().map(|&(k, ref v)| (k, v.as_str())).collect();
+                    let committed = db.settings_set_batch_if(&refs, |get_state| {
+                        let cur_cid =
+                            effective_client_id_from_state(get_state(SETTING_TWITCH_CLIENT_ID));
+                        let access_st = get_state(SETTING_TWITCH_ACCESS_TOKEN);
+                        let refresh_st = get_state(SETTING_TWITCH_REFRESH_TOKEN);
+                        !matches!(access_st, SecretSettingState::Unreadable)
+                            && !matches!(refresh_st, SecretSettingState::Unreadable)
+                            && cur_cid.as_deref() == Some(expected_cid.as_str())
+                            && state_matches_opt(access_st, exp_at.as_deref())
+                            && state_matches_opt(refresh_st, exp_rt.as_deref())
+                    })?;
+                    Ok(if committed { writes } else { Vec::new() })
+                })
+                .await?;
+                if writes.is_empty() {
+                    let latest = run_db(&self.db, load_snapshot_sync).await?;
+                    if latest.unreadable {
+                        return Err(TwitchSessionError::Unreadable);
+                    }
+                    return Err(TwitchSessionError::NotConnected);
+                }
+                emit_setting_changes(self.events.as_ref(), writes);
+                return Err(TwitchSessionError::Auth(e));
             }
             Err(e) => return Err(TwitchSessionError::Auth(e)),
         };
@@ -876,7 +971,10 @@ mod tests {
         .unwrap();
 
         let cid_bg = cid.clone();
+        let val_hits = Arc::new(AtomicUsize::new(0));
+        let val_hits_bg = Arc::clone(&val_hits);
         let oauth_base = spawn_server(move |_idx, _path, _auth, _body| {
+            val_hits_bg.fetch_add(1, Ordering::SeqCst);
             (
                 200,
                 serde_json::json!({
@@ -898,7 +996,7 @@ mod tests {
         })
         .await;
 
-        let session = build_session(db, &oauth_base, &helix_base);
+        let session = build_session(db.clone(), &oauth_base, &helix_base);
         let res = session
             .call_with_user_and_refresh(|helix, auth, uid| async move {
                 helix.get_followed_channels(&auth, &uid, 1).await
@@ -907,6 +1005,27 @@ mod tests {
             .expect("validate fills user_id");
         assert!(res.channels.is_empty());
         assert!(seen_uid.lock().unwrap().contains("user_id=777"));
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_USER_ID).unwrap().as_deref(),
+            Some("777")
+        );
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_USER_LOGIN)
+                .unwrap()
+                .as_deref(),
+            Some("viewer")
+        );
+        assert_eq!(val_hits.load(Ordering::SeqCst), 1);
+
+        // 2 回目は DB 保存済み user_id を使い、/oauth2/validate を再呼出しない
+        let res2 = session
+            .call_with_user_and_refresh(|helix, auth, uid| async move {
+                helix.get_followed_channels(&auth, &uid, 1).await
+            })
+            .await
+            .expect("uses persisted user_id");
+        assert!(res2.channels.is_empty());
+        assert_eq!(val_hits.load(Ordering::SeqCst), 1);
 
         let temp_dir = std::env::temp_dir().join(format!(
             "ytb_twsess03_unreadable_{}_{}",
@@ -937,5 +1056,163 @@ mod tests {
             .expect_err("must return Unreadable");
         assert!(matches!(err, TwitchSessionError::Unreadable));
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// TWSESS-04: `refresh_token` 成功後の `validate_token` 一時障害（503）では
+    /// ローテーション済み新トークンを `expires_at = "0"` で退避して次回再試行に備え、
+    /// 非一時障害（不正 JSON）では新トークンを保存しない。
+    #[tokio::test]
+    async fn twsess_04_refresh_preserves_rotated_token_on_transient_validate_error() {
+        let db = Db::connect_in_memory().unwrap();
+        let cid = ["cid_", "sess04"].concat();
+        let old_at = ["at_", "old04"].concat();
+        let old_rt = ["rt_", "old04"].concat();
+        let new_at = ["at_", "rot04"].concat();
+        let new_rt = ["rt_", "rot04"].concat();
+        let bad_at = ["at_", "bad04"].concat();
+        let bad_rt = ["rt_", "bad04"].concat();
+        let expired = "1".to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &old_at),
+            (SETTING_TWITCH_REFRESH_TOKEN, &old_rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &expired),
+            (SETTING_TWITCH_USER_ID, "501"),
+            (SETTING_TWITCH_USER_LOGIN, "alice"),
+        ])
+        .unwrap();
+
+        let cid_bg = cid.clone();
+        let new_at_bg = new_at.clone();
+        let new_rt_bg = new_rt.clone();
+        let bad_at_bg = bad_at.clone();
+        let bad_rt_bg = bad_rt.clone();
+        let tok_hits = Arc::new(AtomicUsize::new(0));
+        let tok_hits_bg = Arc::clone(&tok_hits);
+        let val_hits = Arc::new(AtomicUsize::new(0));
+        let val_hits_bg = Arc::clone(&val_hits);
+        let oauth_base = spawn_server(move |_idx, path, _auth, body| {
+            if path.starts_with("/oauth2/token") {
+                let n = tok_hits_bg.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    assert!(body.contains("rt_old04"));
+                    (
+                        200,
+                        serde_json::json!({
+                            "access_token": new_at_bg,
+                            "refresh_token": new_rt_bg,
+                            "expires_in": 3600,
+                            "scope": ["user:read:follows"],
+                            "token_type": "bearer"
+                        })
+                        .to_string(),
+                    )
+                } else if n == 1 {
+                    assert!(body.contains("rt_rot04"), "must retry with rotated token");
+                    (
+                        200,
+                        serde_json::json!({
+                            "access_token": new_at_bg,
+                            "refresh_token": new_rt_bg,
+                            "expires_in": 3600,
+                            "scope": ["user:read:follows"],
+                            "token_type": "bearer"
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "access_token": bad_at_bg,
+                            "refresh_token": bad_rt_bg,
+                            "expires_in": 3600,
+                            "scope": ["user:read:follows"],
+                            "token_type": "bearer"
+                        })
+                        .to_string(),
+                    )
+                }
+            } else {
+                let n = val_hits_bg.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (503, r#"{"status":503,"message":"unavailable"}"#.to_string())
+                } else if n == 1 {
+                    (
+                        200,
+                        serde_json::json!({
+                            "client_id": cid_bg,
+                            "login": "alice",
+                            "user_id": "501",
+                            "scopes": ["user:read:follows"],
+                            "expires_in": 3600
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (200, "{not-json".to_string())
+                }
+            }
+        })
+        .await;
+        let helix_base =
+            spawn_server(|_idx, _path, _auth, _body| (200, r#"{"data":[]}"#.to_string())).await;
+
+        let session = build_session(db.clone(), &oauth_base, &helix_base);
+        // 1 回目: validate 503 -> 呼び出しはエラーだがローテーション済みトークンは expires_at="0" で退避される
+        let err = session
+            .call_with_refresh(|helix, auth| async move {
+                helix.get_followed_channels(&auth, "501", 1).await
+            })
+            .await
+            .expect_err("transient validate error must fail closed");
+        assert!(matches!(err, TwitchSessionError::Auth(_)));
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_ACCESS_TOKEN)
+                .unwrap()
+                .as_deref(),
+            Some(new_at.as_str())
+        );
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_REFRESH_TOKEN)
+                .unwrap()
+                .as_deref(),
+            Some(new_rt.as_str())
+        );
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_TOKEN_EXPIRES_AT)
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+
+        // 2 回目: expires_at="0" のため再リフレッシュ＋検証が走り、保存済み rt_rot04 で回復する
+        let ok = session
+            .call_with_refresh(|helix, auth| async move {
+                helix.get_followed_channels(&auth, "501", 1).await
+            })
+            .await
+            .expect("retry recovers with rotated token");
+        assert!(ok.channels.is_empty());
+
+        // 3 回目: 非一時障害（InvalidResponse）では新トークンで上書きしない
+        db.setting_set(SETTING_TWITCH_TOKEN_EXPIRES_AT, "0")
+            .unwrap();
+        let err2 = session
+            .call_with_refresh(|helix, auth| async move {
+                helix.get_followed_channels(&auth, "501", 1).await
+            })
+            .await
+            .expect_err("invalid response must fail closed");
+        assert!(matches!(
+            err2,
+            TwitchSessionError::Auth(TwitchAuthError::InvalidResponse)
+        ));
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_REFRESH_TOKEN)
+                .unwrap()
+                .as_deref(),
+            Some(new_rt.as_str())
+        );
     }
 }

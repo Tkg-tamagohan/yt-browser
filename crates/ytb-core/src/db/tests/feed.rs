@@ -1194,6 +1194,11 @@ fn twitch_sync_streams_ends_stale_login_and_ui_filters_channel_with_service() {
             |_, _| true,
         )
         .unwrap();
+    // login 変更時に channels.handle が自動更新される
+    assert_eq!(
+        db.channel_get(tw_ch).unwrap().unwrap().handle.as_deref(),
+        Some("newshroud")
+    );
     assert_eq!(
         tw_rows
             .iter()
@@ -1220,4 +1225,117 @@ fn twitch_sync_streams_ends_stale_login_and_ui_filters_channel_with_service() {
         )
         .unwrap();
     assert!(mismatch.is_empty());
+}
+
+#[test]
+fn twitch_subscribe_merges_legacy_login_channel_into_user_id() {
+    let db = Db::connect_in_memory().unwrap();
+    let cat_id = db.category_create("Streams").unwrap().id;
+    let legacy_ch = "tw:l:shroud";
+    let new_ch = "tw:u:37402112";
+
+    db.feed_subscribe_with_handle(
+        &SubscribeArgs {
+            channel_id: legacy_ch,
+            title: "Shroud Legacy",
+            thumbnail_url: Some("https://static-cdn.jtvnw.net/old.png"),
+            category_id: Some(cat_id),
+            entries: &[NewVideo {
+                video_id: "tw:vod:1001",
+                channel_id: legacy_ch,
+                channel_title: "Shroud",
+                title: "Legacy VOD",
+                thumbnail_url: None,
+                published_at: Some("2026-12-20T00:00:00+00:00"),
+                kind: "video",
+            }],
+            etag: None,
+            last_modified: None,
+        },
+        Some("shroud"),
+    )
+    .unwrap();
+    db.history_upsert("tw:vod:1001").unwrap();
+    db.history_set_channel("tw:vod:1001", Some(legacy_ch), Some("Shroud"), None)
+        .unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO live_waits (video_id, title, channel_id, registered_ms)
+             VALUES (?1, ?2, ?3, 0)",
+            rusqlite::params!["tw:live:shroud", "Wait", legacy_ch],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE videos SET is_read = 1 WHERE video_id = 'tw:vod:1001'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 同一 handle で tw:u:<id> 購読すると旧 tw:l:<login> 行が統合される
+    db.feed_subscribe_with_handle(
+        &SubscribeArgs {
+            channel_id: new_ch,
+            title: "Shroud",
+            thumbnail_url: None,
+            category_id: None,
+            entries: &[NewVideo {
+                video_id: "tw:vod:1001",
+                channel_id: new_ch,
+                channel_title: "Shroud",
+                title: "Legacy VOD",
+                thumbnail_url: None,
+                published_at: Some("2026-12-20T00:00:00+00:00"),
+                kind: "video",
+            }],
+            etag: None,
+            last_modified: None,
+        },
+        Some("Shroud"),
+    )
+    .unwrap();
+
+    assert!(db.channel_get(legacy_ch).unwrap().is_none());
+    let merged = db.channel_get(new_ch).unwrap().expect("merged channel");
+    assert_eq!(merged.category_id, Some(cat_id));
+    assert_eq!(
+        merged.thumbnail_url.as_deref(),
+        Some("https://static-cdn.jtvnw.net/old.png")
+    );
+    assert_eq!(merged.handle.as_deref(), Some("shroud"));
+
+    let conn = db.lock().unwrap();
+    let v_ch: String = conn
+        .query_row(
+            "SELECT channel_id FROM videos WHERE video_id = 'tw:vod:1001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v_read: i64 = conn
+        .query_row(
+            "SELECT is_read FROM videos WHERE video_id = 'tw:vod:1001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let h_ch: String = conn
+        .query_row(
+            "SELECT channel_id FROM watch_history WHERE video_id = 'tw:vod:1001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let w_ch: String = conn
+        .query_row(
+            "SELECT channel_id FROM live_waits WHERE video_id = 'tw:live:shroud'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v_ch, new_ch);
+    assert_eq!(v_read, 1, "existing read state preserved on merge");
+    assert_eq!(h_ch, new_ch);
+    assert_eq!(w_ch, new_ch);
 }

@@ -296,9 +296,29 @@ pub fn parse_twitch_channel_ref(input: &str) -> Option<TwitchChannelRef> {
         let lower = login.to_ascii_lowercase();
         return is_valid_twitch_login(&lower).then_some(TwitchChannelRef::Login(lower));
     }
-    match parse_twitch_url(trimmed)? {
-        MediaId::TwitchLive(login) => Some(TwitchChannelRef::Login(login)),
-        MediaId::YouTube(_) | MediaId::TwitchVod(_) | MediaId::TwitchClip(_) => None,
+    if let Some(media_id) = parse_twitch_url(trimmed) {
+        return match media_id {
+            MediaId::TwitchLive(login) => Some(TwitchChannelRef::Login(login)),
+            MediaId::YouTube(_) | MediaId::TwitchVod(_) | MediaId::TwitchClip(_) => None,
+        };
+    }
+    // チャンネルページ派生 URL（/about・/videos）は再生対象外のため parse_twitch_url には含めず、
+    // 購読入力（parse_twitch_channel_ref）でのみ受理する。
+    let (host, path) = parse_http_url_host_and_path(trimmed)?;
+    if !matches!(host.as_str(), "twitch.tv" | "www.twitch.tv" | "m.twitch.tv") {
+        return None;
+    }
+    let path_no_trailing = path.strip_suffix('/').unwrap_or(path);
+    let rest = path_no_trailing.strip_prefix('/')?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        [login, sub]
+            if is_valid_twitch_login(login)
+                && matches!(sub.to_ascii_lowercase().as_str(), "about" | "videos") =>
+        {
+            Some(TwitchChannelRef::Login(login.to_ascii_lowercase()))
+        }
+        _ => None,
     }
 }
 

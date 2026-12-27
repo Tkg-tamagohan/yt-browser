@@ -380,10 +380,13 @@ pub fn render_library_page(
                     "library.history.searchEmpty"
                 };
                 let mut empty_box = div().p_4().flex().flex_col().items_start().gap_2().child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.fg_muted)
-                        .child(t(lang, empty_key).to_string()),
+                    div().text_xs().text_color(theme.fg_muted).child(
+                        t(
+                            lang,
+                            library_empty_message_key(state.session.service_filter, empty_key),
+                        )
+                        .to_string(),
+                    ),
                 );
                 // 既表示行を全件削除して空になっても `has_more` が真なら次ページを読み込める
                 if state.session.history_has_more {
@@ -439,7 +442,16 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "library.favorite.empty").to_string())
+                    .child(
+                        t(
+                            lang,
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                "library.favorite.empty",
+                            ),
+                        )
+                        .to_string(),
+                    )
                     .into_any_element()
             }
         },
@@ -480,7 +492,16 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "library.watchLater.empty").to_string())
+                    .child(
+                        t(
+                            lang,
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                "library.watchLater.empty",
+                            ),
+                        )
+                        .to_string(),
+                    )
                     .into_any_element()
             }
         },
@@ -517,7 +538,16 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "library.search.empty").to_string())
+                    .child(
+                        t(
+                            lang,
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                "library.search.empty",
+                            ),
+                        )
+                        .to_string(),
+                    )
                     .into_any_element()
             };
 
@@ -552,6 +582,18 @@ pub fn render_library_page(
         .child(tab_bar)
         .child(tab_body)
         .into_any_element()
+}
+
+/// サービス絞り込み適用中の 0 件表示メッセージを専用キーへ切り替える。
+pub(super) fn library_empty_message_key(
+    service_filter: LibraryServiceFilter,
+    default_key: &'static str,
+) -> &'static str {
+    if service_filter == LibraryServiceFilter::All {
+        default_key
+    } else {
+        "library.serviceFilter.empty"
+    }
 }
 
 #[cfg(test)]
@@ -643,6 +685,23 @@ mod ux_tests {
         assert_eq!(
             library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
             LibraryCollectionViewState::Empty
+        );
+    }
+
+    /// LB-EMPTY-02: サービス絞り込み中は 0 件メッセージを専用キーへ切り替え、`All` ではタブ既定キーを保つ。
+    #[test]
+    fn lb_empty_02_service_filter_empty_message_key() {
+        assert_eq!(
+            library_empty_message_key(LibraryServiceFilter::All, "library.history.empty"),
+            "library.history.empty"
+        );
+        assert_eq!(
+            library_empty_message_key(LibraryServiceFilter::YouTube, "library.history.empty"),
+            "library.serviceFilter.empty"
+        );
+        assert_eq!(
+            library_empty_message_key(LibraryServiceFilter::Twitch, "library.playlist.empty"),
+            "library.serviceFilter.empty"
         );
     }
 }

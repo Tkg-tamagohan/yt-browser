@@ -339,7 +339,43 @@ impl Db {
             |r| r.get(0),
         )?;
         let service = service_for_channel_id(a.channel_id);
-        let handle = handle.map(str::trim).filter(|s| !s.is_empty());
+        let handle = handle.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            if service == "twitch" {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        });
+        struct LegacyTwitchChannel {
+            channel_id: String,
+            category_id: Option<i64>,
+            subscribed_at: String,
+            thumbnail_url: Option<String>,
+            last_polled_at: Option<String>,
+        }
+        // バックアップ復元由来の旧 `tw:l:<login>` 行がある場合、同一トランザクションで `tw:u:<id>` へ統合する。
+        let legacy_row = match (a.channel_id.starts_with("tw:u:"), handle.as_deref()) {
+            (true, Some(login)) => {
+                let legacy_id = format!("tw:l:{login}");
+                tx.query_row(
+                    "SELECT channel_id, category_id, subscribed_at, thumbnail_url, last_polled_at
+                     FROM channels WHERE channel_id = ?1",
+                    [&legacy_id],
+                    |r| {
+                        Ok(LegacyTwitchChannel {
+                            channel_id: r.get(0)?,
+                            category_id: r.get(1)?,
+                            subscribed_at: r.get(2)?,
+                            thumbnail_url: r.get(3)?,
+                            last_polled_at: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?
+            }
+            _ => None,
+        };
+        let had_legacy = legacy_row.is_some();
         tx.execute(
             "INSERT INTO channels (channel_id, title, thumbnail_url, service, handle)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -350,6 +386,39 @@ impl Db {
                handle = COALESCE(excluded.handle, channels.handle)",
             rusqlite::params![a.channel_id, a.title, a.thumbnail_url, service, handle],
         )?;
+        if let Some(leg) = legacy_row {
+            tx.execute(
+                "UPDATE channels SET
+                   category_id = COALESCE(category_id, ?2),
+                   subscribed_at = MIN(subscribed_at, ?3),
+                   thumbnail_url = COALESCE(thumbnail_url, ?4),
+                   last_polled_at = COALESCE(last_polled_at, ?5)
+                 WHERE channel_id = ?1",
+                rusqlite::params![
+                    a.channel_id,
+                    leg.category_id,
+                    leg.subscribed_at,
+                    leg.thumbnail_url,
+                    leg.last_polled_at
+                ],
+            )?;
+            tx.execute(
+                "UPDATE videos SET channel_id = ?1 WHERE channel_id = ?2",
+                rusqlite::params![a.channel_id, leg.channel_id],
+            )?;
+            tx.execute(
+                "UPDATE watch_history SET channel_id = ?1 WHERE channel_id = ?2",
+                rusqlite::params![a.channel_id, leg.channel_id],
+            )?;
+            tx.execute(
+                "UPDATE live_waits SET channel_id = ?1 WHERE channel_id = ?2",
+                rusqlite::params![a.channel_id, leg.channel_id],
+            )?;
+            tx.execute(
+                "DELETE FROM channels WHERE channel_id = ?1",
+                [&leg.channel_id],
+            )?;
+        }
         if a.category_id.is_some() {
             tx.execute(
                 "UPDATE channels SET category_id = ?2 WHERE channel_id = ?1",
@@ -360,7 +429,7 @@ impl Db {
             &tx,
             a.channel_id,
             a.entries,
-            !exists,
+            !(exists || had_legacy),
             a.etag,
             a.last_modified,
         )?;
@@ -449,9 +518,19 @@ impl Db {
                  WHERE video_id = ?1",
             )?;
 
+            let mut update_handle_stmt = tx.prepare_cached(
+                "UPDATE channels SET handle = ?2
+                 WHERE channel_id = ?1 AND (handle IS NULL OR handle <> ?2)",
+            )?;
+
             for e in live_entries {
                 if !existing_polled.contains(e.channel_id) {
                     continue;
+                }
+                if let Some(crate::model::MediaId::TwitchLive(login)) =
+                    crate::model::MediaId::parse(e.video_id)
+                {
+                    update_handle_stmt.execute(rusqlite::params![e.channel_id, login])?;
                 }
                 live_channel_ids.insert(e.channel_id);
                 live_pairs.insert((e.channel_id, e.video_id));
