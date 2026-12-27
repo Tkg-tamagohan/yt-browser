@@ -9,7 +9,7 @@ GitHub Ruleset の必須ステータスチェック（名前 `CI` / ジョブ `c
 - 第 1 層（`pull_request` イベント）: 変更ファイル群とクレート逆依存関係に基づき、
   必要なジョブおよび Windows 内検証スコープのみを有効化する。
 - 第 2 層（`push` / `merge_group` / `workflow_dispatch` / 未知イベント / 差分取得不能 / 空リスト）:
-  フェイルセーフおよび統合ゲートとして全 5 フラグを `true`（フルスイート）へ強制フォールバックする。
+  フェイルセーフおよび統合ゲートとして全 6 フラグを `true`（フルスイート）へ強制フォールバックする。
 
 ローカル Inner-loop 検証モード:
   python3 scripts/ci_changes.py --local-base origin/main --plan
@@ -171,10 +171,11 @@ def _classify_single_path(p: str) -> dict[str, bool]:
     if p == "scripts/ci_changes.py" or p.startswith(".github/"):
         return all_true_flags()
 
-    # 2b. FFmpeg LGPL 取得・検査スクリプト（ytb-player の両 OS 検証を起動）
+    # 2b. FFmpeg LGPL 取得・検査スクリプト（ytb-player の両 OS 検証および Windows Python 単体テストを起動）
     if p == "scripts/download_ffmpeg.py":
         flags = all_false_flags()
         flags["run_player"] = True
+        flags["run_windows"] = True
         return flags
 
     # 2c. Windows 署名・同梱文書生成 Python スクリプト（build_and_sign_windows.ps1 が直接実行）
@@ -184,14 +185,17 @@ def _classify_single_path(p: str) -> dict[str, bool]:
         flags["run_windows_signing"] = True
         return flags
 
-    # 3. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py / WINDOWS_SIGNING_PYTHON_SCRIPTS 除く、consistency 常時実行で検証）
+    # 3. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py / WINDOWS_SIGNING_PYTHON_SCRIPTS 除く）。
+    # consistency 常時実行に加え、Windows 厳格警告 Python 単体テストを回すため run_windows のみ有効化する。
     if (
         _is_root_script_file(p, ".py")
         or _is_direct_file_in_dir(p, "scripts/_test_support/", ".py")
         or _is_direct_file_in_dir(p, "scripts/_consistency/", ".py")
         or _is_direct_file_in_dir(p, "scripts/_bench/", ".py")
     ):
-        return all_false_flags()
+        flags = all_false_flags()
+        flags["run_windows"] = True
+        return flags
 
     # 4. Chrome 拡張（consistency 常時実行の node --check / node --test / check_consistency で検証）
     if p.startswith("extension/"):
@@ -313,10 +317,10 @@ def build_player_test_args(targets: tuple[str, ...] | None) -> list[str]:
 
 
 def classify_paths(paths: Sequence[str] | None) -> dict[str, bool]:
-    """変更ファイル一覧から各ジョブ・スコープの実行フラグ（5 種）を返す。
+    """変更ファイル一覧から各ジョブ・スコープの実行フラグ（6 種）を返す。
 
     `paths` が None（差分取得不能または統合ゲートイベント）または空列の場合は
-    フェイルセーフとして全 5 フラグを True にする。
+    フェイルセーフとして全 6 フラグを True にする。
     """
     if not paths:
         return all_true_flags()
@@ -331,7 +335,9 @@ def classify_paths(paths: Sequence[str] | None) -> dict[str, bool]:
         for key in ALL_FLAG_NAMES:
             merged[key] = merged[key] or single[key]
 
-    merged["run_windows"] = merged["run_windows_gpui"] or merged["run_windows_signing"]
+    merged["run_windows"] = (
+        merged["run_windows"] or merged["run_windows_gpui"] or merged["run_windows_signing"]
+    )
     return merged
 
 
@@ -585,7 +591,7 @@ def build_local_verification_plan(
     steps: list[VerificationStep] = [
         VerificationStep(
             name="consistency:py_compile",
-            display_command="python -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py",
+            display_command='python -W error -m py_compile <scripts/**/*.py (rglob("*.py"))>',
             argv=py_compile_argv,
             env_overrides=py_env,
         ),

@@ -23,6 +23,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # リリースビルド開始前に整合性・コミット SHA 固定・タグと各ファイルのバージョン一致・
   # 署名秘密鍵の設定有無を数秒で確認し、不整合のまま長時間ビルドへ進むのを防ぐ（仕様決定 DQ・DW）。
@@ -102,7 +106,7 @@ jobs:
         shell: pwsh
         run: |
           if (!(Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) {
-            choco install llvm --yes --no-progress
+            choco install llvm --version=23.1.3 --yes --no-progress
           }
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
       - name: Download and inspect pinned FFmpeg
@@ -128,7 +132,7 @@ jobs:
             $makensis = 'C:\Program Files\NSIS\makensis.exe'
           }
           if ([string]::IsNullOrWhiteSpace($makensis)) {
-            choco install nsis --no-progress -y
+            choco install nsis --version=3.13.0 --no-progress -y
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             foreach ($candidate in @('C:\Program Files (x86)\NSIS\makensis.exe', 'C:\Program Files\NSIS\makensis.exe')) {
               if (Test-Path -LiteralPath $candidate -PathType Leaf) {
@@ -244,20 +248,33 @@ jobs:
           rm -f dist/*.sig
           ls -la dist
           python3 scripts/verify_release.py "$GH_REPO" "$TAG_NAME" dist
-          if gh release view "$TAG_NAME" > /dev/null 2>&1; then
-            # 既存リリースへの再実行（タグ張り替え）では --clobber が同名
-            # アセットしか差し替えない。配布廃止した形式と添付対象外の
-            # 残存アセットを先に落として新規作成と同じ配布内容に揃える
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          set +e
+          is_draft="$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft' 2>"$err_file")"
+          view_rc=$?
+          set -e
+          if [ "$view_rc" -eq 0 ]; then
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::公開済みのリリース ($TAG_NAME) が既に存在するため上書きを拒否します（fail-closed, isDraft=$is_draft）"
+              exit 1
+            fi
+            # ドラフトのまま残った既存リリースへの再実行では、廃止形式と
+            # 添付対象外の残存アセットを先に落として新規作成と同じ配布内容に揃える
             gh release view "$TAG_NAME" --json assets \
               --jq '.assets[].name | select(endswith(".msi") or endswith(".sig") or endswith(".AppImage") or endswith(".deb") or endswith(".rpm"))' | \
             while IFS= read -r name; do
               [ -n "$name" ] && gh release delete-asset "$TAG_NAME" "$name" --yes
             done
-          else
+          elif grep -qi "release not found" "$err_file"; then
             # ドラフトで作り、アセット添付が揃ってから公開する
             # （添付途中の不完全なリリースが見えないよう公開は最後に行う）
             gh release create "$TAG_NAME" \
               --title "$TAG_NAME" --generate-notes --draft
+          else
+            echo "::error::既存リリースの状態確認に失敗したため処理を中断します（fail-closed）"
+            cat "$err_file" >&2
+            exit 1
           fi
           # 既存リリース再実行時に latest.json がバイナリより先に上書きされると
           # 新署名と旧 .exe の不整合ウィンドウが生じるため、非 latest.json 成果物を
@@ -299,7 +316,7 @@ jobs:
       - name: Resolve dry-run tag from workspace version
         id: dry_tag
         run: |
-          VER=$(python3 -c 'import re, pathlib; m = re.search(r"^version = \"([^\"]+)\"", pathlib.Path("crates/ytb-gpui/Cargo.toml").read_text(encoding="utf-8"), re.M); assert m; print(m.group(1))')
+          VER=$(python3 scripts/bump_version.py --print-version)
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
       - name: Package Chrome extension (dry-run)
         env:

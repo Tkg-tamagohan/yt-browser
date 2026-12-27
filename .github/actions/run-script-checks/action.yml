@@ -24,7 +24,7 @@ runs:
         node-version: "24"
     - name: Compile-check Python scripts
       shell: bash
-      run: python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py
+      run: python3 -W error -c 'import pathlib, py_compile, sys; files = sorted(str(p) for p in pathlib.Path("scripts").rglob("*.py")); sys.exit("no python files under scripts/") if not files else [py_compile.compile(f, doraise=True) for f in files]'
     - name: Run Python script unit tests
       shell: bash
       run: python3 -W error -m unittest discover -s scripts -p "test_*.py" -v

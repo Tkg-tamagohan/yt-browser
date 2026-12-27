@@ -4,8 +4,8 @@
 対象は Windows x86_64 の NSIS インストーラ（`*-setup.exe`）のみ。
 Linux 配布はいったん撤去し、将来の Linux GPUI トラックで再追加する。
 
-tag は vX.Y.Z 形式を想定するが、latest.json の version には
-セマンティックバージョンだけを入れるため先頭の v を取り除く。
+tag は厳格な v<SemVer> 形式（ビルドメタデータ +... は非対応）を検証し、
+latest.json の version には先頭の v を取り除いたセマンティックバージョンを入れる。
 MSI は配布を廃止したため対象に含めない（仕様決定 AK）。
 なお *.sig はこのスクリプトが署名文字列を読むためにだけ使い、
 リリースアセットには添付しない（検証は manifest 内の signature で行う）。
@@ -19,6 +19,11 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn, Sequence
+
+try:
+    import verify_release
+except ImportError:
+    from scripts import verify_release
 
 # updater 対象の成果物パターン → latest.json のプラットフォームキー
 PLATFORMS = {
@@ -40,9 +45,13 @@ def build_manifest(
     if not dist.is_dir():
         fail(f"成果物ディレクトリがありません: {dist}")
 
-    version = tag.removeprefix("v").strip()
-    if not version:
-        fail(f"タグからバージョンを取得できません: {tag!r}")
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        fail(f"タグが不正です（先頭 v の SemVer が必要）: {tag!r}")
+    version = tag[1:]
+    if "+" in version:
+        fail(f"タグのビルドメタデータ（+...）は非対応です: {tag!r}")
+    if not verify_release.SEMVER_VERSION.fullmatch(version):
+        fail(f"タグが厳格な SemVer 形式ではありません: {tag!r}")
 
     platforms: dict[str, dict[str, str]] = {}
     for key, pattern in PLATFORMS.items():

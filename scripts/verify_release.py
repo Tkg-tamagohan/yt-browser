@@ -14,7 +14,7 @@ release.yml の release ジョブで `rm -f dist/*.sig` を終えた後、
      の生 URL 完全一致 `url` を持ち、対象成果物が `dist/` 配下に実在する
   4. `dist/` に配布廃止・添付除外の `.msi` や `.sig` が残っていない
   5. Chrome 拡張 zip（`yt-browser-extension-<tag>.zip`）が存在し、
-     `manifest.json`（有効 JSON）を含み、`*.test.js` を含まない
+     `manifest.json`（有効 JSON オブジェクト、`version` が `<tag>` と一致）を含み、`*.test.js` を含まない
 
 使い方: verify_release.py <owner/repo> <tag> <dist_dir>
 """
@@ -174,12 +174,22 @@ def verify_dist(repo: str, tag: str, dist: Path) -> None:
     try:
         with zipfile.ZipFile(ext_zip, "r") as zf:
             names = [n for n in zf.namelist() if not n.endswith("/")]
-            if "manifest.json" not in names:
+            manifest_count = names.count("manifest.json")
+            if manifest_count == 0:
                 fail(f"{ext_zip.name} に manifest.json がありません")
+            if manifest_count > 1:
+                fail(f"{ext_zip.name} に manifest.json が重複しています（{manifest_count} 件）")
             try:
-                json.loads(zf.read("manifest.json").decode("utf-8"))
+                ext_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as e:
                 fail(f"{ext_zip.name} 内の manifest.json が不正です: {e}")
+            if not isinstance(ext_manifest, dict):
+                fail(f"{ext_zip.name} 内の manifest.json のルートがオブジェクトではありません")
+            if ext_manifest.get("version") != version:
+                fail(
+                    f"{ext_zip.name} 内の manifest.json の version "
+                    f"({ext_manifest.get('version')!r}) がタグ ({version!r}) と一致しません"
+                )
             test_files = [n for n in names if n.endswith(".test.js")]
             if test_files:
                 fail(

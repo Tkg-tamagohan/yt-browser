@@ -19,8 +19,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -171,6 +174,50 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                         if "+" in bad_actual:
                             self.assertIn("ビルドメタデータ", str(cm_actual.exception))
 
+            # --print-version は実リポジトリで現行版数 1 行のみ出力し、他オプション併用を拒否する
+            out = io.StringIO()
+            with redirect_stdout(out):
+                bump_version.main(["--print-version"])
+            self.assertEqual(
+                out.getvalue().strip(),
+                bump_version.current_versions()["Cargo.lock (ytb-gpui)"],
+            )
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+            for bad_args in (
+                ["--print-version", "--check"],
+                ["--print-version", "0.20.0"],
+                ["--print-version", "--expect-tag", "v0.20.0"],
+            ):
+                with self.subTest(bad_args=bad_args):
+                    with self.assertRaises(SystemExit):
+                        bump_version.main(bad_args)
+
+            # --print-version は版数不一致時に標準出力を出さず異常終了する
+            mismatch_root = root / "mismatch"
+            _create_temp_version_repo(
+                mismatch_root,
+                {
+                    "core_toml": "1.0.0",
+                    "gpui_toml": "1.0.0",
+                    "player_toml": "1.0.0",
+                    "core_lock": "1.0.0",
+                    "gpui_lock": "1.0.0",
+                    "player_lock": "1.0.0",
+                    "ext": "2.0.0",
+                },
+            )
+            orig_check_versions = bump_version.check_versions
+            mismatch_out = io.StringIO()
+            with mock.patch.object(
+                bump_version,
+                "check_versions",
+                side_effect=lambda: orig_check_versions(root=mismatch_root),
+            ):
+                with redirect_stdout(mismatch_out):
+                    with self.assertRaises(SystemExit):
+                        bump_version.main(["--print-version"])
+            self.assertEqual(mismatch_out.getvalue(), "")
+
             # 途中ファイルに version 行が無い場合はロールバックされること
             _write_text(root / "extension/manifest.json", '{"manifest_version": 3}\n')
             with self.assertRaises(SystemExit):
@@ -196,6 +243,28 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                     "url": "https://github.com/org/repo/releases/download/v1.2.3/yt-browser%201.2.3_x64-setup.exe",
                 },
             )
+
+            # プレリリース (-alpha.1) は通過し、不正タグは verify_release と同一規則で拒否する
+            pre_manifest = make_latest_json.build_manifest(
+                "org/repo", "v1.2.3-alpha.1", dist, pub_date="2026-05-01T12:00:00Z"
+            )
+            self.assertEqual(pre_manifest["version"], "1.2.3-alpha.1")
+            for bad_tag in (
+                "1.2.3",
+                "vv1.2.3",
+                "V1.2.3",
+                "v01.2.3",
+                "v1.2.3 ",
+                "v1.2.3\n",
+                "v1.2",
+                "v1.2.3+build.1",
+                "v1.2.3-alpha.1+build.1",
+            ):
+                with self.subTest(bad_tag=bad_tag):
+                    with self.assertRaises(SystemExit) as cm:
+                        make_latest_json.build_manifest("org/repo", bad_tag, dist)
+                    if "+" in bad_tag:
+                        self.assertIn("ビルドメタデータ", str(cm.exception))
 
             # 署名欠落・空署名・複数バンドルは失敗する
             (dist / "yt-browser 1.2.3_x64-setup.exe.sig").unlink()
@@ -244,13 +313,45 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
                     verify_release.verify_dist(repo, "v1.2.3", dist)
                 bad_file.unlink()
 
-            # 拡張 zip へのテスト混入で失敗
+            # 拡張 zip へのテスト混入・manifest.json の version 不一致/欠落/非オブジェクトで失敗
             _create_valid_dist(
                 dist / "bad_zip",
                 extra_ext_files={"shared.test.js": "test('x', () => {});\n"},
             )
             with self.assertRaises(SystemExit):
                 verify_release.verify_dist(repo, "v1.2.3", dist / "bad_zip")
+
+            for label, bad_ext_manifest in (
+                ("version_mismatch", {"manifest_version": 3, "name": "test", "version": "9.9.9"}),
+                ("version_missing", {"manifest_version": 3, "name": "test"}),
+                ("non_object_list", ["not", "an", "object"]),
+                ("non_object_str", "invalid"),
+                ("non_object_null", None),
+            ):
+                with self.subTest(ext_manifest=label):
+                    bad_ext_dist = dist / f"bad_ext_{label}"
+                    _create_valid_dist(bad_ext_dist, ext_manifest=bad_ext_manifest)
+                    with self.assertRaises(SystemExit):
+                        verify_release.verify_dist(repo, "v1.2.3", bad_ext_dist)
+
+            # 拡張 zip 内に manifest.json が重複して先頭の不正版数を隠蔽できるケースを拒否
+            dup_manifest_dist = dist / "bad_ext_dup_manifest"
+            _create_valid_dist(dup_manifest_dist)
+            dup_zip = dup_manifest_dist / "yt-browser-extension-v1.2.3.zip"
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with zipfile.ZipFile(dup_zip, "w") as zf:
+                    zf.writestr(
+                        "manifest.json",
+                        json.dumps({"manifest_version": 3, "name": "evil", "version": "9.9.9"}),
+                    )
+                    zf.writestr(
+                        "manifest.json",
+                        json.dumps({"manifest_version": 3, "name": "ok", "version": "1.2.3"}),
+                    )
+            with self.assertRaises(SystemExit) as dup_cm:
+                verify_release.verify_dist(repo, "v1.2.3", dup_manifest_dist)
+            self.assertIn("重複", str(dup_cm.exception))
 
             # repo 大小文字不一致・別 repo で失敗
             for bad_repo in ("tkg-tamagohan/yt-browser", "owner/yt-browser", f"{repo} "):
@@ -278,11 +379,9 @@ class TestBumpAndReleaseScripts(unittest.TestCase):
 
             # ビルドメタデータ付き成果物が揃っていても +... は明示拒否（URL の %2B 不一致と区別）
             meta_dist = dist / "build_meta"
-            _create_valid_dist(
-                meta_dist,
-                tag="v1.2.3+build.1",
-                exe_name="yt-browser_1.2.3+build.1_x64-setup.exe",
-            )
+            meta_dist.mkdir(parents=True, exist_ok=True)
+            (meta_dist / "yt-browser_1.2.3+build.1_x64-setup.exe").write_bytes(b"exe")
+            _write_text(meta_dist / "latest.json", "{}\n")
             with self.assertRaises(SystemExit) as cm:
                 verify_release.verify_dist(repo, "v1.2.3+build.1", meta_dist)
             self.assertIn("ビルドメタデータ", str(cm.exception))
@@ -457,6 +556,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
     def test_sc10_release_and_ci_signing_security_contract(self) -> None:
         release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        security_yml = (REPO_ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
 
         ps_files = {
             name: (SCRIPTS_DIR / name).read_bytes()
@@ -501,9 +601,33 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "default: true",
             "-DryRun",
             'gh release upload "$TAG_NAME" --clobber -- dist/latest.json',
+            "concurrency:",
+            "cancel-in-progress: false",
+            "gh release view \"$TAG_NAME\" --json isDraft --jq '.isDraft'",
+            'if [ "$is_draft" != "true" ]; then',
+            'grep -qi "release not found" "$err_file"',
+            "choco install llvm --version=23.1.3 --yes --no-progress",
+            "choco install nsis --version=3.13.0 --no-progress -y",
+            "VER=$(python3 scripts/bump_version.py --print-version)",
         ):
             self.assertIn(token, release_yml)
         self.assertNotIn('gh release upload "$TAG_NAME" --clobber -- dist/*', release_yml)
+        self.assertNotIn('pathlib.Path("crates/ytb-gpui/Cargo.toml")', release_yml)
+        self.assertIn("concurrency:", security_yml)
+        self.assertIn("cancel-in-progress: false", security_yml)
+        self.assertIn("choco install llvm --version=23.1.3 --yes --no-progress", ci_yml)
+        for wf_name, wf_text in (("ci.yml", ci_yml), ("release.yml", release_yml)):
+            for m in re.finditer(r"\bchoco\s+install\s+[^\r\n]+", wf_text):
+                self.assertIn(
+                    "--version=",
+                    m.group(0),
+                    f"{wf_name} の choco install に --version= 固定がありません: {m.group(0)}",
+                )
+        # CI-08: Windows 厳格警告 Python 単体テストは条件 if: を付けず run_windows 時に常時実行する
+        win_py_step = ci_yml.split("Python スクリプト単体テスト (Windows 厳格警告モード)", 1)[1].split(
+            "run: |", 1
+        )[0]
+        self.assertIsNone(re.search(r"(?m)^\s*if:", win_py_step))
 
         # 4. 全 workflow の shell: powershell run: ブロックが ASCII のみであること
         # （GitHub Actions は BOM なしで一時 .ps1 を生成し PowerShell 5.1 が CP1252 誤読するため）
@@ -599,6 +723,7 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "RequestExecutionLevel user",
             "$LOCALAPPDATA\\${APP_NAME}",
             "!uninstfinalize",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
             "' = 0",
             "SetOverwrite try",
             "Function .onInstFailed",
@@ -626,8 +751,13 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             "FFMPEG-NOTICE.txt",
             "THIRD-PARTY-LICENSES.txt",
             'CheckFileUnlockedIfExists "uninstall.exe"',
+            "DetailPrint \"Warning: Failed to create Start Menu shortcut: ${START_MENU_SHORTCUT}\"",
         ):
             self.assertIn(token, nsi_text, f"installer/yt-browser.nsi に {token} がありません")
+        self.assertRegex(
+            nsi_text,
+            r'(?s)ClearErrors\r?\n\s*CreateShortcut\s+"\$\{START_MENU_SHORTCUT\}".*?\r?\n\s*\$\{If\}\s+\$\{Errors\}\r?\n\s*DetailPrint\s+',
+        )
         uninstall_sec = nsi_text.split('Section "Uninstall"', 1)[1]
         self.assertNotIn("RMDir /r", uninstall_sec)
         self.assertNotIn("$APPDATA", uninstall_sec)
@@ -1120,7 +1250,8 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
             'default: "always"',
             'if [ "$BUMP_CHECK_MODE" != "always" ] && [ "$BUMP_CHECK_MODE" != "skip" ]; then',
             'node-version: "24"',
-            "python3 -W error -m py_compile scripts/*.py scripts/_test_support/*.py scripts/_consistency/*.py scripts/_bench/*.py",
+            'pathlib.Path("scripts").rglob("*.py")',
+            "py_compile.compile(f, doraise=True)",
             'python3 -W error -m unittest discover -s scripts -p "test_*.py" -v',
             "python3 scripts/check_consistency.py",
             "if: inputs.bump_check_mode == 'always'",
@@ -1534,7 +1665,11 @@ class TestDownloadFfmpeg(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dest = Path(td) / "test.zip"
             http_err = urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
-            with mock.patch.object(download_ffmpeg.urllib.request, "urlopen", side_effect=http_err):
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = http_err
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
                 with self.assertRaises(RuntimeError) as ctx:
                     download_ffmpeg.download(url, dest)
             msg = str(ctx.exception)
@@ -1544,7 +1679,10 @@ class TestDownloadFfmpeg(unittest.TestCase):
             self.assertIn("FFMPEG_DIR", msg)
 
             url_err = urllib.error.URLError("connection reset")
-            with mock.patch.object(download_ffmpeg.urllib.request, "urlopen", side_effect=url_err):
+            fake_opener.open.side_effect = url_err
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
                 with self.assertRaises(RuntimeError) as ctx:
                     download_ffmpeg.download(url, dest)
             url_msg = str(ctx.exception)
@@ -1605,6 +1743,349 @@ class TestDownloadFfmpeg(unittest.TestCase):
                     download_ffmpeg.main([])
             self.assertIn("SHA-256 mismatch", str(ctx.exception))
             self.assertIn(download_ffmpeg.ASSETS[key]["sha256"], str(ctx.exception))
+
+    def test_sc13_download_redirect_and_size_guards(self) -> None:
+        import os
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+
+        gh_url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/test.zip"
+        gh_allowed = download_ffmpeg._allowed_endpoints_for_url(gh_url)
+        handler = download_ffmpeg._SafeRedirectHandler(gh_allowed)
+        req = urllib.request.Request(gh_url)
+
+        for ok_target in (
+            "https://objects.githubusercontent.com/bucket/test.zip",
+            "https://release-assets.githubusercontent.com/bucket/test.zip",
+            "https://github.com:443/bucket/test.zip",
+            "/relative/path/test.zip",
+        ):
+            with self.subTest(ok_target=ok_target):
+                redirected = handler.redirect_request(req, None, 302, "Found", {}, ok_target)
+                self.assertIsNotNone(redirected)
+                assert redirected is not None
+                self.assertTrue(redirected.full_url.startswith("https://"))
+
+        # 相対 URL の解決結果検証
+        rel_redirect = handler.redirect_request(req, None, 307, "Temporary Redirect", {}, "/v2/test.zip")
+        self.assertIsNotNone(rel_redirect)
+        assert rel_redirect is not None
+        self.assertEqual(rel_redirect.full_url, "https://github.com/v2/test.zip")
+
+        for bad_target in (
+            "https://evil.example.com/test.zip",
+            "//evil.example.com/test.zip",
+            "https://notgithubusercontent.com/test.zip",
+            "http://objects.githubusercontent.com/test.zip",
+            "https://objects.githubusercontent.com:8443/test.zip",
+            "https://objects.githubusercontent.com:99999/test.zip",
+            "https://objects.githubusercontent.com/a\r\nX-Evil: 1",
+            "https://user:SECRET_PW@objects.githubusercontent.com/test.zip?X-Amz-Signature=SECRET_SIG",
+            "file:///etc/passwd",
+        ):
+            with self.subTest(bad_target=bad_target):
+                h = download_ffmpeg._SafeRedirectHandler(gh_allowed)
+                with self.assertRaises(urllib.error.URLError) as ctx:
+                    h.redirect_request(req, None, 302, "Found", {}, bad_target)
+                self.assertNotIn("SECRET_PW", str(ctx.exception))
+                self.assertNotIn("SECRET_SIG", str(ctx.exception))
+
+        # GitHub 初期 URL は 443 以外を拒否
+        with self.assertRaises(ValueError):
+            download_ffmpeg._allowed_endpoints_for_url("https://github.com:8443/a/b.zip")
+
+        # カスタムミラーは同一ホスト・同一ポート以外へのリダイレクトを拒否
+        mirror_url = "https://mirror.example.com:8443/ffmpeg/test.zip"
+        mirror_handler = download_ffmpeg._SafeRedirectHandler(
+            download_ffmpeg._allowed_endpoints_for_url(mirror_url)
+        )
+        mirror_req = urllib.request.Request(mirror_url)
+        self.assertIsNotNone(
+            mirror_handler.redirect_request(
+                mirror_req, None, 302, "Found", {}, "https://mirror.example.com:8443/v2/test.zip"
+            )
+        )
+        for bad_mirror_target in (
+            "https://mirror.example.com/v2/test.zip",
+            "https://objects.githubusercontent.com/test.zip",
+        ):
+            with self.subTest(bad_mirror_target=bad_mirror_target):
+                with self.assertRaises(urllib.error.URLError):
+                    mirror_handler.redirect_request(
+                        mirror_req, None, 302, "Found", {}, bad_mirror_target
+                    )
+
+        # リダイレクト回数上限超過を拒否しクエリ秘匿値を伏せる
+        loop_handler = download_ffmpeg._SafeRedirectHandler(gh_allowed, max_redirects=2)
+        loop_handler.redirect_request(req, None, 302, "Found", {}, gh_url)
+        loop_handler.redirect_request(req, None, 302, "Found", {}, gh_url)
+        with self.assertRaises(urllib.error.URLError) as loop_ctx:
+            loop_handler.redirect_request(
+                req, None, 302, "Found", {}, f"{gh_url}?X-Amz-Signature=LOOP_SECRET"
+            )
+        self.assertNotIn("LOOP_SECRET", str(loop_ctx.exception))
+
+        # resolve_base_url も userinfo・@ 欠落非数値ポート・ホスト欠落・範囲外ポート・GitHub 非 443 ポートを伏せ字化して拒否
+        secret_tok = "BASE_" + "SECRET"
+        for bad_base in (
+            f"https://user:{secret_tok}@mirror.example.com/ffmpeg",
+            f"https://user:{secret_tok}/ffmpeg",
+            "https://:443/ffmpeg",
+            "https://mirror.example.com:99999/ffmpeg",
+            "https://mirror.example.com:0/ffmpeg",
+            "https://github.com:8443/ffmpeg",
+            "https://[unclosed/ffmpeg",
+        ):
+            with self.subTest(bad_base=bad_base):
+                with mock.patch.dict(
+                    os.environ,
+                    {"YTB_FFMPEG_BASE_URL": bad_base},
+                    clear=True,
+                ):
+                    with self.assertRaises(ValueError) as base_ctx:
+                        download_ffmpeg.resolve_base_url()
+                    self.assertNotIn(secret_tok, str(base_ctx.exception))
+                    self.assertNotIn("Port could not be cast", str(base_ctx.exception))
+                    self.assertIsNone(base_ctx.exception.__cause__)
+                    if base_ctx.exception.__context__ is not None:
+                        self.assertTrue(base_ctx.exception.__suppress_context__)
+                    import traceback
+
+                    formatted = "".join(traceback.format_exception(base_ctx.exception))
+                    self.assertNotIn(secret_tok, formatted)
+                    self.assertNotIn("Port could not be cast", formatted)
+
+        # _parse_https_endpoint 直接呼び出しでも @ 欠落非数値ポート・ホスト欠落・範囲外ポートで秘匿値を露出しない
+        for bad_ep in (
+            f"https://user:{secret_tok}/ffmpeg",
+            "https://:443/ffmpeg",
+            "https://mirror.example.com:99999/ffmpeg",
+            "https://[unclosed/ffmpeg",
+        ):
+            with self.subTest(bad_ep=bad_ep):
+                with self.assertRaises(ValueError) as ep_ctx:
+                    download_ffmpeg._parse_https_endpoint(bad_ep)
+                self.assertNotIn(secret_tok, str(ep_ctx.exception))
+                self.assertNotIn("Port could not be cast", str(ep_ctx.exception))
+                self.assertIsNone(ep_ctx.exception.__cause__)
+                if ep_ctx.exception.__context__ is not None:
+                    self.assertTrue(ep_ctx.exception.__suppress_context__)
+                import traceback
+
+                formatted = "".join(traceback.format_exception(ep_ctx.exception))
+                self.assertNotIn(secret_tok, formatted)
+                self.assertNotIn("Port could not be cast", formatted)
+
+        # main() のダウンロードログでも _safe_url_for_log 経由の出力となること
+        key = download_ffmpeg.host_key()
+        with tempfile.TemporaryDirectory() as td:
+            wt_root = Path(td) / "wt_log"
+            wt_root.mkdir()
+            log_buf = io.StringIO()
+            with redirect_stdout(log_buf), mock.patch.object(
+                download_ffmpeg, "ROOT", wt_root
+            ), mock.patch.dict(
+                os.environ,
+                {"YTB_FFMPEG_BASE_URL": "https://mirror.example.com/ffmpeg"},
+                clear=True,
+            ), mock.patch.object(
+                download_ffmpeg, "find_common_worktree_cache", return_value=None
+            ), mock.patch.object(
+                download_ffmpeg, "download", side_effect=RuntimeError("stop")
+            ), mock.patch.object(
+                download_ffmpeg, "_safe_url_for_log", return_value="<sanitized-url>"
+            ):
+                with self.assertRaises(RuntimeError):
+                    download_ffmpeg.main([])
+            self.assertIn("[INFO] downloading <sanitized-url>", log_buf.getvalue())
+            self.assertNotIn("mirror.example.com", log_buf.getvalue())
+
+        # opener.open() / HTTPRedirectHandler.http_error_302() 経由で制御文字・空白・複数 Location を拒否し fp をクローズする
+        from email.message import Message
+        from urllib.response import addinfourl
+
+        class _ClosableBytesIO(io.BytesIO):
+            pass
+
+        orig_build_opener = urllib.request.build_opener
+
+        def _run_opener_redirect(raw_headers: list[tuple[str, str]]) -> tuple[RuntimeError | None, _ClosableBytesIO, bytes | None]:
+            resp_fp = _ClosableBytesIO(b"redirect-body")
+            calls = {"count": 0}
+
+            class _FakeHTTPSHandler(urllib.request.HTTPSHandler):
+                def https_open(self, request):  # type: ignore[no-untyped-def]
+                    calls["count"] += 1
+                    if calls["count"] == 1:
+                        hdrs = Message()
+                        for hk, hv in raw_headers:
+                            hdrs.add_header(hk, hv)
+                        redir_resp = addinfourl(resp_fp, hdrs, request.full_url, code=302)
+                        redir_resp.msg = "Found"  # type: ignore[attr-defined]
+                        return redir_resp
+                    ok_hdrs = Message()
+                    ok_resp = addinfourl(io.BytesIO(b"final-ok"), ok_hdrs, request.full_url, code=200)
+                    ok_resp.msg = "OK"  # type: ignore[attr-defined]
+                    return ok_resp
+
+            def _wrapped_build_opener(*handlers):  # type: ignore[no-untyped-def]
+                return orig_build_opener(_FakeHTTPSHandler(), *handlers)
+
+            with tempfile.TemporaryDirectory() as td_r:
+                dest_r = Path(td_r) / "redir.zip"
+                with mock.patch.object(
+                    download_ffmpeg.urllib.request, "build_opener", side_effect=_wrapped_build_opener
+                ):
+                    try:
+                        download_ffmpeg.download(gh_url, dest_r, max_bytes=64)
+                        return None, resp_fp, dest_r.read_bytes()
+                    except RuntimeError as exc:
+                        return exc, resp_fp, None
+
+        for label, bad_hdrs in (
+            ("tab_in_location", [("Location", "https://objects.githubusercontent.com/a\tb/test.zip")]),
+            ("vt_in_location", [("Location", "https://objects.githubusercontent.com/a\x0bb/test.zip")]),
+            ("space_in_location", [("Location", "https://objects.githubusercontent.com/a b/test.zip")]),
+            ("crlf_in_location", [("Location", "https://objects.githubusercontent.com/a\r\nX-Evil: 1")]),
+            ("tab_in_uri", [("URI", "https://objects.githubusercontent.com/a\tb/test.zip")]),
+            (
+                "multiple_location",
+                [
+                    ("Location", "https://objects.githubusercontent.com/first.zip"),
+                    ("Location", "https://objects.githubusercontent.com/second.zip"),
+                ],
+            ),
+            ("disallowed_host", [("Location", "https://evil.example.com/test.zip")]),
+        ):
+            with self.subTest(redirect_case=label):
+                err, fp_obj, payload = _run_opener_redirect(bad_hdrs)
+                self.assertIsNotNone(err, f"{label} が拒否されなかった")
+                self.assertIsNone(payload)
+                self.assertTrue(fp_obj.closed, f"{label} 拒否時に 30x 応答 fp がクローズされていない")
+
+        ok_err, ok_fp, ok_payload = _run_opener_redirect(
+            [("Location", "https://objects.githubusercontent.com/bucket/test.zip")]
+        )
+        self.assertIsNone(ok_err)
+        self.assertEqual(ok_payload, b"final-ok")
+        self.assertTrue(ok_fp.closed)
+
+        class _FakeResponse:
+            def __init__(self, payload: bytes, final_url: str, headers: dict[str, str] | None = None):
+                self._buf = io.BytesIO(payload)
+                self._final_url = final_url
+                self.headers = headers or {}
+
+            def geturl(self) -> str:
+                return self._final_url
+
+            def read(self, size: int = -1) -> bytes:
+                return self._buf.read(size)
+
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "ffmpeg.zip"
+
+            # max_bytes <= 0 を拒否
+            for bad_max in (0, -1):
+                with self.assertRaises(ValueError):
+                    download_ffmpeg.download(gh_url, dest, max_bytes=bad_max)
+
+            # 初期 URL の http:// や userinfo を拒否し秘匿値を露出しない
+            for bad_initial in (
+                "http://github.com/a",
+                "https://u:INIT_SECRET@github.com/a?sig=INIT_QS",
+                "https://github.com/a\r\nb",
+            ):
+                with self.assertRaises(ValueError) as init_ctx:
+                    download_ffmpeg.download(bad_initial, dest)
+                self.assertNotIn("INIT_SECRET", str(init_ctx.exception))
+                self.assertNotIn("INIT_QS", str(init_ctx.exception))
+
+            # build_opener に _SafeRedirectHandler が実際に渡されることを検証
+            fake_opener = mock.Mock()
+            fake_opener.open.return_value = _FakeResponse(b"ok", gh_url)
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ) as mock_build_opener:
+                download_ffmpeg.download(gh_url, dest, max_bytes=16)
+            self.assertEqual(mock_build_opener.call_count, 1)
+            passed_handlers = mock_build_opener.call_args[0]
+            self.assertEqual(len(passed_handlers), 1)
+            self.assertIsInstance(passed_handlers[0], download_ffmpeg._SafeRedirectHandler)
+            self.assertEqual(passed_handlers[0]._allowed_endpoints, gh_allowed)
+            self.assertEqual(dest.read_bytes(), b"ok")
+            dest.unlink()
+
+            # 最終 URL が許可ホスト外なら拒否し部分ファイルを残さない
+            fake_opener.open.return_value = _FakeResponse(
+                b"ok", "https://evil.example.com/x.zip?sig=FINAL_SECRET"
+            )
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
+                with self.assertRaises(RuntimeError) as final_ctx:
+                    download_ffmpeg.download(gh_url, dest, max_bytes=16)
+            self.assertNotIn("FINAL_SECRET", str(final_ctx.exception))
+            self.assertFalse(dest.exists())
+
+            # Content-Length 負値・上限超過を拒否し部分ファイルを残さない
+            fake_opener.open.return_value = _FakeResponse(
+                b"1234", gh_url, headers={"Content-Length": "-5"}
+            )
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
+                with self.assertRaises(RuntimeError) as neg_ctx:
+                    download_ffmpeg.download(gh_url, dest, max_bytes=16)
+            self.assertIn("negative Content-Length", str(neg_ctx.exception))
+            self.assertFalse(dest.exists())
+
+            fake_opener.open.return_value = _FakeResponse(
+                b"1234", gh_url, headers={"Content-Length": "100"}
+            )
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    download_ffmpeg.download(gh_url, dest, max_bytes=16)
+            self.assertIn("maximum allowed size", str(ctx.exception))
+            self.assertFalse(dest.exists())
+
+            # アンダースコア付き不正 Content-Length は数値解釈せず実読取上限で判定
+            fake_opener.open.return_value = _FakeResponse(
+                b"ok", gh_url, headers={"Content-Length": "1_000"}
+            )
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
+                download_ffmpeg.download(gh_url, dest, max_bytes=16)
+            self.assertEqual(dest.read_bytes(), b"ok")
+            dest.unlink()
+
+            # Content-Length 欠落時の実読取バイト超過を拒否し部分ファイルを削除
+            fake_opener.open.return_value = _FakeResponse(b"x" * 17, gh_url)
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    download_ffmpeg.download(gh_url, dest, max_bytes=16)
+            self.assertIn("maximum allowed size", str(ctx.exception))
+            self.assertFalse(dest.exists())
+
+            # 上限ちょうどは成功
+            fake_opener.open.return_value = _FakeResponse(b"y" * 16, gh_url)
+            with mock.patch.object(
+                download_ffmpeg.urllib.request, "build_opener", return_value=fake_opener
+            ):
+                download_ffmpeg.download(gh_url, dest, max_bytes=16)
+            self.assertEqual(dest.read_bytes(), b"y" * 16)
 
     def test_sc13_reuse_parent_worktree_cache(self) -> None:
         import os

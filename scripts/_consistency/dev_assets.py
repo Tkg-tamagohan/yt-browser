@@ -12,7 +12,7 @@ from .model import ERROR, Findings, ROOT, extract_section, names_in_cell, read_t
 from .rust_invariants import RustSymbolIndex, check_invariant_rust_identifiers
 
 _SKILL_PATH_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|src-tauri|crates|extension|installer)[/\\][A-Za-z0-9_.*\\/-]+)"
+    r"(?<![A-Za-z0-9_.-])((?:scripts|docs|crates|extension|installer)[/\\][A-Za-z0-9_.*\\/-]+)"
 )
 _EXTERNAL_URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 
