@@ -1826,15 +1826,150 @@ class TestDownloadFfmpeg(unittest.TestCase):
             )
         self.assertNotIn("LOOP_SECRET", str(loop_ctx.exception))
 
-        # resolve_base_url も userinfo を伏せ字化して拒否
-        with mock.patch.dict(
-            os.environ,
-            {"YTB_FFMPEG_BASE_URL": "https://user:BASE_SECRET@mirror.example.com/ffmpeg"},
-            clear=True,
+        # resolve_base_url も userinfo・@ 欠落非数値ポート・ホスト欠落・範囲外ポート・GitHub 非 443 ポートを伏せ字化して拒否
+        secret_tok = "BASE_" + "SECRET"
+        for bad_base in (
+            f"https://user:{secret_tok}@mirror.example.com/ffmpeg",
+            f"https://user:{secret_tok}/ffmpeg",
+            "https://:443/ffmpeg",
+            "https://mirror.example.com:99999/ffmpeg",
+            "https://mirror.example.com:0/ffmpeg",
+            "https://github.com:8443/ffmpeg",
+            "https://[unclosed/ffmpeg",
         ):
-            with self.assertRaises(ValueError) as base_ctx:
-                download_ffmpeg.resolve_base_url()
-            self.assertNotIn("BASE_SECRET", str(base_ctx.exception))
+            with self.subTest(bad_base=bad_base):
+                with mock.patch.dict(
+                    os.environ,
+                    {"YTB_FFMPEG_BASE_URL": bad_base},
+                    clear=True,
+                ):
+                    with self.assertRaises(ValueError) as base_ctx:
+                        download_ffmpeg.resolve_base_url()
+                    self.assertNotIn(secret_tok, str(base_ctx.exception))
+                    self.assertNotIn("Port could not be cast", str(base_ctx.exception))
+                    self.assertIsNone(base_ctx.exception.__cause__)
+                    if base_ctx.exception.__context__ is not None:
+                        self.assertTrue(base_ctx.exception.__suppress_context__)
+                    import traceback
+
+                    formatted = "".join(traceback.format_exception(base_ctx.exception))
+                    self.assertNotIn(secret_tok, formatted)
+                    self.assertNotIn("Port could not be cast", formatted)
+
+        # _parse_https_endpoint 直接呼び出しでも @ 欠落非数値ポート・ホスト欠落・範囲外ポートで秘匿値を露出しない
+        for bad_ep in (
+            f"https://user:{secret_tok}/ffmpeg",
+            "https://:443/ffmpeg",
+            "https://mirror.example.com:99999/ffmpeg",
+            "https://[unclosed/ffmpeg",
+        ):
+            with self.subTest(bad_ep=bad_ep):
+                with self.assertRaises(ValueError) as ep_ctx:
+                    download_ffmpeg._parse_https_endpoint(bad_ep)
+                self.assertNotIn(secret_tok, str(ep_ctx.exception))
+                self.assertNotIn("Port could not be cast", str(ep_ctx.exception))
+                self.assertIsNone(ep_ctx.exception.__cause__)
+                if ep_ctx.exception.__context__ is not None:
+                    self.assertTrue(ep_ctx.exception.__suppress_context__)
+                import traceback
+
+                formatted = "".join(traceback.format_exception(ep_ctx.exception))
+                self.assertNotIn(secret_tok, formatted)
+                self.assertNotIn("Port could not be cast", formatted)
+
+        # main() のダウンロードログでも _safe_url_for_log 経由の出力となること
+        key = download_ffmpeg.host_key()
+        with tempfile.TemporaryDirectory() as td:
+            wt_root = Path(td) / "wt_log"
+            wt_root.mkdir()
+            log_buf = io.StringIO()
+            with redirect_stdout(log_buf), mock.patch.object(
+                download_ffmpeg, "ROOT", wt_root
+            ), mock.patch.dict(
+                os.environ,
+                {"YTB_FFMPEG_BASE_URL": "https://mirror.example.com/ffmpeg"},
+                clear=True,
+            ), mock.patch.object(
+                download_ffmpeg, "find_common_worktree_cache", return_value=None
+            ), mock.patch.object(
+                download_ffmpeg, "download", side_effect=RuntimeError("stop")
+            ), mock.patch.object(
+                download_ffmpeg, "_safe_url_for_log", return_value="<sanitized-url>"
+            ):
+                with self.assertRaises(RuntimeError):
+                    download_ffmpeg.main([])
+            self.assertIn("[INFO] downloading <sanitized-url>", log_buf.getvalue())
+            self.assertNotIn("mirror.example.com", log_buf.getvalue())
+
+        # opener.open() / HTTPRedirectHandler.http_error_302() 経由で制御文字・空白・複数 Location を拒否し fp をクローズする
+        from email.message import Message
+        from urllib.response import addinfourl
+
+        class _ClosableBytesIO(io.BytesIO):
+            pass
+
+        orig_build_opener = urllib.request.build_opener
+
+        def _run_opener_redirect(raw_headers: list[tuple[str, str]]) -> tuple[RuntimeError | None, _ClosableBytesIO, bytes | None]:
+            resp_fp = _ClosableBytesIO(b"redirect-body")
+            calls = {"count": 0}
+
+            class _FakeHTTPSHandler(urllib.request.HTTPSHandler):
+                def https_open(self, request):  # type: ignore[no-untyped-def]
+                    calls["count"] += 1
+                    if calls["count"] == 1:
+                        hdrs = Message()
+                        for hk, hv in raw_headers:
+                            hdrs.add_header(hk, hv)
+                        redir_resp = addinfourl(resp_fp, hdrs, request.full_url, code=302)
+                        redir_resp.msg = "Found"  # type: ignore[attr-defined]
+                        return redir_resp
+                    ok_hdrs = Message()
+                    ok_resp = addinfourl(io.BytesIO(b"final-ok"), ok_hdrs, request.full_url, code=200)
+                    ok_resp.msg = "OK"  # type: ignore[attr-defined]
+                    return ok_resp
+
+            def _wrapped_build_opener(*handlers):  # type: ignore[no-untyped-def]
+                return orig_build_opener(_FakeHTTPSHandler(), *handlers)
+
+            with tempfile.TemporaryDirectory() as td_r:
+                dest_r = Path(td_r) / "redir.zip"
+                with mock.patch.object(
+                    download_ffmpeg.urllib.request, "build_opener", side_effect=_wrapped_build_opener
+                ):
+                    try:
+                        download_ffmpeg.download(gh_url, dest_r, max_bytes=64)
+                        return None, resp_fp, dest_r.read_bytes()
+                    except RuntimeError as exc:
+                        return exc, resp_fp, None
+
+        for label, bad_hdrs in (
+            ("tab_in_location", [("Location", "https://objects.githubusercontent.com/a\tb/test.zip")]),
+            ("vt_in_location", [("Location", "https://objects.githubusercontent.com/a\x0bb/test.zip")]),
+            ("space_in_location", [("Location", "https://objects.githubusercontent.com/a b/test.zip")]),
+            ("crlf_in_location", [("Location", "https://objects.githubusercontent.com/a\r\nX-Evil: 1")]),
+            ("tab_in_uri", [("URI", "https://objects.githubusercontent.com/a\tb/test.zip")]),
+            (
+                "multiple_location",
+                [
+                    ("Location", "https://objects.githubusercontent.com/first.zip"),
+                    ("Location", "https://objects.githubusercontent.com/second.zip"),
+                ],
+            ),
+            ("disallowed_host", [("Location", "https://evil.example.com/test.zip")]),
+        ):
+            with self.subTest(redirect_case=label):
+                err, fp_obj, payload = _run_opener_redirect(bad_hdrs)
+                self.assertIsNotNone(err, f"{label} が拒否されなかった")
+                self.assertIsNone(payload)
+                self.assertTrue(fp_obj.closed, f"{label} 拒否時に 30x 応答 fp がクローズされていない")
+
+        ok_err, ok_fp, ok_payload = _run_opener_redirect(
+            [("Location", "https://objects.githubusercontent.com/bucket/test.zip")]
+        )
+        self.assertIsNone(ok_err)
+        self.assertEqual(ok_payload, b"final-ok")
+        self.assertTrue(ok_fp.closed)
 
         class _FakeResponse:
             def __init__(self, payload: bytes, final_url: str, headers: dict[str, str] | None = None):

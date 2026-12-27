@@ -83,11 +83,21 @@ def resolve_base_url(tag: str | None = None) -> str:
         resolved_tag = TAG if tag is None else tag
         return f"{DEFAULT_BASE_ROOT}/{resolved_tag}"
     normalized = raw.rstrip("/")
-    parsed = urllib.parse.urlparse(normalized)
+    if _has_disallowed_url_chars(normalized):
+        raise ValueError(
+            "YTB_FFMPEG_BASE_URL must be an https:// URL without userinfo/params/query/fragment: "
+            f"{_safe_url_for_log(raw)!r}"
+        )
+    try:
+        parsed = urllib.parse.urlparse(normalized)
+    except ValueError:
+        raise ValueError(
+            "YTB_FFMPEG_BASE_URL must be an https:// URL without userinfo/params/query/fragment: "
+            f"{_safe_url_for_log(raw)!r}"
+        ) from None
     if (
         parsed.scheme != "https"
         or not parsed.netloc
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in normalized)
         or parsed.username is not None
         or parsed.password is not None
         or "?" in normalized
@@ -100,6 +110,7 @@ def resolve_base_url(tag: str | None = None) -> str:
             "YTB_FFMPEG_BASE_URL must be an https:// URL without userinfo/params/query/fragment: "
             f"{_safe_url_for_log(raw)!r}"
         )
+    _allowed_endpoints_for_url(normalized)
     return normalized
 
 
@@ -225,14 +236,36 @@ def _safe_url_for_log(url: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
+def _has_disallowed_url_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value)
+
+
+def _raw_header_values(headers: object, name: str) -> list[object]:
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        return list(values) if values else []
+    items = getattr(headers, "items", None)
+    if callable(items):
+        target = name.lower()
+        return [v for k, v in items() if isinstance(k, str) and k.lower() == target]
+    return []
+
+
 def _parse_https_endpoint(url: str) -> tuple[str, int]:
-    if not isinstance(url, str) or any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url
-    ):
+    if not isinstance(url, str) or _has_disallowed_url_chars(url):
         raise ValueError(f"invalid download URL: {_safe_url_for_log(url)!r}")
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    port = parsed.port
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        raise ValueError(f"invalid download URL: {_safe_url_for_log(url)!r}") from None
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError(f"invalid port in download URL: {_safe_url_for_log(url)!r}") from None
     if (
         parsed.scheme != "https"
         or not host
@@ -283,21 +316,40 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._redirects = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        self._redirects += 1
-        if self._redirects > self._max_redirects:
-            raise urllib.error.URLError(
-                f"too many redirects (>{self._max_redirects}): {_safe_url_for_log(newurl)}"
-            )
-        # urllib.parse.urljoin は CR/LF 等を黙って除去するため結合前に生文字列を検査する
-        if not isinstance(newurl, str) or any(
-            ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in newurl
-        ):
-            raise urllib.error.URLError(
-                f"disallowed redirect URL characters: {_safe_url_for_log(newurl)}"
-            )
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_target_url(resolved, self._allowed_endpoints)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        try:
+            self._redirects += 1
+            if self._redirects > self._max_redirects:
+                raise urllib.error.URLError(
+                    f"too many redirects (>{self._max_redirects}): {_safe_url_for_log(newurl)}"
+                )
+            # HTTPRedirectHandler.http_error_302 は redirect_request 呼び出し前に
+            # \t/\r/\n 除去や空白・制御文字の %XX エンコードを行うため生ヘッダも検証する
+            for hdr_name in ("location", "uri"):
+                raw_values = _raw_header_values(headers, hdr_name)
+                if len(raw_values) > 1:
+                    raise urllib.error.URLError(
+                        f"disallowed multiple {hdr_name} redirect headers"
+                    )
+                for raw_val in raw_values:
+                    if not isinstance(raw_val, str) or _has_disallowed_url_chars(raw_val):
+                        raise urllib.error.URLError(
+                            f"disallowed redirect URL characters: {_safe_url_for_log(raw_val) if isinstance(raw_val, str) else '<invalid-url>'}"
+                        )
+            # urllib.parse.urljoin は CR/LF 等を黙って除去するため結合前に生文字列を検査する
+            if not isinstance(newurl, str) or _has_disallowed_url_chars(newurl):
+                raise urllib.error.URLError(
+                    f"disallowed redirect URL characters: {_safe_url_for_log(newurl)}"
+                )
+            resolved = urllib.parse.urljoin(req.full_url, newurl)
+            _validate_target_url(resolved, self._allowed_endpoints)
+            return super().redirect_request(req, fp, code, msg, headers, resolved)
+        except Exception:
+            if fp is not None and hasattr(fp, "close"):
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            raise
 
 
 def download(url: str, target: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
@@ -484,7 +536,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with tempfile.TemporaryDirectory(prefix="ytb-ffmpeg-") as temp:
                 temp_dir = Path(temp)
                 archive = temp_dir / asset["name"]
-                print(f"[INFO] downloading {url}")
+                print(f"[INFO] downloading {_safe_url_for_log(url)}")
                 download(url, archive)
                 actual = sha256_file(archive)
                 if actual != asset["sha256"]:
@@ -502,7 +554,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest = {
         "ffmpeg_series": "9.1",
         "release_tag": TAG,
-        "asset_url": url,
+        "asset_url": _safe_url_for_log(url),
         "sha256": asset["sha256"],
         "install_root": str(target),
         **inspection,
