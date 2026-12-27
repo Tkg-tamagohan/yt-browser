@@ -19,7 +19,7 @@ use crate::components::scrollbar::AutoScrollBind;
 use crate::components::video_actions::compact_action_chip;
 use crate::components::video_row::ActionsPlacement;
 use crate::i18n::{t, Language};
-use crate::logic::library::{normalize_library_search_query, LibraryTab};
+use crate::logic::library::{normalize_library_search_query, LibraryServiceFilter, LibraryTab};
 use crate::theme::{Density, Theme};
 
 pub use playlists::{render_library_playlist_item_row, render_library_playlist_load_more_row};
@@ -176,6 +176,7 @@ pub fn library_playlist_row_height(pane_width: f32, density: Density) -> f32 {
 /// ライブラリ画面のイベントコールバック型エイリアス群。
 pub type LibraryClickCb = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type LibraryTabCb = Rc<dyn Fn(LibraryTab, &mut Window, &mut App)>;
+pub type LibraryServiceCb = Rc<dyn Fn(LibraryServiceFilter, &mut Window, &mut App)>;
 pub type LibraryPlayCb = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
 pub type LibraryVideoIdCb = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type LibraryPlaylistIdCb = Rc<dyn Fn(i64, &mut Window, &mut App)>;
@@ -262,6 +263,7 @@ pub struct LibraryRowCallbacks {
 /// ライブラリページ外枠のコールバック束。
 pub struct LibraryPageCallbacks {
     pub on_select_tab: LibraryTabCb,
+    pub on_select_service: LibraryServiceCb,
     pub on_history_load_more: LibraryClickCb,
     pub on_stats_reload: LibraryClickCb,
     pub stats_autoscroll: Option<AutoScrollBind>,
@@ -331,6 +333,22 @@ pub fn render_library_page(
                 }),
         );
     }
+
+    let mut service_chips = div().flex().items_center().gap_1().ml_auto();
+    for &svc in LibraryServiceFilter::ALL {
+        let active = state.session.service_filter == svc;
+        let on_svc = Rc::clone(&callbacks.on_select_service);
+        service_chips = service_chips.child(compact_action_chip(
+            SharedString::from(format!("ytb-lib-svc-{}", svc as usize)),
+            t(lang, svc.label_key()),
+            active,
+            false,
+            false,
+            theme,
+            move |_, win, cx| on_svc(svc, win, cx),
+        ));
+    }
+    tab_bar = tab_bar.child(service_chips);
 
     let tab_body: AnyElement = match state.session.active_tab {
         LibraryTab::History => {

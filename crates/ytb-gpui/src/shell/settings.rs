@@ -1343,6 +1343,111 @@ impl ShellView {
         .detach();
     }
 
+    fn settings_twitch_import_follows(&mut self, cx: &mut Context<Self>) {
+        if self.settings.twitch_importing_follows || self.settings.twitch_signing_out {
+            return;
+        }
+        self.settings.twitch_importing_follows = true;
+        cx.notify();
+
+        let db = self.db.clone();
+        let session = std::sync::Arc::clone(&self.twitch_session);
+        let poller = std::sync::Arc::clone(&self.feed_poller);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::twitch::twitch_import_followed_channels(
+                        &db,
+                        session.as_ref(),
+                        None,
+                        &poller,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.settings.twitch_importing_follows = false;
+                match res {
+                    Ok(Ok(out)) => {
+                        if out.imported > 0 {
+                            view.feed_refresh_meta(cx);
+                            view.feed_load_items(cx);
+                        }
+                        let total = out.total_followed.to_string();
+                        let imported = out.imported.to_string();
+                        let skipped = out.skipped_existing.to_string();
+                        if out.imported == 0 && !out.truncated {
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.twitch.importFollowsEmpty",
+                                    &[("skipped", &skipped)],
+                                ),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        } else if out.truncated {
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.twitch.importFollowsTruncated",
+                                    &[
+                                        ("total", &total),
+                                        ("imported", &imported),
+                                        ("skipped", &skipped),
+                                    ],
+                                ),
+                                ToastKind::Warn,
+                                cx,
+                            );
+                        } else {
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.twitch.importFollowsDone",
+                                    &[
+                                        ("total", &total),
+                                        ("imported", &imported),
+                                        ("skipped", &skipped),
+                                    ],
+                                ),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.importFollowsFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.importFollowsFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// `/settings` タブ本体を描画する。
     /// 設定画面のセクション一覧スクロールハンドルを再生成し、自動スクロールを解除する。
     pub(in crate::shell) fn reset_settings_scroll(&mut self, cx: &mut Context<Self>) {
@@ -1593,6 +1698,9 @@ impl ShellView {
                 this.settings_twitch_open_verification(cx)
             }),
             on_twitch_sign_out: mk_unit(|this, _, cx| this.settings_twitch_sign_out(cx)),
+            on_twitch_import_follows: mk_unit(|this, _, cx| {
+                this.settings_twitch_import_follows(cx)
+            }),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
             on_install_managed_tool: Rc::new(move |tool, _, cx| {
                 e_install_tool.update(cx, |this, cx| this.start_managed_tool_install(tool, cx));

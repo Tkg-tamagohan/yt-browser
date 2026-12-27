@@ -603,6 +603,120 @@ pub async fn twitch_sign_out(
     Ok((final_status, revoke_warning))
 }
 
+/// フォロー中 Twitch チャンネルの一括取り込み結果（Issue #675）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowedImportOutcome {
+    pub total_followed: usize,
+    pub imported: usize,
+    pub skipped_existing: usize,
+    pub truncated: bool,
+}
+
+/// 認証済みユーザーのフォロー中 Twitch チャンネルを一括購読する（Issue #675）。
+/// 既存購読は上書きスキップし、新規分のみ `/users` でアイコンを補完して `tw:u:<id>` + `handle` 登録する。
+pub async fn twitch_import_followed_channels(
+    db: &Db,
+    session: &crate::twitch_session::TwitchHelixSession,
+    category_id: Option<i64>,
+    feed_poller: &crate::feed::FeedPoller,
+) -> Result<FollowedImportOutcome, WorkflowError> {
+    let followed = session
+        .call_with_user_and_refresh(|helix, auth, user_id| async move {
+            helix
+                .get_followed_channels(
+                    &auth,
+                    &user_id,
+                    crate::twitch::helix::DEFAULT_MAX_FOLLOW_PAGES,
+                )
+                .await
+        })
+        .await?;
+    let total_followed = followed.channels.len();
+    let truncated = followed.truncated;
+
+    let existing_ids: std::collections::HashSet<String> = run_db(db, |db| {
+        Ok(db
+            .channel_list()?
+            .into_iter()
+            .map(|c| c.channel_id)
+            .collect())
+    })
+    .await?;
+
+    let to_import: Vec<_> = followed
+        .channels
+        .into_iter()
+        .filter(|ch| !existing_ids.contains(&ch.channel_key().to_string()))
+        .collect();
+    let skipped_existing = total_followed.saturating_sub(to_import.len());
+    if to_import.is_empty() {
+        return Ok(FollowedImportOutcome {
+            total_followed,
+            imported: 0,
+            skipped_existing,
+            truncated,
+        });
+    }
+
+    let ids: Vec<String> = to_import.iter().map(|c| c.broadcaster_id.clone()).collect();
+    let profile_map: std::collections::HashMap<String, Option<String>> = session
+        .call_with_refresh(|helix, auth| {
+            let list = ids.clone();
+            async move {
+                let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+                helix.get_users_by_ids(&auth, &refs).await
+            }
+        })
+        .await
+        .map(|users| {
+            users
+                .into_iter()
+                .map(|u| (u.id, u.profile_image_url))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let imported = run_db(db, move |db| {
+        let mut count = 0usize;
+        for ch in to_import {
+            let ch_key = ch.channel_key().to_string();
+            let thumb = profile_map
+                .get(&ch.broadcaster_id)
+                .and_then(Option::as_deref);
+            let title = if ch.broadcaster_name.trim().is_empty() {
+                &ch.broadcaster_login
+            } else {
+                &ch.broadcaster_name
+            };
+            db.feed_subscribe_with_handle(
+                &crate::db::SubscribeArgs {
+                    channel_id: &ch_key,
+                    title,
+                    thumbnail_url: thumb,
+                    category_id,
+                    entries: &[],
+                    etag: None,
+                    last_modified: None,
+                },
+                Some(&ch.broadcaster_login),
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    })
+    .await?;
+
+    if imported > 0 {
+        feed_poller.wake_twitch_now();
+    }
+    Ok(FollowedImportOutcome {
+        total_followed,
+        imported,
+        skipped_existing,
+        truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};

@@ -4,9 +4,11 @@ use crate::db::Db;
 use crate::innertube::InnerTube;
 use crate::livewait::{classify_broadcast, emit_changed, epoch_ms, LiveWaitPoller, WaitBroadcast};
 use crate::model::{
-    service_kind_for_media_id, BroadcastStatus, LiveWait, LiveWaitAddOutcome, ServiceKind, VideoRef,
+    service_kind_for_media_id, BroadcastStatus, LiveWait, LiveWaitAddOutcome, MediaId, ServiceKind,
+    VideoRef,
 };
 use crate::ports::EventSink;
+use crate::twitch_session::TwitchHelixSession;
 use crate::ytapi::{QuotaBucket, YtApi};
 
 use super::{parse_video_id, run_db, WorkflowError};
@@ -48,8 +50,7 @@ pub async fn resolve_live_wait_candidate(
     Ok((status, meta))
 }
 
-/// `live_wait_add`（仕様決定 BT(1)・ED）。
-/// 登録前に放送状態を確認し、開始前（ロビー）のものだけを `Added` として登録する。
+/// `live_wait_add`（Twitch 未注入時の互換ラッパ）。
 pub async fn live_wait_add(
     video: VideoRef,
     db: &Db,
@@ -58,12 +59,23 @@ pub async fn live_wait_add(
     poller: &LiveWaitPoller,
     event_sink: &dyn EventSink,
 ) -> Result<LiveWaitAddOutcome, WorkflowError> {
+    live_wait_add_with_twitch(video, db, ytapi, innertube, poller, event_sink, None).await
+}
+
+/// `live_wait_add_with_twitch`（仕様決定 BT(1)・ED、Issue #675）。
+/// YouTube の開始前枠に加え、Twitch チャンネル（`tw:live:<login>` / チャンネル URL）の
+/// 配信開始待機を Helix `/users`・`/streams` 経由で受理する。
+#[allow(clippy::too_many_arguments)]
+pub async fn live_wait_add_with_twitch(
+    video: VideoRef,
+    db: &Db,
+    ytapi: &YtApi,
+    innertube: &InnerTube,
+    poller: &LiveWaitPoller,
+    event_sink: &dyn EventSink,
+    twitch: Option<&TwitchHelixSession>,
+) -> Result<LiveWaitAddOutcome, WorkflowError> {
     let video_id = parse_video_id(&video.video_id)?;
-    if service_kind_for_media_id(&video_id) != Some(ServiceKind::YouTube) {
-        return Err(WorkflowError::invalid_input(
-            "YouTube 以外のライブ待機は未対応です",
-        ));
-    }
     let too_long =
         |s: &Option<String>| s.as_deref().unwrap_or("").chars().count() > MAX_WAIT_TEXT_LEN;
     if video.title.chars().count() > MAX_WAIT_TEXT_LEN
@@ -72,6 +84,69 @@ pub async fn live_wait_add(
         || too_long(&video.thumbnail_url)
     {
         return Err(WorkflowError::invalid_input("待機項目の文字列が長すぎます"));
+    }
+
+    if let Some(MediaId::TwitchLive(login)) = MediaId::parse(&video_id) {
+        let vid_check = video_id.clone();
+        if run_db(db, move |db| Ok(db.live_wait_get(&vid_check)?.is_some())).await? {
+            return Ok(LiveWaitAddOutcome::Duplicate);
+        }
+        let session = twitch.ok_or_else(|| {
+            WorkflowError::invalid_input(
+                "Twitch 配信開始待機には、設定画面の「外部サービス連携（Twitch）」からアカウントを接続してください",
+            )
+        })?;
+        let users = session
+            .call_with_refresh(|helix, auth| {
+                let l = login.clone();
+                async move { helix.get_users_by_logins(&auth, &[&l]).await }
+            })
+            .await?;
+        let Some(user) = users.into_iter().next() else {
+            return Err(WorkflowError::invalid_input(
+                "指定された Twitch チャンネルが見つかりません",
+            ));
+        };
+        let streams = session
+            .call_with_refresh(|helix, auth| {
+                let uid = user.id.clone();
+                async move { helix.get_streams_by_user_ids(&auth, &[&uid]).await }
+            })
+            .await?;
+        if streams.iter().any(|s| s.is_live()) {
+            return Ok(LiveWaitAddOutcome::Live);
+        }
+        let title = {
+            let trimmed = video.title.trim();
+            if trimmed.is_empty() {
+                user.display_name.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let entry = LiveWait {
+            video_id: video_id.clone(),
+            title,
+            channel_id: Some(user.channel_key().to_string()),
+            channel_title: Some(user.display_name),
+            thumbnail_url: video.thumbnail_url.or(user.profile_image_url),
+            scheduled_start_ms: None,
+            registered_ms: epoch_ms(),
+        };
+        if !run_db(db, move |db| Ok(db.live_wait_insert(&entry)?)).await? {
+            return Ok(LiveWaitAddOutcome::Duplicate);
+        }
+        emit_changed(event_sink, Some(&video_id));
+        poller.wake_now();
+        return Ok(LiveWaitAddOutcome::Added {
+            scheduled_start_ms: None,
+        });
+    }
+
+    if service_kind_for_media_id(&video_id) != Some(ServiceKind::YouTube) {
+        return Err(WorkflowError::invalid_input(
+            "Twitch VOD・クリップはライブ待機に対応していません（チャンネル URL または tw:live:<login> を指定してください）",
+        ));
     }
     // 重複抑止は外部確認より先に判定する（確認不要なので通信を省く）
     let vid_check = video_id.clone();
@@ -281,6 +356,174 @@ mod tests {
         }
 
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    /// WFL-03: Twitch 認証済みセッションでは `live_wait_add_with_twitch` がオフライン枠を登録し、
+    /// `LiveWaitPoller` の Helix 巡回で配信開始を検知して解除する（VOD・クリップは引き続き拒否）。
+    #[tokio::test]
+    async fn wfl_03_twitch_live_wait_add_and_poll_transition() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use crate::twitch::auth::{
+            now_utc_epoch_sec, TwitchAuthClient, TwitchEndpoints, SETTING_TWITCH_ACCESS_TOKEN,
+            SETTING_TWITCH_CLIENT_ID, SETTING_TWITCH_REFRESH_TOKEN,
+            SETTING_TWITCH_TOKEN_EXPIRES_AT, SETTING_TWITCH_USER_ID, SETTING_TWITCH_USER_LOGIN,
+        };
+        use crate::twitch::helix::TwitchHelixClient;
+        use crate::twitch_session::TwitchHelixSession;
+
+        let is_live = Arc::new(AtomicBool::new(false));
+        let is_live_srv = Arc::clone(&is_live);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /users") {
+                    serde_json::json!({
+                        "data": [{
+                            "id": "37402112",
+                            "login": "shroud",
+                            "display_name": "Shroud",
+                            "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/shroud.png"
+                        }]
+                    })
+                    .to_string()
+                } else if is_live_srv.load(Ordering::SeqCst) {
+                    serde_json::json!({
+                        "data": [{
+                            "id": "9001",
+                            "user_id": "37402112",
+                            "user_login": "shroud",
+                            "user_name": "Shroud",
+                            "type": "live",
+                            "title": "Started!",
+                            "started_at": "2026-12-27T01:00:00Z"
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({ "data": [] }).to_string()
+                };
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(wire.as_bytes()).await;
+            }
+        });
+
+        let db = Db::connect_in_memory().unwrap();
+        let cid = format!("{}{}", "cid_", "lw03");
+        let tok = format!("{}{}", "at_", "lw03");
+        let rt = format!("{}{}", "rt_", "lw03");
+        let exp = (now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (SETTING_TWITCH_USER_ID, "100"),
+            (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .unwrap();
+
+        crate::util::http::ensure_rustls_provider();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+        let auth_client = TwitchAuthClient::with_endpoints(
+            client.clone(),
+            TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix_client = TwitchHelixClient::with_base_url_and_config(
+            client,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let events = Arc::new(crate::ports::NoopEventSink);
+        let session =
+            TwitchHelixSession::new(db.clone(), auth_client, helix_client, events.clone());
+        let ytapi = Arc::new(YtApi::with_test_base_url(
+            None,
+            "http://127.0.0.1:1".to_string(),
+        ));
+        let tube = Arc::new(InnerTube::with_test_urls(
+            "http://127.0.0.1:1/watch".to_string(),
+            "http://127.0.0.1:1/api".to_string(),
+            Duration::from_secs(1),
+        ));
+        let poller = LiveWaitPoller::new_test(db.clone(), ytapi.clone(), tube.clone());
+        poller.set_twitch_session(Arc::clone(&session));
+
+        let outcome = live_wait_add_with_twitch(
+            VideoRef {
+                video_id: "https://www.twitch.tv/Shroud".to_string(),
+                title: String::new(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            },
+            &db,
+            &ytapi,
+            &tube,
+            &poller,
+            events.as_ref(),
+            Some(session.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            LiveWaitAddOutcome::Added {
+                scheduled_start_ms: None
+            }
+        ));
+        assert!(db.live_wait_get("tw:live:shroud").unwrap().is_some());
+
+        // 配信開始後はポーラー巡回で解除される（通知モードで player 不要）
+        db.setting_set("live_wait.action", "notify").unwrap();
+        is_live.store(true, Ordering::SeqCst);
+        poller.poll_due().await;
+        assert!(db.live_wait_get("tw:live:shroud").unwrap().is_none());
+
+        // 既に配信中なら Live を返す
+        let outcome_live = live_wait_add_with_twitch(
+            VideoRef {
+                video_id: "tw:live:shroud".to_string(),
+                title: String::new(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+            },
+            &db,
+            &ytapi,
+            &tube,
+            &poller,
+            events.as_ref(),
+            Some(session.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome_live, LiveWaitAddOutcome::Live));
+
         srv.abort();
     }
 }

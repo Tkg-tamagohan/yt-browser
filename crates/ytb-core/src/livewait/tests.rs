@@ -688,6 +688,7 @@ fn new_test_poller_with_events(
         players: None,
         ytapi,
         innertube: tube,
+        twitch: std::sync::OnceLock::new(),
         sched: Mutex::new(HashMap::new()),
         wake: Notify::new(),
         test_skip_network: false,

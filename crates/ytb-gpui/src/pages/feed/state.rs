@@ -14,7 +14,7 @@ use crate::logic::feed::{
     build_feed_display_rows, can_load_more_feed, channel_matches_category_filter, feed_filter_key,
     fmt_published_date_time, mark_feed_item_read, merge_feed_load_more, merge_feed_reload,
     ChannelCategoryQueue, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams, FeedReloadParams,
-    PrefetchGuard,
+    FeedServiceFilter, PrefetchGuard,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::Theme;
@@ -282,6 +282,7 @@ pub struct FeedPageState {
     /// `None` = すべて / `Some(0)` = 未分類 / `Some(id)` = カテゴリ ID。
     pub filter_cat: Option<i64>,
     pub filter_kind: FeedKindFilter,
+    pub filter_service: FeedServiceFilter,
     /// 登録チャンネル一覧の表示用カテゴリ絞込（`None` = すべて / `Some(0)` = 未分類 / `Some(id)`）。
     pub chan_cat_filter: Option<i64>,
     pub group_by_channel: bool,
@@ -366,6 +367,7 @@ impl FeedPageState {
             unread_only: true,
             filter_cat: None,
             filter_kind: FeedKindFilter::All,
+            filter_service: FeedServiceFilter::All,
             chan_cat_filter: None,
             group_by_channel: false,
             filter_channel: None,
@@ -419,6 +421,7 @@ impl FeedPageState {
             kind: self.filter_kind.as_api_str().map(str::to_string),
             cursor,
             channel_id: self.filter_channel.as_ref().map(|c| c.channel_id.clone()),
+            service: self.filter_service.as_api_str().map(str::to_string),
         }
     }
 
@@ -429,6 +432,7 @@ impl FeedPageState {
             self.filter_cat,
             self.filter_kind,
             self.filter_channel.as_ref().map(|c| c.channel_id.as_str()),
+            self.filter_service,
         )
     }
 

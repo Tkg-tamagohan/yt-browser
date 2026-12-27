@@ -275,6 +275,33 @@ impl fmt::Display for ChannelKey {
     }
 }
 
+/// Twitch チャンネル購読入力の解析結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwitchChannelRef {
+    UserId(String),
+    Login(String),
+}
+
+/// チャンネル購読入力（`tw:u:<id>` / `tw:l:<login>` / Twitch チャンネル URL）を解析する。
+/// VOD / クリップ URL はチャンネルではないため `None` を返す。
+pub fn parse_twitch_channel_ref(input: &str) -> Option<TwitchChannelRef> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(uid) = trimmed.strip_prefix("tw:u:") {
+        return is_valid_twitch_vod_id(uid).then(|| TwitchChannelRef::UserId(uid.to_string()));
+    }
+    if let Some(login) = trimmed.strip_prefix("tw:l:") {
+        let lower = login.to_ascii_lowercase();
+        return is_valid_twitch_login(&lower).then_some(TwitchChannelRef::Login(lower));
+    }
+    match parse_twitch_url(trimmed)? {
+        MediaId::TwitchLive(login) => Some(TwitchChannelRef::Login(login)),
+        MediaId::YouTube(_) | MediaId::TwitchVod(_) | MediaId::TwitchClip(_) => None,
+    }
+}
+
 /// 文字列が有効なマルチサービスメディア ID か判定する。
 pub fn is_valid_media_id(s: &str) -> bool {
     MediaId::parse(s).is_some()

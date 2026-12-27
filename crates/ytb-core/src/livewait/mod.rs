@@ -189,6 +189,7 @@ pub struct LiveWaitPoller {
     players: Option<Arc<PlayerManager>>,
     ytapi: Arc<YtApi>,
     innertube: Arc<InnerTube>,
+    twitch: std::sync::OnceLock<Arc<crate::twitch_session::TwitchHelixSession>>,
     /// video_id → 次回ポーリング予定と失敗回数。
     sched: Mutex<HashMap<String, WaitSchedule>>,
     /// 新規登録時に即時巡回を起こすための通知。
@@ -219,6 +220,7 @@ impl LiveWaitPoller {
             players: Some(players),
             ytapi,
             innertube,
+            twitch: std::sync::OnceLock::new(),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             #[cfg(test)]
@@ -242,6 +244,7 @@ impl LiveWaitPoller {
             players: None,
             ytapi,
             innertube,
+            twitch: std::sync::OnceLock::new(),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_network: false,
@@ -264,6 +267,7 @@ impl LiveWaitPoller {
             players: None,
             ytapi,
             innertube,
+            twitch: std::sync::OnceLock::new(),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_network: true,
@@ -272,6 +276,11 @@ impl LiveWaitPoller {
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Twitch Helix 認証セッションを注入する（`C-07` 遵守のため上位層から設定）。
+    pub fn set_twitch_session(&self, session: Arc<crate::twitch_session::TwitchHelixSession>) {
+        let _ = self.twitch.set(session);
     }
 
     fn emit_changed_opt(&self, video_id: Option<&str>) {
@@ -403,7 +412,7 @@ impl LiveWaitPoller {
     }
 
     /// 期限の来た項目をすべて処理する。
-    async fn poll_due(&self) {
+    pub(crate) async fn poll_due(&self) {
         let waits = match self.db.live_wait_list() {
             Ok(w) => w,
             Err(e) => {
@@ -455,7 +464,17 @@ impl LiveWaitPoller {
             return;
         }
 
-        for chunk in active_due.chunks(VIDEOS_BATCH_MAX) {
+        let (yt_due, tw_due): (Vec<LiveWait>, Vec<LiveWait>) =
+            active_due.into_iter().partition(|w| {
+                crate::model::service_kind_for_media_id(&w.video_id)
+                    != Some(crate::model::ServiceKind::Twitch)
+            });
+
+        if !tw_due.is_empty() {
+            self.poll_twitch_due(&tw_due).await;
+        }
+
+        for chunk in yt_due.chunks(VIDEOS_BATCH_MAX) {
             if self.ytapi.can_use(QuotaBucket::Shared) {
                 let ids: Vec<&str> = chunk.iter().map(|w| w.video_id.as_str()).collect();
                 match self.ytapi.videos_list(&ids).await {
@@ -495,6 +514,92 @@ impl LiveWaitPoller {
                 }
             }
             self.poll_chunk_innertube(chunk).await;
+        }
+    }
+
+    async fn poll_twitch_due(&self, waits: &[LiveWait]) {
+        let Some(session) = self.twitch.get() else {
+            for wait in waits {
+                self.reschedule(&wait.video_id, POLL_BASE_MS);
+            }
+            return;
+        };
+        let logins: Vec<String> = waits
+            .iter()
+            .filter_map(|w| match crate::model::MediaId::parse(&w.video_id) {
+                Some(crate::model::MediaId::TwitchLive(login)) => Some(login),
+                _ => None,
+            })
+            .collect();
+        if logins.is_empty() {
+            for wait in waits {
+                self.reschedule(&wait.video_id, POLL_BASE_MS);
+            }
+            return;
+        }
+
+        let res = session
+            .call_with_refresh(|helix, auth| {
+                let list = logins.clone();
+                async move {
+                    let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+                    helix.get_streams_by_user_logins(&auth, &refs).await
+                }
+            })
+            .await;
+
+        match res {
+            Ok(streams) => {
+                let live_logins: std::collections::HashSet<String> = streams
+                    .into_iter()
+                    .filter(|s| s.is_live())
+                    .map(|s| s.user_login)
+                    .collect();
+                for wait in waits {
+                    if !self.ensure_wait_exists(&wait.video_id) {
+                        continue;
+                    }
+                    let is_live = match crate::model::MediaId::parse(&wait.video_id) {
+                        Some(crate::model::MediaId::TwitchLive(login)) => {
+                            live_logins.contains(&login)
+                        }
+                        _ => false,
+                    };
+                    self.after_success(wait);
+                    if is_live {
+                        self.on_live(wait).await;
+                    } else {
+                        self.reschedule(&wait.video_id, POLL_BASE_MS);
+                    }
+                }
+            }
+            Err(err) => {
+                use crate::twitch::helix::HelixError;
+                use crate::twitch_session::TwitchSessionError;
+                let delay_ms = match &err {
+                    TwitchSessionError::Helix(
+                        HelixError::RateLimited { retry_after_secs }
+                        | HelixError::CircuitOpen { retry_after_secs },
+                    ) => (*retry_after_secs as i64)
+                        .saturating_mul(1000)
+                        .max(POLL_SHORT_MS),
+                    _ if err.is_auth_unavailable() => POLL_BASE_MS,
+                    _ => POLL_BASE_MS,
+                };
+                if err.is_auth_unavailable() {
+                    tracing::info!(error = %err, "Twitch 未接続のためライブ待機確認を先送り");
+                    for wait in waits {
+                        self.reschedule(&wait.video_id, delay_ms);
+                    }
+                } else {
+                    for wait in waits {
+                        self.after_failure(wait, err.to_string());
+                        if delay_ms > POLL_BASE_MS {
+                            self.reschedule(&wait.video_id, delay_ms);
+                        }
+                    }
+                }
+            }
         }
     }
 

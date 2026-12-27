@@ -22,9 +22,9 @@ pub use parse::{
 pub use parse::{is_video_id, MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN};
 pub use service::{
     is_allowed_thumbnail_url, is_twitch_fallback_title, is_valid_channel_key, is_valid_media_id,
-    parse_start_seconds, parse_twitch_start_seconds, parse_twitch_url,
+    parse_start_seconds, parse_twitch_channel_ref, parse_twitch_start_seconds, parse_twitch_url,
     sanitize_media_title_for_video, service_kind_for_media_id, supports_live_chat,
-    watch_url_for_id, ChannelKey, MediaId, ServiceCapabilities, ServiceKind,
+    watch_url_for_id, ChannelKey, MediaId, ServiceCapabilities, ServiceKind, TwitchChannelRef,
     MAX_TWITCH_CLIP_SLUG_LEN, MAX_TWITCH_LOGIN_LEN, MAX_TWITCH_NUMERIC_ID_LEN,
 };
 
@@ -296,6 +296,9 @@ pub struct Channel {
     pub category_id: Option<i64>,
     pub subscribed_at: String,
     pub last_polled_at: Option<String>,
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 /// `categories` テーブルの 1 行（設計書 §8）。
@@ -342,6 +345,8 @@ pub struct FeedFilter {
     pub cursor: Option<FeedCursor>,
     /// チャンネルで絞る（1 件指定、FR-21・仕様決定 AN）。
     pub channel_id: Option<String>,
+    /// サービス種別（"youtube" | "twitch"）で絞る。`None` は全サービス表示。
+    pub service: Option<String>,
 }
 
 /// `feed_backfill` の戻り値（FR-21・FR-55、仕様決定 AN・CF）。

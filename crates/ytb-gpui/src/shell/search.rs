@@ -344,6 +344,7 @@ impl ShellView {
         let poller = Arc::clone(&self.feed_poller);
         let ytapi = Arc::clone(&self.ytapi);
         let resolver = self.ytdlp_resolver.clone();
+        let twitch = Arc::clone(&self.twitch_session);
         let rt = self.rt_handle.clone();
         let raw_input = key.clone();
         cx.notify();
@@ -351,8 +352,14 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let sub = workflow::channel::subscribe_channel(
-                        &raw_input, None, &db, &poller, &ytapi, &resolver,
+                    let sub = workflow::channel::subscribe_channel_with_twitch(
+                        &raw_input,
+                        None,
+                        &db,
+                        &poller,
+                        &ytapi,
+                        &resolver,
+                        Some(twitch.as_ref()),
                     )
                     .await?;
                     Ok::<_, workflow::WorkflowError>(sub.channel)

@@ -364,7 +364,13 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     // ---- Subscription feed `/feed` (Phase 4-4) ----
     ("feed.title", "Subscription feed"),
     ("feed.subscribe.title", "Subscribe to a channel"),
-    ("feed.subscribe.placeholder", "Channel ID (UC...) / URL / @handle"),
+    (
+        "feed.subscribe.placeholder",
+        "Channel ID (UC...) / @handle / YouTube or Twitch URL",
+    ),
+    ("feed.filters.serviceAll", "All"),
+    ("feed.filters.serviceYoutube", "YouTube"),
+    ("feed.filters.serviceTwitch", "Twitch"),
     ("feed.subscribe.button", "Subscribe"),
     ("feed.subscribed", "Subscribed to {title}"),
     ("feed.subscribeFailed", "Subscribe failed: {message}"),
@@ -951,6 +957,24 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     (
         "settings.twitch.unreadableKeyLabel",
         "Saved {key} could not be decrypted. The original ciphertext is preserved",
+    ),
+    ("settings.twitch.importFollows", "Import followed channels"),
+    ("settings.twitch.importingFollows", "Importing…"),
+    (
+        "settings.twitch.importFollowsDone",
+        "Imported {imported} of {total} followed channels ({skipped} already subscribed)",
+    ),
+    (
+        "settings.twitch.importFollowsTruncated",
+        "Imported {imported} of {total} followed channels ({skipped} already subscribed; truncated at page cap)",
+    ),
+    (
+        "settings.twitch.importFollowsEmpty",
+        "No new followed channels to import ({skipped} already subscribed)",
+    ),
+    (
+        "settings.twitch.importFollowsFailed",
+        "Failed to import followed channels: {message}",
     ),
     ("settings.diag.title", "Diagnostics"),
     ("settings.notices.title", "Notification history"),

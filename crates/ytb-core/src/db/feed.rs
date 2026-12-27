@@ -1,10 +1,16 @@
 //! videos テーブルのフィード投入・一覧・既読管理と、公開 API 型。
 
 pub(crate) use super::feed_sql::{
-    feed_list_broadcast_sql_with_desc, feed_list_filtered_sql_with_desc, BroadcastQueryState,
+    feed_list_broadcast_sql_with_desc, feed_list_filtered_sql_with_desc, feed_sql_with_service,
+    BroadcastQueryState,
 };
+use rusqlite::OptionalExtension;
+
 use super::*;
-use crate::model::{Category, Channel, FeedFilter, FeedItem, Playlist};
+use crate::model::{
+    service_kind_for_media_id, Category, Channel, ChannelKey, FeedFilter, FeedItem, Playlist,
+    ServiceKind,
+};
 
 /// フィード一覧の表示件数上限（設計書 §3.1 の LIMIT 500）。
 /// NG フィルタで抜けた分は後続行で埋めるため、走査は述語適合がこの件数に
@@ -91,12 +97,72 @@ fn days_cutoff_iso(days: Option<u32>) -> Option<String> {
     Some(crate::util::iso_utc(cutoff_ms))
 }
 
-fn query_feed_rows<'stmt>(
-    stmt: &'stmt mut rusqlite::CachedStatement<'_>,
+/// `twitch_sync_streams` の 1 配信エントリ。
+#[derive(Debug, Clone)]
+pub struct TwitchLiveEntry<'a> {
+    pub video_id: &'a str,
+    pub channel_id: &'a str,
+    pub channel_title: &'a str,
+    pub title: &'a str,
+    pub thumbnail_url: Option<&'a str>,
+    pub published_at: Option<&'a str>,
+    pub broadcast_start_ms: Option<i64>,
+}
+
+/// `twitch_sync_streams` のコミット結果。
+#[derive(Debug, Clone, Default)]
+pub struct TwitchStreamSyncOutcome {
+    pub inserted: usize,
+    pub state_changed: usize,
+    pub ended_channel_ids: Vec<String>,
+    pub new_live_video_ids: Vec<String>,
+}
+
+impl TwitchStreamSyncOutcome {
+    pub fn touched(&self) -> bool {
+        self.inserted + self.state_changed > 0
+    }
+}
+
+fn normalized_service_filter(raw: Option<&str>) -> Option<Result<&'static str, ()>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case("youtube") => Some(Ok("youtube")),
+        Some(s) if s.eq_ignore_ascii_case("twitch") => Some(Ok("twitch")),
+        Some(_) => Some(Err(())),
+    }
+}
+
+fn service_for_video_id(video_id: &str) -> &'static str {
+    service_kind_for_media_id(video_id)
+        .unwrap_or(ServiceKind::YouTube)
+        .as_str()
+}
+
+fn service_for_channel_id(channel_id: &str) -> &'static str {
+    ChannelKey::parse(channel_id)
+        .map(|k| k.service())
+        .unwrap_or(ServiceKind::YouTube)
+        .as_str()
+}
+
+fn query_feed_rows_with_stmt<'stmt>(
+    stmt: &'stmt mut rusqlite::Statement<'_>,
     q: &FeedQuery<'_>,
+    service: Option<&str>,
 ) -> Result<rusqlite::Rows<'stmt>, DbError> {
-    let rows = match q.filter.channel_id.as_deref() {
-        Some(channel_id) => stmt.query(rusqlite::params![
+    let rows = match (q.filter.channel_id.as_deref(), service) {
+        (Some(channel_id), Some(svc)) => stmt.query(rusqlite::params![
+            q.filter.category_id,
+            q.days_cutoff,
+            q.filter.kind,
+            q.show_shorts as i64,
+            q.cursor.and_then(|c| c.published_at.as_deref()),
+            q.cursor.map(|c| c.video_id.as_str()),
+            channel_id,
+            svc,
+        ])?,
+        (Some(channel_id), None) => stmt.query(rusqlite::params![
             q.filter.category_id,
             q.days_cutoff,
             q.filter.kind,
@@ -105,7 +171,16 @@ fn query_feed_rows<'stmt>(
             q.cursor.map(|c| c.video_id.as_str()),
             channel_id,
         ])?,
-        None => stmt.query(rusqlite::params![
+        (None, Some(svc)) => stmt.query(rusqlite::params![
+            q.filter.category_id,
+            q.days_cutoff,
+            q.filter.kind,
+            q.show_shorts as i64,
+            q.cursor.and_then(|c| c.published_at.as_deref()),
+            q.cursor.map(|c| c.video_id.as_str()),
+            svc,
+        ])?,
+        (None, None) => stmt.query(rusqlite::params![
             q.filter.category_id,
             q.days_cutoff,
             q.filter.kind,
@@ -139,23 +214,34 @@ fn row_to_feed_item_base(
 fn collect_feed_rows(
     conn: &rusqlite::Connection,
     q: &FeedQuery<'_>,
+    service: Option<&str>,
     keep: &impl Fn(&FeedItem) -> bool,
     out: &mut Vec<FeedItem>,
 ) -> Result<(), DbError> {
     if out.len() >= q.limit {
         return Ok(());
     }
-    let mut stmt = conn.prepare_cached(q.sql)?;
-    let mut rows = query_feed_rows(&mut stmt, q)?;
-    while out.len() < q.limit {
-        let Some(row) = rows.next()? else { break };
-        let desc = if q.need_desc { row.get(10)? } else { None };
-        let item = row_to_feed_item_base(row, desc)?;
-        if keep(&item) {
-            out.push(item);
+    let mut drain = |rows: &mut rusqlite::Rows<'_>| -> Result<(), DbError> {
+        while out.len() < q.limit {
+            let Some(row) = rows.next()? else { break };
+            let desc = if q.need_desc { row.get(10)? } else { None };
+            let item = row_to_feed_item_base(row, desc)?;
+            if keep(&item) {
+                out.push(item);
+            }
         }
+        Ok(())
+    };
+    if let Some(svc) = service {
+        let sql = feed_sql_with_service(q.sql, q.filter.channel_id.is_some());
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = query_feed_rows_with_stmt(&mut stmt, q, Some(svc))?;
+        drain(&mut rows)
+    } else {
+        let mut stmt = conn.prepare_cached(q.sql)?;
+        let mut rows = query_feed_rows_with_stmt(&mut stmt, q, None)?;
+        drain(&mut rows)
     }
-    Ok(())
 }
 
 /// UI 向けフィード行収集（CORE-OPT-01）。
@@ -164,33 +250,44 @@ fn collect_feed_rows(
 fn collect_feed_rows_for_ui(
     conn: &rusqlite::Connection,
     q: &FeedQuery<'_>,
+    service: Option<&str>,
     keep: &impl Fn(&FeedItem, Option<&str>) -> bool,
     out: &mut Vec<FeedItem>,
 ) -> Result<(), DbError> {
     if out.len() >= q.limit {
         return Ok(());
     }
-    let mut stmt = conn.prepare_cached(q.sql)?;
-    let mut rows = query_feed_rows(&mut stmt, q)?;
-    while out.len() < q.limit {
-        let Some(row) = rows.next()? else { break };
-        let item = row_to_feed_item_base(row, None)?;
-        let desc_ref: Option<&str> = if q.need_desc {
-            row.get_ref(10)?.as_str_or_null().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    10,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?
-        } else {
-            None
-        };
-        if keep(&item, desc_ref) {
-            out.push(item);
+    let mut drain = |rows: &mut rusqlite::Rows<'_>| -> Result<(), DbError> {
+        while out.len() < q.limit {
+            let Some(row) = rows.next()? else { break };
+            let item = row_to_feed_item_base(row, None)?;
+            let desc_ref: Option<&str> = if q.need_desc {
+                row.get_ref(10)?.as_str_or_null().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        10,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?
+            } else {
+                None
+            };
+            if keep(&item, desc_ref) {
+                out.push(item);
+            }
         }
+        Ok(())
+    };
+    if let Some(svc) = service {
+        let sql = feed_sql_with_service(q.sql, q.filter.channel_id.is_some());
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = query_feed_rows_with_stmt(&mut stmt, q, Some(svc))?;
+        drain(&mut rows)
+    } else {
+        let mut stmt = conn.prepare_cached(q.sql)?;
+        let mut rows = query_feed_rows_with_stmt(&mut stmt, q, None)?;
+        drain(&mut rows)
     }
-    Ok(())
 }
 
 impl Db {
@@ -222,11 +319,18 @@ impl Db {
     }
 
     /// 購読登録＋初回投入を一トランザクションで行う。
+    pub fn feed_subscribe(&self, a: &SubscribeArgs<'_>) -> Result<IngestOutcome, DbError> {
+        self.feed_subscribe_with_handle(a, None)
+    }
+
+    /// `handle`（Twitch ログイン名等）付きで購読登録＋初回投入を一トランザクションで行う。
     /// 「channels に行が無い」= 新規購読（または解除済みの再購読）の場合だけ
     /// 既存動画の既読フラグを未読へ戻す（初回投入は未読の仕様）。
-    /// 新規判定がトランザクション内なので、並行して走った二つの購読要求の
-    /// 後着側は `is_new=false` になり、既読済み動画を未読に戻さない。
-    pub fn feed_subscribe(&self, a: &SubscribeArgs<'_>) -> Result<IngestOutcome, DbError> {
+    pub fn feed_subscribe_with_handle(
+        &self,
+        a: &SubscribeArgs<'_>,
+        handle: Option<&str>,
+    ) -> Result<IngestOutcome, DbError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let exists: bool = tx.query_row(
@@ -234,13 +338,17 @@ impl Db {
             [a.channel_id],
             |r| r.get(0),
         )?;
+        let service = service_for_channel_id(a.channel_id);
+        let handle = handle.map(str::trim).filter(|s| !s.is_empty());
         tx.execute(
-            "INSERT INTO channels (channel_id, title, thumbnail_url)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO channels (channel_id, title, thumbnail_url, service, handle)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (channel_id) DO UPDATE SET
                title = excluded.title,
-               thumbnail_url = COALESCE(excluded.thumbnail_url, channels.thumbnail_url)",
-            rusqlite::params![a.channel_id, a.title, a.thumbnail_url],
+               thumbnail_url = COALESCE(excluded.thumbnail_url, channels.thumbnail_url),
+               service = excluded.service,
+               handle = COALESCE(excluded.handle, channels.handle)",
+            rusqlite::params![a.channel_id, a.title, a.thumbnail_url, service, handle],
         )?;
         if a.category_id.is_some() {
             tx.execute(
@@ -260,6 +368,171 @@ impl Db {
         Ok(out)
     }
 
+    /// Twitch `/streams` 巡回結果を単一トランザクションで反映する（Issue #675）。
+    ///
+    /// - 配信中チャネルは `tw:live:<login>` を `ingested = 1, broadcast_state = 'live'` で upsert し、
+    ///   既存 FR-96 のフィード最上部配置に載せる。
+    /// - 同じ `tw:live:<login>` でも `broadcast_state != 'live'` からの遷移または開始時刻変更時は未読化する。
+    /// - 既に `broadcast_state = 'live'` かつ同一開始時刻なら `is_read` を保持する。
+    /// - 巡回対象に含まれたが配信一覧に無かったチャネルの `tw:live:*` 行は `ended` へ遷移させ、
+    ///   アーカイブ VOD 即時取得対象として `ended_channel_ids` へ返す。
+    pub fn twitch_sync_streams(
+        &self,
+        polled_channel_ids: &[String],
+        live_entries: &[TwitchLiveEntry<'_>],
+        now_ms: i64,
+    ) -> Result<TwitchStreamSyncOutcome, DbError> {
+        if polled_channel_ids.is_empty() {
+            return Ok(TwitchStreamSyncOutcome::default());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let mut existing_polled =
+            std::collections::HashSet::with_capacity(polled_channel_ids.len());
+        {
+            let mut exists_stmt =
+                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM channels WHERE channel_id = ?1)")?;
+            for cid in polled_channel_ids {
+                let exists: bool = exists_stmt.query_row([cid.as_str()], |r| r.get(0))?;
+                if exists {
+                    existing_polled.insert(cid.as_str());
+                }
+            }
+        }
+        if existing_polled.is_empty() {
+            return Ok(TwitchStreamSyncOutcome::default());
+        }
+
+        let mut out = TwitchStreamSyncOutcome::default();
+        let mut live_channel_ids = std::collections::HashSet::with_capacity(live_entries.len());
+
+        {
+            let mut select_stmt = tx.prepare_cached(
+                "SELECT broadcast_state, broadcast_start_ms, ingested
+                 FROM videos WHERE video_id = ?1",
+            )?;
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT INTO videos
+                   (video_id, channel_id, channel_title, title, thumbnail_url,
+                    published_at, kind, is_read, ingested, kind_state,
+                    broadcast_state, broadcast_start_ms, broadcast_checked_at_ms, service)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'live', 0, 1, 1, 'live', ?7, ?8, 'twitch')",
+            )?;
+            let mut update_new_session_stmt = tx.prepare_cached(
+                "UPDATE videos SET
+                   channel_id = ?2,
+                   channel_title = ?3,
+                   title = CASE WHEN ?4 <> '' THEN ?4 ELSE title END,
+                   thumbnail_url = COALESCE(?5, thumbnail_url),
+                   published_at = COALESCE(?6, published_at),
+                   kind = 'live',
+                   kind_state = 1,
+                   is_read = 0,
+                   ingested = 1,
+                   broadcast_state = 'live',
+                   broadcast_start_ms = ?7,
+                   broadcast_checked_at_ms = ?8,
+                   service = 'twitch'
+                 WHERE video_id = ?1",
+            )?;
+            let mut update_same_session_stmt = tx.prepare_cached(
+                "UPDATE videos SET
+                   channel_id = ?2,
+                   channel_title = ?3,
+                   title = CASE WHEN ?4 <> '' THEN ?4 ELSE title END,
+                   thumbnail_url = COALESCE(?5, thumbnail_url),
+                   published_at = COALESCE(?6, published_at),
+                   broadcast_checked_at_ms = ?7,
+                   service = 'twitch'
+                 WHERE video_id = ?1",
+            )?;
+
+            for e in live_entries {
+                if !existing_polled.contains(e.channel_id) {
+                    continue;
+                }
+                live_channel_ids.insert(e.channel_id);
+                let prev: Option<(Option<String>, Option<i64>, i64)> = select_stmt
+                    .query_row([e.video_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
+                match prev {
+                    None => {
+                        insert_stmt.execute(rusqlite::params![
+                            e.video_id,
+                            e.channel_id,
+                            e.channel_title,
+                            e.title,
+                            e.thumbnail_url,
+                            e.published_at,
+                            e.broadcast_start_ms,
+                            now_ms,
+                        ])?;
+                        out.inserted += 1;
+                        out.new_live_video_ids.push(e.video_id.to_string());
+                    }
+                    Some((prev_state, prev_start_ms, prev_ingested)) => {
+                        let is_new_live_session = prev_ingested == 0
+                            || prev_state.as_deref() != Some("live")
+                            || (e.broadcast_start_ms.is_some()
+                                && prev_start_ms != e.broadcast_start_ms);
+                        if is_new_live_session {
+                            update_new_session_stmt.execute(rusqlite::params![
+                                e.video_id,
+                                e.channel_id,
+                                e.channel_title,
+                                e.title,
+                                e.thumbnail_url,
+                                e.published_at,
+                                e.broadcast_start_ms,
+                                now_ms,
+                            ])?;
+                            out.state_changed += 1;
+                            out.new_live_video_ids.push(e.video_id.to_string());
+                        } else {
+                            update_same_session_stmt.execute(rusqlite::params![
+                                e.video_id,
+                                e.channel_id,
+                                e.channel_title,
+                                e.title,
+                                e.thumbnail_url,
+                                e.published_at,
+                                now_ms,
+                            ])?;
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let mut end_stmt = tx.prepare_cached(
+                "UPDATE videos SET
+                   broadcast_state = 'ended',
+                   broadcast_checked_at_ms = ?2
+                 WHERE channel_id = ?1
+                   AND video_id GLOB 'tw:live:*'
+                   AND broadcast_state = 'live'",
+            )?;
+            let mut mark_stmt = tx.prepare_cached(
+                "UPDATE channels SET last_polled_at = datetime('now') WHERE channel_id = ?1",
+            )?;
+            for cid in &existing_polled {
+                if !live_channel_ids.contains(cid) {
+                    let ended = end_stmt.execute(rusqlite::params![cid, now_ms])?;
+                    if ended > 0 {
+                        out.state_changed += ended;
+                        out.ended_channel_ids.push((*cid).to_string());
+                    }
+                }
+                mark_stmt.execute([cid])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// `list_feed`（設計書 §3.1）。ブロックチャンネルの動画は常に除外する（FR-5）。
     /// SQL の LIMIT は掛けず、述語 `keep` に適合した行だけを `limit` 件までスキャンする
     /// （NG フィルタで先頭が抜けても後続の適合行を拾える。FR-9）。
@@ -273,6 +546,11 @@ impl Db {
         limit: usize,
         keep: impl Fn(&FeedItem) -> bool,
     ) -> Result<Vec<FeedItem>, DbError> {
+        let service = match normalized_service_filter(filter.service.as_deref()) {
+            None => None,
+            Some(Ok(svc)) => Some(svc),
+            Some(Err(())) => return Ok(Vec::new()),
+        };
         self.with_read_tx(|conn| {
             let mut out = Vec::with_capacity(limit.min(FEED_LIST_LIMIT));
             let kind = filter.kind.as_deref();
@@ -302,6 +580,7 @@ impl Db {
                         limit,
                         need_desc: true,
                     },
+                    service,
                     &keep,
                     &mut out,
                 )?;
@@ -338,6 +617,7 @@ impl Db {
                         limit,
                         need_desc: true,
                     },
+                    service,
                     &keep,
                     &mut out,
                 )?;
@@ -355,6 +635,11 @@ impl Db {
         need_desc: bool,
         keep: impl Fn(&FeedItem, Option<&str>) -> bool,
     ) -> Result<Vec<FeedItem>, DbError> {
+        let service = match normalized_service_filter(filter.service.as_deref()) {
+            None => None,
+            Some(Ok(svc)) => Some(svc),
+            Some(Err(())) => return Ok(Vec::new()),
+        };
         let mut out = Vec::with_capacity(limit.min(FEED_LIST_LIMIT));
         let kind = filter.kind.as_deref();
         let cursor = filter.cursor.as_ref();
@@ -381,6 +666,7 @@ impl Db {
                     limit,
                     need_desc,
                 },
+                service,
                 &keep,
                 &mut out,
             )?;
@@ -415,6 +701,7 @@ impl Db {
                     limit,
                     need_desc,
                 },
+                service,
                 &keep,
                 &mut out,
             )?;
@@ -685,8 +972,8 @@ fn ingest_rows(
         let mut insert_stmt = tx.prepare_cached(
             "INSERT INTO videos
                (video_id, channel_id, channel_title, title, thumbnail_url,
-                published_at, kind, is_read, ingested)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 1)
+                published_at, kind, is_read, ingested, service)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 1, ?8)
              ON CONFLICT (video_id) DO UPDATE SET
                channel_id = excluded.channel_id,
                channel_title = COALESCE(excluded.channel_title, videos.channel_title),
@@ -697,7 +984,8 @@ fn ingest_rows(
                kind = CASE WHEN videos.kind_state = 1 THEN videos.kind
                            ELSE excluded.kind END,
                is_read = 0,
-               ingested = 1
+               ingested = 1,
+               service = excluded.service
              WHERE videos.ingested = 0",
         )?;
         for v in entries {
@@ -706,6 +994,7 @@ fn ingest_rows(
             // 時点で投稿日・種別を埋めて未読へ戻し ingested=1 に確定する。
             // ingested=1 の行は WHERE で除外して既読状態を保つ（既読→未読への
             // 戻しは初回購読時の reset_unread 経路だけが担う）。
+            let service = service_for_video_id(v.video_id);
             let n = insert_stmt.execute(rusqlite::params![
                 v.video_id,
                 v.channel_id,
@@ -713,7 +1002,8 @@ fn ingest_rows(
                 v.title,
                 v.thumbnail_url,
                 v.published_at,
-                v.kind
+                v.kind,
+                service
             ])?;
             out.inserted += n;
             if n > 0 {
@@ -747,8 +1037,8 @@ fn backfill_ingest_tx(
     let mut stmt = tx.prepare_cached(
         "INSERT INTO videos
            (video_id, channel_id, channel_title, title, thumbnail_url,
-            published_at, kind, is_read, ingested)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1)
+            published_at, kind, is_read, ingested, service)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1, ?8)
          ON CONFLICT (video_id) DO UPDATE SET
            channel_id = excluded.channel_id,
            channel_title = COALESCE(excluded.channel_title, videos.channel_title),
@@ -758,10 +1048,12 @@ fn backfill_ingest_tx(
            published_at = COALESCE(excluded.published_at, videos.published_at),
            kind = CASE WHEN videos.kind_state = 1 THEN videos.kind
                        ELSE excluded.kind END,
-           ingested = 1
+           ingested = 1,
+           service = excluded.service
          WHERE videos.ingested = 0",
     )?;
     for v in entries {
+        let service = service_for_video_id(v.video_id);
         inserted += stmt.execute(rusqlite::params![
             v.video_id,
             v.channel_id,
@@ -769,7 +1061,8 @@ fn backfill_ingest_tx(
             v.title,
             v.thumbnail_url,
             v.published_at,
-            v.kind
+            v.kind,
+            service
         ])?;
     }
     Ok(inserted)

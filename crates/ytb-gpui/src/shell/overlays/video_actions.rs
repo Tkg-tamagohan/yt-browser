@@ -769,6 +769,7 @@ impl ShellView {
         let ytapi = Arc::clone(&self.ytapi);
         let innertube = Arc::clone(&self.innertube);
         let live_wait = Arc::clone(&self.live_wait);
+        let twitch = Arc::clone(&self.twitch_session);
         let event_sink = Arc::clone(&self.event_sink);
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -811,13 +812,14 @@ impl ShellView {
             } else {
                 let res = rt
                     .spawn(async move {
-                        workflow::livewait::live_wait_add(
+                        workflow::livewait::live_wait_add_with_twitch(
                             video,
                             &db,
                             &ytapi,
                             &innertube,
                             &live_wait,
                             event_sink.as_ref(),
+                            Some(twitch.as_ref()),
                         )
                         .await
                     })

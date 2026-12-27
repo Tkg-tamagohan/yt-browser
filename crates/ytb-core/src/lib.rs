@@ -19,6 +19,7 @@ pub mod native_host;
 pub mod ports;
 pub mod sponsor;
 pub mod twitch;
+pub mod twitch_session;
 pub mod updater;
 pub mod util;
 pub mod workflow;

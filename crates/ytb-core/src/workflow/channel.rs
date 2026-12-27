@@ -6,9 +6,10 @@ use crate::db::{Db, NewVideo, SubscribeArgs};
 use crate::feed::{self, FeedError, FeedPoller};
 use crate::innertube::InnerTube;
 use crate::model::{
-    is_channel_id, parse_channel_ref, service_kind_for_media_id, Channel, ChannelRef,
-    PlayingChannel, ServiceKind,
+    is_channel_id, parse_channel_ref, parse_twitch_channel_ref, service_kind_for_media_id, Channel,
+    ChannelRef, PlayingChannel, ServiceKind, TwitchChannelRef,
 };
+use crate::twitch_session::TwitchHelixSession;
 use crate::yt::{self, YtDlpResolver};
 use crate::ytapi::{QuotaBucket, YtApi, YtApiError};
 
@@ -236,8 +237,7 @@ pub struct SubscribeResult {
     pub touched_count: usize,
 }
 
-/// チャンネル購読と初回 RSS 投入の共通ワークフロー。
-/// `feed://new_items` イベントの発行要否は呼び出し側（Tauri サスペンド抑止 / GPUI EventSink）へ委ねる。
+/// チャンネル購読と初回 RSS / Helix 投入の共通ワークフロー（Twitch 未注入時の互換ラッパ）。
 pub async fn subscribe_channel(
     input: &str,
     category_id: Option<i64>,
@@ -246,10 +246,28 @@ pub async fn subscribe_channel(
     ytapi: &YtApi,
     resolver: &YtDlpResolver,
 ) -> Result<SubscribeResult, WorkflowError> {
+    subscribe_channel_with_twitch(input, category_id, db, poller, ytapi, resolver, None).await
+}
+
+/// チャンネル購読と初回 RSS / Twitch Helix 投入の共通ワークフロー。
+/// `feed://new_items` イベントの発行要否は呼び出し側（Tauri サスペンド抑止 / GPUI EventSink）へ委ねる。
+#[allow(clippy::too_many_arguments)]
+pub async fn subscribe_channel_with_twitch(
+    input: &str,
+    category_id: Option<i64>,
+    db: &Db,
+    poller: &FeedPoller,
+    ytapi: &YtApi,
+    resolver: &YtDlpResolver,
+    twitch: Option<&TwitchHelixSession>,
+) -> Result<SubscribeResult, WorkflowError> {
     let input = input.trim().to_string();
+    if let Some(tw_ref) = parse_twitch_channel_ref(&input) {
+        return subscribe_twitch_channel(tw_ref, category_id, db, poller, twitch).await;
+    }
     let r = parse_channel_ref(&input).ok_or_else(|| {
         WorkflowError::invalid_input(
-            "チャンネル ID（UC...）、youtube.com/channel/UC...、または @handle を入力してください",
+            "チャンネル ID（UC...）、@handle、YouTube / Twitch チャンネル URL を入力してください",
         )
     })?;
     let channel_id = resolve_channel_ref(r, db, ytapi, resolver).await?;
@@ -305,6 +323,173 @@ pub async fn subscribe_channel(
             Err(WorkflowError::internal("初回取得が NotModified を返した"))
         }
     }
+}
+
+async fn subscribe_twitch_channel(
+    tw_ref: TwitchChannelRef,
+    category_id: Option<i64>,
+    db: &Db,
+    poller: &FeedPoller,
+    twitch: Option<&TwitchHelixSession>,
+) -> Result<SubscribeResult, WorkflowError> {
+    let session = twitch.ok_or_else(|| {
+        WorkflowError::invalid_input(
+            "Twitch チャンネルの購読には、設定画面の「外部サービス連携（Twitch）」からアカウントを接続してください",
+        )
+    })?;
+    let users = session
+        .call_with_refresh(|helix, auth| {
+            let r = tw_ref.clone();
+            async move {
+                match r {
+                    TwitchChannelRef::UserId(id) => helix.get_users_by_ids(&auth, &[&id]).await,
+                    TwitchChannelRef::Login(login) => {
+                        helix.get_users_by_logins(&auth, &[&login]).await
+                    }
+                }
+            }
+        })
+        .await?;
+    let user = users.into_iter().next().ok_or(FeedError::NotFound)?;
+    let channel_key = user.channel_key().to_string();
+    let user_id = user.id.clone();
+
+    let streams = session
+        .call_with_refresh(|helix, auth| {
+            let uid = user_id.clone();
+            async move { helix.get_streams_by_user_ids(&auth, &[&uid]).await }
+        })
+        .await
+        .ok();
+    let videos = session
+        .call_with_refresh(|helix, auth| {
+            let uid = user_id.clone();
+            async move { helix.get_archive_videos(&auth, &uid, 20).await }
+        })
+        .await
+        .unwrap_or_default();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ch_key_db = channel_key.clone();
+    let (touched_count, channel) = run_db(db, move |db| {
+        struct OwnedVod {
+            video_id: String,
+            channel_id: String,
+            channel_title: String,
+            title: String,
+            thumbnail_url: Option<String>,
+            published_at: Option<String>,
+        }
+        struct OwnedLive {
+            video_id: String,
+            channel_id: String,
+            channel_title: String,
+            title: String,
+            thumbnail_url: Option<String>,
+            published_at: Option<String>,
+            broadcast_start_ms: Option<i64>,
+        }
+        let owned_vods: Vec<OwnedVod> = videos
+            .into_iter()
+            .map(|v| {
+                let video_id = v.media_id().to_string();
+                let channel_id = v.channel_key().to_string();
+                let channel_title = if v.user_name.is_empty() {
+                    user.display_name.clone()
+                } else {
+                    v.user_name
+                };
+                let title = if v.title.is_empty() { v.id } else { v.title };
+                let published_at = v.published_at.or(v.created_at);
+                OwnedVod {
+                    video_id,
+                    channel_id,
+                    channel_title,
+                    title,
+                    thumbnail_url: v.thumbnail_url,
+                    published_at,
+                }
+            })
+            .collect();
+        let vod_entries: Vec<NewVideo<'_>> = owned_vods
+            .iter()
+            .map(|v| NewVideo {
+                video_id: &v.video_id,
+                channel_id: &v.channel_id,
+                channel_title: &v.channel_title,
+                title: &v.title,
+                thumbnail_url: v.thumbnail_url.as_deref(),
+                published_at: v.published_at.as_deref(),
+                kind: "video",
+            })
+            .collect();
+        let out = db.feed_subscribe_with_handle(
+            &SubscribeArgs {
+                channel_id: &ch_key_db,
+                title: &user.display_name,
+                thumbnail_url: user.profile_image_url.as_deref(),
+                category_id,
+                entries: &vod_entries,
+                etag: None,
+                last_modified: None,
+            },
+            Some(&user.login),
+        )?;
+        let sync_inserted = if let Some(streams) = streams {
+            let owned_live: Vec<OwnedLive> = streams
+                .into_iter()
+                .filter(|s| s.is_live())
+                .map(|s| {
+                    let video_id = s.media_id().to_string();
+                    let channel_id = s.channel_key().to_string();
+                    let title = if s.title.is_empty() {
+                        user.display_name.clone()
+                    } else {
+                        s.title
+                    };
+                    OwnedLive {
+                        video_id,
+                        channel_id,
+                        channel_title: s.user_name,
+                        title,
+                        thumbnail_url: s.thumbnail_url,
+                        published_at: s.started_at,
+                        broadcast_start_ms: s.started_at_ms,
+                    }
+                })
+                .collect();
+            let live_entries: Vec<crate::db::TwitchLiveEntry<'_>> = owned_live
+                .iter()
+                .map(|e| crate::db::TwitchLiveEntry {
+                    video_id: &e.video_id,
+                    channel_id: &e.channel_id,
+                    channel_title: &e.channel_title,
+                    title: &e.title,
+                    thumbnail_url: e.thumbnail_url.as_deref(),
+                    published_at: e.published_at.as_deref(),
+                    broadcast_start_ms: e.broadcast_start_ms,
+                })
+                .collect();
+            db.twitch_sync_streams(std::slice::from_ref(&ch_key_db), &live_entries, now_ms)?
+                .inserted
+        } else {
+            0
+        };
+        let channel = db
+            .channel_get(&ch_key_db)?
+            .ok_or_else(|| WorkflowError::internal("購読登録直後の Twitch チャンネル取得に失敗"))?;
+        Ok((out.inserted + out.unread_changed + sync_inserted, channel))
+    })
+    .await?;
+
+    poller.wake_now();
+    Ok(SubscribeResult {
+        channel,
+        touched_count,
+    })
 }
 
 /// 再生中動画のチャンネル解決（FR-12、仕様決定 U・DY）。

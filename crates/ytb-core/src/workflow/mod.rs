@@ -47,6 +47,8 @@ pub enum WorkflowError {
     Diag(#[from] crate::diag::DiagError),
     #[error(transparent)]
     TwitchAuth(#[from] crate::twitch::auth::TwitchAuthError),
+    #[error(transparent)]
+    TwitchSession(#[from] crate::twitch_session::TwitchSessionError),
     #[error("{0}")]
     Internal(String),
 }

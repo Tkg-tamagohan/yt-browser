@@ -16,6 +16,39 @@ use ytb_core::util::iso8601_ms;
 /// 再生開始時に `/` へ遷移する設定キー（`src/lib/ui-prefs.ts` と同一）。
 pub const SETTING_PLAYER_NAVIGATE_ON_PLAY: &str = "player.navigate_on_play";
 
+/// サービス絞り込みフィルタの選択肢（`/feed`・`/library` 共通）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeedServiceFilter {
+    #[default]
+    All,
+    YouTube,
+    Twitch,
+}
+
+impl FeedServiceFilter {
+    pub const ALL: &'static [FeedServiceFilter] = &[
+        FeedServiceFilter::All,
+        FeedServiceFilter::YouTube,
+        FeedServiceFilter::Twitch,
+    ];
+
+    pub const fn as_api_str(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::YouTube => Some("youtube"),
+            Self::Twitch => Some("twitch"),
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "feed.filters.serviceAll",
+            Self::YouTube => "feed.filters.serviceYoutube",
+            Self::Twitch => "feed.filters.serviceTwitch",
+        }
+    }
+}
+
 /// フィード種別フィルタの選択肢。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FeedKindFilter {
@@ -330,11 +363,13 @@ pub fn feed_filter_key(
     category_id: Option<i64>,
     kind: FeedKindFilter,
     channel_id: Option<&str>,
+    service: FeedServiceFilter,
 ) -> String {
     let unread = if unread_only { "1" } else { "0" };
     let cat = category_id.map(|id| id.to_string()).unwrap_or_default();
     let ch = channel_id.unwrap_or("");
-    format!("{unread}|{cat}|{}|{ch}", kind.value_str())
+    let svc = service.as_api_str().unwrap_or("");
+    format!("{unread}|{cat}|{}|{ch}|{svc}", kind.value_str())
 }
 
 /// 再取得 / 追記マージの結果。
@@ -1150,6 +1185,8 @@ mod tests {
             category_id: cat,
             subscribed_at: String::new(),
             last_polled_at: None,
+            service: "youtube".to_string(),
+            handle: None,
         };
         let channels = vec![ch("c1", None), ch("c2", Some(10)), ch("c3", Some(20))];
         assert_eq!(filter_channels_by_category(&channels, None).len(), 3);
@@ -1222,8 +1259,28 @@ mod tests {
     /// FD-10: `can_load_more_feed` は再取得中・追記中・カーソル不在・フィルタ切替直後の不一致時に false を返す。
     #[test]
     fn fd_10_can_load_more_feed_guards_reload_and_filter_mismatch() {
-        let key_a = feed_filter_key(true, None, FeedKindFilter::All, None);
-        let key_b = feed_filter_key(false, None, FeedKindFilter::All, None);
+        let key_a = feed_filter_key(
+            true,
+            None,
+            FeedKindFilter::All,
+            None,
+            FeedServiceFilter::All,
+        );
+        let key_b = feed_filter_key(
+            false,
+            None,
+            FeedKindFilter::All,
+            None,
+            FeedServiceFilter::All,
+        );
+        let key_tw = feed_filter_key(
+            true,
+            None,
+            FeedKindFilter::All,
+            None,
+            FeedServiceFilter::Twitch,
+        );
+        assert_ne!(key_a, key_tw);
         assert!(can_load_more_feed(true, false, false, &key_a, &key_a));
         assert!(!can_load_more_feed(false, false, false, &key_a, &key_a));
         assert!(!can_load_more_feed(true, true, false, &key_a, &key_a));

@@ -25,6 +25,8 @@ fn sample_channel(id: &str, category_id: Option<i64>) -> Channel {
         category_id,
         subscribed_at: String::new(),
         last_polled_at: None,
+        service: "youtube".to_string(),
+        handle: None,
     }
 }
 

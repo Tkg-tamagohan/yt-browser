@@ -335,12 +335,49 @@ impl Default for ChannelSchedule {
     }
 }
 
+/// Twitch `/streams` 巡回の既定間隔（2 分）。
+const TWITCH_STREAM_POLL_INTERVAL: Duration = Duration::from_secs(120);
+/// Twitch `/videos`（アーカイブ VOD）巡回の既定間隔（10 分）。
+const TWITCH_VOD_POLL_INTERVAL: Duration = Duration::from_secs(600);
+/// Twitch 認証未接続・復号不可時の再確認間隔（5 分）。
+const TWITCH_AUTH_BACKOFF: Duration = Duration::from_secs(300);
+/// Twitch 1 チャンネルあたり取得する最新アーカイブ VOD 件数。
+const TWITCH_VOD_FETCH_FIRST: usize = 20;
+
+struct OwnedTwitchLive {
+    video_id: String,
+    channel_id: String,
+    channel_title: String,
+    title: String,
+    thumbnail_url: Option<String>,
+    published_at: Option<String>,
+    broadcast_start_ms: Option<i64>,
+}
+
+struct OwnedTwitchVod {
+    video_id: String,
+    channel_id: String,
+    channel_title: String,
+    title: String,
+    thumbnail_url: Option<String>,
+    published_at: Option<String>,
+}
+
+#[derive(Default)]
+struct TwitchPollSchedule {
+    next_streams_at: Option<Instant>,
+    vod_next_at: HashMap<String, Instant>,
+    auth_warned: bool,
+}
+
 /// 購読フィードのポーラー。`run` を起動時に spawn する。
 pub struct FeedPoller {
     db: Db,
     events: Option<Arc<dyn EventSink>>,
     notifier: Option<Arc<dyn NotifierPort>>,
     on_new_videos: Option<MetaWakeHook>,
+    twitch: std::sync::OnceLock<Arc<crate::twitch_session::TwitchHelixSession>>,
+    twitch_sched: Mutex<TwitchPollSchedule>,
     /// 購読コマンドからの初回取得にも使い回す共有クライアント。
     pub client: reqwest::Client,
     /// shorts 判定用クライアント（仕様決定 V）。非 short は /watch へ 303 で
@@ -394,6 +431,8 @@ impl FeedPoller {
             events: Some(events),
             notifier: Some(notifier),
             on_new_videos: Some(on_new_videos),
+            twitch: std::sync::OnceLock::new(),
+            twitch_sched: Mutex::new(TwitchPollSchedule::default()),
             client: http.standard,
             detect_client: http.no_redirect,
             shorts_cache: ShortsProbeCache::shared(),
@@ -424,6 +463,8 @@ impl FeedPoller {
             events: None,
             notifier: None,
             on_new_videos: None,
+            twitch: std::sync::OnceLock::new(),
+            twitch_sched: Mutex::new(TwitchPollSchedule::default()),
             client: http.standard,
             detect_client: http.no_redirect,
             shorts_cache: Arc::new(ShortsProbeCache::new()),
@@ -439,11 +480,23 @@ impl FeedPoller {
         })
     }
 
+    /// Twitch Helix 認証セッションを注入する（`C-07` 遵守のため上位層から設定）。
+    pub fn set_twitch_session(&self, session: Arc<crate::twitch_session::TwitchHelixSession>) {
+        let _ = self.twitch.set(session);
+    }
+
     /// 新規投入アイテムの shorts 判定をバックグラウンドで起こす（仕様決定 V）。
     /// 購読の初回投入・ポーリング投入の両方から呼び、非同期で `videos.kind` を更新する。
     /// 併せてメタの遅延解決ワーカーを起こし、新規行の投稿日時・放送系 kind を
     /// InnerTube で即座に解決させる（仕様決定 CD・CG）。
     pub fn spawn_kind_detection(&self, video_ids: Vec<String>) {
+        let video_ids: Vec<String> = video_ids
+            .into_iter()
+            .filter(|id| {
+                crate::model::service_kind_for_media_id(id)
+                    == Some(crate::model::ServiceKind::YouTube)
+            })
+            .collect();
         if video_ids.is_empty() {
             return;
         }
@@ -490,6 +543,12 @@ impl FeedPoller {
         self.wake.notify_one();
     }
 
+    /// Twitch 購読一覧の変更直後に YouTube RSS 予定を崩さず Helix `/streams` 巡回だけ即時起床する。
+    pub fn wake_twitch_now(&self) {
+        lock(&self.twitch_sched).next_streams_at = None;
+        self.wake.notify_one();
+    }
+
     /// データインポート後のランタイム同期（FR-94、仕様決定 DX）。
     /// DB 上の現 `channels` に存在しなくなったスケジュール項目を除去し、
     /// 新しい自動既読設定で `apply_auto_read()` を実行した上で巡回を起こす。
@@ -502,6 +561,18 @@ impl FeedPoller {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "インポート後の購読一覧取得に失敗");
+            }
+        }
+        match self.db.twitch_channel_poll_targets() {
+            Ok(targets) => {
+                let live: std::collections::HashSet<String> =
+                    targets.into_iter().map(|t| t.channel_id).collect();
+                let mut tw = lock(&self.twitch_sched);
+                tw.vod_next_at.retain(|id, _| live.contains(id));
+                tw.next_streams_at = None;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "インポート後の Twitch 購読一覧取得に失敗");
             }
         }
         self.apply_auto_read();
@@ -524,6 +595,23 @@ impl FeedPoller {
             }
         }
         drop(sched);
+        {
+            let mut tw = lock(&self.twitch_sched);
+            tw.auth_warned = false;
+            match channel_id {
+                Some(id) if id.starts_with("tw:") => {
+                    tw.next_streams_at = Some(now);
+                    tw.vod_next_at.insert(id.to_string(), now);
+                }
+                None => {
+                    tw.next_streams_at = Some(now);
+                    for next in tw.vod_next_at.values_mut() {
+                        *next = now;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
         self.wake.notify_one();
     }
 
@@ -575,19 +663,45 @@ impl FeedPoller {
                 return Some(DB_RETRY_WAIT);
             }
         };
-        if targets.is_empty() {
+        let tw_targets = match self.db.twitch_channel_poll_targets() {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "次回巡回時刻の算出で Twitch 購読一覧読み込みに失敗");
+                Vec::new()
+            }
+        };
+        if targets.is_empty() && tw_targets.is_empty() {
             return None;
         }
-        let sched = lock(&self.sched);
-        let min_wait = targets
-            .iter()
-            .map(|t| match sched.get(&t.channel_id) {
-                Some(s) => s.next_at.saturating_duration_since(now),
+        let mut min_wait: Option<Duration> = None;
+        if !targets.is_empty() {
+            let sched = lock(&self.sched);
+            min_wait = targets
+                .iter()
+                .map(|t| match sched.get(&t.channel_id) {
+                    Some(s) => s.next_at.saturating_duration_since(now),
+                    None => Duration::ZERO,
+                })
+                .min();
+        }
+        if !tw_targets.is_empty() && self.twitch.get().is_some() {
+            let tw = lock(&self.twitch_sched);
+            let s_wait = match tw.next_streams_at {
+                Some(t) => t.saturating_duration_since(now),
                 None => Duration::ZERO,
-            })
-            .min()
-            .unwrap_or(MAX_SLEEP);
-        Some(min_wait.min(MAX_SLEEP))
+            };
+            let v_wait = tw_targets
+                .iter()
+                .map(|t| match tw.vod_next_at.get(&t.channel_id) {
+                    Some(at) => at.saturating_duration_since(now),
+                    None => Duration::ZERO,
+                })
+                .min()
+                .unwrap_or(MAX_SLEEP);
+            let tw_wait = s_wait.min(v_wait);
+            min_wait = Some(min_wait.map_or(tw_wait, |m| m.min(tw_wait)));
+        }
+        min_wait.map(|w| w.min(MAX_SLEEP))
     }
 
     fn get_channel_for_poll(
@@ -649,6 +763,9 @@ impl FeedPoller {
                             .next_at = Instant::now() + DB_RETRY_WAIT;
                     }
                 }
+            }
+            if self.twitch.get().is_some() {
+                self.poll_twitch_due().await;
             }
             self.apply_auto_read();
             return;
@@ -857,9 +974,304 @@ impl FeedPoller {
             }
             self.notify_new_items(new_total);
         }
+        self.poll_twitch_due().await;
         // 自動既読（FR-64、仕様決定 CO）はフィード更新後に適用する。
         // 新着なしの巡回でも適用する（投稿日の経過判定は新着の有無に依らない）
         self.apply_auto_read();
+    }
+
+    /// Twitch 購読チャンネルを公式 Helix API（`/streams`・`/videos`）で巡回する（Issue #675）。
+    /// 未接続・`Unreadable`・Client ID 未設定時は未認証 `yt-dlp` へフォールバックせず静かにバックオフする。
+    async fn poll_twitch_due(&self) {
+        let Some(session) = self.twitch.get() else {
+            return;
+        };
+        let targets = match self.db.twitch_channel_poll_targets() {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(error = %e, "Twitch 購読一覧の読み込みに失敗");
+                return;
+            }
+        };
+        if targets.is_empty() {
+            let mut tw = lock(&self.twitch_sched);
+            tw.vod_next_at.clear();
+            tw.next_streams_at = None;
+            return;
+        }
+        let now = Instant::now();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let (run_streams, mut due_vod_targets) = {
+            let live_ids: std::collections::HashSet<&str> =
+                targets.iter().map(|t| t.channel_id.as_str()).collect();
+            let mut tw = lock(&self.twitch_sched);
+            tw.vod_next_at
+                .retain(|id, _| live_ids.contains(id.as_str()));
+            let run_streams = tw.next_streams_at.is_none_or(|t| t <= now);
+            let due_vod: Vec<crate::db::TwitchPollTarget> = targets
+                .iter()
+                .filter(|t| {
+                    tw.vod_next_at
+                        .get(&t.channel_id)
+                        .is_none_or(|at| *at <= now)
+                })
+                .cloned()
+                .collect();
+            (run_streams, due_vod)
+        };
+
+        let mut total_inserted = 0usize;
+        let mut total_state_changed = 0usize;
+
+        if run_streams {
+            let broadcaster_ids: Vec<String> =
+                targets.iter().map(|t| t.broadcaster_id.clone()).collect();
+            let polled_channel_ids: Vec<String> =
+                targets.iter().map(|t| t.channel_id.clone()).collect();
+            let stream_res = session
+                .call_with_refresh(|helix, auth| {
+                    let ids = broadcaster_ids.clone();
+                    async move {
+                        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                        helix.get_streams_by_user_ids(&auth, &refs).await
+                    }
+                })
+                .await;
+            match stream_res {
+                Ok(streams) => {
+                    let owned_entries: Vec<OwnedTwitchLive> = streams
+                        .into_iter()
+                        .filter(|s| s.is_live())
+                        .map(|s| {
+                            let video_id = s.media_id().to_string();
+                            let channel_id = s.channel_key().to_string();
+                            let title = if s.title.is_empty() {
+                                s.user_name.clone()
+                            } else {
+                                s.title
+                            };
+                            OwnedTwitchLive {
+                                video_id,
+                                channel_id,
+                                channel_title: s.user_name,
+                                title,
+                                thumbnail_url: s.thumbnail_url,
+                                published_at: s.started_at,
+                                broadcast_start_ms: s.started_at_ms,
+                            }
+                        })
+                        .collect();
+                    let entries: Vec<crate::db::TwitchLiveEntry<'_>> = owned_entries
+                        .iter()
+                        .map(|e| crate::db::TwitchLiveEntry {
+                            video_id: &e.video_id,
+                            channel_id: &e.channel_id,
+                            channel_title: &e.channel_title,
+                            title: &e.title,
+                            thumbnail_url: e.thumbnail_url.as_deref(),
+                            published_at: e.published_at.as_deref(),
+                            broadcast_start_ms: e.broadcast_start_ms,
+                        })
+                        .collect();
+                    match self
+                        .db
+                        .twitch_sync_streams(&polled_channel_ids, &entries, now_ms)
+                    {
+                        Ok(out) => {
+                            total_inserted += out.inserted;
+                            total_state_changed += out.state_changed;
+                            let mut tw = lock(&self.twitch_sched);
+                            tw.auth_warned = false;
+                            tw.next_streams_at = Some(Instant::now() + TWITCH_STREAM_POLL_INTERVAL);
+                            // 配信終了したチャネルはアーカイブ VOD を即時取得する
+                            for ended_cid in out.ended_channel_ids {
+                                tw.vod_next_at.insert(ended_cid.clone(), now);
+                                if !due_vod_targets.iter().any(|t| t.channel_id == ended_cid) {
+                                    if let Some(target) =
+                                        targets.iter().find(|t| t.channel_id == ended_cid)
+                                    {
+                                        due_vod_targets.push(target.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Twitch 配信状態の DB 反映に失敗");
+                            lock(&self.twitch_sched).next_streams_at =
+                                Some(Instant::now() + DB_RETRY_WAIT);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.handle_twitch_poll_error(&err, true);
+                    if err.is_auth_unavailable()
+                        || matches!(
+                            err,
+                            crate::twitch_session::TwitchSessionError::Helix(
+                                crate::twitch::helix::HelixError::RateLimited { .. }
+                                    | crate::twitch::helix::HelixError::CircuitOpen { .. }
+                            )
+                        )
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        for target in due_vod_targets {
+            if matches!(self.db.channel_get(&target.channel_id), Ok(None)) {
+                lock(&self.twitch_sched)
+                    .vod_next_at
+                    .remove(&target.channel_id);
+                continue;
+            }
+            let bid = target.broadcaster_id.clone();
+            let vod_res = session
+                .call_with_refresh(|helix, auth| {
+                    let uid = bid.clone();
+                    async move {
+                        helix
+                            .get_archive_videos(&auth, &uid, TWITCH_VOD_FETCH_FIRST)
+                            .await
+                    }
+                })
+                .await;
+            match vod_res {
+                Ok(videos) => {
+                    let owned: Vec<OwnedTwitchVod> = videos
+                        .into_iter()
+                        .map(|v| {
+                            let video_id = v.media_id().to_string();
+                            let channel_id = v.channel_key().to_string();
+                            let channel_title = if v.user_name.is_empty() {
+                                target.title.clone()
+                            } else {
+                                v.user_name
+                            };
+                            let title = if v.title.is_empty() { v.id } else { v.title };
+                            let published_at = v.published_at.or(v.created_at);
+                            OwnedTwitchVod {
+                                video_id,
+                                channel_id,
+                                channel_title,
+                                title,
+                                thumbnail_url: v.thumbnail_url,
+                                published_at,
+                            }
+                        })
+                        .collect();
+                    let entries: Vec<crate::db::NewVideo<'_>> = owned
+                        .iter()
+                        .map(|v| crate::db::NewVideo {
+                            video_id: &v.video_id,
+                            channel_id: &v.channel_id,
+                            channel_title: &v.channel_title,
+                            title: &v.title,
+                            thumbnail_url: v.thumbnail_url.as_deref(),
+                            published_at: v.published_at.as_deref(),
+                            kind: "video",
+                        })
+                        .collect();
+                    match self
+                        .db
+                        .feed_ingest(&target.channel_id, &entries, None, None)
+                    {
+                        Ok(Some(out)) => {
+                            total_inserted += out.inserted;
+                            let mut tw = lock(&self.twitch_sched);
+                            tw.auth_warned = false;
+                            tw.vod_next_at.insert(
+                                target.channel_id,
+                                Instant::now() + TWITCH_VOD_POLL_INTERVAL,
+                            );
+                        }
+                        Ok(None) => {
+                            lock(&self.twitch_sched)
+                                .vod_next_at
+                                .remove(&target.channel_id);
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Twitch VOD 投入に失敗");
+                            lock(&self.twitch_sched)
+                                .vod_next_at
+                                .insert(target.channel_id, Instant::now() + DB_RETRY_WAIT);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.handle_twitch_poll_error(&err, false);
+                    if err.is_auth_unavailable()
+                        || matches!(
+                            err,
+                            crate::twitch_session::TwitchSessionError::Helix(
+                                crate::twitch::helix::HelixError::RateLimited { .. }
+                                    | crate::twitch::helix::HelixError::CircuitOpen { .. }
+                            )
+                        )
+                    {
+                        break;
+                    }
+                    lock(&self.twitch_sched)
+                        .vod_next_at
+                        .insert(target.channel_id, Instant::now() + TWITCH_AUTH_BACKOFF);
+                }
+            }
+        }
+
+        if total_inserted > 0 {
+            if let Some(events) = &self.events {
+                emit_event(
+                    events.as_ref(),
+                    AppEvent::FeedNewItems(FeedNewItems {
+                        count: total_inserted,
+                    }),
+                );
+            }
+            self.notify_new_items(total_inserted);
+        } else if total_state_changed > 0 {
+            if let Some(events) = &self.events {
+                emit_event(
+                    events.as_ref(),
+                    AppEvent::FeedKindUpdated(FeedNewItems {
+                        count: total_state_changed,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn handle_twitch_poll_error(
+        &self,
+        err: &crate::twitch_session::TwitchSessionError,
+        is_streams: bool,
+    ) {
+        use crate::twitch::helix::HelixError;
+        use crate::twitch_session::TwitchSessionError;
+        let wait = match err {
+            TwitchSessionError::Helix(
+                HelixError::RateLimited { retry_after_secs }
+                | HelixError::CircuitOpen { retry_after_secs },
+            ) => Duration::from_secs((*retry_after_secs).max(5)),
+            _ if err.is_auth_unavailable() => TWITCH_AUTH_BACKOFF,
+            _ => TWITCH_STREAM_POLL_INTERVAL,
+        };
+        let mut tw = lock(&self.twitch_sched);
+        if is_streams {
+            tw.next_streams_at = Some(Instant::now() + wait);
+        }
+        if err.is_auth_unavailable() {
+            if !tw.auth_warned {
+                tw.auth_warned = true;
+                tracing::info!(error = %err, "Twitch 認証未接続のため Helix 巡回を待機中");
+            }
+        } else {
+            tracing::warn!(error = %err, "Twitch Helix 巡回に失敗");
+        }
     }
 
     /// 成功後のスケジュール更新と復帰通知。
@@ -1096,6 +1508,8 @@ mod w2a_feed_tests {
             events: Some(Arc::new(NoopEvents)),
             notifier: None,
             on_new_videos: None,
+            twitch: std::sync::OnceLock::new(),
+            twitch_sched: Mutex::new(TwitchPollSchedule::default()),
             client: http.standard,
             detect_client: http.no_redirect,
             shorts_cache,
