@@ -256,7 +256,9 @@ fn redact_url_path(rest: &str) -> String {
             let after_kind = delim_pos + sep_len;
             if let Some((next_off, next_len)) = find_path_delim(&lower[after_kind..]) {
                 let keep_end = after_kind + next_off + next_len;
-                return format!("{authority}{}<redacted>", &path[..keep_end]);
+                let safe_prefix =
+                    redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
+                return format!("{authority}{safe_prefix}<redacted>");
             }
             break;
         }
@@ -271,7 +273,9 @@ fn redact_url_path(rest: &str) -> String {
         let delim_pos = pos + PLAYBACK_PREFIX.len();
         if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
             let keep_end = delim_pos + sep_len;
-            return format!("{authority}{}<redacted>", &path[..keep_end]);
+            let safe_prefix =
+                redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
+            return format!("{authority}{safe_prefix}<redacted>");
         }
         search_from = delim_pos;
     }
@@ -918,5 +922,196 @@ mod tests {
         assert!(redacted.contains("https://cdn.example.com/foo/av1/segment/keep.ts"));
         assert!(redacted
             .contains("https://usher.ttvnw.net/api/channel/hls/sample_channel.m3u8?<redacted>"));
+    }
+
+    #[test]
+    fn redact_early_return_01_masks_prefix_sensitive_keys_for_manifest_and_videoplayback() {
+        let pre_manifest = ["FAKE_MANIFEST_", "PRE_012345"].concat();
+        let manifest_sig = ["FAKE_MANIFEST_", "SIG_678901"].concat();
+        let pre_manifest_chain = ["FAKE_MANIFEST_", "CHAIN_234567"].concat();
+        let manifest_enc_sig = ["FAKE_MANIFEST_", "ENC_890123"].concat();
+        let pre_playback = ["FAKE_PLAYBACK_", "PRE_456789"].concat();
+        let playback_sig = ["FAKE_PLAYBACK_", "SIG_012345"].concat();
+        let pre_playback_chain = ["FAKE_PLAYBACK_", "CHAIN_678901"].concat();
+        let playback_enc_sig = ["FAKE_PLAYBACK_", "ENC_234567"].concat();
+        let tail_pre = ["FAKE_MANIFEST_", "TAIL_890123"].concat();
+        let adj_manifest_sig = ["FAKE_MANIFEST_", "ADJ_456789"].concat();
+        let adj_playback_sig = ["FAKE_PLAYBACK_", "ADJ_012345"].concat();
+        let query_sig = ["FAKE_EARLY_", "QSIG_555555"].concat();
+
+        let cases = [
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest/hls_playlist/{manifest_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/auth/token/{pre_manifest_chain}/api/manifest/hls_variant/{manifest_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/auth/<redacted>/<redacted>/api/manifest/hls_variant/<redacted>"
+                    .to_string(),
+                vec![pre_manifest_chain.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest/hls_playlist%2F{manifest_enc_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_enc_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_playback}/videoplayback/{playback_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/token/<redacted>/videoplayback/<redacted>".to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/auth/token/{pre_playback_chain}/videoplayback/{playback_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/auth/<redacted>/<redacted>/videoplayback/<redacted>"
+                    .to_string(),
+                vec![pre_playback_chain.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_playback}/videoplayback%2F{playback_enc_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/videoplayback%2F<redacted>".to_string(),
+                vec![pre_playback.as_str(), playback_enc_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/api/manifest/hls_playlist/{adj_manifest_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![adj_manifest_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token/videoplayback/{adj_playback_sig}"),
+                "https://cdn.example.com/token/<redacted>/<redacted>".to_string(),
+                vec![adj_playback_sig.as_str()],
+            ),
+            // 大文字小文字混在・非区切り擬似接頭辞・連続スラッシュ・%2F・クエリ併用・非 ASCII UTF-8 の境界確認
+            (
+                format!(
+                    "https://cdn.example.com/TOKEN/{pre_manifest}/API/MANIFEST/hls_playlist/{manifest_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/TOKEN/<redacted>/API/MANIFEST/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/TOKEN/{pre_playback}/VIDEOPLAYBACK/{playback_sig}/index.m3u8"
+                ),
+                "https://cdn.example.com/TOKEN/<redacted>/VIDEOPLAYBACK/<redacted>".to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest2/api/manifest/hls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest2/api/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_playback}/videoplayback2/videoplayback/{playback_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/videoplayback2/videoplayback/<redacted>"
+                    .to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token//{pre_manifest}/api/manifest/hls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/token//<redacted>/api/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token//{pre_playback}/videoplayback/{playback_sig}"
+                ),
+                "https://cdn.example.com/token//<redacted>/videoplayback/<redacted>".to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest%2Fhls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest%2Fhls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_manifest}/api/manifest/hls_playlist/{manifest_sig}?sig={query_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist/<redacted>?<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str(), query_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token/{pre_playback}/videoplayback/{playback_sig}?sig={query_sig}"
+                ),
+                "https://cdn.example.com/token/<redacted>/videoplayback/<redacted>?<redacted>"
+                    .to_string(),
+                vec![pre_playback.as_str(), playback_sig.as_str(), query_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/動画/token/{pre_manifest}/api/manifest/hls_playlist/{manifest_sig}"
+                ),
+                "https://cdn.example.com/動画/token/<redacted>/api/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_manifest.as_str(), manifest_sig.as_str()],
+            ),
+            // 通常パス・早期 return 非該当パスの非回帰確認
+            (
+                format!(
+                    "https://manifest.googlevideo.com/api/manifest/hls_playlist/{manifest_sig}/index.m3u8"
+                ),
+                "https://manifest.googlevideo.com/api/manifest/hls_playlist/<redacted>".to_string(),
+                vec![manifest_sig.as_str()],
+            ),
+            (
+                format!("https://rr1.googlevideo.com/videoplayback/{playback_sig}/index.m3u8"),
+                "https://rr1.googlevideo.com/videoplayback/<redacted>".to_string(),
+                vec![playback_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token/{tail_pre}/api/manifest/hls_playlist"),
+                "https://cdn.example.com/token/<redacted>/api/manifest/hls_playlist".to_string(),
+                vec![tail_pre.as_str()],
+            ),
+            (
+                "https://example.com/videos/sample.mp4".to_string(),
+                "https://example.com/videos/sample.mp4".to_string(),
+                vec![],
+            ),
+        ];
+
+        for (raw, expected, secrets) in cases {
+            let redacted = redact_manifest_error_text(&raw);
+            for secret in secrets {
+                assert!(
+                    !redacted.contains(secret),
+                    "秘匿値が残存しています ({secret}): {redacted}"
+                );
+            }
+            assert_eq!(redacted, expected, "入力: {raw}");
+        }
     }
 }
