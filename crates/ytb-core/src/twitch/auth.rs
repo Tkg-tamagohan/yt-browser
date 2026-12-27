@@ -200,6 +200,8 @@ impl TwitchAuthError {
                     code.as_deref(),
                     Some(
                         "invalid_grant"
+                            | "invalid_client"
+                            | "invalid client"
                             | "invalid refresh token"
                             | "invalid access token"
                             | "missing refresh token"

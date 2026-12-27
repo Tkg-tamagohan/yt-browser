@@ -76,19 +76,12 @@ impl ShellView {
                     let (values, unreadable_secrets) = partition_loaded_secret_states(raw_states);
                     let monitors = monitor_provider.list_monitors();
                     let ytapi_status = workflow::system::ytapi_status(&ytapi);
-                    let twitch_status = workflow::twitch::twitch_auth_status_sync(&db).ok();
-                    Ok((
-                        values,
-                        unreadable_secrets,
-                        monitors,
-                        ytapi_status,
-                        twitch_status,
-                    ))
+                    Ok((values, unreadable_secrets, monitors, ytapi_status))
                 })
                 .await;
 
             match result {
-                Ok(Ok((values, unreadable_secrets, monitors, ytapi_status, twitch_status))) => {
+                Ok(Ok((values, unreadable_secrets, monitors, ytapi_status))) => {
                     let parsed = parse_settings_form_state(&values);
                     let _ = this.update(cx, |view, cx| {
                         if !view.settings.load_req.is_current(req) {
@@ -99,7 +92,10 @@ impl ShellView {
                         view.settings.load_error = None;
                         view.settings.monitors = monitors;
                         view.settings.ytapi_status = Some(ytapi_status);
-                        view.settings.twitch_auth_status = twitch_status;
+                        if !view.settings.twitch_signing_out {
+                            view.settings.twitch_auth_status =
+                                workflow::twitch::twitch_auth_status_sync(&view.db).ok();
+                        }
                         view.settings.unreadable_secrets = unreadable_secrets;
                         view.settings.form = parsed.clone();
                         view.settings.saved_snapshot = parsed;
@@ -407,14 +403,15 @@ impl ShellView {
             .ops
             .iter()
             .any(|op| matches!(op.committed, CommittedField::TwitchClientId(_)))
-            && !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
         {
             self.settings.twitch_login_req.invalidate();
-            if let Some(tx) = self.settings.twitch_login_cancel.take() {
-                let _ = tx.send(true);
+            if !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle) {
+                if let Some(tx) = self.settings.twitch_login_cancel.take() {
+                    let _ = tx.send(true);
+                }
+                self.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+                self.settings.twitch_code_copied = false;
             }
-            self.settings.twitch_login_phase = TwitchLoginPhase::Idle;
-            self.settings.twitch_code_copied = false;
         }
         self.settings.saving = true;
         self.settings.invalidate_ytapi_test();
@@ -424,6 +421,7 @@ impl ShellView {
         let db = self.db.clone();
         let players = self.players.clone();
         let ytapi = self.ytapi.clone();
+        let twitch_auth = self.twitch_auth.clone();
         let sink = self.event_sink.clone();
         let rt = self.rt_handle.clone();
         let ops = plan.ops;
@@ -456,11 +454,33 @@ impl ShellView {
                 let db_c = db.clone();
                 let players_c = players.clone();
                 let ytapi_c = ytapi.clone();
+                let twitch_auth_c = twitch_auth.clone();
                 let sink_c = sink.clone();
                 let key = op.db_key;
                 let value = op.write_value.clone();
                 let write_res = rt
                     .spawn(async move {
+                        if key == ytb_core::twitch::auth::SETTING_TWITCH_CLIENT_ID {
+                            // 実効 Client ID が変化する保存では旧 Client ID のままセッションを切断・失効させる
+                            let prev_eff =
+                                workflow::twitch::resolve_effective_client_id_sync(&db_c)
+                                    .ok()
+                                    .flatten();
+                            let next_eff = ytb_core::twitch::auth::resolve_client_id(Some(&value));
+                            if prev_eff != next_eff {
+                                let status_now = workflow::twitch::twitch_auth_status_sync(&db_c)?;
+                                if status_now.state
+                                    == ytb_core::model::TwitchConnectionState::Connected
+                                {
+                                    let _ = workflow::twitch::twitch_sign_out(
+                                        &db_c,
+                                        &twitch_auth_c,
+                                        sink_c.as_ref(),
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
                         workflow::system::settings_set(
                             &db_c,
                             &players_c,
@@ -626,11 +646,6 @@ impl ShellView {
             } else {
                 None
             };
-            let next_twitch_status = if twitch_cid_committed {
-                workflow::twitch::twitch_auth_status_sync(&db).ok()
-            } else {
-                None
-            };
 
             let _ = this.update(cx, |view, cx| {
                 view.settings.saving = false;
@@ -656,8 +671,9 @@ impl ShellView {
                     view.settings.ytapi_status = Some(status);
                     view.settings.invalidate_ytapi_test();
                 }
-                if let Some(status) = next_twitch_status {
-                    view.settings.twitch_auth_status = Some(status);
+                if twitch_cid_committed && !view.settings.twitch_signing_out {
+                    view.settings.twitch_auth_status =
+                        workflow::twitch::twitch_auth_status_sync(&view.db).ok();
                 }
                 if backend_committed {
                     view.refresh_deps_status(cx);

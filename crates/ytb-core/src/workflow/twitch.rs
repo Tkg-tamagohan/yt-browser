@@ -329,6 +329,18 @@ pub async fn twitch_validate_and_refresh(
         return Ok(snap.status);
     }
 
+    let Some(expected_cid) = snap.client_id.as_deref() else {
+        // 実効 Client ID が消失した状態では更新・失効ができないため CAS 一致時のみセッションを切断する
+        let exp_at = snap.access_token.clone().unwrap_or_default();
+        let exp_rt = snap.refresh_token.clone().unwrap_or_default();
+        let (writes, status) = run_db(db, move |db| {
+            clear_session_if_matches_sync(db, Some((&exp_at, &exp_rt)))
+        })
+        .await?;
+        emit_setting_changes(sink, writes);
+        return Ok(status);
+    };
+
     let now = now_utc_epoch_sec();
     let needs_refresh_by_time = snap
         .expires_at
@@ -339,10 +351,16 @@ pub async fn twitch_validate_and_refresh(
         if let Some(at) = snap.access_token.as_deref() {
             match client.validate_token(at).await {
                 Ok(val) => {
-                    if let Some(expected_cid) = snap.client_id.as_deref() {
-                        if val.client_id.trim() != expected_cid.trim() {
-                            return Err(TwitchAuthError::InvalidResponse.into());
-                        }
+                    if val.client_id.trim() != expected_cid.trim() {
+                        // トークン発行元 Client ID との確定不一致時は CAS 一致でセッションを消去して切断する
+                        let exp_at = snap.access_token.clone().unwrap_or_default();
+                        let exp_rt = snap.refresh_token.clone().unwrap_or_default();
+                        let (writes, status) = run_db(db, move |db| {
+                            clear_session_if_matches_sync(db, Some((&exp_at, &exp_rt)))
+                        })
+                        .await?;
+                        emit_setting_changes(sink, writes);
+                        return Ok(status);
                     }
                     let next_exp = val
                         .expires_in
@@ -427,7 +445,14 @@ pub async fn twitch_validate_and_refresh(
         };
         let validated = client.validate_token(&new_tokens.access_token).await?;
         if validated.client_id.trim() != cid.trim() {
-            return Err(TwitchAuthError::InvalidResponse.into());
+            let exp_at_cas = snap.access_token.clone().unwrap_or_default();
+            let exp_rt_cas = rt_owned.clone();
+            let (writes, status) = run_db(db, move |db| {
+                clear_session_if_matches_sync(db, Some((&exp_at_cas, &exp_rt_cas)))
+            })
+            .await?;
+            emit_setting_changes(sink, writes);
+            return Ok(status);
         }
         let exp_at_cas = snap.access_token.clone();
         let exp_rt_cas = snap.refresh_token.clone();
@@ -461,9 +486,11 @@ pub async fn twitch_validate_and_refresh(
 
 /// 復号不能（`Unreadable`）な Twitch 機微設定キーを明示破棄する（Issue #674）。
 ///
-/// `twitch.access_token` を破棄するとき、`twitch.refresh_token` が `Unreadable` でなければ
-/// 残余セッション情報（`refresh_token`・`token_expires_at`・`user_id`・`user_login`）も
-/// 単一トランザクションで同時に削除し、孤立残留を防ぐ。
+/// - `twitch.access_token` を破棄するとき、`twitch.refresh_token` が `Unreadable` でなければ
+///   残余セッション情報（`refresh_token`・`token_expires_at`・`user_id`・`user_login`）も
+///   単一トランザクションで同時に削除する。
+/// - `twitch.refresh_token` を破棄するとき、`twitch.access_token` が `Unset` であれば
+///   付随メタデータ 3 キーも単一トランザクションで同時に削除し、孤立残留を防ぐ。
 pub async fn twitch_discard_unreadable_key(
     db: &Db,
     sink: &dyn EventSink,
@@ -479,17 +506,31 @@ pub async fn twitch_discard_unreadable_key(
     }
     let (writes, status) = run_db(db, move |db| {
         let mut writes = vec![(key, String::new())];
-        if key == SETTING_TWITCH_ACCESS_TOKEN {
-            let refresh_unreadable = matches!(
-                db.setting_state(SETTING_TWITCH_REFRESH_TOKEN)?,
-                SecretSettingState::Unreadable
-            );
-            if !refresh_unreadable {
-                writes.push((SETTING_TWITCH_REFRESH_TOKEN, String::new()));
-                writes.push((SETTING_TWITCH_TOKEN_EXPIRES_AT, String::new()));
-                writes.push((SETTING_TWITCH_USER_ID, String::new()));
-                writes.push((SETTING_TWITCH_USER_LOGIN, String::new()));
+        match key {
+            SETTING_TWITCH_ACCESS_TOKEN => {
+                let refresh_unreadable = matches!(
+                    db.setting_state(SETTING_TWITCH_REFRESH_TOKEN)?,
+                    SecretSettingState::Unreadable
+                );
+                if !refresh_unreadable {
+                    writes.push((SETTING_TWITCH_REFRESH_TOKEN, String::new()));
+                    writes.push((SETTING_TWITCH_TOKEN_EXPIRES_AT, String::new()));
+                    writes.push((SETTING_TWITCH_USER_ID, String::new()));
+                    writes.push((SETTING_TWITCH_USER_LOGIN, String::new()));
+                }
             }
+            SETTING_TWITCH_REFRESH_TOKEN => {
+                let access_unset = matches!(
+                    db.setting_state(SETTING_TWITCH_ACCESS_TOKEN)?,
+                    SecretSettingState::Unset
+                );
+                if access_unset {
+                    writes.push((SETTING_TWITCH_TOKEN_EXPIRES_AT, String::new()));
+                    writes.push((SETTING_TWITCH_USER_ID, String::new()));
+                    writes.push((SETTING_TWITCH_USER_LOGIN, String::new()));
+                }
+            }
+            _ => {}
         }
         let entry_refs: Vec<(&str, &str)> =
             writes.iter().map(|&(k, ref v)| (k, v.as_str())).collect();
@@ -502,8 +543,11 @@ pub async fn twitch_discard_unreadable_key(
     Ok(status)
 }
 
-/// サインアウト: ベストエフォートで `revoke` を試みたうえでローカルセッション 5 キーを削除する。
+/// サインアウト: 単一トランザクションでローカルセッション 5 キーを先行消去してから、
+/// ベストエフォートで旧アクセストークンの `revoke` を試みる。
 ///
+/// - 先行消去により、`revoke` 待機中に並走する `validate_and_refresh` は CAS 不一致で破棄され、
+///   他の DB 読取も古い `Connected` 状態を拾わない。
 /// - `Unreadable` 状態のときは暗号文を温存するため何も変更せず返す。
 /// - 戻り値の第 2 要素は `revoke` 失敗時の非致命警告メッセージ（トークン・URL は含まない）。
 pub async fn twitch_sign_out(
@@ -511,19 +555,47 @@ pub async fn twitch_sign_out(
     client: &TwitchAuthClient,
     sink: &dyn EventSink,
 ) -> Result<(TwitchAuthStatus, Option<String>), WorkflowError> {
-    let snap = run_db(db, load_session_snapshot_sync).await?;
-    if snap.status.state == TwitchConnectionState::Unreadable {
-        return Ok((snap.status, None));
+    let (cleared, captured, writes, status) = run_db(db, |db| {
+        let writes: SettingWriteBatch = SESSION_SETTING_KEYS
+            .iter()
+            .map(|&k| (k, String::new()))
+            .collect();
+        let entry_refs: Vec<(&str, &str)> =
+            writes.iter().map(|&(k, ref v)| (k, v.as_str())).collect();
+        let mut captured: Option<(Option<String>, Option<String>)> = None;
+        let cleared = db.settings_set_batch_if(&entry_refs, |get_state| {
+            let access_st = get_state(SETTING_TWITCH_ACCESS_TOKEN);
+            let refresh_st = get_state(SETTING_TWITCH_REFRESH_TOKEN);
+            if matches!(access_st, SecretSettingState::Unreadable)
+                || matches!(refresh_st, SecretSettingState::Unreadable)
+            {
+                return false;
+            }
+            let cid = effective_client_id_from_state(get_state(SETTING_TWITCH_CLIENT_ID));
+            let at = match access_st {
+                SecretSettingState::Present(v) => Some(v),
+                SecretSettingState::Unset | SecretSettingState::Unreadable => None,
+            };
+            captured = Some((cid, at));
+            true
+        })?;
+        let status = twitch_auth_status_sync(db)?;
+        Ok((cleared, captured, writes, status))
+    })
+    .await?;
+
+    if !cleared {
+        return Ok((status, None));
     }
+    emit_setting_changes(sink, writes);
+
     let mut revoke_warning = None;
-    if let (Some(cid), Some(at)) = (snap.client_id.as_deref(), snap.access_token.as_deref()) {
-        if let Err(err) = client.revoke_token(cid, at).await {
-            tracing::warn!(error = %err, "Twitch トークン失効 (revoke) に失敗しましたがローカル切断を続行します");
+    if let Some((Some(cid), Some(at))) = captured {
+        if let Err(err) = client.revoke_token(&cid, &at).await {
+            tracing::warn!(error = %err, "Twitch トークン失効 (revoke) に失敗しましたがローカル切断は完了済みです");
             revoke_warning = Some(err.to_string());
         }
     }
-    let (writes, status) = run_db(db, |db| clear_session_if_matches_sync(db, None)).await?;
-    emit_setting_changes(sink, writes);
     Ok((status, revoke_warning))
 }
 
@@ -1063,12 +1135,19 @@ mod tests {
             assert_eq!(db1.setting_get(k).expect("get").as_deref(), Some(""), "{k}");
         }
 
-        // ケース 2: 両方 Unreadable のときは refresh_token の暗号文を温存する
+        // ケース 2: 両方 Unreadable かつ付随メタデータ 3 キーが存在する状態から
+        // access_token -> refresh_token の順に破棄すると、1 回目は refresh_token とメタデータを温存し、
+        // 2 回目で全 5 キーが空文字化されて孤立残留しない
         let dir2 = tempfile::tempdir().expect("tempdir");
         let db2_path = dir2.path().join("tw_disc_2.db");
         let corrupt_rt = format!("{}TWITCH_DISC_RT", crate::util::dpapi::DPAPI_PREFIX);
         {
-            let _ = Db::connect(&db2_path).expect("init");
+            let db = Db::connect(&db2_path).expect("init");
+            db.setting_set(SETTING_TWITCH_TOKEN_EXPIRES_AT, "999999")
+                .expect("exp");
+            db.setting_set(SETTING_TWITCH_USER_ID, "456").expect("uid");
+            db.setting_set(SETTING_TWITCH_USER_LOGIN, "bob")
+                .expect("login");
         }
         {
             let conn = rusqlite::Connection::open(&db2_path).expect("raw");
@@ -1087,7 +1166,7 @@ mod tests {
         let sink2 = CaptureSink::new();
         let st2 = twitch_discard_unreadable_key(&db2, sink2.as_ref(), SETTING_TWITCH_ACCESS_TOKEN)
             .await
-            .expect("discard ok");
+            .expect("discard at ok");
         assert_eq!(st2.state, TwitchConnectionState::Unreadable);
         assert_eq!(st2.unreadable_keys, vec![SETTING_TWITCH_REFRESH_TOKEN]);
         let raw_rt: String = rusqlite::Connection::open(&db2_path)
@@ -1099,5 +1178,200 @@ mod tests {
             )
             .expect("query rt");
         assert_eq!(raw_rt, corrupt_rt);
+
+        let st3 = twitch_discard_unreadable_key(&db2, sink2.as_ref(), SETTING_TWITCH_REFRESH_TOKEN)
+            .await
+            .expect("discard rt ok");
+        assert_eq!(st3.state, TwitchConnectionState::Disconnected);
+        for &k in SESSION_SETTING_KEYS {
+            assert_eq!(db2.setting_get(k).expect("get").as_deref(), Some(""), "{k}");
+        }
+    }
+
+    /// TWFLOW-07: `revoke` 遅延中に並走 `refresh` が完了する逆順競合でも、
+    /// 先行 DB 消去により新トークンが書かれず全 5 キーが空文字のまま保たれる。
+    #[tokio::test]
+    async fn twflow_07_sign_out_clears_before_delayed_revoke_blocking_concurrent_refresh() {
+        let cid = ["wf_cid_", "rev_race"].concat();
+        let old_at = ["wf_acc_", "rev_old"].concat();
+        let old_rt = ["wf_ref_", "rev_old"].concat();
+        let new_at = ["wf_acc_", "rev_new"].concat();
+        let new_rt = ["wf_ref_", "rev_new"].concat();
+        let cid_j = cid.clone();
+        let new_at_j = new_at.clone();
+        let new_rt_j = new_rt.clone();
+
+        let (rev_entered_tx, rev_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (rev_release_tx, rev_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let rev_entered = Arc::new(Mutex::new(Some(rev_entered_tx)));
+        let rev_release = Arc::new(tokio::sync::Mutex::new(Some(rev_release_rx)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let cid_j = cid_j.clone();
+                let new_at_j = new_at_j.clone();
+                let new_rt_j = new_rt_j.clone();
+                let rev_entered = Arc::clone(&rev_entered);
+                let rev_release = Arc::clone(&rev_release);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = match path {
+                        "/oauth2/revoke" => {
+                            if let Some(tx) = rev_entered.lock().expect("lock").take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = rev_release.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            String::new()
+                        }
+                        "/oauth2/token" => serde_json::json!({
+                            "access_token": new_at_j,
+                            "refresh_token": new_rt_j,
+                            "expires_in": 3600,
+                            "scope": ["user:read:follows"],
+                            "token_type": "bearer"
+                        })
+                        .to_string(),
+                        "/oauth2/validate" => serde_json::json!({
+                            "client_id": cid_j,
+                            "login": "race_user",
+                            "scopes": ["user:read:follows"],
+                            "user_id": "222333",
+                            "expires_in": 3600
+                        })
+                        .to_string(),
+                        _ => String::new(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let db = Db::connect_in_memory().expect("db");
+        db.setting_set(SETTING_TWITCH_CLIENT_ID, &cid).expect("cid");
+        db.setting_set(SETTING_TWITCH_ACCESS_TOKEN, &old_at)
+            .expect("at");
+        db.setting_set(SETTING_TWITCH_REFRESH_TOKEN, &old_rt)
+            .expect("rt");
+        db.setting_set(SETTING_TWITCH_TOKEN_EXPIRES_AT, "1")
+            .expect("exp");
+        let sink = CaptureSink::new();
+        let client = mock_client(&base);
+
+        // sign_out が revoke 待機に入った時点で DB は既に Disconnected であること
+        let db_so = db.clone();
+        let cl_so = client.clone();
+        let sk_so = Arc::clone(&sink);
+        let sign_out_task =
+            tokio::spawn(async move { twitch_sign_out(&db_so, &cl_so, sk_so.as_ref()).await });
+        rev_entered_rx.await.expect("revoke entered");
+        assert_eq!(
+            twitch_auth_status_sync(&db).expect("status").state,
+            TwitchConnectionState::Disconnected
+        );
+
+        // revoke 待機中に refresh を完了させても DB が新トークンで復活しないこと
+        let ref_st = twitch_validate_and_refresh(&db, &client, sink.as_ref())
+            .await
+            .expect("refresh ok");
+        assert_eq!(ref_st.state, TwitchConnectionState::Disconnected);
+
+        let _ = rev_release_tx.send(());
+        let (so_st, warn) = sign_out_task.await.expect("join").expect("sign out ok");
+        assert_eq!(so_st.state, TwitchConnectionState::Disconnected);
+        assert!(warn.is_none());
+        for &k in SESSION_SETTING_KEYS {
+            assert_eq!(db.setting_get(k).expect("get").as_deref(), Some(""), "{k}");
+        }
+    }
+
+    /// TWFLOW-08: 実効 Client ID 変更（不一致または消失）時に `twitch_validate_and_refresh` が
+    /// エラー固着せず CAS 消去で `Disconnected` へ戻す。
+    #[tokio::test]
+    async fn twflow_08_client_id_mismatch_or_removal_disconnects_session() {
+        let cid_a = ["wf_cid_", "aaa"].concat();
+        let cid_b = ["wf_cid_", "bbb"].concat();
+        let tok = ["wf_acc_", "cid_change"].concat();
+        let rt = ["wf_ref_", "cid_change"].concat();
+        let cid_a_j = cid_a.clone();
+        let base = spawn_mock_oauth(move |_idx, path| match path {
+            "/oauth2/validate" => (
+                200,
+                serde_json::json!({
+                    "client_id": cid_a_j,
+                    "login": "cid_user",
+                    "scopes": ["user:read:follows"],
+                    "user_id": "555666",
+                    "expires_in": 3600
+                })
+                .to_string(),
+            ),
+            _ => (404, String::new()),
+        })
+        .await;
+        let client = mock_client(&base);
+        let sink = CaptureSink::new();
+
+        // 1) cid_A 発行トークンに対し twitch.client_id を cid_B へ変更した場合
+        let db1 = Db::connect_in_memory().expect("db1");
+        let future_exp = (now_utc_epoch_sec() + 7200).to_string();
+        db1.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid_b),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &future_exp),
+            (SETTING_TWITCH_USER_ID, "555666"),
+            (SETTING_TWITCH_USER_LOGIN, "cid_user"),
+        ])
+        .expect("seed db1");
+        let st1 = twitch_validate_and_refresh(&db1, &client, sink.as_ref())
+            .await
+            .expect("mismatch clears session");
+        assert_eq!(st1.state, TwitchConnectionState::Disconnected);
+        for &k in SESSION_SETTING_KEYS {
+            assert_eq!(db1.setting_get(k).expect("get").as_deref(), Some(""), "{k}");
+        }
+        assert_eq!(
+            db1.setting_get(SETTING_TWITCH_CLIENT_ID)
+                .expect("get")
+                .as_deref(),
+            Some(cid_b.as_str())
+        );
+
+        // 2) デフォルト Client ID 未設定ビルド相当で twitch.client_id を空クリアした場合
+        if crate::twitch::auth::default_client_id().is_none() {
+            let db2 = Db::connect_in_memory().expect("db2");
+            db2.settings_set_batch(&[
+                (SETTING_TWITCH_CLIENT_ID, ""),
+                (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+                (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+                (SETTING_TWITCH_TOKEN_EXPIRES_AT, &future_exp),
+                (SETTING_TWITCH_USER_ID, "555666"),
+                (SETTING_TWITCH_USER_LOGIN, "cid_user"),
+            ])
+            .expect("seed db2");
+            let st2 = twitch_validate_and_refresh(&db2, &client, sink.as_ref())
+                .await
+                .expect("missing cid clears session");
+            assert_eq!(st2.state, TwitchConnectionState::Disconnected);
+            for &k in SESSION_SETTING_KEYS {
+                assert_eq!(db2.setting_get(k).expect("get").as_deref(), Some(""), "{k}");
+            }
+        }
     }
 }
