@@ -277,35 +277,53 @@ impl TwitchHelixSession {
         F: FnMut(TwitchHelixClient, HelixAuth, String) -> Fut,
         Fut: Future<Output = Result<T, HelixError>>,
     {
-        let (auth, mut user_id) = self.resolve_auth_and_user().await?;
+        let (mut auth, mut user_id) = self.resolve_auth_and_user().await?;
         if user_id.is_none() {
-            let _guard = self.refresh_lock.lock().await;
+            let guard = self.refresh_lock.lock().await;
             let snap = run_db(&self.db, load_snapshot_sync).await?;
+            if snap.unreadable {
+                return Err(TwitchSessionError::Unreadable);
+            }
+            if snap.access_token.is_none() && snap.refresh_token.is_none() {
+                return Err(TwitchSessionError::NotConnected);
+            }
+            let Some(cid) = snap.client_id.clone() else {
+                return Err(TwitchSessionError::MissingClientId);
+            };
+            if let Some(at) = snap.access_token.as_deref() {
+                // ロック待ち中に別タスクがトークン更新した場合でも user_id と auth を整合させる
+                auth = HelixAuth::new(&cid, at)?;
+            } else {
+                drop(guard);
+                let (refreshed, refreshed_uid) = self.refresh_locked(None).await?;
+                let uid = refreshed_uid.ok_or(TwitchSessionError::NotConnected)?;
+                return op(self.helix_client.clone(), refreshed, uid)
+                    .await
+                    .map_err(TwitchSessionError::Helix);
+            }
             if let Some(uid) = snap.user_id {
                 user_id = Some(uid);
             } else if let Some(at) = snap.access_token.as_deref() {
                 match self.auth_client.validate_token(at).await {
                     Ok(val) => {
-                        if let Some(expected_cid) = snap.client_id.as_deref() {
-                            if val.client_id.trim() != expected_cid.trim() {
-                                let exp_at = snap.access_token.clone();
-                                let exp_rt = snap.refresh_token.clone();
-                                let writes = run_db(&self.db, move |db| {
-                                    clear_session_if_matches_sync(
-                                        db,
-                                        exp_at.as_deref(),
-                                        exp_rt.as_deref(),
-                                    )
-                                })
-                                .await?;
-                                emit_setting_changes(self.events.as_ref(), writes);
-                                return Err(TwitchSessionError::NotConnected);
-                            }
+                        if val.client_id.trim() != cid.trim() {
+                            let exp_at = snap.access_token.clone();
+                            let exp_rt = snap.refresh_token.clone();
+                            let writes = run_db(&self.db, move |db| {
+                                clear_session_if_matches_sync(
+                                    db,
+                                    exp_at.as_deref(),
+                                    exp_rt.as_deref(),
+                                )
+                            })
+                            .await?;
+                            emit_setting_changes(self.events.as_ref(), writes);
+                            return Err(TwitchSessionError::NotConnected);
                         }
                         user_id = Some(val.user_id.trim().to_string());
                     }
                     Err(TwitchAuthError::Unauthorized) => {
-                        drop(_guard);
+                        drop(guard);
                         let (refreshed, uid) = self.refresh_after_401(&auth).await?;
                         let uid = uid.ok_or(TwitchSessionError::NotConnected)?;
                         return op(self.helix_client.clone(), refreshed, uid)
@@ -468,6 +486,10 @@ impl TwitchHelixSession {
         .await?;
 
         if writes.is_empty() {
+            let latest = run_db(&self.db, load_snapshot_sync).await?;
+            if latest.unreadable {
+                return Err(TwitchSessionError::Unreadable);
+            }
             return Err(TwitchSessionError::NotConnected);
         }
         emit_setting_changes(self.events.as_ref(), writes);
@@ -833,6 +855,87 @@ mod tests {
             )
             .unwrap();
         assert_eq!(raw_after, corrupt);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// TWSESS-03: `call_with_user_and_refresh` は `user_id` 欠落時に `validate` で補完し、
+    /// `Unreadable` 時は `NotConnected` に潰さず `Unreadable` を返す。
+    #[tokio::test]
+    async fn twsess_03_user_id_backfill_and_unreadable_preserved() {
+        let db = Db::connect_in_memory().unwrap();
+        let cid = format!("{}{}", "cid_", "sess03");
+        let tok = format!("{}{}", "at_", "sess03");
+        let rt = format!("{}{}", "rt_", "sess03");
+        let future_exp = (now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &future_exp),
+        ])
+        .unwrap();
+
+        let cid_bg = cid.clone();
+        let oauth_base = spawn_server(move |_idx, _path, _auth, _body| {
+            (
+                200,
+                serde_json::json!({
+                    "client_id": cid_bg,
+                    "login": "viewer",
+                    "user_id": "777",
+                    "scopes": ["user:read:follows"],
+                    "expires_in": 3600
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let seen_uid = Arc::new(StdMutex::new(String::new()));
+        let seen_uid_bg = Arc::clone(&seen_uid);
+        let helix_base = spawn_server(move |_idx, path, _auth, _body| {
+            *seen_uid_bg.lock().unwrap() = path.to_string();
+            (200, serde_json::json!({ "data": [] }).to_string())
+        })
+        .await;
+
+        let session = build_session(db, &oauth_base, &helix_base);
+        let res = session
+            .call_with_user_and_refresh(|helix, auth, uid| async move {
+                helix.get_followed_channels(&auth, &uid, 1).await
+            })
+            .await
+            .expect("validate fills user_id");
+        assert!(res.channels.is_empty());
+        assert!(seen_uid.lock().unwrap().contains("user_id=777"));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ytb_twsess03_unreadable_{}_{}",
+            std::process::id(),
+            now_utc_epoch_sec()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+        let corrupt = format!("{}CORRUPT_TW_RT", crate::util::dpapi::DPAPI_PREFIX);
+        {
+            let file_db = Db::connect(&db_path).unwrap();
+            drop(file_db);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                rusqlite::params![SETTING_TWITCH_REFRESH_TOKEN, &corrupt],
+            )
+            .unwrap();
+        }
+        let file_db = Db::connect(&db_path).unwrap();
+        let session_unr = build_session(file_db, &oauth_base, &helix_base);
+        let err = session_unr
+            .call_with_user_and_refresh(|helix, auth, uid| async move {
+                helix.get_followed_channels(&auth, &uid, 1).await
+            })
+            .await
+            .expect_err("must return Unreadable");
+        assert!(matches!(err, TwitchSessionError::Unreadable));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

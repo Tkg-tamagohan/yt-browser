@@ -1502,4 +1502,176 @@ mod tests {
             }
         }
     }
+
+    /// WFTW-01: フォロー一括取り込みが複数ページを取得し、既存購読をタイトル非破壊でスキップし、
+    /// 新規分のみ `/users` のアイコンと `handle` 付きで登録する。
+    #[tokio::test]
+    async fn wftw_01_import_followed_channels_paginates_and_skips_existing() {
+        let db = Db::connect_in_memory().expect("db");
+        db.feed_subscribe_with_handle(
+            &crate::db::SubscribeArgs {
+                channel_id: "tw:u:111",
+                title: "Custom Title",
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            },
+            Some("existing_one"),
+        )
+        .expect("seed existing");
+
+        let cid = format!("{}{}", "cid_", "wftw01");
+        let tok = format!("{}{}", "at_", "wftw01");
+        let rt = format!("{}{}", "rt_", "wftw01");
+        let exp = (now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (SETTING_TWITCH_USER_ID, "999"),
+            (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .expect("seed session");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/channels/followed") {
+                        if path.contains("after=page2") {
+                            serde_json::json!({
+                                "data": [{
+                                    "broadcaster_id": "333",
+                                    "broadcaster_login": "three",
+                                    "broadcaster_name": "Three",
+                                    "followed_at": "2026-01-03T00:00:00Z"
+                                }],
+                                "pagination": {}
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({
+                                "data": [
+                                    {
+                                        "broadcaster_id": "111",
+                                        "broadcaster_login": "existing_one",
+                                        "broadcaster_name": "Upstream Name",
+                                        "followed_at": "2026-01-01T00:00:00Z"
+                                    },
+                                    {
+                                        "broadcaster_id": "222",
+                                        "broadcaster_login": "two",
+                                        "broadcaster_name": "Two",
+                                        "followed_at": "2026-01-02T00:00:00Z"
+                                    }
+                                ],
+                                "pagination": { "cursor": "page2" }
+                            })
+                            .to_string()
+                        }
+                    } else if path.starts_with("/users") {
+                        assert!(
+                            !path.contains("id=111"),
+                            "existing channel should not be fetched in /users: {path}"
+                        );
+                        serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "222",
+                                    "login": "two",
+                                    "display_name": "Two",
+                                    "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/two.png"
+                                },
+                                {
+                                    "id": "333",
+                                    "login": "three",
+                                    "display_name": "Three",
+                                    "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/three.png"
+                                }
+                            ]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        crate::util::http::ensure_rustls_provider();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth = TwitchAuthClient::with_endpoints(
+            http.clone(),
+            TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            http,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let sink = Arc::new(crate::ports::NoopEventSink);
+        let session = crate::twitch_session::TwitchHelixSession::new(db.clone(), auth, helix, sink);
+        let poller = crate::feed::FeedPoller::new_test(db.clone());
+
+        let outcome = twitch_import_followed_channels(&db, session.as_ref(), None, &poller)
+            .await
+            .expect("import succeeds");
+        assert_eq!(
+            outcome,
+            FollowedImportOutcome {
+                total_followed: 3,
+                imported: 2,
+                skipped_existing: 1,
+                truncated: false,
+            }
+        );
+
+        let existing = db.channel_get("tw:u:111").unwrap().unwrap();
+        assert_eq!(existing.title, "Custom Title");
+        let two = db.channel_get("tw:u:222").unwrap().unwrap();
+        assert_eq!(two.service, "twitch");
+        assert_eq!(two.handle.as_deref(), Some("two"));
+        assert_eq!(
+            two.thumbnail_url.as_deref(),
+            Some("https://static-cdn.jtvnw.net/jtv_user_pictures/two.png")
+        );
+        let three = db.channel_get("tw:u:333").unwrap().unwrap();
+        assert_eq!(three.handle.as_deref(), Some("three"));
+        srv.abort();
+    }
 }

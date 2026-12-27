@@ -334,21 +334,23 @@ pub fn render_library_page(
         );
     }
 
-    let mut service_chips = div().flex().items_center().gap_1().ml_auto();
-    for &svc in LibraryServiceFilter::ALL {
-        let active = state.session.service_filter == svc;
-        let on_svc = Rc::clone(&callbacks.on_select_service);
-        service_chips = service_chips.child(compact_action_chip(
-            SharedString::from(format!("ytb-lib-svc-{}", svc as usize)),
-            t(lang, svc.label_key()),
-            active,
-            false,
-            false,
-            theme,
-            move |_, win, cx| on_svc(svc, win, cx),
-        ));
+    if state.session.active_tab != LibraryTab::Stats {
+        let mut service_chips = div().flex().items_center().gap_1().ml_auto();
+        for &svc in LibraryServiceFilter::ALL {
+            let active = state.session.service_filter == svc;
+            let on_svc = Rc::clone(&callbacks.on_select_service);
+            service_chips = service_chips.child(compact_action_chip(
+                SharedString::from(format!("ytb-lib-svc-{}", svc as usize)),
+                t(lang, svc.label_key()),
+                active,
+                false,
+                false,
+                theme,
+                move |_, win, cx| on_svc(svc, win, cx),
+            ));
+        }
+        tab_bar = tab_bar.child(service_chips);
     }
-    tab_bar = tab_bar.child(service_chips);
 
     let tab_body: AnyElement = match state.session.active_tab {
         LibraryTab::History => {

@@ -995,6 +995,7 @@ impl ShellView {
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
             || self.settings.twitch_signing_out
+            || self.settings.twitch_importing_follows
             || !self.settings.discarding_secret_keys.is_empty()
             || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
         {
@@ -1249,6 +1250,7 @@ impl ShellView {
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
             || self.settings.twitch_signing_out
+            || self.settings.twitch_importing_follows
             || !self.settings.discarding_secret_keys.is_empty()
             || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
         {
@@ -1344,7 +1346,34 @@ impl ShellView {
     }
 
     fn settings_twitch_import_follows(&mut self, cx: &mut Context<Self>) {
-        if self.settings.twitch_importing_follows || self.settings.twitch_signing_out {
+        if self.settings.mgmt.ops_busy.is_active()
+            || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
+            || self.settings.twitch_signing_out
+            || !self.settings.discarding_secret_keys.is_empty()
+            || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
+        {
+            return;
+        }
+        let has_unreadable = self
+            .settings
+            .unreadable_secrets
+            .contains(ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN)
+            || self
+                .settings
+                .unreadable_secrets
+                .contains(ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN)
+            || self
+                .settings
+                .twitch_auth_status
+                .as_ref()
+                .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Unreadable);
+        let is_connected = self
+            .settings
+            .twitch_auth_status
+            .as_ref()
+            .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Connected);
+        if has_unreadable || !is_connected {
             return;
         }
         self.settings.twitch_importing_follows = true;

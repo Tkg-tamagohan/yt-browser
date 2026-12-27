@@ -60,16 +60,20 @@ fn filtered_indices<T>(
 
 fn collect_library_prefetch_targets<T>(
     items: &[T],
+    service: LibraryServiceFilter,
     guard: &mut PrefetchGuard,
     anchor: usize,
     visible_count: usize,
     extract: impl Fn(&T) -> (String, Option<String>),
 ) -> Vec<(String, Option<String>)> {
-    let Some(visible_range) = clamped_library_visible_range(items.len(), anchor, visible_count)
-    else {
+    let matched: Vec<&T> = items
+        .iter()
+        .filter(|it| service.matches_video_id(&extract(it).0))
+        .collect();
+    let len = matched.len();
+    let Some(visible_range) = clamped_library_visible_range(len, anchor, visible_count) else {
         return Vec::new();
     };
-    let len = items.len();
     let covered = prefetch_window_for_visible(
         len,
         visible_range.start,
@@ -85,7 +89,7 @@ fn collect_library_prefetch_targets<T>(
     guard.record(visible_range, LIBRARY_PREFETCH_BUCKET_SIZE, covered);
     indices
         .into_iter()
-        .filter_map(|idx| items.get(idx).map(&extract))
+        .filter_map(|idx| matched.get(idx).map(|it| extract(it)))
         .collect()
 }
 
@@ -207,9 +211,11 @@ impl ShellView {
             return;
         }
         let s = &mut self.library.session;
+        let svc = s.service_filter;
         let pending: Vec<(String, Option<String>)> = match tab {
             LibraryTab::History => collect_library_prefetch_targets(
                 &s.history,
+                svc,
                 &mut s.history_prefetch_guard,
                 anchor,
                 visible_count,
@@ -217,6 +223,7 @@ impl ShellView {
             ),
             LibraryTab::Favorites => collect_library_prefetch_targets(
                 &s.favorites,
+                svc,
                 &mut s.favorites_prefetch_guard,
                 anchor,
                 visible_count,
@@ -224,6 +231,7 @@ impl ShellView {
             ),
             LibraryTab::WatchLater => collect_library_prefetch_targets(
                 &s.watch_later,
+                svc,
                 &mut s.watch_later_prefetch_guard,
                 anchor,
                 visible_count,
@@ -231,6 +239,7 @@ impl ShellView {
             ),
             LibraryTab::Search => collect_library_prefetch_targets(
                 &s.search_items,
+                svc,
                 &mut s.search_prefetch_guard,
                 anchor,
                 visible_count,
@@ -238,6 +247,7 @@ impl ShellView {
             ),
             LibraryTab::Playlists => collect_library_prefetch_targets(
                 &s.playlist.items,
+                svc,
                 &mut s.playlist.prefetch_guard,
                 anchor,
                 visible_count,
@@ -557,7 +567,7 @@ impl ShellView {
                             let len = indices.len();
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::History,
-                                this.library.session.history.len(),
+                                len,
                                 &range,
                                 window,
                                 cx,
@@ -651,7 +661,7 @@ impl ShellView {
                                 });
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::Favorites,
-                                this.library.session.favorites.len(),
+                                indices.len(),
                                 &range,
                                 window,
                                 cx,
@@ -739,7 +749,7 @@ impl ShellView {
                                 });
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::WatchLater,
-                                this.library.session.watch_later.len(),
+                                indices.len(),
                                 &range,
                                 window,
                                 cx,
@@ -831,7 +841,7 @@ impl ShellView {
                             );
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::Search,
-                                this.library.session.search_items.len(),
+                                indices.len(),
                                 &range,
                                 window,
                                 cx,
@@ -927,7 +937,7 @@ impl ShellView {
                                 let len = indices.len();
                                 this.schedule_library_vlist_prefetch(
                                     LibraryTab::Playlists,
-                                    this.library.session.playlist.items.len(),
+                                    len,
                                     &range,
                                     window,
                                     cx,
@@ -1081,7 +1091,16 @@ impl ShellView {
                     e_svc.update(cx, |this, cx| {
                         if this.library.session.service_filter != svc {
                             this.library.session.service_filter = svc;
+                            this.library.session.reset_prefetch_buckets();
+                            this.prune_shortcut_selection();
                             this.close_video_context_menu(cx);
+                            let active = this.library.session.active_tab;
+                            this.ensure_library_thumbnails_around(
+                                active,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
                             cx.notify();
                         }
                     });
@@ -1143,5 +1162,53 @@ impl ShellView {
             },
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_prefetch_targets_filter_by_service_before_indexing() {
+        let items = vec![
+            ("dQw4w9WgXcQ".to_string(), None),
+            ("jNQXAC9IVRw".to_string(), None),
+            ("tw:vod:1001".to_string(), None),
+            ("tw:live:shroud".to_string(), None),
+        ];
+        let mut guard = PrefetchGuard::default();
+        let tw_targets = collect_library_prefetch_targets(
+            &items,
+            LibraryServiceFilter::Twitch,
+            &mut guard,
+            0,
+            2,
+            |it| it.clone(),
+        );
+        assert_eq!(
+            tw_targets
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tw:vod:1001", "tw:live:shroud"]
+        );
+
+        let mut yt_guard = PrefetchGuard::default();
+        let yt_targets = collect_library_prefetch_targets(
+            &items,
+            LibraryServiceFilter::YouTube,
+            &mut yt_guard,
+            0,
+            2,
+            |it| it.clone(),
+        );
+        assert_eq!(
+            yt_targets
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dQw4w9WgXcQ", "jNQXAC9IVRw"]
+        );
     }
 }

@@ -361,13 +361,15 @@ async fn subscribe_twitch_channel(
         })
         .await
         .ok();
-    let videos = session
+    let streams_ok = streams.is_some();
+    let videos_res = session
         .call_with_refresh(|helix, auth| {
             let uid = user_id.clone();
             async move { helix.get_archive_videos(&auth, &uid, 20).await }
         })
-        .await
-        .unwrap_or_default();
+        .await;
+    let videos_ok = videos_res.is_ok();
+    let videos = videos_res.unwrap_or_default();
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -473,8 +475,9 @@ async fn subscribe_twitch_channel(
                     broadcast_start_ms: e.broadcast_start_ms,
                 })
                 .collect();
-            db.twitch_sync_streams(std::slice::from_ref(&ch_key_db), &live_entries, now_ms)?
-                .inserted
+            let sync_out =
+                db.twitch_sync_streams(std::slice::from_ref(&ch_key_db), &live_entries, now_ms)?;
+            sync_out.inserted + sync_out.state_changed
         } else {
             0
         };
@@ -485,7 +488,12 @@ async fn subscribe_twitch_channel(
     })
     .await?;
 
-    poller.wake_now();
+    if videos_ok {
+        poller.mark_twitch_vod_polled(&channel_key);
+    }
+    if !streams_ok || !videos_ok {
+        poller.wake_twitch_now();
+    }
     Ok(SubscribeResult {
         channel,
         touched_count,
@@ -718,6 +726,211 @@ mod tests {
         assert!(!ch.subscribed);
 
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    /// WFCH-01: Twitch 購読は未接続時に OAuth 案内エラーを返し、認証済み時は
+    /// `/users`・`/streams`・`/videos` を登録して直後の `/videos` 重複取得を抑止し、再ライブ遷移も件数へ含める。
+    #[tokio::test]
+    async fn wfch_01_subscribe_twitch_channel_requires_auth_and_registers_channel_and_vods() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let db = Db::connect_in_memory().unwrap();
+        let poller = FeedPoller::new_test(db.clone());
+        let ytapi = YtApi::with_test_base_url(None, "http://127.0.0.1:1".to_string());
+        let resolver = YtDlpResolver::new(None);
+
+        // 1. セッション未注入はエラー
+        let err_none = subscribe_channel_with_twitch(
+            "https://www.twitch.tv/shroud",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            None,
+        )
+        .await
+        .err()
+        .expect("must reject unauthenticated");
+        assert!(err_none.to_string().contains("Twitch"));
+        assert!(db.channel_list().unwrap().is_empty());
+
+        // 2. モック Helix + 認証済みセッション
+        let vod_hits = Arc::new(AtomicUsize::new(0));
+        let vod_hits_bg = Arc::clone(&vod_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let vh = Arc::clone(&vod_hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/users") {
+                        serde_json::json!({
+                            "data": [{
+                                "id": "37402112",
+                                "login": "shroud",
+                                "display_name": "Shroud",
+                                "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/shroud.png"
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/streams") {
+                        serde_json::json!({
+                            "data": [{
+                                "id": "9001",
+                                "user_id": "37402112",
+                                "user_login": "shroud",
+                                "user_name": "Shroud",
+                                "type": "live",
+                                "title": "On Air",
+                                "started_at": "2026-12-27T01:00:00Z",
+                                "thumbnail_url": "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-{width}x{height}.jpg"
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/videos") {
+                        vh.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({
+                            "data": [{
+                                "id": "888001",
+                                "user_id": "37402112",
+                                "user_login": "shroud",
+                                "user_name": "Shroud",
+                                "title": "Yesterday VOD",
+                                "published_at": "2026-12-26T20:00:00Z",
+                                "type": "archive",
+                                "thumbnail_url": "https://static-cdn.jtvnw.net/cf_vods/a-%{width}x%{height}.jpg"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        crate::util::http::ensure_rustls_provider();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth_client = crate::twitch::auth::TwitchAuthClient::with_endpoints(
+            client.clone(),
+            crate::twitch::auth::TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix_client = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            client,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let session = TwitchHelixSession::new(
+            db.clone(),
+            auth_client,
+            helix_client,
+            Arc::new(crate::ports::NoopEventSink),
+        );
+        poller.set_twitch_session(Arc::clone(&session));
+
+        // セッション注入済みでも DB 未接続なら NotConnected エラー
+        let err_unauth = subscribe_channel_with_twitch(
+            "tw:l:shroud",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            Some(session.as_ref()),
+        )
+        .await
+        .err()
+        .expect("must reject NotConnected");
+        assert!(matches!(
+            err_unauth,
+            WorkflowError::TwitchSession(crate::twitch_session::TwitchSessionError::NotConnected)
+        ));
+
+        let cid = format!("{}{}", "cid_", "wfch01");
+        let tok = format!("{}{}", "at_", "wfch01");
+        let rt = format!("{}{}", "rt_", "wfch01");
+        let exp = (crate::twitch::auth::now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (crate::twitch::auth::SETTING_TWITCH_CLIENT_ID, &cid),
+            (crate::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (crate::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (crate::twitch::auth::SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (crate::twitch::auth::SETTING_TWITCH_USER_ID, "100"),
+            (crate::twitch::auth::SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .unwrap();
+
+        let sub = subscribe_channel_with_twitch(
+            "https://www.twitch.tv/Shroud",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            Some(session.as_ref()),
+        )
+        .await
+        .expect("subscribe succeeds");
+        assert_eq!(sub.channel.channel_id, "tw:u:37402112");
+        assert_eq!(sub.channel.service, "twitch");
+        assert_eq!(sub.channel.handle.as_deref(), Some("shroud"));
+        assert_eq!(sub.touched_count, 2); // VOD 1 + live 1
+        assert_eq!(vod_hits.load(Ordering::SeqCst), 1);
+
+        // 直後のポーリングでは /videos を重複取得しない
+        poller.poll_twitch_due().await;
+        assert_eq!(vod_hits.load(Ordering::SeqCst), 1);
+
+        // ended -> 再購読で live に戻る場合は state_changed も touched_count へ計上する
+        db.twitch_sync_streams(&["tw:u:37402112".to_string()], &[], 1_766_797_999_000)
+            .unwrap();
+        let resub = subscribe_channel_with_twitch(
+            "tw:u:37402112",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            Some(session.as_ref()),
+        )
+        .await
+        .expect("resubscribe succeeds");
+        assert!(
+            resub.touched_count >= 1,
+            "expected state_changed counted in touched_count"
+        );
         srv.abort();
     }
 }

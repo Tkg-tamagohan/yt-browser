@@ -406,6 +406,7 @@ impl Db {
 
         let mut out = TwitchStreamSyncOutcome::default();
         let mut live_channel_ids = std::collections::HashSet::with_capacity(live_entries.len());
+        let mut live_pairs = std::collections::HashSet::with_capacity(live_entries.len());
 
         {
             let mut select_stmt = tx.prepare_cached(
@@ -453,6 +454,7 @@ impl Db {
                     continue;
                 }
                 live_channel_ids.insert(e.channel_id);
+                live_pairs.insert((e.channel_id, e.video_id));
                 let prev: Option<(Option<String>, Option<i64>, i64)> = select_stmt
                     .query_row([e.video_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .optional()?;
@@ -514,6 +516,18 @@ impl Db {
                    AND video_id GLOB 'tw:live:*'
                    AND broadcast_state = 'live'",
             )?;
+            let mut active_live_stmt = tx.prepare_cached(
+                "SELECT video_id FROM videos
+                 WHERE channel_id = ?1
+                   AND video_id GLOB 'tw:live:*'
+                   AND broadcast_state = 'live'",
+            )?;
+            let mut end_one_stmt = tx.prepare_cached(
+                "UPDATE videos SET
+                   broadcast_state = 'ended',
+                   broadcast_checked_at_ms = ?2
+                 WHERE video_id = ?1",
+            )?;
             let mut mark_stmt = tx.prepare_cached(
                 "UPDATE channels SET last_polled_at = datetime('now') WHERE channel_id = ?1",
             )?;
@@ -523,6 +537,23 @@ impl Db {
                     if ended > 0 {
                         out.state_changed += ended;
                         out.ended_channel_ids.push((*cid).to_string());
+                    }
+                } else {
+                    // login 変更中も旧 tw:live:<old_login> が 'live' のまま残留しないよう終了化する
+                    let stale_vids: Vec<String> = {
+                        let mut rows = active_live_stmt.query([cid])?;
+                        let mut stale = Vec::new();
+                        while let Some(row) = rows.next()? {
+                            let vid: String = row.get(0)?;
+                            if !live_pairs.contains(&(*cid, vid.as_str())) {
+                                stale.push(vid);
+                            }
+                        }
+                        stale
+                    };
+                    for vid in stale_vids {
+                        out.state_changed +=
+                            end_one_stmt.execute(rusqlite::params![vid, now_ms])?;
                     }
                 }
                 mark_stmt.execute([cid])?;

@@ -482,6 +482,17 @@ mod tests {
                                 state, unread, ch, has_days, need_desc,
                             );
                             conn.prepare(sql).expect("broadcast SQL should prepare");
+                            let svc_sql = feed_sql_with_service(sql, ch);
+                            assert!(
+                                svc_sql.contains(if ch {
+                                    "AND v.service = ?8"
+                                } else {
+                                    "AND v.service = ?7"
+                                }),
+                                "missing service bind in {svc_sql}"
+                            );
+                            conn.prepare(&svc_sql)
+                                .expect("broadcast service SQL should prepare");
                         }
                     }
                 }
@@ -489,6 +500,17 @@ mod tests {
                     for ch in [false, true] {
                         let sql = feed_list_filtered_sql_with_desc(unread, ch, has_days, need_desc);
                         conn.prepare(sql).expect("filtered SQL should prepare");
+                        let svc_sql = feed_sql_with_service(sql, ch);
+                        assert!(
+                            svc_sql.contains(if ch {
+                                "AND v.service = ?8"
+                            } else {
+                                "AND v.service = ?7"
+                            }),
+                            "missing service bind in {svc_sql}"
+                        );
+                        conn.prepare(&svc_sql)
+                            .expect("filtered service SQL should prepare");
                     }
                 }
             }

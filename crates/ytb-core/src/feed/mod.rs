@@ -367,6 +367,8 @@ struct OwnedTwitchVod {
 struct TwitchPollSchedule {
     next_streams_at: Option<Instant>,
     vod_next_at: HashMap<String, Instant>,
+    /// 未認証・レート制限・サーキット開放中の全体バックオフ期限（ビジーループ防止）。
+    backoff_until: Option<Instant>,
     auth_warned: bool,
 }
 
@@ -545,8 +547,18 @@ impl FeedPoller {
 
     /// Twitch 購読一覧の変更直後に YouTube RSS 予定を崩さず Helix `/streams` 巡回だけ即時起床する。
     pub fn wake_twitch_now(&self) {
-        lock(&self.twitch_sched).next_streams_at = None;
+        let mut tw = lock(&self.twitch_sched);
+        tw.next_streams_at = None;
+        tw.backoff_until = None;
         self.wake.notify_one();
+    }
+
+    /// 初回購読等で `/videos` を取得済みの Twitch チャンネルの VOD 次回予定を設定し、直後の重複取得を抑止する。
+    pub fn mark_twitch_vod_polled(&self, channel_id: &str) {
+        lock(&self.twitch_sched).vod_next_at.insert(
+            channel_id.to_string(),
+            Instant::now() + TWITCH_VOD_POLL_INTERVAL,
+        );
     }
 
     /// データインポート後のランタイム同期（FR-94、仕様決定 DX）。
@@ -570,6 +582,7 @@ impl FeedPoller {
                 let mut tw = lock(&self.twitch_sched);
                 tw.vod_next_at.retain(|id, _| live.contains(id));
                 tw.next_streams_at = None;
+                tw.backoff_until = None;
             }
             Err(e) => {
                 tracing::warn!(error = %e, "インポート後の Twitch 購読一覧取得に失敗");
@@ -601,10 +614,12 @@ impl FeedPoller {
             match channel_id {
                 Some(id) if id.starts_with("tw:") => {
                     tw.next_streams_at = Some(now);
+                    tw.backoff_until = None;
                     tw.vod_next_at.insert(id.to_string(), now);
                 }
                 None => {
                     tw.next_streams_at = Some(now);
+                    tw.backoff_until = None;
                     for next in tw.vod_next_at.values_mut() {
                         *next = now;
                     }
@@ -686,19 +701,23 @@ impl FeedPoller {
         }
         if !tw_targets.is_empty() && self.twitch.get().is_some() {
             let tw = lock(&self.twitch_sched);
-            let s_wait = match tw.next_streams_at {
-                Some(t) => t.saturating_duration_since(now),
-                None => Duration::ZERO,
-            };
-            let v_wait = tw_targets
-                .iter()
-                .map(|t| match tw.vod_next_at.get(&t.channel_id) {
-                    Some(at) => at.saturating_duration_since(now),
+            let tw_wait = if let Some(backoff) = tw.backoff_until.filter(|u| *u > now) {
+                backoff.saturating_duration_since(now)
+            } else {
+                let s_wait = match tw.next_streams_at {
+                    Some(t) => t.saturating_duration_since(now),
                     None => Duration::ZERO,
-                })
-                .min()
-                .unwrap_or(MAX_SLEEP);
-            let tw_wait = s_wait.min(v_wait);
+                };
+                let v_wait = tw_targets
+                    .iter()
+                    .map(|t| match tw.vod_next_at.get(&t.channel_id) {
+                        Some(at) => at.saturating_duration_since(now),
+                        None => Duration::ZERO,
+                    })
+                    .min()
+                    .unwrap_or(MAX_SLEEP);
+                s_wait.min(v_wait)
+            };
             min_wait = Some(min_wait.map_or(tw_wait, |m| m.min(tw_wait)));
         }
         min_wait.map(|w| w.min(MAX_SLEEP))
@@ -982,7 +1001,7 @@ impl FeedPoller {
 
     /// Twitch 購読チャンネルを公式 Helix API（`/streams`・`/videos`）で巡回する（Issue #675）。
     /// 未接続・`Unreadable`・Client ID 未設定時は未認証 `yt-dlp` へフォールバックせず静かにバックオフする。
-    async fn poll_twitch_due(&self) {
+    pub(crate) async fn poll_twitch_due(&self) {
         let Some(session) = self.twitch.get() else {
             return;
         };
@@ -997,9 +1016,19 @@ impl FeedPoller {
             let mut tw = lock(&self.twitch_sched);
             tw.vod_next_at.clear();
             tw.next_streams_at = None;
+            tw.backoff_until = None;
             return;
         }
         let now = Instant::now();
+        {
+            let mut tw = lock(&self.twitch_sched);
+            if let Some(backoff) = tw.backoff_until {
+                if backoff > now {
+                    return;
+                }
+                tw.backoff_until = None;
+            }
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -1260,9 +1289,20 @@ impl FeedPoller {
             _ if err.is_auth_unavailable() => TWITCH_AUTH_BACKOFF,
             _ => TWITCH_STREAM_POLL_INTERVAL,
         };
+        let is_global_backoff = err.is_auth_unavailable()
+            || matches!(
+                err,
+                TwitchSessionError::Helix(
+                    HelixError::RateLimited { .. } | HelixError::CircuitOpen { .. }
+                )
+            );
+        let until = Instant::now() + wait;
         let mut tw = lock(&self.twitch_sched);
         if is_streams {
-            tw.next_streams_at = Some(Instant::now() + wait);
+            tw.next_streams_at = Some(until);
+        }
+        if is_global_backoff {
+            tw.backoff_until = Some(until);
         }
         if err.is_auth_unavailable() {
             if !tw.auth_warned {
@@ -1886,5 +1926,337 @@ mod w2a_feed_tests {
                 "expected rejected: {rejected}"
             );
         }
+    }
+
+    fn build_tw_test_session(
+        db: Db,
+        helix_base: &str,
+    ) -> Arc<crate::twitch_session::TwitchHelixSession> {
+        crate::util::http::ensure_rustls_provider();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth = crate::twitch::auth::TwitchAuthClient::with_endpoints(
+            client.clone(),
+            crate::twitch::auth::TwitchEndpoints {
+                device_url: format!("{helix_base}/oauth2/device"),
+                token_url: format!("{helix_base}/oauth2/token"),
+                validate_url: format!("{helix_base}/oauth2/validate"),
+                revoke_url: format!("{helix_base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            client,
+            helix_base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        crate::twitch_session::TwitchHelixSession::new(db, auth, helix, Arc::new(NoopEvents))
+    }
+
+    async fn spawn_tw_mock<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    let end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, headers, body) = h(path);
+                    let mut wire = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        wire.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    wire.push_str("Connection: close\r\n\r\n");
+                    wire.push_str(&body);
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn seed_tw_session(db: &Db) {
+        let cid = format!("{}{}", "cid_", "twfeed");
+        let tok = format!("{}{}", "at_", "twfeed");
+        let rt = format!("{}{}", "rt_", "twfeed");
+        let exp = (crate::twitch::auth::now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (crate::twitch::auth::SETTING_TWITCH_CLIENT_ID, &cid),
+            (crate::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (crate::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (crate::twitch::auth::SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (crate::twitch::auth::SETTING_TWITCH_USER_ID, "100"),
+            (crate::twitch::auth::SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .unwrap();
+    }
+
+    /// TWFEED-01: 未接続・`/streams` 429・`/videos` 429 のいずれでも `next_sleep_duration` が
+    /// 0ms ビジーループにならずバックオフ待機を返す。
+    #[tokio::test]
+    async fn twfeed_01_backoff_prevents_zero_ms_spin_on_unauth_and_rate_limit() {
+        let db = Db::connect_in_memory().unwrap();
+        db.feed_subscribe_with_handle(
+            &crate::db::SubscribeArgs {
+                channel_id: "tw:u:37402112",
+                title: "Shroud",
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            },
+            Some("shroud"),
+        )
+        .unwrap();
+
+        let (base_unauth, srv1) =
+            spawn_tw_mock(|_| (200, vec![], serde_json::json!({ "data": [] }).to_string())).await;
+        let poller = FeedPoller::new_test(db.clone());
+        poller.set_twitch_session(build_tw_test_session(db.clone(), &base_unauth));
+        poller.poll_twitch_due().await;
+        let wait_unauth = poller
+            .next_sleep_duration(Instant::now())
+            .expect("must schedule backoff sleep");
+        assert!(
+            wait_unauth >= Duration::from_secs(60),
+            "expected backoff >= 60s on NotConnected, got {wait_unauth:?}"
+        );
+        srv1.abort();
+
+        // /streams が 429 を返した場合も 0ms にならない
+        let db2 = Db::connect_in_memory().unwrap();
+        seed_tw_session(&db2);
+        db2.feed_subscribe_with_handle(
+            &crate::db::SubscribeArgs {
+                channel_id: "tw:u:37402112",
+                title: "Shroud",
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            },
+            Some("shroud"),
+        )
+        .unwrap();
+        let reset_ts = (crate::twitch::auth::now_utc_epoch_sec() + 30).to_string();
+        let (base_429_s, srv2) = spawn_tw_mock(move |_| {
+            (
+                429,
+                vec![("Ratelimit-Reset", reset_ts.clone())],
+                serde_json::json!({ "error": "Too Many Requests" }).to_string(),
+            )
+        })
+        .await;
+        let poller2 = FeedPoller::new_test(db2.clone());
+        poller2.set_twitch_session(build_tw_test_session(db2, &base_429_s));
+        poller2.poll_twitch_due().await;
+        let wait_429_s = poller2
+            .next_sleep_duration(Instant::now())
+            .expect("must sleep on /streams 429");
+        assert!(
+            wait_429_s >= Duration::from_secs(5),
+            "expected backoff >= 5s on /streams 429, got {wait_429_s:?}"
+        );
+        srv2.abort();
+
+        // /streams は 200 成功、/videos のみ 429 の場合も 0ms にならない
+        let db3 = Db::connect_in_memory().unwrap();
+        seed_tw_session(&db3);
+        db3.feed_subscribe_with_handle(
+            &crate::db::SubscribeArgs {
+                channel_id: "tw:u:37402112",
+                title: "Shroud",
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            },
+            Some("shroud"),
+        )
+        .unwrap();
+        let reset_ts3 = (crate::twitch::auth::now_utc_epoch_sec() + 25).to_string();
+        let (base_429_v, srv3) = spawn_tw_mock(move |path| {
+            if path.starts_with("/videos") {
+                (
+                    429,
+                    vec![("Ratelimit-Reset", reset_ts3.clone())],
+                    serde_json::json!({ "error": "Too Many Requests" }).to_string(),
+                )
+            } else {
+                (200, vec![], serde_json::json!({ "data": [] }).to_string())
+            }
+        })
+        .await;
+        let poller3 = FeedPoller::new_test(db3.clone());
+        poller3.set_twitch_session(build_tw_test_session(db3, &base_429_v));
+        poller3.poll_twitch_due().await;
+        let wait_429_v = poller3
+            .next_sleep_duration(Instant::now())
+            .expect("must sleep on /videos 429");
+        assert!(
+            wait_429_v >= Duration::from_secs(5),
+            "expected backoff >= 5s on /videos 429, got {wait_429_v:?}"
+        );
+        srv3.abort();
+    }
+
+    /// TWFEED-02: `/streams` 配信検知で `live` 最上部投入、終了遷移時に即時 `/videos` を取得して VOD を投入し、
+    /// 次回の通常 `/streams` 巡回では `/videos` を重複取得しない。
+    #[tokio::test]
+    async fn twfeed_02_live_to_ended_fetches_vod_immediately_without_duplicate_vod_poll() {
+        let db = Db::connect_in_memory().unwrap();
+        seed_tw_session(&db);
+        db.feed_subscribe_with_handle(
+            &crate::db::SubscribeArgs {
+                channel_id: "tw:u:37402112",
+                title: "Shroud",
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            },
+            Some("shroud"),
+        )
+        .unwrap();
+
+        let is_live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let vod_hits = Arc::new(AtomicUsize::new(0));
+        let is_live_bg = Arc::clone(&is_live);
+        let vod_hits_bg = Arc::clone(&vod_hits);
+        let (base, srv) = spawn_tw_mock(move |path| {
+            if path.starts_with("/streams") {
+                if is_live_bg.load(Ordering::SeqCst) {
+                    (
+                        200,
+                        vec![],
+                        serde_json::json!({
+                            "data": [{
+                                "id": "9001",
+                                "user_id": "37402112",
+                                "user_login": "shroud",
+                                "user_name": "Shroud",
+                                "type": "live",
+                                "title": "Live Now",
+                                "started_at": "2026-12-27T01:00:00Z",
+                                "thumbnail_url": "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-{width}x{height}.jpg"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (200, vec![], serde_json::json!({ "data": [] }).to_string())
+                }
+            } else {
+                let hit = vod_hits_bg.fetch_add(1, Ordering::SeqCst);
+                if hit >= 1 {
+                    (
+                        200,
+                        vec![],
+                        serde_json::json!({
+                            "data": [{
+                                "id": "555222",
+                                "user_id": "37402112",
+                                "user_login": "shroud",
+                                "user_name": "Shroud",
+                                "title": "Archived VOD",
+                                "published_at": "2026-12-27T02:00:00Z",
+                                "type": "archive",
+                                "thumbnail_url": "https://static-cdn.jtvnw.net/cf_vods/a-%{width}x%{height}.jpg"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (200, vec![], serde_json::json!({ "data": [] }).to_string())
+                }
+            }
+        })
+        .await;
+
+        let poller = FeedPoller::new_test(db.clone());
+        poller.set_twitch_session(build_tw_test_session(db.clone(), &base));
+
+        // 1 回目: ライブ投入 + 初回 VOD 取得
+        poller.poll_twitch_due().await;
+        assert_eq!(vod_hits.load(Ordering::SeqCst), 1);
+        let feed1 = db
+            .feed_list_filtered_for_ui(
+                &crate::model::FeedFilter::default(),
+                true,
+                crate::db::FEED_LIST_LIMIT,
+                false,
+                |_, _| true,
+            )
+            .unwrap();
+        assert_eq!(feed1[0].video_id, "tw:live:shroud");
+        assert_eq!(feed1[0].broadcast_state.as_deref(), Some("live"));
+
+        // 2 回目: 配信終了 -> ended 遷移と同時に /videos を即時取得して VOD 投入
+        is_live.store(false, Ordering::SeqCst);
+        poller.wake_twitch_now();
+        poller.poll_twitch_due().await;
+        assert_eq!(vod_hits.load(Ordering::SeqCst), 2);
+        let feed2 = db
+            .feed_list_filtered_for_ui(
+                &crate::model::FeedFilter {
+                    service: Some("twitch".to_string()),
+                    ..crate::model::FeedFilter::default()
+                },
+                true,
+                crate::db::FEED_LIST_LIMIT,
+                false,
+                |_, _| true,
+            )
+            .unwrap();
+        assert_eq!(
+            feed2
+                .iter()
+                .map(|i| (i.video_id.as_str(), i.broadcast_state.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("tw:vod:555222", None), ("tw:live:shroud", Some("ended"))]
+        );
+
+        // 3 回目: /streams のみ再起床しても /videos は再取得しない
+        poller.wake_twitch_now();
+        poller.poll_twitch_due().await;
+        assert_eq!(vod_hits.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 }
