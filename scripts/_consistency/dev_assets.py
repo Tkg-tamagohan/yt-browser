@@ -164,7 +164,6 @@ LEGACY_NO_EXCEPT_INVARIANT_KEYS: frozenset[str] = frozenset(
         "gpui_ordered_setting_writer_and_lag_resync_guards",
         "gpui_settings_init_quality_and_ytapi_guards",
         "gpui_settings_leave_modal_and_tab_switch_guards",
-        "gpui_settings_ops_mutex_and_mgmt_concurrency_guards",
         "gpui_import_resync_and_feed_filter_normalization_guards",
         "gpui_multi_modal_priority_escape_and_update_apply_guards",
         "gpui_player_ended_toast_spec_aa",
