@@ -938,6 +938,130 @@ class TestWindowsCodeSigningWorkflowContract(unittest.TestCase):
         self.assertIn("$global:LASTEXITCODE = 0", test_ps1)
         self.assertIn("function global:Import-PfxCertificate", test_ps1)
         self.assertIn("WIN-SIGN-13", test_ps1)
+        self.assertIn("WIN-SIGN-14", test_ps1)
+
+    @staticmethod
+    def _extract_step_env(workflow_text: str, step_name: str) -> dict[str, str]:
+        """指定ステップ名配下の `env:` マッピングを抽出する（他ステップ混入を防止）。"""
+        lines = workflow_text.splitlines()
+        matches = [
+            idx
+            for idx, line in enumerate(lines)
+            if (m := re.match(r"^(\s*)-\s*name:\s*(.+?)\s*$", line))
+            and m.group(2) == step_name
+        ]
+        if len(matches) != 1:
+            raise AssertionError(f"ステップ {step_name!r} が一意に一致しません: {len(matches)} 件")
+        start_idx = matches[0]
+        step_match = re.match(r"^(\s*)-\s*name:", lines[start_idx])
+        assert step_match is not None
+        step_indent = len(step_match.group(1))
+        in_env = False
+        env_indent: int | None = None
+        env_map: dict[str, str] = {}
+        for line in lines[start_idx + 1 :]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent <= step_indent:
+                break
+            if in_env:
+                if env_indent is not None and indent <= env_indent:
+                    in_env = False
+                else:
+                    em = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*?)\s*$", line)
+                    if em:
+                        env_map[em.group(1)] = em.group(2)
+                    continue
+            if re.match(r"^\s*env:\s*$", line):
+                in_env = True
+                env_indent = indent
+        return env_map
+
+    def test_sc10_twitch_client_id_release_wiring(self) -> None:
+        """SC-10: release.yml の Windows 本番・DryRun 両ステップへの YTB_TWITCH_CLIENT_ID 配線と非出力契約。"""
+        release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        expected_expr = "${{ secrets.YTB_TWITCH_CLIENT_ID }}"
+
+        # 1. 本番および DryRun の各ビルドステップ env: に個別配線されていること
+        prod_env = self._extract_step_env(
+            release_yml,
+            "Build, Authenticode-sign, minisign-sign and verify Windows NSIS bundle",
+        )
+        dry_env = self._extract_step_env(
+            release_yml,
+            "Build, dry-run sign and verify Windows NSIS bundle (ephemeral keys)",
+        )
+        self.assertEqual(prod_env.get("YTB_TWITCH_CLIENT_ID"), expected_expr)
+        self.assertEqual(dry_env.get("YTB_TWITCH_CLIENT_ID"), expected_expr)
+
+        # 2. release.yml 内の非コメント行での参照が secrets 配線行 2 箇所のみであること（ハードコード・run 内参照禁止）
+        release_refs = [
+            line.strip()
+            for line in release_yml.splitlines()
+            if not line.lstrip().startswith("#") and "YTB_TWITCH_CLIENT_ID" in line
+        ]
+        self.assertEqual(
+            release_refs,
+            [
+                f"YTB_TWITCH_CLIENT_ID: {expected_expr}",
+                f"YTB_TWITCH_CLIENT_ID: {expected_expr}",
+            ],
+        )
+
+        # 3. PR CI（ci.yml）はリリース Secret YTB_TWITCH_CLIENT_ID を参照しないこと
+        self.assertNotIn("YTB_TWITCH_CLIENT_ID", ci_yml)
+
+        # 4. build_and_sign_windows.ps1 が YTB_TWITCH_CLIENT_ID を消去・上書き・DryRun 拒否・平文出力しないこと
+        build_ps1 = (SCRIPTS_DIR / "build_and_sign_windows.ps1").read_bytes().decode("utf-8-sig")
+        self.assertNotRegex(build_ps1, r"(?i)Remove-Item\s+Env:YTB_TWITCH_CLIENT_ID")
+        self.assertNotRegex(build_ps1, r"(?i)\$env:YTB_TWITCH_CLIENT_ID\s*=")
+        self.assertNotRegex(build_ps1, r"(?i)SetEnvironmentVariable\s*\(\s*['\"]YTB_TWITCH_CLIENT_ID['\"]")
+        prod_vars_match = re.search(r"(?s)\$prodVars\s*=\s*@\((.*?)\)", build_ps1)
+        self.assertIsNotNone(prod_vars_match)
+        assert prod_vars_match is not None
+        self.assertNotIn("YTB_TWITCH_CLIENT_ID", prod_vars_match.group(1))
+        self.assertIn("$hasTwitchClientId", build_ps1)
+        for lineno, line in enumerate(build_ps1.splitlines(), 1):
+            if re.search(r"\b(?:Write-Host|Write-Warning|Write-Output|Write-Error|throw)\b", line):
+                self.assertNotIn(
+                    "$env:YTB_TWITCH_CLIENT_ID",
+                    line,
+                    f"build_and_sign_windows.ps1:{lineno} が値を直接出力しています",
+                )
+                self.assertNotIn(
+                    "GetEnvironmentVariable('YTB_TWITCH_CLIENT_ID'",
+                    line,
+                    f"build_and_sign_windows.ps1:{lineno} が値を直接出力しています",
+                )
+
+        # 5. build_local_native.ps1 の UTF-8 BOM・5.1 互換・退避復元・値非出力契約
+        local_raw = (SCRIPTS_DIR / "build_local_native.ps1").read_bytes()
+        self.assertTrue(local_raw.startswith(b"\xef\xbb\xbf"), "build_local_native.ps1 に UTF-8 BOM がありません")
+        local_ps1 = local_raw.decode("utf-8-sig")
+        self.assertNotIn("&&", local_ps1)
+        saved_env_match = re.search(r"(?s)\$savedEnv\s*=\s*@\{(.*?)\}", local_ps1)
+        self.assertIsNotNone(saved_env_match)
+        assert saved_env_match is not None
+        self.assertIn("YTB_TWITCH_CLIENT_ID", saved_env_match.group(1))
+        self.assertIn(".env.local", local_ps1)
+        self.assertIn(".env", local_ps1)
+        for lineno, line in enumerate(local_ps1.splitlines(), 1):
+            if re.search(r"\b(?:Write-Host|Write-Warning|Write-Output|Write-Error|throw)\b", line):
+                for forbidden in (
+                    "$env:YTB_TWITCH_CLIENT_ID",
+                    "$twitchClientIdValue",
+                    "$candidate",
+                    "$rawVal",
+                    "$val",
+                ):
+                    self.assertNotIn(
+                        forbidden,
+                        line,
+                        f"build_local_native.ps1:{lineno} が {forbidden} を直接出力しています",
+                    )
 
     def test_sc10_setup_msvc_composite_action(self) -> None:
         """SC-10: ローカル composite action setup-msvc が JS Action 非依存で MSVC 差分出力要件を満たすこと。"""

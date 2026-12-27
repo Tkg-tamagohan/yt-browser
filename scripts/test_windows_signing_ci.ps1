@@ -21,6 +21,7 @@ Secrets・管理者権限なしで実行可能な PowerShell 5.1 構文・BOM �
   WIN-SIGN-11: verify_windows_signature.ps1 -TrustCertPath が検証失敗時でも元エラーを保ったまま一時ルート証明書を削除すること
   WIN-SIGN-12: sign_minisign.ps1 の未設定・不正形式拒否、残存 minisign-* 掃討、および minisign 利用可能時の実署名検証
   WIN-SIGN-13: build_and_sign_windows.ps1 -DryRun の本番環境変数混入拒否と使い捨て鍵生成・EphemeralKeySet 通過検証
+  WIN-SIGN-14: build_local_native.ps1 の YTB_TWITCH_CLIENT_ID 環境変数優先・.env.local/.env フォールバック・値非出力・finally 復元検証
 #>
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -860,6 +861,263 @@ public class YtBrowserMockMinisign {
         throw "[WIN-SIGN-13] -DryRun 異常終了後に一時ディレクトリ codesign-* が残存しています。"
     }
     Write-Host "[WIN-SIGN-13] OK: -DryRun の本番環境変数拒否・使い捨て証明書/minisign鍵生成・EphemeralKeySet 通過・掃除を確認"
+
+    # WIN-SIGN-14: build_local_native.ps1 の YTB_TWITCH_CLIENT_ID 優先順位・.env.local/.env 読込・値非出力・finally 復元検証
+    function Get-Sha256Marker {
+        param([string]$Value)
+        if ($null -eq $Value) {
+            return 'UNSET'
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = $sha.ComputeHash($utf8NoBom.GetBytes($Value))
+            return 'SHA256:' + ([System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
+        } finally {
+            $sha.Dispose()
+        }
+    }
+
+    function Read-KeyValueMap {
+        param([string]$Path)
+        $map = @{}
+        foreach ($line in [System.IO.File]::ReadAllLines($Path, $utf8NoBom)) {
+            $idx = $line.IndexOf('=')
+            if ($idx -gt 0) {
+                $map[$line.Substring(0, $idx)] = $line.Substring($idx + 1)
+            }
+        }
+        return $map
+    }
+
+    $localRepo = Join-Path $sandbox 'local-native-repo'
+    $localScriptsDir = Join-Path $localRepo 'scripts'
+    $fakeFfmpegDir = Join-Path $sandbox 'fake-ffmpeg'
+    $fakeLibclangDir = Join-Path $sandbox 'fake-libclang'
+    $mockCargoBin = Join-Path $sandbox 'mock-cargo-bin'
+    New-Item -ItemType Directory -Path $localScriptsDir -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $fakeFfmpegDir 'bin') -Force | Out-Null
+    New-Item -ItemType Directory -Path $fakeLibclangDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $mockCargoBin -Force | Out-Null
+
+    $sandboxLocalBuild = Join-Path $localScriptsDir 'build_local_native.ps1'
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\build_local_native.ps1') -Destination $sandboxLocalBuild -Force
+
+    $mockCargoExe = Join-Path $mockCargoBin 'cargo.exe'
+    $mockCargoSrc = @'
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+
+public class YtBrowserMockCargo {
+    public static int Main(string[] args) {
+        string outPath = Environment.GetEnvironmentVariable("MOCK_CARGO_OUT");
+        string val = Environment.GetEnvironmentVariable("YTB_TWITCH_CLIENT_ID");
+        string state;
+        if (val == null) {
+            state = "UNSET";
+        } else {
+            using (SHA256 sha = SHA256.Create()) {
+                byte[] hash = sha.ComputeHash(new UTF8Encoding(false).GetBytes(val));
+                state = "SHA256:" + BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+            }
+        }
+        if (!string.IsNullOrEmpty(outPath)) {
+            string content = "observed=" + state + "\nargs=" + string.Join(" ", args) + "\n";
+            File.WriteAllText(outPath, content, new UTF8Encoding(false));
+        }
+        string exitText = Environment.GetEnvironmentVariable("MOCK_CARGO_EXIT");
+        int exitCode = 0;
+        if (!string.IsNullOrEmpty(exitText)) {
+            int.TryParse(exitText, out exitCode);
+        }
+        return exitCode;
+    }
+}
+'@
+    Add-Type -TypeDefinition $mockCargoSrc -OutputAssembly $mockCargoExe -OutputType ConsoleApplication
+
+    $localWrapper = Join-Path $sandbox 'run_local_native_case.ps1'
+    $localWrapperSrc = @'
+param(
+    [Parameter(Mandatory = $true)][string]$TargetScript,
+    [Parameter(Mandatory = $true)][string]$FfmpegDir,
+    [Parameter(Mandatory = $true)][string]$LibclangPath,
+    [Parameter(Mandatory = $true)][string]$ResultFile
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$threw = $false
+$errMsg = ''
+try {
+    & $TargetScript -GenericCpu -Profile release -FfmpegDir $FfmpegDir -LibclangPath $LibclangPath
+} catch {
+    $threw = $true
+    $errMsg = $_.Exception.Message
+}
+$afterVal = [Environment]::GetEnvironmentVariable('YTB_TWITCH_CLIENT_ID', 'Process')
+if ($null -eq $afterVal) {
+    $afterState = 'UNSET'
+} else {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash($utf8NoBom.GetBytes($afterVal))
+        $afterState = 'SHA256:' + ([System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant())
+    } finally {
+        $sha.Dispose()
+    }
+}
+[System.IO.File]::WriteAllText($ResultFile, "threw=$threw`nafter=$afterState`nerror=$errMsg`n", $utf8NoBom)
+if ($threw) {
+    Write-Error $errMsg
+    exit 1
+}
+exit 0
+'@
+    [System.IO.File]::WriteAllText($localWrapper, $localWrapperSrc, [System.Text.UTF8Encoding]::new($true))
+
+    # 擬似 Client ID は静的リテラルを避けて実行時結合で生成する
+    $cidEnv = 'mockcid_' + 'from_env_' + '01'
+    $cidLocal = 'mockcid_' + 'from_local_' + '02'
+    $cidDotEnv = 'mockcid_' + 'from_dotenv_' + '03'
+    $allMockCids = @($cidEnv, $cidLocal, $cidDotEnv)
+    $localEnvFile = Join-Path $localRepo '.env.local'
+    $dotEnvFile = Join-Path $localRepo '.env'
+    $testPathWithMock = "$mockCargoBin;$env:PATH"
+
+    $cases14 = @(
+        @{
+            Name           = '14a-env-priority'
+            InitialEnv     = $cidEnv
+            LocalContent   = "YTB_TWITCH_CLIENT_ID=$cidLocal`n"
+            LocalBom       = $false
+            DotEnvContent  = "YTB_TWITCH_CLIENT_ID=$cidDotEnv`n"
+            MockExit       = '0'
+            ExpectExitZero = $true
+            ExpectObserved = (Get-Sha256Marker $cidEnv)
+            ExpectAfter    = (Get-Sha256Marker $cidEnv)
+            ExpectLabel    = '環境変数'
+        },
+        @{
+            Name           = '14b-dotenv-local-bom-export-quoted'
+            InitialEnv     = $null
+            LocalContent   = "# comment`nyt_other=ignored`nexport YTB_TWITCH_CLIENT_ID=`"$cidLocal`" # inline`n"
+            LocalBom       = $true
+            DotEnvContent  = "YTB_TWITCH_CLIENT_ID=$cidDotEnv`n"
+            MockExit       = '0'
+            ExpectExitZero = $true
+            ExpectObserved = (Get-Sha256Marker $cidLocal)
+            ExpectAfter    = 'UNSET'
+            ExpectLabel    = '.env.local'
+        },
+        @{
+            Name           = '14c-dotenv-fallback-single-quoted'
+            InitialEnv     = $null
+            LocalContent   = "YTB_TWITCH_CLIENT_ID=`n"
+            LocalBom       = $false
+            DotEnvContent  = "YTB_TWITCH_CLIENT_ID='$cidDotEnv'`n"
+            MockExit       = '0'
+            ExpectExitZero = $true
+            ExpectObserved = (Get-Sha256Marker $cidDotEnv)
+            ExpectAfter    = 'UNSET'
+            ExpectLabel    = '.env'
+        },
+        @{
+            Name           = '14d-all-unset'
+            InitialEnv     = $null
+            LocalContent   = $null
+            LocalBom       = $false
+            DotEnvContent  = $null
+            MockExit       = '0'
+            ExpectExitZero = $true
+            ExpectObserved = 'UNSET'
+            ExpectAfter    = 'UNSET'
+            ExpectLabel    = '未設定'
+        },
+        @{
+            Name           = '14e-restore-on-cargo-failure'
+            InitialEnv     = $null
+            LocalContent   = "YTB_TWITCH_CLIENT_ID=$cidLocal`n"
+            LocalBom       = $false
+            DotEnvContent  = $null
+            MockExit       = '42'
+            ExpectExitZero = $false
+            ExpectObserved = (Get-Sha256Marker $cidLocal)
+            ExpectAfter    = 'UNSET'
+            ExpectLabel    = '.env.local'
+        },
+        @{
+            Name           = '14f-whitespace-env-fallback-and-restore'
+            InitialEnv     = '   '
+            LocalContent   = "YTB_TWITCH_CLIENT_ID=$cidLocal`n"
+            LocalBom       = $false
+            DotEnvContent  = $null
+            MockExit       = '0'
+            ExpectExitZero = $true
+            ExpectObserved = (Get-Sha256Marker $cidLocal)
+            ExpectAfter    = (Get-Sha256Marker '   ')
+            ExpectLabel    = '.env.local'
+        }
+    )
+
+    foreach ($c in $cases14) {
+        if ($null -eq $c.LocalContent) {
+            if (Test-Path -LiteralPath $localEnvFile) { Remove-Item -LiteralPath $localEnvFile -Force }
+        } else {
+            $enc = if ($c.LocalBom) { [System.Text.UTF8Encoding]::new($true) } else { $utf8NoBom }
+            [System.IO.File]::WriteAllText($localEnvFile, $c.LocalContent, $enc)
+        }
+        if ($null -eq $c.DotEnvContent) {
+            if (Test-Path -LiteralPath $dotEnvFile) { Remove-Item -LiteralPath $dotEnvFile -Force }
+        } else {
+            [System.IO.File]::WriteAllText($dotEnvFile, $c.DotEnvContent, $utf8NoBom)
+        }
+
+        $cargoOut = Join-Path $sandbox ("mock-cargo-" + $c.Name + ".txt")
+        $wrapOut = Join-Path $sandbox ("wrap-" + $c.Name + ".txt")
+        $res14 = Invoke-PsScript -ScriptPath $localWrapper -ScriptArgs @(
+            '-TargetScript', $sandboxLocalBuild,
+            '-FfmpegDir', $fakeFfmpegDir,
+            '-LibclangPath', $fakeLibclangDir,
+            '-ResultFile', $wrapOut
+        ) -EnvOverrides @{
+            PATH                 = $testPathWithMock
+            YTB_TWITCH_CLIENT_ID = $c.InitialEnv
+            MOCK_CARGO_OUT       = $cargoOut
+            MOCK_CARGO_EXIT      = $c.MockExit
+        }
+
+        if ($c.ExpectExitZero -and $res14.ExitCode -ne 0) {
+            throw "[WIN-SIGN-14/$($c.Name)] 想定外の失敗 (exit=$($res14.ExitCode)): $($res14.Output)"
+        }
+        if (-not $c.ExpectExitZero -and $res14.ExitCode -eq 0) {
+            throw "[WIN-SIGN-14/$($c.Name)] 失敗ケースが想定外に成功しました。"
+        }
+        foreach ($secretCid in $allMockCids) {
+            if ($res14.Output.Contains($secretCid)) {
+                throw "[WIN-SIGN-14/$($c.Name)] 出力へ YTB_TWITCH_CLIENT_ID の値が漏洩しています。"
+            }
+        }
+        if (-not $res14.Output.Contains($c.ExpectLabel)) {
+            throw "[WIN-SIGN-14/$($c.Name)] 期待する状態ラベル ($($c.ExpectLabel)) が出力に見当たりません: $($res14.Output)"
+        }
+        if (-not (Test-Path -LiteralPath $cargoOut -PathType Leaf)) {
+            throw "[WIN-SIGN-14/$($c.Name)] モック cargo.exe が呼ばれていません。"
+        }
+        $cargoMap = Read-KeyValueMap -Path $cargoOut
+        if ($cargoMap['observed'] -ne $c.ExpectObserved) {
+            throw "[WIN-SIGN-14/$($c.Name)] cargo 観測値が一致しません (actual=$($cargoMap['observed']), expected=$($c.ExpectObserved))"
+        }
+        if (-not (Test-Path -LiteralPath $wrapOut -PathType Leaf)) {
+            throw "[WIN-SIGN-14/$($c.Name)] ラッパー結果ファイルが生成されていません。"
+        }
+        $wrapMap = Read-KeyValueMap -Path $wrapOut
+        if ($wrapMap['after'] -ne $c.ExpectAfter) {
+            throw "[WIN-SIGN-14/$($c.Name)] finally 後の環境変数復元状態が一致しません (actual=$($wrapMap['after']), expected=$($c.ExpectAfter))"
+        }
+    }
+    Write-Host "[WIN-SIGN-14] OK: build_local_native.ps1 の YTB_TWITCH_CLIENT_ID 優先・.env.local/.env 読込・値非出力・finally 復元 ($($cases14.Count) ケース) を確認"
 } finally {
     if (Test-Path -LiteralPath $sandbox) {
         Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue

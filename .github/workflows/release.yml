@@ -162,6 +162,7 @@ jobs:
           CODE_SIGN_PFX_BASE64: ${{ secrets.CODE_SIGN_PFX_BASE64 }}
           CODE_SIGN_PFX_PASSWORD: ${{ secrets.CODE_SIGN_PFX_PASSWORD }}
           CODE_SIGN_TIMESTAMP_URL: ${{ vars.CODE_SIGN_TIMESTAMP_URL }}
+          YTB_TWITCH_CLIENT_ID: ${{ secrets.YTB_TWITCH_CLIENT_ID }}
         run: |
           & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\build_and_sign_windows.ps1'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -170,6 +171,7 @@ jobs:
         shell: powershell
         env:
           CODE_SIGN_TIMESTAMP_URL: ${{ vars.CODE_SIGN_TIMESTAMP_URL }}
+          YTB_TWITCH_CLIENT_ID: ${{ secrets.YTB_TWITCH_CLIENT_ID }}
         run: |
           & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\build_and_sign_windows.ps1' -DryRun
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
