@@ -415,6 +415,14 @@ impl Db {
                 rusqlite::params![a.channel_id, leg.channel_id],
             )?;
             tx.execute(
+                "UPDATE OR IGNORE blocked_channels SET channel_id = ?1 WHERE channel_id = ?2",
+                rusqlite::params![a.channel_id, leg.channel_id],
+            )?;
+            tx.execute(
+                "DELETE FROM blocked_channels WHERE channel_id = ?1",
+                [&leg.channel_id],
+            )?;
+            tx.execute(
                 "DELETE FROM channels WHERE channel_id = ?1",
                 [&leg.channel_id],
             )?;

@@ -1258,6 +1258,7 @@ fn twitch_subscribe_merges_legacy_login_channel_into_user_id() {
     db.history_upsert("tw:vod:1001").unwrap();
     db.history_set_channel("tw:vod:1001", Some(legacy_ch), Some("Shroud"), None)
         .unwrap();
+    db.blocked_add(legacy_ch, "Shroud Legacy").unwrap();
     {
         let conn = db.lock().unwrap();
         conn.execute(
@@ -1329,6 +1330,8 @@ fn twitch_subscribe_merges_legacy_login_channel_into_user_id() {
         Some("summit1g"),
     )
     .unwrap();
+    db.blocked_add(leg2, "Summit Legacy").unwrap();
+    db.blocked_add(uid2, "Summit Existing").unwrap();
     {
         let conn = db.lock().unwrap();
         conn.execute(
@@ -1388,4 +1391,47 @@ fn twitch_subscribe_merges_legacy_login_channel_into_user_id() {
     assert_eq!(v_read, 1, "existing read state preserved on merge");
     assert_eq!(h_ch, new_ch);
     assert_eq!(w_ch, new_ch);
+    let legacy_blocked: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocked_channels WHERE channel_id = ?1)",
+            [legacy_ch],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let new_blocked: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocked_channels WHERE channel_id = ?1)",
+            [new_ch],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let leg2_blocked: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocked_channels WHERE channel_id = ?1)",
+            [leg2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let uid2_blocked: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocked_channels WHERE channel_id = ?1)",
+            [uid2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let uid2_blocked_title: String = conn
+        .query_row(
+            "SELECT title FROM blocked_channels WHERE channel_id = ?1",
+            [uid2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!legacy_blocked, "legacy blocked_channels row removed");
+    assert!(new_blocked, "blocked_channels migrated to tw:u:<id>");
+    assert!(
+        !leg2_blocked,
+        "colliding legacy blocked_channels row removed"
+    );
+    assert!(uid2_blocked, "existing tw:u:<id> blocked_channels row kept");
+    assert_eq!(uid2_blocked_title, "Summit Existing");
 }

@@ -144,6 +144,7 @@ impl ShellView {
                         }
                         FeedReloadApplyResult::Stale => {}
                     }
+                    let prev_filter_key = view.feed.current_filter_key();
                     if view
                         .feed
                         .apply_meta(meta_seq, snap.channels, snap.categories)
@@ -154,6 +155,9 @@ impl ShellView {
                             view.feed.chan_cat_filter,
                         ) {
                             view.close_feed_dropdown(cx);
+                        }
+                        if view.feed.current_filter_key() != prev_filter_key {
+                            view.feed_load_items(cx);
                         }
                         changed = true;
                     }
@@ -372,6 +376,7 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| match res {
                 Ok(Ok((chs, cats))) => {
+                    let prev_filter_key = view.feed.current_filter_key();
                     if view.feed.apply_meta(meta_seq, chs, cats) {
                         if should_close_feed_dropdown(
                             view.feed.dropdown.as_ref(),
@@ -379,6 +384,13 @@ impl ShellView {
                             view.feed.chan_cat_filter,
                         ) {
                             view.close_feed_dropdown(cx);
+                        }
+                        let new_filter_key = view.feed.current_filter_key();
+                        if new_filter_key != prev_filter_key
+                            || (!view.feed.reloading
+                                && view.feed.items_filter_key != new_filter_key)
+                        {
+                            view.feed_load_items(cx);
                         }
                         cx.notify();
                     }

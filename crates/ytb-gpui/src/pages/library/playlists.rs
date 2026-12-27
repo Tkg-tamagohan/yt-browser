@@ -684,6 +684,7 @@ pub(super) fn render_library_playlists_body(
                         state.session.service_filter,
                         "library.playlist.empty",
                         pl_state.pl_has_more,
+                        false,
                     ),
                 )
                 .to_string(),
