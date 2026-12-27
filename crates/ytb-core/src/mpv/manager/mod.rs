@@ -39,6 +39,20 @@ pub type VideoStartHook = Arc<dyn Fn(&str) + Send + Sync>;
 #[cfg(test)]
 type WorkerResolverFn = Arc<dyn Fn(PlayerBackend) -> Result<PathBuf, MpvError> + Send + Sync>;
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordedPlayCall {
+    pub video_id: String,
+    pub start_sec: f64,
+    pub ytdl_format: Option<String>,
+    pub channel_id: Option<String>,
+    pub channel_title: Option<String>,
+    pub fallback_title: Option<String>,
+}
+
+#[cfg(test)]
+type PlayCallRecorderFn = Arc<dyn Fn(RecordedPlayCall) -> Result<u32, MpvError> + Send + Sync>;
+
 /// 呼び出し元（`livewait::auto_play` 等）が再生開始前から保持している
 /// チャンネル情報ヒント。待機削除直後の `history_upsert` に続けて書き戻すために使う。
 #[derive(Debug, Clone, Copy, Default)]
@@ -79,6 +93,8 @@ pub struct PlayerManager {
     event_pump_fn: EventPumpFn,
     #[cfg(test)]
     worker_resolver_override: Option<WorkerResolverFn>,
+    #[cfg(test)]
+    play_call_recorder: Option<PlayCallRecorderFn>,
 }
 
 struct PlayerEntry {
@@ -133,6 +149,8 @@ impl PlayerManager {
             event_pump_fn: super::event_pump_boxed,
             #[cfg(test)]
             worker_resolver_override: None,
+            #[cfg(test)]
+            play_call_recorder: None,
         }
     }
 
@@ -142,6 +160,15 @@ impl PlayerManager {
         resolver: impl Fn(PlayerBackend) -> Result<PathBuf, MpvError> + Send + Sync + 'static,
     ) -> Self {
         self.worker_resolver_override = Some(Arc::new(resolver));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_play_call_recorder(
+        mut self,
+        recorder: impl Fn(RecordedPlayCall) -> Result<u32, MpvError> + Send + Sync + 'static,
+    ) -> Self {
+        self.play_call_recorder = Some(Arc::new(recorder));
         self
     }
 

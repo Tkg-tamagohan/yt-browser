@@ -41,6 +41,17 @@ impl PlayerManager {
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
         let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
+        #[cfg(test)]
+        if let Some(ref recorder) = self.play_call_recorder {
+            return recorder(super::RecordedPlayCall {
+                video_id: video_id.to_string(),
+                start_sec,
+                ytdl_format,
+                channel_id: channel_hint.and_then(|h| h.channel_id.map(str::to_string)),
+                channel_title: channel_hint.and_then(|h| h.channel_title.map(str::to_string)),
+                fallback_title: channel_hint.and_then(|h| h.fallback_title.map(str::to_string)),
+            });
+        }
         // バックエンド解決を先に行い、ytb-player 未検出時は mpv へフォールバックせず即座にエラー停止する
         let backend = player_backend(self.db.setting_get(SETTING_PLAYER_BACKEND).ok().flatten());
         #[cfg(test)]
