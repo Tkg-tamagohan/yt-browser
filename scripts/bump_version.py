@@ -277,7 +277,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         fail("--expect-tag は --check と併用してください")
 
     if args.version is None:
-        fail("usage: bump_version.py <X.Y.Z|vX.Y.Z> | --check [--expect-tag vX.Y.Z]")
+        fail("usage: bump_version.py <X.Y.Z|vX.Y.Z> | --check [--expect-tag vX.Y.Z] | --print-version")
     version = _validate_semver(args.version, label="バージョン", allow_v_prefix=True)
 
     bump(version)

@@ -87,6 +87,9 @@ def resolve_base_url(tag: str | None = None) -> str:
     if (
         parsed.scheme != "https"
         or not parsed.netloc
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in normalized)
+        or parsed.username is not None
+        or parsed.password is not None
         or "?" in normalized
         or "#" in normalized
         or parsed.params
@@ -94,7 +97,8 @@ def resolve_base_url(tag: str | None = None) -> str:
         or parsed.fragment
     ):
         raise ValueError(
-            f"YTB_FFMPEG_BASE_URL must be an https:// URL without params/query/fragment: {raw!r}"
+            "YTB_FFMPEG_BASE_URL must be an https:// URL without userinfo/params/query/fragment: "
+            f"{_safe_url_for_log(raw)!r}"
         )
     return normalized
 
@@ -203,38 +207,78 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _allowed_hosts_for_url(initial_url: str) -> frozenset[str]:
-    parsed = urllib.parse.urlparse(initial_url)
-    host = (parsed.hostname or "").lower()
-    if (
-        parsed.scheme != "https"
-        or not host
-        or parsed.username is not None
-        or parsed.password is not None
+def _safe_url_for_log(url: str) -> str:
+    """エラーメッセージ向けに userinfo・query・fragment・制御文字を除去した URL を返す。"""
+    if not isinstance(url, str) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return "<invalid-url>"
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return "<invalid-url>"
+    if not parsed.scheme or not host:
+        return "<invalid-url>"
+    host_display = f"[{host}]" if ":" in host else host
+    default_port = 443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else None
+    netloc = host_display if port is None or port == default_port else f"{host_display}:{port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+def _parse_https_endpoint(url: str) -> tuple[str, int]:
+    if not isinstance(url, str) or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url
     ):
-        raise ValueError(f"download URL must be https:// without userinfo: {initial_url!r}")
-    if host == "github.com":
-        return ALLOWED_GITHUB_REDIRECT_HOSTS
-    return frozenset({host})
-
-
-def _validate_target_url(url: str, allowed_hosts: frozenset[str]) -> None:
+        raise ValueError(f"invalid download URL: {_safe_url_for_log(url)!r}")
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
+    port = parsed.port
     if (
         parsed.scheme != "https"
         or not host
         or parsed.username is not None
         or parsed.password is not None
     ):
-        raise urllib.error.URLError(f"disallowed redirect/final URL: {url}")
-    if host not in allowed_hosts:
-        raise urllib.error.URLError(f"disallowed redirect/final host {host!r}: {url}")
+        raise ValueError(
+            f"download URL must be https:// without userinfo: {_safe_url_for_log(url)!r}"
+        )
+    effective_port = 443 if port is None else port
+    if not 1 <= effective_port <= 65535:
+        raise ValueError(f"invalid port in download URL: {_safe_url_for_log(url)!r}")
+    return host, effective_port
+
+
+def _allowed_endpoints_for_url(initial_url: str) -> frozenset[tuple[str, int]]:
+    host, port = _parse_https_endpoint(initial_url)
+    if host == "github.com":
+        if port != 443:
+            raise ValueError(
+                f"GitHub download URL must use port 443: {_safe_url_for_log(initial_url)!r}"
+            )
+        return frozenset((allowed_host, 443) for allowed_host in ALLOWED_GITHUB_REDIRECT_HOSTS)
+    return frozenset({(host, port)})
+
+
+def _validate_target_url(url: str, allowed_endpoints: frozenset[tuple[str, int]]) -> None:
+    try:
+        host, port = _parse_https_endpoint(url)
+    except ValueError as exc:
+        raise urllib.error.URLError(
+            f"disallowed redirect/final URL: {_safe_url_for_log(url)}"
+        ) from exc
+    if (host, port) not in allowed_endpoints:
+        raise urllib.error.URLError(
+            f"disallowed redirect/final endpoint {host!r}:{port}: {_safe_url_for_log(url)}"
+        )
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, allowed_hosts: frozenset[str], max_redirects: int = MAX_DOWNLOAD_REDIRECTS) -> None:
-        self._allowed_hosts = allowed_hosts
+    def __init__(
+        self,
+        allowed_endpoints: frozenset[tuple[str, int]],
+        max_redirects: int = MAX_DOWNLOAD_REDIRECTS,
+    ) -> None:
+        self._allowed_endpoints = allowed_endpoints
         self._max_redirects = max_redirects
         self._redirects = 0
 
@@ -242,33 +286,43 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._redirects += 1
         if self._redirects > self._max_redirects:
             raise urllib.error.URLError(
-                f"too many redirects (>{self._max_redirects}): {newurl}"
+                f"too many redirects (>{self._max_redirects}): {_safe_url_for_log(newurl)}"
+            )
+        # urllib.parse.urljoin は CR/LF 等を黙って除去するため結合前に生文字列を検査する
+        if not isinstance(newurl, str) or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in newurl
+        ):
+            raise urllib.error.URLError(
+                f"disallowed redirect URL characters: {_safe_url_for_log(newurl)}"
             )
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_target_url(resolved, self._allowed_hosts)
+        _validate_target_url(resolved, self._allowed_endpoints)
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 def download(url: str, target: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
     if max_bytes <= 0:
         raise ValueError(f"max_bytes must be positive: {max_bytes!r}")
-    allowed_hosts = _allowed_hosts_for_url(url)
-    opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts))
+    safe_url = _safe_url_for_log(url)
+    allowed_endpoints = _allowed_endpoints_for_url(url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_endpoints))
     try:
         with opener.open(url, timeout=120) as response:
             final_url = response.geturl() if hasattr(response, "geturl") else url
             if isinstance(final_url, str) and final_url:
-                _validate_target_url(final_url, allowed_hosts)
+                _validate_target_url(final_url, allowed_endpoints)
             headers = getattr(response, "headers", None)
             content_length = headers.get("Content-Length") if headers is not None else None
-            if content_length is not None:
-                try:
-                    if int(content_length) > max_bytes:
-                        raise RuntimeError(
-                            f"FFmpeg download exceeds maximum allowed size ({max_bytes} bytes): {url}"
-                        )
-                except ValueError:
-                    pass
+            if isinstance(content_length, str):
+                raw_cl = content_length.strip()
+                if raw_cl.startswith("-"):
+                    raise RuntimeError(
+                        f"FFmpeg download returned negative Content-Length ({raw_cl!r}): {safe_url}"
+                    )
+                if re.fullmatch(r"[0-9]+", raw_cl) and int(raw_cl) > max_bytes:
+                    raise RuntimeError(
+                        f"FFmpeg download exceeds maximum allowed size ({max_bytes} bytes): {safe_url}"
+                    )
             total = 0
             try:
                 with target.open("wb") as file:
@@ -279,7 +333,7 @@ def download(url: str, target: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> 
                         total += len(chunk)
                         if total > max_bytes:
                             raise RuntimeError(
-                                f"FFmpeg download exceeds maximum allowed size ({max_bytes} bytes): {url}"
+                                f"FFmpeg download exceeds maximum allowed size ({max_bytes} bytes): {safe_url}"
                             )
                         file.write(chunk)
             except Exception:
@@ -289,14 +343,14 @@ def download(url: str, target: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> 
         status = exc.code
         exc.close()
         raise RuntimeError(
-            f"FFmpeg download failed (HTTP {status}): {url}. "
+            f"FFmpeg download failed (HTTP {status}): {safe_url}. "
             "The pinned release asset may have expired or been removed. "
             "Verify the month-end retention tag, set https:// YTB_FFMPEG_BASE_URL for a mirror, "
             "or set FFMPEG_DIR to an existing LGPL shared FFmpeg directory for local verification."
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(
-            f"FFmpeg download failed ({exc.reason}): {url}. "
+            f"FFmpeg download failed ({exc.reason}): {safe_url}. "
             "Check network connectivity, set https:// YTB_FFMPEG_BASE_URL for a mirror, "
             "or set FFMPEG_DIR to an existing LGPL shared FFmpeg directory for local verification."
         ) from exc

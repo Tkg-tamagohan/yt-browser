@@ -36,7 +36,7 @@ from _test_support import (  # noqa: E402
 
 
 class TestCiChanges(unittest.TestCase):
-    """SC-01 / SC-02: ci_changes の二層判定・5 フラグ分類・ローカル検証モード。"""
+    """SC-01 / SC-02: ci_changes の二層判定・6 フラグ分類・ローカル検証モード。"""
 
     @staticmethod
     def _flags(**overrides: bool) -> dict[str, bool]:
@@ -101,7 +101,7 @@ class TestCiChanges(unittest.TestCase):
                     self._flags(run_windows=True, run_windows_signing=True),
                 )
 
-        # 3. CI 判定本体・ワークフロー・ローカルアクションは全 5 フラグ True
+        # 3. CI 判定本体・ワークフロー・ローカルアクションは全 6 フラグ True
         for ci_path in (
             "scripts/ci_changes.py",
             ".github/workflows/ci.yml",
@@ -176,7 +176,7 @@ class TestCiChanges(unittest.TestCase):
             ),
         )
 
-        # 7. 未知パス・None・空列はフェイルセーフで全 5 フラグ True
+        # 7. 未知パス・None・空列はフェイルセーフで全 6 フラグ True
         for unknown in (
             ["unknown-root-file.txt"],
             ["crates/ytb-future/src/lib.rs"],
@@ -424,7 +424,7 @@ class TestCiChanges(unittest.TestCase):
             )
 
             # 第 2 層統合ゲートイベント（push / merge_group / workflow_dispatch / 未知）および
-            # 差分取得不能は常に None を返し、classify_paths で全 5 フラグ True になること
+            # 差分取得不能は常に None を返し、classify_paths で全 6 フラグ True になること
             for ev_kwargs in (
                 {"event": "push", "before": base_first, "after": main_head},
                 {"event": "push", "before": ci_changes.ZERO_SHA, "after": main_head},
@@ -1158,13 +1158,13 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
         )
         self.assertIn('rglob("*.py")', py_compile_step.display_command)
 
+        self.assertTrue(
+            any('rglob("*.py")' in line for line in skill_py_compile_lines),
+            '.devin/skills/yt-browser-pre-push-verification/SKILL.md の py_compile が rglob("*.py") 再帰列挙記述になっていない',
+        )
+
         for pkg in pkg_names:
-            glob_token = f"scripts/{pkg}/*.py"
             with self.subTest(package=pkg):
-                self.assertTrue(
-                    any(glob_token in line for line in skill_py_compile_lines),
-                    f".devin/skills/yt-browser-pre-push-verification/SKILL.md の py_compile に `{glob_token}` が無い",
-                )
                 expected_pkg_flags = ci_changes.all_false_flags()
                 expected_pkg_flags["run_windows"] = True
                 self.assertEqual(

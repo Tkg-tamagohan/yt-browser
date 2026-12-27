@@ -174,8 +174,11 @@ def verify_dist(repo: str, tag: str, dist: Path) -> None:
     try:
         with zipfile.ZipFile(ext_zip, "r") as zf:
             names = [n for n in zf.namelist() if not n.endswith("/")]
-            if "manifest.json" not in names:
+            manifest_count = names.count("manifest.json")
+            if manifest_count == 0:
                 fail(f"{ext_zip.name} に manifest.json がありません")
+            if manifest_count > 1:
+                fail(f"{ext_zip.name} に manifest.json が重複しています（{manifest_count} 件）")
             try:
                 ext_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as e:
