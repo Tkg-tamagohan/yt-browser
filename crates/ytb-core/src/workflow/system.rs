@@ -17,16 +17,7 @@ use crate::ports::{emit_event, AppEvent, EventSink};
 use crate::yt::YtDlpResolver;
 use crate::ytapi::YtApi;
 
-use super::{run_db, WorkflowError};
-
-/// `settings://changed` イベント送出時に暗号化対象のローカル機微設定キーを空文字へ伏せる。
-fn mask_setting_event_value(key: &str, value: String) -> String {
-    if crate::db::export::is_encrypted_local_setting(key) {
-        String::new()
-    } else {
-        value
-    }
-}
+use super::{mask_setting_event_value, run_db, WorkflowError};
 
 /// 設定キーの非空・上限長を検証する。
 pub fn validate_setting_key(key: &str) -> Result<(), WorkflowError> {
@@ -170,7 +161,7 @@ pub async fn data_export(path: &str, db: &Db) -> Result<(), WorkflowError> {
 }
 
 /// `data_import`（FR-62・FR-94、仕様決定 CM・DX）。`data_export` が書き出した JSON を
-/// 読み込み、対象テーブルをダンプ内容で置き換える（ローカル保護 6 キーは保持）。
+/// 読み込み、対象テーブルをダンプ内容で置き換える（ローカル保護 12 キーは保持）。
 /// インポート成功後は、`ytapi.on_key_changed`、稼働中プレイヤーの先読み再評価、
 /// 変化した非保護設定の `settings://changed` 差分送出（秘匿キーは万一含まれても `""` 伏せ字化）、
 /// `FeedPoller::sync_after_import()`、`MetaResolver::wake_now()` を実行する。

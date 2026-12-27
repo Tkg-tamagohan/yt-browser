@@ -37,7 +37,7 @@ fn st_01_default_form_state_and_constants() {
     assert_eq!(HWDEC_MODES.len(), 13);
     assert_eq!(DEMUXER_MAX_BYTES_OPTIONS.len(), 7);
     assert_eq!(DEMUXER_MAX_BACK_BYTES_OPTIONS.len(), 6);
-    assert_eq!(SETTING_KEYS.len(), 39);
+    assert_eq!(SETTING_KEYS.len(), 42);
 
     let def = default_settings_form_state();
     assert_eq!(def.selected, QUALITY_PRESETS[0].format);
@@ -446,11 +446,11 @@ fn p11_tile_001_settings_save_plan_handles_pip_geometry_and_omits_obsolete_keys(
     assert!(legacy_plan.ops.is_empty());
 }
 
-/// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・全 20 節を正しく判定する。
+/// ST-13: 節検索フィルタが日本語・英語・`extra_labels`・大小無視・0 件・全 21 節を正しく判定する。
 #[test]
 fn st_13_filter_section_ids() {
-    assert_eq!(filter_section_ids("", Language::Ja).len(), 20);
-    assert_eq!(filter_section_ids("   ", Language::En).len(), 20);
+    assert_eq!(filter_section_ids("", Language::Ja).len(), 21);
+    assert_eq!(filter_section_ids("   ", Language::En).len(), 21);
 
     let ja_hits = filter_section_ids("画質", Language::Ja);
     assert!(ja_hits.contains(&SettingsSectionId::Quality));
@@ -796,12 +796,12 @@ fn st_16_quality_custom_format_persistence_and_backcompat() {
         .any(|op| op.db_key == "quality.custom_format" && op.write_value == custom_expr));
 }
 
-/// ST-22: `SETTINGS_SECTION_DEFS` 全 20 節が 5 大分類へ重複・漏れなく割り当てられる不変テスト。
+/// ST-22: `SETTINGS_SECTION_DEFS` 全 21 節が 5 大分類へ重複・漏れなく割り当てられる不変テスト。
 #[test]
-fn st_22_settings_category_partition_covers_all_20_sections() {
+fn st_22_settings_category_partition_covers_all_21_sections() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    assert_eq!(SETTINGS_SECTION_DEFS.len(), 20);
+    assert_eq!(SETTINGS_SECTION_DEFS.len(), 21);
     assert_eq!(SettingsCategory::ALL.len(), 5);
 
     let mut seen_ids = BTreeSet::new();
@@ -818,7 +818,7 @@ fn st_22_settings_category_partition_covers_all_20_sections() {
             .push(def.id);
     }
 
-    assert_eq!(seen_ids.len(), 20);
+    assert_eq!(seen_ids.len(), 21);
     assert_eq!(
         by_category
             .get(&SettingsCategory::Playback)
@@ -877,6 +877,7 @@ fn st_22_settings_category_partition_covers_all_20_sections() {
         Some(
             &[
                 SettingsSectionId::Deps,
+                SettingsSectionId::Twitch,
                 SettingsSectionId::Diag,
                 SettingsSectionId::Ops,
                 SettingsSectionId::Notices,
@@ -889,7 +890,7 @@ fn st_22_settings_category_partition_covers_all_20_sections() {
         .iter()
         .map(|cat| by_category.get(cat).map_or(0, Vec::len))
         .sum();
-    assert_eq!(total, 20);
+    assert_eq!(total, 21);
 
     for cat in SettingsCategory::ALL {
         let key = cat.label_key();
@@ -903,7 +904,7 @@ fn st_22_settings_category_partition_covers_all_20_sections() {
 fn st_23_filter_section_ids_with_category_and_query() {
     assert_eq!(
         filter_section_ids_with_category(None, "", Language::Ja).len(),
-        20
+        21
     );
     assert_eq!(
         filter_section_ids_with_category(Some(SettingsCategory::Playback), "", Language::Ja).len(),
@@ -930,7 +931,7 @@ fn st_23_filter_section_ids_with_category_and_query() {
     assert_eq!(
         filter_section_ids_with_category(Some(SettingsCategory::DepsAndData), "", Language::Ja)
             .len(),
-        5
+        6
     );
 
     // カテゴリ内一致（AND 結合）
@@ -1311,7 +1312,7 @@ fn st_unreadable_01_partition_separates_unreadable_without_secret_leak() {
     use ytb_core::db::export::ENCRYPTED_LOCAL_SETTINGS;
     use ytb_core::db::SecretSettingState;
 
-    assert_eq!(SETTING_KEYS.len(), 39);
+    assert_eq!(SETTING_KEYS.len(), 42);
     for &key in ENCRYPTED_LOCAL_SETTINGS {
         assert!(SETTING_KEYS.contains(&key));
     }
@@ -1444,7 +1445,7 @@ fn st_unreadable_02_save_other_settings_preserves_ciphertext_and_i18n_keys() {
 /// ST-UNREADABLE-03: 破棄操作ガードが対象キー・復号不能状態・二重送信・不変条件 #13 排他を強制する。
 #[test]
 fn st_unreadable_03_discard_guard_enforces_key_and_concurrency_rules() {
-    assert_eq!(SETTING_KEYS.len(), 39);
+    assert_eq!(SETTING_KEYS.len(), 42);
 
     let ok_guard = DiscardSecretGuard {
         initialized: true,
@@ -1557,5 +1558,126 @@ fn d3d12va_06_hwdec_modes_roundtrip() {
         assert_eq!(diff.len(), 1);
         assert_eq!(diff[0].id, "mpv.hwdec");
         assert_eq!(diff[0].after_text, expected);
+    }
+}
+
+/// ST-TWITCH-01: `twitch.client_id` の差分伏せ字化・節検索・Twitch トークン `Unreadable` 破棄ガード・日英 i18n 対称性を検証する（Issue #674）。
+#[test]
+fn st_twitch_01_diff_mask_search_and_unreadable_discard_guard() {
+    use ytb_core::db::SecretSettingState;
+    use ytb_core::twitch::auth::{
+        SETTING_TWITCH_ACCESS_TOKEN, SETTING_TWITCH_CLIENT_ID, SETTING_TWITCH_REFRESH_TOKEN,
+    };
+
+    // 1. 差分表示で twitch.client_id の平文が露出しないこと
+    let saved = default_settings_form_state();
+    let mut form = saved.clone();
+    let cid = ["tw_ui_", "cid_secret_01"].concat();
+    form.twitch_client_id = cid.clone();
+    let diff = diff_settings_form_state(&saved, &form, Language::En, &[]);
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].id, SETTING_TWITCH_CLIENT_ID);
+    assert_eq!(
+        diff[0].section_label,
+        t(Language::En, "settings.twitch.title")
+    );
+    assert_eq!(diff[0].before_text, "Unset");
+    assert_eq!(diff[0].after_text, "***");
+    assert!(!diff[0].after_text.contains(&cid));
+
+    // 2. 節検索で Twitch セクションにヒットすること
+    assert!(filter_section_ids("twitch", Language::Ja).contains(&SettingsSectionId::Twitch));
+    assert!(filter_section_ids("oauth", Language::En).contains(&SettingsSectionId::Twitch));
+
+    // 3. twitch.access_token / twitch.refresh_token が Unreadable 集合に入り、他設定保存計画に混入しないこと
+    let (values, unreadable) = partition_loaded_secret_states([
+        (SETTING_TWITCH_ACCESS_TOKEN, SecretSettingState::Unreadable),
+        (SETTING_TWITCH_REFRESH_TOKEN, SecretSettingState::Unreadable),
+        (
+            SETTING_TWITCH_CLIENT_ID,
+            SecretSettingState::Present(cid.clone()),
+        ),
+    ]);
+    assert_eq!(unreadable.len(), 2);
+    assert!(unreadable.contains(SETTING_TWITCH_ACCESS_TOKEN));
+    assert!(unreadable.contains(SETTING_TWITCH_REFRESH_TOKEN));
+
+    let loaded = parse_settings_form_state(&values);
+    assert_eq!(loaded.twitch_client_id, cid);
+    let mut edited = loaded.clone();
+    edited.ui_theme = "light".to_string();
+    let plan = build_save_plan(&loaded, &edited);
+    assert!(plan.ops.iter().any(|op| op.db_key == "ui.theme"));
+    assert!(!plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == SETTING_TWITCH_ACCESS_TOKEN));
+    assert!(!plan
+        .ops
+        .iter()
+        .any(|op| op.db_key == SETTING_TWITCH_REFRESH_TOKEN));
+
+    let ok_guard = DiscardSecretGuard {
+        initialized: true,
+        loading: false,
+        saving: false,
+        ops_busy: false,
+        ops_dialog_open: false,
+    };
+    let discarding = BTreeSet::new();
+    assert!(can_discard_unreadable_secret(
+        SETTING_TWITCH_ACCESS_TOKEN,
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+    assert!(can_discard_unreadable_secret(
+        SETTING_TWITCH_REFRESH_TOKEN,
+        ok_guard,
+        &unreadable,
+        &discarding
+    ));
+
+    // 4. 新規 Twitch i18n キーが日英双方に存在すること
+    for key in [
+        "settings.twitch.title",
+        "settings.twitch.desc",
+        "settings.twitch.clientId",
+        "settings.twitch.clientId.placeholder",
+        "settings.twitch.clientId.desc",
+        "settings.twitch.clientId.missing",
+        "settings.twitch.clientId.unsaved",
+        "settings.twitch.status.label",
+        "settings.twitch.status.disconnected",
+        "settings.twitch.status.connected",
+        "settings.twitch.status.connectedAnon",
+        "settings.twitch.status.unreadable",
+        "settings.twitch.login",
+        "settings.twitch.starting",
+        "settings.twitch.cancel",
+        "settings.twitch.signOut",
+        "settings.twitch.signingOut",
+        "settings.twitch.codeLabel",
+        "settings.twitch.copyCode",
+        "settings.twitch.copied",
+        "settings.twitch.openBrowser",
+        "settings.twitch.polling",
+        "settings.twitch.loginOk",
+        "settings.twitch.loginCancelled",
+        "settings.twitch.loginFailed",
+        "settings.twitch.codeCopied",
+        "settings.twitch.openFailed",
+        "settings.twitch.signedOut",
+        "settings.twitch.signOutRevokeWarn",
+        "settings.twitch.signOutFailed",
+        "settings.twitch.unreadableKeyLabel",
+    ] {
+        for lang in [Language::Ja, Language::En] {
+            let text = t(lang, key);
+            assert!(
+                !text.is_empty() && text != key,
+                "i18n 未定義: {lang:?} {key}"
+            );
+        }
     }
 }

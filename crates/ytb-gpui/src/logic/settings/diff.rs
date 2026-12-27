@@ -560,6 +560,15 @@ pub fn diff_settings_form_state(
         &current.youtube_api_key,
         lang,
     );
+    push_masked_secret_in_section(
+        &mut items,
+        ytb_core::twitch::auth::SETTING_TWITCH_CLIENT_ID,
+        "settings.twitch.title",
+        "settings.twitch.clientId",
+        &saved.twitch_client_id,
+        &current.twitch_client_id,
+        lang,
+    );
 
     items
 }
@@ -567,6 +576,26 @@ pub fn diff_settings_form_state(
 fn push_masked_secret(
     items: &mut Vec<SettingsChangeItem>,
     id: &str,
+    field: &'static str,
+    saved: &str,
+    current: &str,
+    lang: Language,
+) {
+    push_masked_secret_in_section(
+        items,
+        id,
+        "settings.deps.title",
+        field,
+        saved,
+        current,
+        lang,
+    );
+}
+
+fn push_masked_secret_in_section(
+    items: &mut Vec<SettingsChangeItem>,
+    id: &str,
+    section: &'static str,
     field: &'static str,
     saved: &str,
     current: &str,
@@ -591,7 +620,7 @@ fn push_masked_secret(
     };
     items.push(SettingsChangeItem {
         id: id.to_string(),
-        section_label: t(lang, "settings.deps.title").to_string(),
+        section_label: t(lang, section).to_string(),
         field_label: t(lang, field).to_string(),
         before_text,
         after_text,

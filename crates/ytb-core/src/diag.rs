@@ -140,6 +140,10 @@ const SECRET_NAMES: &[&str] = &[
     "apikey",
     "secret",
     "client_secret",
+    "client-id",
+    "client_id",
+    "device_code",
+    "user_code",
     "password",
     "passwd",
     "session",
@@ -168,7 +172,11 @@ const SECRET_SETTING_FRAGMENTS: &[&str] = &[
     "cookie",
     "api_key",
     "apikey",
+    "client_id",
 ];
+
+/// キー名断片に一致しないが診断出力で値全体を伏せ字化する完全一致キー。
+const SECRET_SETTING_KEYS: &[&str] = &["twitch.user_id", "twitch.user_login"];
 
 /// 秘匿情報のマスク処理。置換規則をコンストラクタで確定し、テキストへ
 /// 一括適用する。
@@ -191,6 +199,7 @@ struct MaskRegexes {
     re_header: Regex,
     re_cookie_header: Regex,
     re_bearer: Regex,
+    re_oauth_colon: Regex,
     re_api_key: Regex,
     re_home_win: Regex,
     re_home_unix: Regex,
@@ -228,10 +237,10 @@ fn mask_regexes() -> &'static MaskRegexes {
                 r#"(?im)(^|[^?&\w-])(authorization\s*[:=]\s*sapisid(?:1p|3p)?hash\s+)[^\s"'`<>}\]\r\n,;]+(?:\s+sapisid(?:1p|3p)?hash\s+[^\s"'`<>}\]\r\n,;]+)*"#,
             )
             .expect("re_auth_sapisid_header"),
-            // `Authorization: <scheme> <token>` および `X-Goog-Api-Key:` / `X-Api-Key:` ヘッダ値
+            // `Authorization: <scheme> <token>` および `X-Goog-Api-Key:` / `X-Api-Key:` / `Client-Id:` ヘッダ値
             // （構造化ログの後続フィールドを巻き込まない終端設計）
             re_header: Regex::new(
-                r#"(?im)(^|[^?&\w-])((?:authorization\s*[:=]\s*(?:(?:bearer|basic|token|apikey|oauth|hmac|negotiate|ntlm|dpop|digest|sapisid(?:1p|3p)?hash|aws4-hmac-sha256)\s+)?|(?:x-goog-api-key|x-api-key)\s*[:=]\s*))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`<>}\]\r\n,;]+)"#,
+                r#"(?im)(^|[^?&\w-])((?:authorization\s*[:=]\s*(?:(?:bearer|basic|token|apikey|oauth|hmac|negotiate|ntlm|dpop|digest|sapisid(?:1p|3p)?hash|aws4-hmac-sha256)\s+)?|(?:x-goog-api-key|x-api-key|client-id)\s*[:=]\s*))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'`<>}\]\r\n,;]+)"#,
             )
             .expect("re_header"),
             // `Cookie:` / `Set-Cookie:` ヘッダ値（ペア内の引用符付き値と `;` 区切り列を許容しつつ構造化ログの後続フィールド前で終端）
@@ -242,6 +251,9 @@ fn mask_regexes() -> &'static MaskRegexes {
             // 単独 `Bearer <token>`
             re_bearer: Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+")
                 .expect("re_bearer"),
+            // Twitch IRC 等の `oauth:<token>` 形式
+            re_oauth_colon: Regex::new(r"(?i)\b(oauth:)[A-Za-z0-9._~+/=-]+")
+                .expect("re_oauth_colon"),
             // Google API キー形式（AIza + 35 文字）
             re_api_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").expect("re_api_key"),
             // Windows ユーザーディレクトリのユーザー名（空白含有を許可し改行や不正文字で区切る）
@@ -399,8 +411,11 @@ impl Masker {
         if let Cow::Owned(next) = re.re_cookie_header.replace_all(&out, "${1}${2}***") {
             out = Cow::Owned(next);
         }
-        // 5. 単独 Bearer トークン・Google API キー
+        // 5. 単独 Bearer トークン・oauth:<token>・Google API キー
         if let Cow::Owned(next) = re.re_bearer.replace_all(&out, "${1}***") {
+            out = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = re.re_oauth_colon.replace_all(&out, "${1}***") {
             out = Cow::Owned(next);
         }
         if let Cow::Owned(next) = re.re_api_key.replace_all(&out, "***") {
@@ -435,10 +450,11 @@ impl Masker {
     }
 }
 
-/// 設定キーが秘匿系（token/secret/password 等の断片を含む）か。
+/// 設定キーが秘匿系（token/secret/password 等の断片または完全一致キー）か。
 fn is_secret_setting(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    SECRET_SETTING_FRAGMENTS.iter().any(|f| k.contains(f))
+    SECRET_SETTING_KEYS.iter().any(|exact| k == *exact)
+        || SECRET_SETTING_FRAGMENTS.iter().any(|f| k.contains(f))
 }
 
 /// `mpv.extra_args` 設定値に対し、まず文字列全体へ既知パス置換・秘匿情報マスクを適用し
@@ -1226,5 +1242,107 @@ mod tests {
             r"--script-opts=ytdl_hook-ytdl_path=C:\O'Brien\yt-dlp.exe",
         );
         assert_eq!(actual, expected);
+    }
+
+    /// DB-DG-12: Twitch OAuth 関連のヘッダ（`Client-Id` / `Authorization`）、`oauth:<token>`、
+    /// JSON・クエリ断片、および `settings.json` / 診断 zip 全体で秘密値が漏れないことを検証する（Issue #674）。
+    #[tokio::test]
+    async fn db_dg_12_twitch_oauth_secrets_masked_in_text_settings_and_zip() {
+        let cid = ["twcid_", "diag_987654"].concat();
+        let acc = ["twacc_", "diag_secret_tok"].concat();
+        let ref_t = ["twref_", "diag_secret_tok"].concat();
+        let dev = ["twdev_", "diag_code_111"].concat();
+        let usr = ["TWUS-", "diag22"].concat();
+        let irc_tok = ["twirc_", "diag_pass_333"].concat();
+
+        let m = masker_with(&[]);
+        let raw = format!(
+            "Client-Id: {cid}\n\
+             Authorization: Bearer {acc}\n\
+             PASS oauth:{irc_tok}\n\
+             {{\"client_id\": \"{cid}\", \"device_code\": \"{dev}\", \"user_code\": \"{usr}\", \"access_token\": \"{acc}\", \"refresh_token\": \"{ref_t}\"}}\n\
+             https://id.twitch.tv/oauth2/token?client_id={cid}&device_code={dev}&user_code={usr}\n"
+        );
+        let masked = m.mask(&raw);
+        for leaked in [&cid, &acc, &ref_t, &dev, &usr, &irc_tok] {
+            assert!(!masked.contains(leaked), "leaked {leaked} in:\n{masked}");
+        }
+        assert!(masked.contains("Client-Id: ***"), "{masked}");
+        assert!(masked.contains("Authorization: Bearer ***"), "{masked}");
+        assert!(masked.contains("PASS oauth:***"), "{masked}");
+        assert!(masked.contains(r#""client_id": "***""#), "{masked}");
+        assert!(masked.contains(r#""device_code": "***""#), "{masked}");
+        assert!(masked.contains(r#""user_code": "***""#), "{masked}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("yt-browser.log.2026-12-26"), &raw).unwrap();
+
+        let db = Db::connect(&dir.path().join("tw_diag.db")).unwrap();
+        db.setting_set("twitch.client_id", &cid).unwrap();
+        db.setting_set("twitch.access_token", &acc).unwrap();
+        db.setting_set("twitch.refresh_token", &ref_t).unwrap();
+        db.setting_set("twitch.token_expires_at", "1900000000")
+            .unwrap();
+        db.setting_set("twitch.user_id", "777888").unwrap();
+        db.setting_set("twitch.user_login", "diag_tw_user").unwrap();
+        db.setting_set("ui.theme", "dark").unwrap();
+
+        let zip_path = dir.path().join("diag.zip");
+        let resolver = YtDlpResolver::new(None);
+        let ctx = DiagContext {
+            db: &db,
+            ytdlp: &resolver,
+            log_dir: Some(log_dir),
+            data_dir: None,
+            config_dir: None,
+            home_dir: None,
+            windowing: "other",
+            runtime_version: "test",
+        };
+        export_bundle(&zip_path, &ctx).await.unwrap();
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
+            for leaked in [
+                cid.as_str(),
+                acc.as_str(),
+                ref_t.as_str(),
+                dev.as_str(),
+                usr.as_str(),
+                irc_tok.as_str(),
+                "diag_tw_user",
+                "777888",
+            ] {
+                assert!(
+                    !text.contains(leaked),
+                    "entry {:?} leaked {leaked}:\n{text}",
+                    entry.name()
+                );
+            }
+        }
+        let mut settings_text = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("settings.json").unwrap(),
+            &mut settings_text,
+        )
+        .unwrap();
+        let sv: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
+        for k in [
+            "twitch.client_id",
+            "twitch.access_token",
+            "twitch.refresh_token",
+            "twitch.token_expires_at",
+            "twitch.user_id",
+            "twitch.user_login",
+        ] {
+            assert_eq!(sv[k], "***", "{k} must be masked");
+        }
+        assert_eq!(sv["ui.theme"], "dark");
     }
 }

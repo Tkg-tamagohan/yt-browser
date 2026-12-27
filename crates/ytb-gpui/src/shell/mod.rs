@@ -52,6 +52,7 @@ use ytb_core::model::{
 };
 use ytb_core::mpv::PlayerManager;
 use ytb_core::ports::{AppEvent, EventSink, MonitorProvider, NotifierPort};
+use ytb_core::twitch::auth::TwitchAuthClient;
 use ytb_core::util::http::HttpClients;
 use ytb_core::workflow;
 use ytb_core::yt::YtDlpResolver;
@@ -345,6 +346,7 @@ pub struct ShellView {
     subscribe_events: EventSubscribeFn,
     ytdlp_resolver: YtDlpResolver,
     ytapi: Arc<YtApi>,
+    twitch_auth: TwitchAuthClient,
     innertube: Arc<InnerTube>,
     ng: Arc<NgMatcher>,
     feed_poller: Arc<FeedPoller>,

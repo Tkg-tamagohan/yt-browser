@@ -221,8 +221,8 @@ cargo build --release --locked -p ytb-gpui --bin yt-browser    # リリースビ
   「今すぐ確認」ボタンで手動確認もできます
 - 運用: データのエクスポート/インポートとデータベースのメンテナンスを行います
   - 「データエクスポート」の「エクスポート」は購読チャンネル・カテゴリ・設定・プレイリスト（項目を含む）を 1 つの JSON ファイルに書き出します。保存先はファイルダイアログで選びます
-    ローカル環境依存または秘密情報を含む保護 6 キー（`ytdlp.po_token`、`ytdlp.path`、`deno.path`、`mpv.extra_args`、`setup.deps_shown`、`youtube.api_key`）は書き出し対象から除外され、インポート時も現在のローカル設定が保たれます。
-    このうち `ytdlp.po_token` と `youtube.api_key` の 2 キーは Windows では SQLite 保管時に DPAPI で暗号化され、既存平文は起動時に自動で暗号化されます。
+    ローカル環境依存または秘密情報を含む保護 12 キー（`ytdlp.po_token`、`ytdlp.path`、`deno.path`、`mpv.extra_args`、`setup.deps_shown`、`youtube.api_key`、`twitch.client_id`、`twitch.access_token`、`twitch.refresh_token`、`twitch.token_expires_at`、`twitch.user_id`、`twitch.user_login`）は書き出し対象から除外され、インポート時も現在のローカル設定が保たれます。
+    このうち `ytdlp.po_token`、`youtube.api_key`、`twitch.access_token`、`twitch.refresh_token` の 4 キーは Windows では SQLite 保管時に DPAPI で暗号化され、既存平文は起動時に自動で暗号化されます。
     別のユーザープロファイルへ DB を移すなどで復号できなくなった暗号文は値を温存したまま未設定扱いとして起動を続け、診断情報 zip の `environment.json`（`unreadableSecretSettings`）にキー名が記録されます。
   - 「データインポート」の「インポート」は書き出した JSON を読み戻します。実行前に確認ダイアログが出ます。読み込むと上記のデータがファイルの内容で置き換わります（マージではないため、ファイルに無い項目は消えます。履歴など対象外のデータは残ります）
   - 「DB サイズ」はデータベース関連ファイル（本体＋WAL/SHM）の合計を表示します

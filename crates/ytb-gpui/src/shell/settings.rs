@@ -19,15 +19,21 @@ use crate::logic::settings::{
     TabSwitchDecision, TabSwitchGuardInput, TabSwitchOrigin, SETTING_KEYS,
 };
 use crate::logic::settings_mgmt::should_continue_settings_save;
-use crate::pages::settings::{render_settings_page, render_unsaved_leave_modal, SettingsCallbacks};
+use crate::pages::settings::{
+    render_settings_page, render_unsaved_leave_modal, SettingsCallbacks, TwitchLoginPhase,
+};
+use crate::platform;
 
 use super::{NavTab, ShellView};
 
 impl ShellView {
-    /// `/settings` タブ表示時に未初期化なら全 37 設定をロードし、モニター一覧・API 状態・依存診断を更新する。
+    /// `/settings` タブ表示時に未初期化なら全設定をロードし、モニター一覧・API 状態・Twitch 状態・依存診断を更新する。
     pub(super) fn settings_on_enter(&mut self, cx: &mut Context<Self>) {
         self.settings.monitors = self.monitor_provider.list_monitors();
         self.settings.ytapi_status = Some(workflow::system::ytapi_status(&self.ytapi));
+        if let Ok(status) = workflow::twitch::twitch_auth_status_sync(&self.db) {
+            self.settings.twitch_auth_status = Some(status);
+        }
         if self.deps_list.is_empty() && !self.deps_loading {
             self.refresh_deps_status(cx);
         }
@@ -35,11 +41,12 @@ impl ShellView {
         if !self.settings.initialized {
             self.settings_load_all(cx);
         } else {
+            self.settings_twitch_validate_if_connected(cx);
             cx.notify();
         }
     }
 
-    /// DB から `/settings` 対象の全 37 設定を非同期読込する。
+    /// DB から `/settings` 対象の全 42 設定を非同期読込する。
     pub(super) fn settings_load_all(&mut self, cx: &mut Context<Self>) {
         if self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
@@ -85,12 +92,17 @@ impl ShellView {
                         view.settings.load_error = None;
                         view.settings.monitors = monitors;
                         view.settings.ytapi_status = Some(ytapi_status);
+                        if !view.settings.twitch_signing_out {
+                            view.settings.twitch_auth_status =
+                                workflow::twitch::twitch_auth_status_sync(&view.db).ok();
+                        }
                         view.settings.unreadable_secrets = unreadable_secrets;
                         view.settings.form = parsed.clone();
                         view.settings.saved_snapshot = parsed;
                         view.settings.diff_expanded = false;
                         view.settings.sync_inputs_from_form(cx);
                         view.sync_form_inputs_for_ops(cx);
+                        view.settings_twitch_validate_if_connected(cx);
                         cx.notify();
                     });
                 }
@@ -387,6 +399,20 @@ impl ShellView {
             return;
         }
 
+        if plan
+            .ops
+            .iter()
+            .any(|op| matches!(op.committed, CommittedField::TwitchClientId(_)))
+        {
+            self.settings.twitch_login_req.invalidate();
+            if !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle) {
+                if let Some(tx) = self.settings.twitch_login_cancel.take() {
+                    let _ = tx.send(true);
+                }
+                self.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+                self.settings.twitch_code_copied = false;
+            }
+        }
         self.settings.saving = true;
         self.settings.invalidate_ytapi_test();
         self.sync_form_inputs_for_ops(cx);
@@ -395,6 +421,7 @@ impl ShellView {
         let db = self.db.clone();
         let players = self.players.clone();
         let ytapi = self.ytapi.clone();
+        let twitch_auth = self.twitch_auth.clone();
         let sink = self.event_sink.clone();
         let rt = self.rt_handle.clone();
         let ops = plan.ops;
@@ -407,6 +434,7 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let mut committed_quality: Option<String> = None;
             let mut ytapi_committed = false;
+            let mut twitch_cid_committed = false;
             let mut backend_committed = false;
             let mut aborted_by_import = false;
             let mut any_committed = false;
@@ -426,11 +454,33 @@ impl ShellView {
                 let db_c = db.clone();
                 let players_c = players.clone();
                 let ytapi_c = ytapi.clone();
+                let twitch_auth_c = twitch_auth.clone();
                 let sink_c = sink.clone();
                 let key = op.db_key;
                 let value = op.write_value.clone();
                 let write_res = rt
                     .spawn(async move {
+                        if key == ytb_core::twitch::auth::SETTING_TWITCH_CLIENT_ID {
+                            // 実効 Client ID が変化する保存では旧 Client ID のままセッションを切断・失効させる
+                            let prev_eff =
+                                workflow::twitch::resolve_effective_client_id_sync(&db_c)
+                                    .ok()
+                                    .flatten();
+                            let next_eff = ytb_core::twitch::auth::resolve_client_id(Some(&value));
+                            if prev_eff != next_eff {
+                                let status_now = workflow::twitch::twitch_auth_status_sync(&db_c)?;
+                                if status_now.state
+                                    == ytb_core::model::TwitchConnectionState::Connected
+                                {
+                                    let _ = workflow::twitch::twitch_sign_out(
+                                        &db_c,
+                                        &twitch_auth_c,
+                                        sink_c.as_ref(),
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
                         workflow::system::settings_set(
                             &db_c,
                             &players_c,
@@ -451,6 +501,9 @@ impl ShellView {
                         }
                         if matches!(op.committed, CommittedField::YoutubeApiKey(_)) {
                             ytapi_committed = true;
+                        }
+                        if matches!(op.committed, CommittedField::TwitchClientId(_)) {
+                            twitch_cid_committed = true;
                         }
                         if matches!(op.committed, CommittedField::PlayerBackend(_)) {
                             backend_committed = true;
@@ -618,6 +671,10 @@ impl ShellView {
                     view.settings.ytapi_status = Some(status);
                     view.settings.invalidate_ytapi_test();
                 }
+                if twitch_cid_committed && !view.settings.twitch_signing_out {
+                    view.settings.twitch_auth_status =
+                        workflow::twitch::twitch_auth_status_sync(&view.db).ok();
+                }
                 if backend_committed {
                     view.refresh_deps_status(cx);
                     view.audio_devices.clear();
@@ -715,6 +772,14 @@ impl ShellView {
         if static_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
             self.settings.invalidate_ytapi_test();
         }
+        let is_twitch_secret = matches!(
+            static_key,
+            ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN
+                | ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN
+        );
+        if is_twitch_secret {
+            self.settings.twitch_login_req.invalidate();
+        }
         self.sync_form_inputs_for_ops(cx);
         cx.notify();
 
@@ -728,22 +793,34 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let write_res = rt
                 .spawn(async move {
-                    workflow::system::settings_set(
-                        &db,
-                        &players,
-                        &ytapi,
-                        sink.as_ref(),
-                        static_key,
-                        "",
-                    )
-                    .await?;
+                    let next_twitch_status = if is_twitch_secret {
+                        Some(
+                            workflow::twitch::twitch_discard_unreadable_key(
+                                &db,
+                                sink.as_ref(),
+                                static_key,
+                            )
+                            .await?,
+                        )
+                    } else {
+                        workflow::system::settings_set(
+                            &db,
+                            &players,
+                            &ytapi,
+                            sink.as_ref(),
+                            static_key,
+                            "",
+                        )
+                        .await?;
+                        None
+                    };
                     let next_ytapi_status =
                         if static_key == ytb_core::ytapi::SETTING_YOUTUBE_API_KEY {
                             Some(workflow::system::ytapi_status(&ytapi))
                         } else {
                             None
                         };
-                    Ok::<_, workflow::WorkflowError>(next_ytapi_status)
+                    Ok::<_, workflow::WorkflowError>((next_ytapi_status, next_twitch_status))
                 })
                 .await;
 
@@ -756,11 +833,14 @@ impl ShellView {
                     return;
                 }
                 match write_res {
-                    Ok(Ok(next_ytapi_status)) => {
+                    Ok(Ok((next_ytapi_status, next_twitch_status))) => {
                         view.settings.unreadable_secrets.remove(static_key);
                         if let Some(status) = next_ytapi_status {
                             view.settings.ytapi_status = Some(status);
                             view.settings.invalidate_ytapi_test();
+                        }
+                        if let Some(status) = next_twitch_status {
+                            view.settings.twitch_auth_status = Some(status);
                         }
                         view.push_toast(
                             t_fmt(
@@ -845,6 +925,417 @@ impl ShellView {
                 if let Ok((res, status)) = outcome {
                     view.settings.ytapi_test_result = Some((tested_key, res));
                     view.settings.ytapi_status = Some(status);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 接続済み時のみバックグラウンドで Twitch トークンを検証・期限前リフレッシュする。
+    pub(super) fn settings_twitch_validate_if_connected(&mut self, cx: &mut Context<Self>) {
+        if self.settings.twitch_validating
+            || self.settings.twitch_signing_out
+            || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
+            || !self.settings.discarding_secret_keys.is_empty()
+        {
+            return;
+        }
+        let is_connected = self
+            .settings
+            .twitch_auth_status
+            .as_ref()
+            .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Connected);
+        if !is_connected {
+            return;
+        }
+        self.settings.twitch_validating = true;
+        let db = self.db.clone();
+        let auth = self.twitch_auth.clone();
+        let sink = self.event_sink.clone();
+        let rt = self.rt_handle.clone();
+        let login_gen = self.settings.twitch_login_req.current();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::twitch::twitch_validate_and_refresh(&db, &auth, sink.as_ref()).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.settings.twitch_validating = false;
+                if !view.settings.twitch_login_req.is_current(login_gen)
+                    || view.settings.twitch_signing_out
+                    || !matches!(view.settings.twitch_login_phase, TwitchLoginPhase::Idle)
+                {
+                    return;
+                }
+                match res {
+                    Ok(Ok(status)) => {
+                        view.settings.twitch_auth_status = Some(status);
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "Twitch セッション検証・更新に失敗しました（ローカル状態は保持）");
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(error = %join_err, "Twitch セッション検証タスクが中断しました");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Twitch OAuth 2.0 Device Code Grant ログインを開始する。
+    pub(super) fn settings_twitch_start_login(&mut self, cx: &mut Context<Self>) {
+        if !can_edit_or_save_settings(
+            self.settings.initialized,
+            self.settings.loading,
+            self.settings.saving,
+        ) || self.settings.mgmt.ops_busy.is_active()
+            || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_signing_out
+            || !self.settings.discarding_secret_keys.is_empty()
+            || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
+        {
+            return;
+        }
+        let has_unreadable = self
+            .settings
+            .unreadable_secrets
+            .contains(ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN)
+            || self
+                .settings
+                .unreadable_secrets
+                .contains(ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN)
+            || self
+                .settings
+                .twitch_auth_status
+                .as_ref()
+                .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Unreadable);
+        if has_unreadable {
+            return;
+        }
+        if self.settings.form.twitch_client_id.trim()
+            != self.settings.saved_snapshot.twitch_client_id.trim()
+        {
+            self.push_toast(
+                t(self.lang, "settings.twitch.clientId.unsaved").to_string(),
+                ToastKind::Warn,
+                cx,
+            );
+            return;
+        }
+
+        let req = self.settings.twitch_login_req.issue();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        self.settings.twitch_login_cancel = Some(cancel_tx);
+        self.settings.twitch_login_phase = TwitchLoginPhase::Starting;
+        self.settings.twitch_login_error = None;
+        self.settings.twitch_code_copied = false;
+        cx.notify();
+
+        let db = self.db.clone();
+        let auth = self.twitch_auth.clone();
+        let sink = self.event_sink.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let start_res = {
+                let db = db.clone();
+                let auth = auth.clone();
+                rt.spawn(async move { workflow::twitch::twitch_device_start(&db, &auth).await })
+                    .await
+            };
+
+            let (client_id, device) = match start_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        if !view.settings.twitch_login_req.is_current(req) {
+                            return;
+                        }
+                        view.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+                        view.settings.twitch_login_cancel = None;
+                        view.settings.twitch_login_error = Some(msg.clone());
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.loginFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(join_err) => {
+                    let msg = join_err.to_string();
+                    let _ = this.update(cx, |view, cx| {
+                        if !view.settings.twitch_login_req.is_current(req) {
+                            return;
+                        }
+                        view.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+                        view.settings.twitch_login_cancel = None;
+                        view.settings.twitch_login_error = Some(msg.clone());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            if *cancel_rx.borrow() {
+                let _ = this.update(cx, |view, cx| {
+                    if view.settings.twitch_login_req.is_current(req) {
+                        view.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+                        view.settings.twitch_login_cancel = None;
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+
+            let user_code = device.user_code.clone();
+            let verification_uri = device.verification_uri.clone();
+            let expires_in = device.expires_in;
+            let device_code = device.device_code;
+            let interval = device.interval;
+            let still_current = this
+                .update(cx, |view, cx| {
+                    if !view.settings.twitch_login_req.is_current(req) {
+                        return false;
+                    }
+                    view.settings.twitch_login_phase = TwitchLoginPhase::Polling {
+                        user_code,
+                        verification_uri,
+                        expires_in,
+                    };
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+
+            let complete_res = rt
+                .spawn(async move {
+                    workflow::twitch::twitch_device_complete(
+                        &db,
+                        &auth,
+                        sink.as_ref(),
+                        &client_id,
+                        &device_code,
+                        interval,
+                        expires_in,
+                        &mut cancel_rx,
+                    )
+                    .await
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if !view.settings.twitch_login_req.is_current(req) {
+                    return;
+                }
+                view.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+                view.settings.twitch_login_cancel = None;
+                view.settings.twitch_code_copied = false;
+                match complete_res {
+                    Ok(Ok(status)) => {
+                        let login = status.user_login.clone().unwrap_or_default();
+                        view.settings.twitch_auth_status = Some(status);
+                        view.settings.twitch_login_error = None;
+                        view.push_toast(
+                            t_fmt(view.lang, "settings.twitch.loginOk", &[("login", &login)]),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Ok(Err(workflow::WorkflowError::TwitchAuth(
+                        ytb_core::twitch::auth::TwitchAuthError::Cancelled,
+                    ))) => {}
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        view.settings.twitch_login_error = Some(msg.clone());
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.loginFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        view.settings.twitch_login_error = Some(msg.clone());
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.loginFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 進行中の Twitch Device Code ログインをキャンセルする。
+    pub(super) fn settings_twitch_cancel_login(&mut self, cx: &mut Context<Self>) {
+        self.settings.twitch_login_req.invalidate();
+        if let Some(tx) = self.settings.twitch_login_cancel.take() {
+            let _ = tx.send(true);
+        }
+        self.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+        self.settings.twitch_code_copied = false;
+        self.push_toast(
+            t(self.lang, "settings.twitch.loginCancelled").to_string(),
+            ToastKind::Info,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 表示中の Twitch ユーザーコードをクリップボードへコピーする。
+    pub(super) fn settings_twitch_copy_code(&mut self, cx: &mut Context<Self>) {
+        if let TwitchLoginPhase::Polling { user_code, .. } = &self.settings.twitch_login_phase {
+            platform::write_clipboard_text(cx, user_code.clone());
+            self.settings.twitch_code_copied = true;
+            self.push_toast(
+                t(self.lang, "settings.twitch.codeCopied").to_string(),
+                ToastKind::Info,
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    /// 表示中の Twitch 認証ページを既定ブラウザで開く。
+    pub(super) fn settings_twitch_open_verification(&mut self, cx: &mut Context<Self>) {
+        if let TwitchLoginPhase::Polling {
+            verification_uri, ..
+        } = &self.settings.twitch_login_phase
+        {
+            if let Err(err) = platform::open_url(verification_uri) {
+                self.push_toast(
+                    t_fmt(
+                        self.lang,
+                        "settings.twitch.openFailed",
+                        &[("message", &err)],
+                    ),
+                    ToastKind::Danger,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Twitch からサインアウトする（ベストエフォート `revoke` + ローカルセッション削除）。
+    pub(super) fn settings_twitch_sign_out(&mut self, cx: &mut Context<Self>) {
+        if !can_edit_or_save_settings(
+            self.settings.initialized,
+            self.settings.loading,
+            self.settings.saving,
+        ) || self.settings.mgmt.ops_busy.is_active()
+            || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_signing_out
+            || !self.settings.discarding_secret_keys.is_empty()
+            || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
+        {
+            return;
+        }
+        let has_unreadable = self
+            .settings
+            .unreadable_secrets
+            .contains(ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN)
+            || self
+                .settings
+                .unreadable_secrets
+                .contains(ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN)
+            || self
+                .settings
+                .twitch_auth_status
+                .as_ref()
+                .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Unreadable);
+        if has_unreadable {
+            return;
+        }
+        // 進行中のバックグラウンド検証の復帰結果を無効化する
+        self.settings.twitch_login_req.invalidate();
+        self.settings.twitch_signing_out = true;
+        self.settings.twitch_login_error = None;
+        cx.notify();
+
+        let db = self.db.clone();
+        let auth = self.twitch_auth.clone();
+        let sink = self.event_sink.clone();
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res =
+                rt.spawn(async move {
+                    workflow::twitch::twitch_sign_out(&db, &auth, sink.as_ref()).await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.settings.twitch_signing_out = false;
+                match res {
+                    Ok(Ok((status, revoke_warn))) => {
+                        view.settings.twitch_auth_status =
+                            workflow::twitch::twitch_auth_status_sync(&view.db)
+                                .ok()
+                                .or(Some(status));
+                        if let Some(reason) = revoke_warn {
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.twitch.signOutRevokeWarn",
+                                    &[("reason", &reason)],
+                                ),
+                                ToastKind::Warn,
+                                cx,
+                            );
+                        } else {
+                            view.push_toast(
+                                t(view.lang, "settings.twitch.signedOut").to_string(),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.signOutFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.signOutFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1080,6 +1571,28 @@ impl ShellView {
                 this.settings_discard_unreadable_secret(key, cx);
             }),
             on_test_ytapi: mk_unit(|this, _, cx| this.settings_test_ytapi(cx)),
+            on_toggle_show_twitch_client_id: mk_unit(|this, _, cx| {
+                this.settings.show_twitch_client_id = !this.settings.show_twitch_client_id;
+                let masked = !this.settings.show_twitch_client_id;
+                this.settings
+                    .twitch_client_id_input
+                    .update(cx, |i, cx| i.set_masked(masked, cx));
+                cx.notify();
+            }),
+            on_clear_twitch_client_id: mk_unit(|this, _, cx| {
+                this.settings.form.twitch_client_id.clear();
+                this.settings
+                    .twitch_client_id_input
+                    .update(cx, |i, cx| i.set_text("", cx));
+                cx.notify();
+            }),
+            on_twitch_start_login: mk_unit(|this, _, cx| this.settings_twitch_start_login(cx)),
+            on_twitch_cancel_login: mk_unit(|this, _, cx| this.settings_twitch_cancel_login(cx)),
+            on_twitch_copy_code: mk_unit(|this, _, cx| this.settings_twitch_copy_code(cx)),
+            on_twitch_open_verification: mk_unit(|this, _, cx| {
+                this.settings_twitch_open_verification(cx)
+            }),
+            on_twitch_sign_out: mk_unit(|this, _, cx| this.settings_twitch_sign_out(cx)),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
             on_install_managed_tool: Rc::new(move |tool, _, cx| {
                 e_install_tool.update(cx, |this, cx| this.start_managed_tool_install(tool, cx));

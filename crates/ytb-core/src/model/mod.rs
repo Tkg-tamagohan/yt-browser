@@ -856,6 +856,30 @@ pub struct YtApiTestOutcome {
     pub reason: Option<String>,
 }
 
+/// Twitch 任意 OAuth 連携の接続状態（Issue #674）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TwitchConnectionState {
+    Disconnected,
+    Connected,
+    Unreadable,
+}
+
+/// Twitch 任意 OAuth 連携の UI 表示用状態スナップショット（秘匿値を含めない、Issue #674）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TwitchAuthStatus {
+    pub state: TwitchConnectionState,
+    pub user_id: Option<String>,
+    pub user_login: Option<String>,
+    /// 有効期限（UTC epoch 秒）。未取得時は `None`。
+    pub expires_at: Option<i64>,
+    /// 実効 Client ID（ユーザー設定上書きまたはビルド時注入既定値）が利用可能か。
+    pub client_id_configured: bool,
+    /// 復号不能な Twitch 機微設定キー名のみ（値や暗号文断片は含めない）。
+    pub unreadable_keys: Vec<String>,
+}
+
 /// フロントへ届ける deep link の 1 配送（`app://open_url` ペイロード）。
 /// `seq` はプロセス内で単調増加する配送識別子で、初期ドレインとイベントで
 /// 同じ配送が二度届いたときの重複除去に使う。

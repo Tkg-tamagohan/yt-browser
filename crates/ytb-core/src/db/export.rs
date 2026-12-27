@@ -24,6 +24,12 @@ pub const LOCAL_PROTECTED_SETTINGS: &[&str] = &[
     "mpv.extra_args",
     "setup.deps_shown",
     "youtube.api_key",
+    "twitch.client_id",
+    "twitch.access_token",
+    "twitch.refresh_token",
+    "twitch.token_expires_at",
+    "twitch.user_id",
+    "twitch.user_login",
 ];
 
 /// 指定キーがローカル保護対象の設定か判定する（FR-94、仕様決定 DX）。
@@ -31,9 +37,14 @@ pub(crate) fn is_local_protected_setting(key: &str) -> bool {
     LOCAL_PROTECTED_SETTINGS.contains(&key)
 }
 
-/// ローカル保護設定のうち、SQLite 保管時に DPAPI 暗号化する機微キー（Issue #515）。
+/// ローカル保護設定のうち、SQLite 保管時に DPAPI 暗号化する機微キー（Issue #515・#674）。
 /// 必ず [`LOCAL_PROTECTED_SETTINGS`] の真部分集合とする。
-pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["ytdlp.po_token", "youtube.api_key"];
+pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &[
+    "ytdlp.po_token",
+    "youtube.api_key",
+    "twitch.access_token",
+    "twitch.refresh_token",
+];
 
 /// 指定キーが暗号化保管対象のローカル機微設定か判定する（Issue #515）。
 pub(crate) fn is_encrypted_local_setting(key: &str) -> bool {
@@ -204,8 +215,8 @@ impl Db {
     /// 置き換えの規則:
     /// - `channels`/`categories`/`settings`/`playlists`/`playlist_items` は
     ///   ダンプの内容に一致する状態へ戻す（ダンプに無い行は消える）。
-    /// - `LOCAL_PROTECTED_SETTINGS` の 6 キーは削除前にローカル既存値を退避し、
-    ///   ダンプ側の同 6 キーを読み飛ばした上で退避値を復元する（FR-94・FR-97、仕様決定 DX・EC）。
+    /// - `LOCAL_PROTECTED_SETTINGS` の 12 キーは削除前にローカル既存値を退避し、
+    ///   ダンプ側の同 12 キーを読み飛ばした上で退避値を復元する（FR-94・FR-97、仕様決定 DX・EC、Issue #674）。
     /// - `videos` 台帳は触らず、プレイリスト項目の表示メタだけ
     ///   `video_upsert` と同じ規則で補完する（既存メタは壊さない）。
     ///   `ExportPlaylistItem.channel_id` の非 UC 値は `None` へ正規化する。
@@ -222,7 +233,7 @@ impl Db {
         self.with_exclusive_conn(|conn| {
             let tx = conn.transaction()?;
             // `DELETE FROM settings` の直前に既存設定を全件読み取り、
-            // (1) 保護 6 キーの退避・復元 と (2) 非保護キーの前後差分算出 に使う。
+            // (1) 保護 12 キーの退避・復元 と (2) 非保護キーの前後差分算出 に使う。
             let before_settings: BTreeMap<String, String> = {
                 let mut stmt = tx.prepare("SELECT key, value FROM settings ORDER BY key")?;
                 let mut rows = stmt.query([])?;

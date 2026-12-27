@@ -815,6 +815,71 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
         "settings.deps.unsaved",
         "保存中に依存コマンドが変更されました（要再保存）",
     ),
+    // ---- 外部サービス連携（Twitch、Issue #674） ----
+    ("settings.twitch.title", "外部サービス連携（Twitch）"),
+    (
+        "settings.twitch.desc",
+        "任意の OAuth 2.0（Device Code Grant・Client Secret 不要、最小読み取りスコープ user:read:follows）で Twitch と連携します。トークンは Windows DPAPI で暗号化保管され、エクスポートや診断出力には含まれません",
+    ),
+    ("settings.twitch.clientId", "Client ID（任意上書き）"),
+    (
+        "settings.twitch.clientId.placeholder",
+        "未設定（ビルド既定値を使用）",
+    ),
+    (
+        "settings.twitch.clientId.desc",
+        "公式ビルドの既定 Client ID を上書きする場合のみ入力してください。未設定ビルドではご自身の Twitch アプリの公開 Client ID を入力して保存してください",
+    ),
+    (
+        "settings.twitch.clientId.missing",
+        "Client ID が未設定です。上の Client ID 欄に入力して保存するか、YTB_TWITCH_CLIENT_ID を注入した公式ビルドを使用してください",
+    ),
+    (
+        "settings.twitch.clientId.unsaved",
+        "Client ID の変更が未保存です。ログイン前に「保存」を押してください",
+    ),
+    ("settings.twitch.status.label", "接続状態"),
+    ("settings.twitch.status.disconnected", "未接続"),
+    ("settings.twitch.status.connected", "接続済み（{login}）"),
+    ("settings.twitch.status.connectedAnon", "接続済み"),
+    ("settings.twitch.status.unreadable", "復号不可（要破棄）"),
+    ("settings.twitch.login", "Twitch でログイン"),
+    ("settings.twitch.starting", "コード取得中…"),
+    ("settings.twitch.cancel", "キャンセル"),
+    ("settings.twitch.signOut", "サインアウト"),
+    ("settings.twitch.signingOut", "サインアウト中…"),
+    ("settings.twitch.codeLabel", "ユーザーコード"),
+    ("settings.twitch.copyCode", "コードをコピー"),
+    ("settings.twitch.copied", "コピー済み"),
+    ("settings.twitch.openBrowser", "認証ページを開く"),
+    (
+        "settings.twitch.polling",
+        "ブラウザで認証ページを開き、上記のコードを入力して承認してください（承認完了まで自動待機します）",
+    ),
+    (
+        "settings.twitch.loginOk",
+        "Twitch に接続しました（{login}）",
+    ),
+    ("settings.twitch.loginCancelled", "Twitch ログインをキャンセルしました"),
+    (
+        "settings.twitch.loginFailed",
+        "Twitch ログインに失敗しました: {message}",
+    ),
+    ("settings.twitch.codeCopied", "ユーザーコードをコピーしました"),
+    ("settings.twitch.openFailed", "認証ページを開けませんでした: {message}"),
+    ("settings.twitch.signedOut", "Twitch からサインアウトしました"),
+    (
+        "settings.twitch.signOutRevokeWarn",
+        "ローカルの Twitch 接続情報は削除しましたが、サーバー側での失効に失敗しました（{reason}）",
+    ),
+    (
+        "settings.twitch.signOutFailed",
+        "Twitch サインアウトに失敗しました: {message}",
+    ),
+    (
+        "settings.twitch.unreadableKeyLabel",
+        "保存済みの {key} を復号できません。元の暗号文は温存されています",
+    ),
     ("settings.diag.title", "診断"),
     ("settings.notices.title", "通知履歴"),
     // ---- Phase 4-8b 管理・運用 6 節 ----
