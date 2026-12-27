@@ -363,6 +363,22 @@ struct OwnedTwitchVod {
     published_at: Option<String>,
 }
 
+fn is_global_twitch_poll_error(err: &crate::twitch_session::TwitchSessionError) -> bool {
+    use crate::twitch::helix::HelixError;
+    use crate::twitch_session::TwitchSessionError;
+    err.is_auth_unavailable()
+        || matches!(
+            err,
+            TwitchSessionError::Auth(_)
+                | TwitchSessionError::Helix(
+                    HelixError::RateLimited { .. }
+                        | HelixError::CircuitOpen { .. }
+                        | HelixError::Unauthorized
+                        | HelixError::InvalidCredential
+                )
+        )
+}
+
 #[derive(Default)]
 struct TwitchPollSchedule {
     next_streams_at: Option<Instant>,
@@ -1137,15 +1153,7 @@ impl FeedPoller {
                 }
                 Err(err) => {
                     self.handle_twitch_poll_error(&err, true);
-                    if err.is_auth_unavailable()
-                        || matches!(
-                            err,
-                            crate::twitch_session::TwitchSessionError::Helix(
-                                crate::twitch::helix::HelixError::RateLimited { .. }
-                                    | crate::twitch::helix::HelixError::CircuitOpen { .. }
-                            )
-                        )
-                    {
+                    if is_global_twitch_poll_error(&err) {
                         return;
                     }
                 }
@@ -1234,15 +1242,7 @@ impl FeedPoller {
                 }
                 Err(err) => {
                     self.handle_twitch_poll_error(&err, false);
-                    if err.is_auth_unavailable()
-                        || matches!(
-                            err,
-                            crate::twitch_session::TwitchSessionError::Helix(
-                                crate::twitch::helix::HelixError::RateLimited { .. }
-                                    | crate::twitch::helix::HelixError::CircuitOpen { .. }
-                            )
-                        )
-                    {
+                    if is_global_twitch_poll_error(&err) {
                         break;
                     }
                     lock(&self.twitch_sched)
@@ -1286,16 +1286,13 @@ impl FeedPoller {
                 HelixError::RateLimited { retry_after_secs }
                 | HelixError::CircuitOpen { retry_after_secs },
             ) => Duration::from_secs((*retry_after_secs).max(5)),
+            TwitchSessionError::Helix(HelixError::Unauthorized | HelixError::InvalidCredential) => {
+                TWITCH_AUTH_BACKOFF
+            }
             _ if err.is_auth_unavailable() => TWITCH_AUTH_BACKOFF,
             _ => TWITCH_STREAM_POLL_INTERVAL,
         };
-        let is_global_backoff = err.is_auth_unavailable()
-            || matches!(
-                err,
-                TwitchSessionError::Helix(
-                    HelixError::RateLimited { .. } | HelixError::CircuitOpen { .. }
-                )
-            );
+        let is_global_backoff = is_global_twitch_poll_error(err);
         let until = Instant::now() + wait;
         let mut tw = lock(&self.twitch_sched);
         if is_streams {
@@ -2258,5 +2255,205 @@ mod w2a_feed_tests {
         poller.poll_twitch_due().await;
         assert_eq!(vod_hits.load(Ordering::SeqCst), 2);
         srv.abort();
+    }
+
+    /// TWFEED-03: 単発リフレッシュ後も継続する HTTP 401（または OAuth 更新障害）では
+    /// 同一巡回ティック内で後続チャンネルへ再試行を連鎖させず全体バックオフへ入る。
+    #[tokio::test]
+    async fn twfeed_03_persistent_401_aborts_tick_with_global_backoff() {
+        let seed_three = |db: &Db| {
+            seed_tw_session(db);
+            for (id, login) in [("1", "one"), ("2", "two"), ("3", "three")] {
+                db.feed_subscribe_with_handle(
+                    &crate::db::SubscribeArgs {
+                        channel_id: &format!("tw:u:{id}"),
+                        title: login,
+                        thumbnail_url: None,
+                        category_id: None,
+                        entries: &[],
+                        etag: None,
+                        last_modified: None,
+                    },
+                    Some(login),
+                )
+                .unwrap();
+            }
+        };
+
+        // 1. /streams が常時 401: リフレッシュ 1 回・/streams 2 回・/videos 0 回で打ち切り
+        let db1 = Db::connect_in_memory().unwrap();
+        seed_three(&db1);
+        let s_hits1 = Arc::new(AtomicUsize::new(0));
+        let v_hits1 = Arc::new(AtomicUsize::new(0));
+        let t_hits1 = Arc::new(AtomicUsize::new(0));
+        let (sh1, vh1, th1) = (
+            Arc::clone(&s_hits1),
+            Arc::clone(&v_hits1),
+            Arc::clone(&t_hits1),
+        );
+        let (base1, srv1) = spawn_tw_mock(move |path| {
+            if path.starts_with("/oauth2/token") {
+                let n = th1.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "access_token": format!("at_new_{n}"),
+                        "refresh_token": format!("rt_new_{n}"),
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/oauth2/validate") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "client_id": format!("{}{}", "cid_", "twfeed"),
+                        "login": "viewer",
+                        "user_id": "100",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/streams") {
+                sh1.fetch_add(1, Ordering::SeqCst);
+                (
+                    401,
+                    vec![],
+                    serde_json::json!({ "error": "Unauthorized" }).to_string(),
+                )
+            } else {
+                vh1.fetch_add(1, Ordering::SeqCst);
+                (
+                    401,
+                    vec![],
+                    serde_json::json!({ "error": "Unauthorized" }).to_string(),
+                )
+            }
+        })
+        .await;
+        let poller1 = FeedPoller::new_test(db1.clone());
+        poller1.set_twitch_session(build_tw_test_session(db1, &base1));
+        poller1.poll_twitch_due().await;
+        assert_eq!(t_hits1.load(Ordering::SeqCst), 1);
+        assert_eq!(s_hits1.load(Ordering::SeqCst), 2);
+        assert_eq!(v_hits1.load(Ordering::SeqCst), 0);
+        assert!(
+            poller1
+                .next_sleep_duration(Instant::now())
+                .expect("backoff scheduled")
+                >= Duration::from_secs(60)
+        );
+        srv1.abort();
+
+        // 2. /streams 成功後に /videos が常時 401: 先頭 1 チャンネルのみで打ち切り
+        let db2 = Db::connect_in_memory().unwrap();
+        seed_three(&db2);
+        let s_hits2 = Arc::new(AtomicUsize::new(0));
+        let v_hits2 = Arc::new(AtomicUsize::new(0));
+        let t_hits2 = Arc::new(AtomicUsize::new(0));
+        let (sh2, vh2, th2) = (
+            Arc::clone(&s_hits2),
+            Arc::clone(&v_hits2),
+            Arc::clone(&t_hits2),
+        );
+        let (base2, srv2) = spawn_tw_mock(move |path| {
+            if path.starts_with("/oauth2/token") {
+                let n = th2.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "access_token": format!("at_vod_{n}"),
+                        "refresh_token": format!("rt_vod_{n}"),
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/oauth2/validate") {
+                (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "client_id": format!("{}{}", "cid_", "twfeed"),
+                        "login": "viewer",
+                        "user_id": "100",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/streams") {
+                sh2.fetch_add(1, Ordering::SeqCst);
+                (200, vec![], serde_json::json!({ "data": [] }).to_string())
+            } else {
+                vh2.fetch_add(1, Ordering::SeqCst);
+                (
+                    401,
+                    vec![],
+                    serde_json::json!({ "error": "Unauthorized" }).to_string(),
+                )
+            }
+        })
+        .await;
+        let poller2 = FeedPoller::new_test(db2.clone());
+        poller2.set_twitch_session(build_tw_test_session(db2, &base2));
+        poller2.poll_twitch_due().await;
+        assert_eq!(s_hits2.load(Ordering::SeqCst), 1);
+        assert_eq!(t_hits2.load(Ordering::SeqCst), 1);
+        assert_eq!(v_hits2.load(Ordering::SeqCst), 2);
+        assert!(
+            poller2
+                .next_sleep_duration(Instant::now())
+                .expect("backoff scheduled")
+                >= Duration::from_secs(60)
+        );
+        srv2.abort();
+
+        // 3. /streams 時の OAuth refresh 一時障害 (500): /videos へ連鎖させず全体バックオフ
+        let db3 = Db::connect_in_memory().unwrap();
+        seed_three(&db3);
+        let s_hits3 = Arc::new(AtomicUsize::new(0));
+        let v_hits3 = Arc::new(AtomicUsize::new(0));
+        let t_hits3 = Arc::new(AtomicUsize::new(0));
+        let (sh3, vh3, th3) = (
+            Arc::clone(&s_hits3),
+            Arc::clone(&v_hits3),
+            Arc::clone(&t_hits3),
+        );
+        let (base3, srv3) = spawn_tw_mock(move |path| {
+            if path.starts_with("/oauth2/token") {
+                th3.fetch_add(1, Ordering::SeqCst);
+                (
+                    500,
+                    vec![],
+                    serde_json::json!({ "error": "server_error" }).to_string(),
+                )
+            } else if path.starts_with("/streams") {
+                sh3.fetch_add(1, Ordering::SeqCst);
+                (
+                    401,
+                    vec![],
+                    serde_json::json!({ "error": "Unauthorized" }).to_string(),
+                )
+            } else {
+                vh3.fetch_add(1, Ordering::SeqCst);
+                (200, vec![], serde_json::json!({ "data": [] }).to_string())
+            }
+        })
+        .await;
+        let poller3 = FeedPoller::new_test(db3.clone());
+        poller3.set_twitch_session(build_tw_test_session(db3, &base3));
+        poller3.poll_twitch_due().await;
+        assert_eq!(s_hits3.load(Ordering::SeqCst), 1);
+        assert_eq!(t_hits3.load(Ordering::SeqCst), 1);
+        assert_eq!(v_hits3.load(Ordering::SeqCst), 0);
+        assert!(
+            poller3
+                .next_sleep_duration(Instant::now())
+                .expect("backoff scheduled")
+                >= Duration::from_secs(60)
+        );
+        srv3.abort();
     }
 }

@@ -936,6 +936,7 @@ impl ShellView {
     pub(super) fn settings_twitch_validate_if_connected(&mut self, cx: &mut Context<Self>) {
         if self.settings.twitch_validating
             || self.settings.twitch_signing_out
+            || self.settings.twitch_importing_follows
             || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
             || !self.settings.discarding_secret_keys.is_empty()
         {
@@ -965,6 +966,7 @@ impl ShellView {
                 view.settings.twitch_validating = false;
                 if !view.settings.twitch_login_req.is_current(login_gen)
                     || view.settings.twitch_signing_out
+                    || view.settings.twitch_importing_follows
                     || !matches!(view.settings.twitch_login_phase, TwitchLoginPhase::Idle)
                 {
                     return;
@@ -1149,6 +1151,8 @@ impl ShellView {
                         let login = status.user_login.clone().unwrap_or_default();
                         view.settings.twitch_auth_status = Some(status);
                         view.settings.twitch_login_error = None;
+                        view.feed_poller.wake_twitch_now();
+                        view.live_wait.wake_now();
                         view.push_toast(
                             t_fmt(view.lang, "settings.twitch.loginOk", &[("login", &login)]),
                             ToastKind::Info,
