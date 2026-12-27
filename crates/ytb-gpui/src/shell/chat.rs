@@ -333,7 +333,7 @@ impl ShellView {
             self.cleanup_chat_panel(instance_id, Some(&prev_vid), cx);
         }
 
-        if !ytb_core::model::supports_live_chat(&target_vid) {
+        if !crate::logic::player::resolve_media_panel_guards(&target_vid).live_chat {
             self.push_toast(
                 t_fmt(
                     self.lang,
@@ -403,7 +403,7 @@ impl ShellView {
                 return;
             }
         };
-        if !ytb_core::model::supports_live_chat(&vid) {
+        if !crate::logic::player::resolve_media_panel_guards(&vid).live_chat {
             self.push_toast(
                 t_fmt(
                     self.lang,
