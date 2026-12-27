@@ -796,3 +796,49 @@ async fn helix_08_stream_logins_no_redirect_and_bounded_body() {
         Err(HelixError::ResponseTooLarge)
     ));
 }
+
+/// HELIX-09: `200 OK` ヘッダ受信後にボディ転送が切断され続ける場合でも
+/// 失敗カウンタがリセットされずサーキットブレーカーが開くことを検証する。
+#[tokio::test]
+async fn helix_09_truncated_200_body_opens_circuit_breaker() {
+    let auth = sample_auth();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if read_http_request(&mut stream).await.is_some() {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"data\":[";
+                let _ = stream.write_all(wire.as_bytes()).await;
+            }
+        }
+    });
+
+    let client = mock_client(&format!("http://127.0.0.1:{}", addr.port()));
+    for _ in 0..3 {
+        assert!(matches!(
+            client.get_users_by_ids(&auth, &["100"]).await,
+            Err(HelixError::Http(_))
+        ));
+    }
+    assert!(matches!(
+        client.get_users_by_ids(&auth, &["100"]).await,
+        Err(HelixError::CircuitOpen { retry_after_secs }) if retry_after_secs > 0
+    ));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    srv.abort();
+}
+
+/// HELIX-10: `HelixAuth::matches_access_token` が入力の前後空白をトリムして比較する。
+#[test]
+fn helix_10_matches_access_token_trims_input() {
+    let cid = format!("{}{}", "cid_", "trim_01");
+    let tok = format!("{}{}", "tok_", "trim_01");
+    let padded = format!("  {tok}  ");
+    let auth = HelixAuth::new(&cid, &padded).expect("valid auth");
+    assert!(auth.matches_access_token(&tok));
+    assert!(auth.matches_access_token(&padded));
+    assert!(!auth.matches_access_token("other_token"));
+}
