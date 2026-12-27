@@ -872,3 +872,238 @@ async fn cd01_on_live_skips_action_when_already_removed() {
     poller.remove_wait(&wait, "info", "ended".to_string());
     assert!(lock(&events.events).is_empty());
 }
+
+/// LW-PLAY-01: Twitch `user_login` 改名が発生した状態で `WaitAction::Play` が走った場合、
+/// 存在確認・再スケジュール・削除および通知イベントは元の `wait.video_id` を使い、
+/// `players.play_with_channel_hint` の第 1 引数には最新 `user_login` の `play_video_id`、
+/// `HistoryChannelHint` には元 `wait` のチャンネル情報とタイトルが渡ることを固定する。
+#[tokio::test]
+async fn lw_play_01_twitch_login_rename_uses_new_play_id_and_original_wait_id() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::mpv::{PlayerManager, RecordedPlayCall};
+    use crate::ports::NoopMonitorProvider;
+    use crate::twitch::auth::{
+        now_utc_epoch_sec, TwitchAuthClient, TwitchEndpoints, SETTING_TWITCH_ACCESS_TOKEN,
+        SETTING_TWITCH_CLIENT_ID, SETTING_TWITCH_REFRESH_TOKEN, SETTING_TWITCH_TOKEN_EXPIRES_AT,
+        SETTING_TWITCH_USER_ID, SETTING_TWITCH_USER_LOGIN,
+    };
+    use crate::twitch::helix::TwitchHelixClient;
+    use crate::twitch_session::TwitchHelixSession;
+
+    let serve_live = Arc::new(AtomicBool::new(false));
+    let saw_user_id_query = Arc::new(AtomicBool::new(false));
+    let serve_live_bg = Arc::clone(&serve_live);
+    let saw_bg = Arc::clone(&saw_user_id_query);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            let body = if path.starts_with("/streams") && path.contains("user_id=37402112") {
+                saw_bg.store(true, Ordering::SeqCst);
+                if serve_live_bg.load(Ordering::SeqCst) {
+                    serde_json::json!({
+                        "data": [{
+                            "id": "9011",
+                            "user_id": "37402112",
+                            "user_login": "newshroud",
+                            "user_name": "NewShroud",
+                            "type": "live",
+                            "title": "Renamed live!",
+                            "started_at": "2026-12-27T02:00:00Z"
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({ "data": [] }).to_string()
+                }
+            } else {
+                serde_json::json!({ "data": [] }).to_string()
+            };
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(wire.as_bytes()).await;
+        }
+    });
+
+    let db = Db::connect_in_memory().unwrap();
+    let cid = format!("{}{}", "cid_", "lwplay01");
+    let tok = format!("{}{}", "at_", "lwplay01");
+    let rt = format!("{}{}", "rt_", "lwplay01");
+    let exp = (now_utc_epoch_sec() + 3600).to_string();
+    let old_vid = "tw:live:oldshroud";
+    let new_vid = "tw:live:newshroud";
+    let custom_format = "bv*[height<=720]+ba/b[height<=720]";
+    db.settings_set_batch(&[
+        (SETTING_TWITCH_CLIENT_ID, &cid),
+        (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+        (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+        (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+        (SETTING_TWITCH_USER_ID, "100"),
+        (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        (SETTING_LIVE_WAIT_ACTION, "play"),
+        (crate::yt::SETTING_QUALITY_FORMAT, custom_format),
+    ])
+    .unwrap();
+    db.live_wait_insert(&LiveWait {
+        video_id: old_vid.to_string(),
+        title: "Old Wait Title".to_string(),
+        channel_id: Some("tw:u:37402112".to_string()),
+        channel_title: Some("OldShroud".to_string()),
+        thumbnail_url: None,
+        scheduled_start_ms: None,
+        registered_ms: epoch_ms(),
+    })
+    .unwrap();
+
+    let recorded_calls: Arc<Mutex<Vec<RecordedPlayCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded_calls);
+    let events = Arc::new(CaptureLiveWaitEvents::default());
+    let http = crate::util::http::HttpClients::new().unwrap().standard;
+    let players = Arc::new(
+        PlayerManager::new(
+            events.clone(),
+            Arc::new(NoopMonitorProvider),
+            db.clone(),
+            PathBuf::from("."),
+            crate::yt::YtDlpResolver::new(None),
+            None,
+            None,
+            http,
+            Arc::new(|_, _, _, _| {}),
+            Arc::new(|_| {}),
+        )
+        .with_play_call_recorder(move |call| {
+            lock(&recorded_bg).push(call);
+            Ok(1)
+        }),
+    );
+
+    crate::util::http::ensure_rustls_provider();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{addr}");
+    let auth_client = TwitchAuthClient::with_endpoints(
+        client.clone(),
+        TwitchEndpoints {
+            device_url: format!("{base}/oauth2/device"),
+            token_url: format!("{base}/oauth2/token"),
+            validate_url: format!("{base}/oauth2/validate"),
+            revoke_url: format!("{base}/oauth2/revoke"),
+            allow_test_verification_uri: true,
+        },
+        Duration::from_secs(3),
+        Duration::from_millis(20),
+        Duration::from_millis(10),
+    );
+    let helix_client = TwitchHelixClient::with_base_url_and_config(
+        client,
+        base,
+        Duration::from_secs(3),
+        3,
+        Duration::from_secs(30),
+    );
+    let session = TwitchHelixSession::new(db.clone(), auth_client, helix_client, events.clone());
+    let ytapi = Arc::new(YtApi::with_test_base_url(
+        None,
+        "http://127.0.0.1:1".to_string(),
+    ));
+    let tube = Arc::new(InnerTube::with_test_urls(
+        "http://127.0.0.1:1/watch".to_string(),
+        "http://127.0.0.1:1/api".to_string(),
+        Duration::from_secs(1),
+    ));
+    let poller = Arc::new(LiveWaitPoller {
+        db: db.clone(),
+        events: Some(events.clone()),
+        players: Some(players),
+        ytapi,
+        innertube: tube,
+        twitch: std::sync::OnceLock::new(),
+        sched: Mutex::new(HashMap::new()),
+        wake: Notify::new(),
+        test_skip_network: false,
+        test_fail_wait_get: std::sync::atomic::AtomicBool::new(false),
+        test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
+        test_wake_count: std::sync::atomic::AtomicUsize::new(0),
+        test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    poller.set_twitch_session(session);
+
+    // 1 回目（オフライン）: 再スケジュールと待機行保持に元の wait.video_id を使う
+    poller.poll_due().await;
+    assert!(saw_user_id_query.load(Ordering::SeqCst));
+    assert!(db.live_wait_get(old_vid).unwrap().is_some());
+    {
+        let sched = lock(&poller.sched);
+        assert!(sched.contains_key(old_vid));
+        assert!(!sched.contains_key(new_vid));
+    }
+    assert!(lock(&recorded_calls).is_empty());
+    assert!(lock(&events.events).is_empty());
+
+    // 2 回目（改名後の user_login で配信開始）: 元キー削除・通知、最新 login で自動再生
+    serve_live.store(true, Ordering::SeqCst);
+    lock(&poller.sched)
+        .entry(old_vid.to_string())
+        .or_default()
+        .next_at = Some(Instant::now());
+    poller.poll_due().await;
+
+    assert!(db.live_wait_get(old_vid).unwrap().is_none());
+    {
+        let sched = lock(&poller.sched);
+        assert!(!sched.contains_key(old_vid));
+        assert!(!sched.contains_key(new_vid));
+    }
+
+    let calls = lock(&recorded_calls).clone();
+    assert_eq!(
+        calls,
+        vec![RecordedPlayCall {
+            video_id: new_vid.to_string(),
+            start_sec: 0.0,
+            ytdl_format: Some(custom_format.to_string()),
+            channel_id: Some("tw:u:37402112".to_string()),
+            channel_title: Some("OldShroud".to_string()),
+            fallback_title: Some("Old Wait Title".to_string()),
+        }]
+    );
+
+    let captured = lock(&events.events).clone();
+    let mut changed_ids = Vec::new();
+    let mut status_events = Vec::new();
+    for ev in &captured {
+        match ev.as_ref() {
+            AppEvent::LiveWaitChanged(c) => changed_ids.push(c.video_id.clone()),
+            AppEvent::LiveWaitStatus(s) => {
+                status_events.push((s.video_id.clone(), s.level.clone(), s.message.clone()))
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(changed_ids, vec![Some(old_vid.to_string())]);
+    assert_eq!(status_events.len(), 1);
+    assert_eq!(status_events[0].0.as_deref(), Some(old_vid));
+    assert_eq!(status_events[0].1, "info");
+    assert!(status_events[0].2.contains("Old Wait Title"));
+    assert!(!status_events[0].2.contains("newshroud"));
+
+    srv.abort();
+}
