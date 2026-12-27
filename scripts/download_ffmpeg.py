@@ -26,6 +26,16 @@ ROOT = Path(__file__).resolve().parent.parent
 TAG = "autobuild-2026-11-30-12-45"
 DEFAULT_BASE_ROOT = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download"
 BASE = f"{DEFAULT_BASE_ROOT}/{TAG}"
+ALLOWED_GITHUB_REDIRECT_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+MAX_DOWNLOAD_REDIRECTS = 10
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 AUTOBUILD_TAG_RE = re.compile(r"^autobuild-(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})$")
 ASSETS = {
     "windows": {
@@ -193,10 +203,88 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download(url: str, target: Path) -> None:
+def _allowed_hosts_for_url(initial_url: str) -> frozenset[str]:
+    parsed = urllib.parse.urlparse(initial_url)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(f"download URL must be https:// without userinfo: {initial_url!r}")
+    if host == "github.com":
+        return ALLOWED_GITHUB_REDIRECT_HOSTS
+    return frozenset({host})
+
+
+def _validate_target_url(url: str, allowed_hosts: frozenset[str]) -> None:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise urllib.error.URLError(f"disallowed redirect/final URL: {url}")
+    if host not in allowed_hosts:
+        raise urllib.error.URLError(f"disallowed redirect/final host {host!r}: {url}")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed_hosts: frozenset[str], max_redirects: int = MAX_DOWNLOAD_REDIRECTS) -> None:
+        self._allowed_hosts = allowed_hosts
+        self._max_redirects = max_redirects
+        self._redirects = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        self._redirects += 1
+        if self._redirects > self._max_redirects:
+            raise urllib.error.URLError(
+                f"too many redirects (>{self._max_redirects}): {newurl}"
+            )
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_target_url(resolved, self._allowed_hosts)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def download(url: str, target: Path, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive: {max_bytes!r}")
+    allowed_hosts = _allowed_hosts_for_url(url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts))
     try:
-        with urllib.request.urlopen(url, timeout=120) as response, target.open("wb") as file:
-            shutil.copyfileobj(response, file)
+        with opener.open(url, timeout=120) as response:
+            final_url = response.geturl() if hasattr(response, "geturl") else url
+            if isinstance(final_url, str) and final_url:
+                _validate_target_url(final_url, allowed_hosts)
+            headers = getattr(response, "headers", None)
+            content_length = headers.get("Content-Length") if headers is not None else None
+            if content_length is not None:
+                try:
+                    if int(content_length) > max_bytes:
+                        raise RuntimeError(
+                            f"FFmpeg download exceeds maximum allowed size ({max_bytes} bytes): {url}"
+                        )
+                except ValueError:
+                    pass
+            total = 0
+            try:
+                with target.open("wb") as file:
+                    while True:
+                        chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise RuntimeError(
+                                f"FFmpeg download exceeds maximum allowed size ({max_bytes} bytes): {url}"
+                            )
+                        file.write(chunk)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
     except urllib.error.HTTPError as exc:
         status = exc.code
         exc.close()

@@ -87,7 +87,7 @@ InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
 BrandingText "${APP_NAME} ${APP_VERSION}"
 
 !ifdef SIGN_UNINST_SCRIPT
-  !uninstfinalize 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${SIGN_UNINST_SCRIPT}" "%1"' = 0
+  !uninstfinalize '%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${SIGN_UNINST_SCRIPT}" "%1"' = 0
 !endif
 
 !include "MUI2.nsh"
@@ -339,7 +339,11 @@ Section "Install"
     Abort "Failed to write uninstall.exe to $INSTDIR."
   ${EndIf}
 
+  ClearErrors
   CreateShortcut "${START_MENU_SHORTCUT}" "$INSTDIR\${APP_EXE_NAME}" "" "$INSTDIR\${APP_EXE_NAME}" 0
+  ${If} ${Errors}
+    DetailPrint "Warning: Failed to create Start Menu shortcut: ${START_MENU_SHORTCUT}"
+  ${EndIf}
 !ifdef CLEANUP_LEGACY_START_MENU_SUBDIR
   ; 旧版がサブフォルダにショートカットを作成していた場合の残骸のみ空フォルダ条件で整理する
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"

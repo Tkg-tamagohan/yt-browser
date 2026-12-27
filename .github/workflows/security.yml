@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   cargo-audit:
     # Ubuntu ランナーは ubuntu-26.04 に明示固定する（仕様決定 AI）。

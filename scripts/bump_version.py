@@ -17,13 +17,16 @@
   scripts/bump_version.py 0.14.1                          # v0.14.1 でも可
   scripts/bump_version.py --check                         # 全箇所が揃っているか確認するだけ
   scripts/bump_version.py --check --expect-tag v0.14.1    # 全箇所とタグの一致も確認
+  scripts/bump_version.py --print-version                 # 整合検査のうえで現行版数のみ出力
 """
 
 import argparse
+import io
 import json
 import re
 import subprocess
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import NoReturn, Sequence
 
@@ -238,11 +241,16 @@ def check_versions(expect_tag: str | None = None, root: Path = ROOT) -> str:
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        usage="bump_version.py <X.Y.Z|vX.Y.Z> | --check [--expect-tag vX.Y.Z]"
+        usage="bump_version.py <X.Y.Z|vX.Y.Z> | --check [--expect-tag vX.Y.Z] | --print-version"
     )
     parser.add_argument("version", nargs="?", help="設定する semver（v 接頭辞可）")
     parser.add_argument(
         "--check", action="store_true", help="全箇所が揃っているか確認するだけ"
+    )
+    parser.add_argument(
+        "--print-version",
+        action="store_true",
+        help="全箇所の整合検査を行い、検証済みの現行バージョンのみを標準出力へ出す",
     )
     parser.add_argument(
         "--expect-tag",
@@ -250,6 +258,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="--check と併用し、タグ名（例: v0.14.0）と一致するかも確認する",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.print_version:
+        if args.check or args.version is not None or args.expect_tag is not None:
+            fail("--print-version は他オプションやバージョン指定と同時に使えません")
+        with redirect_stdout(io.StringIO()):
+            actual = check_versions()
+        print(actual)
+        return
 
     if args.check:
         if args.version is not None:

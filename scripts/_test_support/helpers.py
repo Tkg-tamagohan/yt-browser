@@ -120,12 +120,16 @@ def _make_minisign_sig(filename: str) -> str:
     return base64.b64encode(sig_text.encode("utf-8")).decode("ascii")
 
 
+_UNSET = object()
+
+
 def _create_valid_dist(
     dist: Path,
     repo: str = "Tkg-tamagohan/yt-browser",
     tag: str = "v1.2.3",
     exe_name: str = "yt-browser_1.2.3_x64-setup.exe",
     extra_ext_files: dict[str, str] | None = None,
+    ext_manifest: object = _UNSET,
 ) -> None:
     dist.mkdir(parents=True, exist_ok=True)
     (dist / exe_name).write_bytes(b"exe")
@@ -137,8 +141,17 @@ def _create_valid_dist(
     (dist / f"{exe_name}.sig").unlink()
 
     ext_zip = dist / f"yt-browser-extension-{tag}.zip"
+    manifest_payload = (
+        {
+            "manifest_version": 3,
+            "name": "test",
+            "version": tag.removeprefix("v"),
+        }
+        if ext_manifest is _UNSET
+        else ext_manifest
+    )
     with zipfile.ZipFile(ext_zip, "w") as zf:
-        zf.writestr("manifest.json", json.dumps({"manifest_version": 3, "name": "test"}))
+        zf.writestr("manifest.json", json.dumps(manifest_payload))
         zf.writestr("shared.js", "export const x = 1;\n")
         for rel, body in (extra_ext_files or {}).items():
             zf.writestr(rel, body)

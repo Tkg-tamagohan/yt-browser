@@ -48,7 +48,7 @@ class TestCiChanges(unittest.TestCase):
         all_false = ci_changes.all_false_flags()
         all_true = ci_changes.all_true_flags()
 
-        # 1. docs / meta / 補助 Python スクリプト（ci_changes.py 除く）/ 拡張はすべて False（consistency 常時実行）
+        # 1. docs / meta / 拡張はすべて False（consistency 常時実行）
         self.assertEqual(
             ci_changes.classify_paths(
                 [
@@ -60,22 +60,32 @@ class TestCiChanges(unittest.TestCase):
                     ".devin/skills/sample/SKILL.md",
                     ".vscode/settings.json",
                     ".agents/invariants.json",
-                    "scripts/check_consistency.py",
-                    "scripts/test_ci_changes.py",
-                    "scripts/bump_version.py",
-                    "scripts/verify_release.py",
-                    "scripts/_test_support/__init__.py",
-                    "scripts/_test_support/helpers.py",
-                    "scripts/_consistency/__init__.py",
-                    "scripts/_consistency/rust_lex.py",
-                    "scripts/_bench/__init__.py",
-                    "scripts/_bench/summary.py",
                     "extension/popup.js",
                     "extension/manifest.json",
                 ]
             ),
             all_false,
         )
+
+        # 1b. 補助 Python スクリプト（ci_changes.py / download_ffmpeg.py / 署名経路除く）は
+        # Windows 厳格警告 Python 単体テスト用に run_windows のみ True（CI-08）
+        for py_path in (
+            "scripts/check_consistency.py",
+            "scripts/test_ci_changes.py",
+            "scripts/bump_version.py",
+            "scripts/verify_release.py",
+            "scripts/_test_support/__init__.py",
+            "scripts/_test_support/helpers.py",
+            "scripts/_consistency/__init__.py",
+            "scripts/_consistency/rust_lex.py",
+            "scripts/_bench/__init__.py",
+            "scripts/_bench/summary.py",
+        ):
+            with self.subTest(path=py_path):
+                self.assertEqual(
+                    ci_changes.classify_paths([py_path]),
+                    self._flags(run_windows=True),
+                )
 
         # 2. Windows 署名 PowerShell スクリプト・同梱文書生成 Python・NSIS インストーラ定義単独
         for win_sign_path in (
@@ -147,7 +157,7 @@ class TestCiChanges(unittest.TestCase):
         )
         self.assertEqual(
             ci_changes.classify_paths(["scripts/download_ffmpeg.py"]),
-            self._flags(run_player=True),
+            self._flags(run_player=True, run_windows=True),
         )
 
         # 6. 複合変更の論理和（OR）
@@ -1142,26 +1152,25 @@ class TestInvariantsAndWorkflowContracts(unittest.TestCase):
             r"(?m)^\s*-\s*uses:\s*\./\.github/actions/run-script-checks\r?\n\s*with:\r?\n\s*bump_check_mode:\s*skip$",
         )
 
+        self.assertTrue(
+            any('pathlib.Path("scripts").rglob("*.py")' in line for line in action_py_compile_lines),
+            '.github/actions/run-script-checks/action.yml の py_compile が scripts/ 再帰列挙になっていない',
+        )
+        self.assertIn('rglob("*.py")', py_compile_step.display_command)
+
         for pkg in pkg_names:
             glob_token = f"scripts/{pkg}/*.py"
             with self.subTest(package=pkg):
                 self.assertTrue(
-                    any(glob_token in line for line in action_py_compile_lines),
-                    f".github/actions/run-script-checks/action.yml の py_compile に `{glob_token}` が無い",
-                )
-                self.assertTrue(
                     any(glob_token in line for line in skill_py_compile_lines),
                     f".devin/skills/yt-browser-pre-push-verification/SKILL.md の py_compile に `{glob_token}` が無い",
                 )
-                self.assertIn(
-                    glob_token,
-                    py_compile_step.display_command,
-                    f"scripts/ci_changes.py の consistency:py_compile display_command に `{glob_token}` が無い",
-                )
+                expected_pkg_flags = ci_changes.all_false_flags()
+                expected_pkg_flags["run_windows"] = True
                 self.assertEqual(
                     ci_changes.classify_paths([f"scripts/{pkg}/__init__.py"]),
-                    ci_changes.all_false_flags(),
-                    f"scripts/ci_changes.py の分類で `scripts/{pkg}/__init__.py` が consistency のみ扱いになっていない",
+                    expected_pkg_flags,
+                    f"scripts/ci_changes.py の分類で `scripts/{pkg}/__init__.py` が run_windows のみ扱いになっていない",
                 )
 
 
