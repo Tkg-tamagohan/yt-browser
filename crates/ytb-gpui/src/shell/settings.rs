@@ -1290,7 +1290,10 @@ impl ShellView {
                 view.settings.twitch_signing_out = false;
                 match res {
                     Ok(Ok((status, revoke_warn))) => {
-                        view.settings.twitch_auth_status = Some(status);
+                        view.settings.twitch_auth_status =
+                            workflow::twitch::twitch_auth_status_sync(&view.db)
+                                .ok()
+                                .or(Some(status));
                         if let Some(reason) = revoke_warn {
                             view.push_toast(
                                 t_fmt(

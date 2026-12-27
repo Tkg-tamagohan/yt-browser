@@ -590,13 +590,17 @@ pub async fn twitch_sign_out(
     emit_setting_changes(sink, writes);
 
     let mut revoke_warning = None;
-    if let Some((Some(cid), Some(at))) = captured {
+    let final_status = if let Some((Some(cid), Some(at))) = captured {
         if let Err(err) = client.revoke_token(&cid, &at).await {
             tracing::warn!(error = %err, "Twitch トークン失効 (revoke) に失敗しましたがローカル切断は完了済みです");
             revoke_warning = Some(err.to_string());
         }
-    }
-    Ok((status, revoke_warning))
+        // revoke 待機中の twitch.client_id 変更・クリアや再ログインを反映して最新状態を返す
+        run_db(db, twitch_auth_status_sync).await?
+    } else {
+        status
+    };
+    Ok((final_status, revoke_warning))
 }
 
 #[cfg(test)]
@@ -1291,9 +1295,19 @@ mod tests {
             .expect("refresh ok");
         assert_eq!(ref_st.state, TwitchConnectionState::Disconnected);
 
+        // revoke 待機中に twitch.client_id をクリアした場合、完了時の返却 status が最新値を反映すること
+        db.setting_set(SETTING_TWITCH_CLIENT_ID, "")
+            .expect("clear cid during revoke");
+
         let _ = rev_release_tx.send(());
         let (so_st, warn) = sign_out_task.await.expect("join").expect("sign out ok");
         assert_eq!(so_st.state, TwitchConnectionState::Disconnected);
+        if crate::twitch::auth::default_client_id().is_none() {
+            assert!(
+                !so_st.client_id_configured,
+                "stale client_id_configured=true returned after revoke"
+            );
+        }
         assert!(warn.is_none());
         for &k in SESSION_SETTING_KEYS {
             assert_eq!(db.setting_get(k).expect("get").as_deref(), Some(""), "{k}");
