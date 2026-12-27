@@ -39,6 +39,12 @@ pub struct ExportChannel {
     pub backfill_videos_pos: i64,
     pub backfill_streams_pos: i64,
     pub backfill_shorts_pos: i64,
+    /// 所属サービス識別子（`"youtube"` | `"twitch"`）。旧 v1 ダンプは省略可（`channel_id` から補完）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// サービス内ハンドル（Twitch の場合は小文字 `login`）。旧 v1 ダンプは省略可。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 /// `settings` テーブル 1 行分のダンプ。

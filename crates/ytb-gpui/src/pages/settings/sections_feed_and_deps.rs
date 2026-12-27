@@ -167,7 +167,7 @@ pub(super) fn push_feed_sections(ctx: &SettingsSectionRenderCtx<'_>, cards: &mut
         let mgmt_busy = !can_start_settings_ops(
             state.mgmt.ops_busy.is_active(),
             state.mgmt.ops_dialog_open,
-            state.saving,
+            state.saving || state.twitch_importing_follows,
         );
         cards.push(render_categories_section(
             &state.mgmt,
@@ -484,6 +484,7 @@ pub(super) fn push_deps_and_diag_sections(
         let on_copy_code = cb.on_twitch_copy_code.clone();
         let on_open_uri = cb.on_twitch_open_verification.clone();
         let on_sign_out = cb.on_twitch_sign_out.clone();
+        let on_import_follows = cb.on_twitch_import_follows.clone();
         let on_discard_secret = cb.on_discard_unreadable_secret.clone();
 
         let status = state.twitch_auth_status.as_ref();
@@ -608,19 +609,33 @@ pub(super) fn push_deps_and_diag_sections(
         match &state.twitch_login_phase {
             TwitchLoginPhase::Idle => {
                 if !has_unreadable && conn_state == TwitchConnectionState::Connected {
+                    let import_label = if state.twitch_importing_follows {
+                        t(lang, "settings.twitch.importingFollows")
+                    } else {
+                        t(lang, "settings.twitch.importFollows")
+                    };
                     let sign_out_label = if state.twitch_signing_out {
                         t(lang, "settings.twitch.signingOut")
                     } else {
                         t(lang, "settings.twitch.signOut")
                     };
-                    status_row = status_row.child(button(
-                        "set-twitch-signout-btn",
-                        sign_out_label,
-                        ButtonVariant::Danger,
-                        busy || state.twitch_signing_out,
-                        theme,
-                        move |_, win, cx| on_sign_out(win, cx),
-                    ));
+                    status_row = status_row
+                        .child(button(
+                            "set-twitch-import-follows-btn",
+                            import_label,
+                            ButtonVariant::Primary,
+                            busy || state.twitch_signing_out || state.twitch_importing_follows,
+                            theme,
+                            move |_, win, cx| on_import_follows(win, cx),
+                        ))
+                        .child(button(
+                            "set-twitch-signout-btn",
+                            sign_out_label,
+                            ButtonVariant::Danger,
+                            busy || state.twitch_signing_out || state.twitch_importing_follows,
+                            theme,
+                            move |_, win, cx| on_sign_out(win, cx),
+                        ));
                 } else {
                     let login_disabled = busy
                         || has_unreadable

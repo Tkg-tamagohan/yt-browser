@@ -19,6 +19,7 @@ fn feed_list_hides_unsubscribed_channel_videos() {
         kind: None,
         cursor: None,
         channel_id: None,
+        service: None,
     };
     assert_eq!(
         db.feed_list_filtered(&all, true, FEED_LIST_LIMIT, |_| true)
@@ -38,6 +39,7 @@ fn feed_list_hides_unsubscribed_channel_videos() {
         kind: None,
         cursor: None,
         channel_id: None,
+        service: None,
     };
     assert!(db
         .feed_list_filtered(&unread, true, FEED_LIST_LIMIT, |_| true)
@@ -937,4 +939,285 @@ fn feed_days_filter_range_scan_and_utc_normalization_boundaries() {
     assert!(!got_ids.contains(&"days_pdt_o1"), "{got_ids:?}");
     assert!(!got_ids.contains(&"days_old_u1"), "{got_ids:?}");
     assert!(!got_ids.contains(&"days_null01"), "{got_ids:?}");
+}
+
+#[test]
+fn twitch_streams_sync_places_live_on_top_ends_cleanly_and_filters_by_service() {
+    let db = Db::connect_in_memory().unwrap();
+    let yt_ch = "UCytmix00000000000000001";
+    let tw_ch = "tw:u:37402112";
+    subscribe_with(
+        &db,
+        yt_ch,
+        "YT Mix",
+        None,
+        &[mk_video(
+            "ytmixvid001",
+            yt_ch,
+            Some("2026-12-27T10:00:00+00:00"),
+            "video",
+        )],
+    );
+    db.feed_subscribe_with_handle(
+        &SubscribeArgs {
+            channel_id: tw_ch,
+            title: "shroud",
+            thumbnail_url: None,
+            category_id: None,
+            entries: &[],
+            etag: None,
+            last_modified: None,
+        },
+        Some("shroud"),
+    )
+    .unwrap();
+
+    // YouTube RSS と Twitch Helix ポーラー対象が分離されていること
+    let yt_targets = db.channel_poll_targets().unwrap();
+    assert_eq!(yt_targets.len(), 1);
+    assert_eq!(yt_targets[0].channel_id, yt_ch);
+    let tw_targets = db.twitch_channel_poll_targets().unwrap();
+    assert_eq!(tw_targets.len(), 1);
+    assert_eq!(tw_targets[0].broadcaster_id, "37402112");
+
+    // 配信開始 -> 投稿日時が YT 動画より古くても FR-96 で最上部へ配置される
+    let out1 = db
+        .twitch_sync_streams(
+            &[tw_ch.to_string()],
+            &[TwitchLiveEntry {
+                video_id: "tw:live:shroud",
+                channel_id: tw_ch,
+                channel_title: "shroud",
+                title: "Live Now",
+                thumbnail_url: Some(
+                    "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-640x360.jpg",
+                ),
+                published_at: Some("2026-12-27T08:00:00+00:00"),
+                broadcast_start_ms: Some(1_798_358_400_000),
+            }],
+            1_798_358_500_000,
+        )
+        .unwrap();
+    assert_eq!(out1.inserted, 1);
+    assert!(out1.ended_channel_ids.is_empty());
+
+    let all_items = db
+        .feed_list_filtered(&FeedFilter::default(), true, FEED_LIST_LIMIT, |_| true)
+        .unwrap();
+    assert_eq!(
+        all_items
+            .iter()
+            .map(|i| (i.video_id.as_str(), i.broadcast_state.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("tw:live:shroud", Some("live")), ("ytmixvid001", None)]
+    );
+
+    // 既読後に同一セッションを再同期しても is_read が保持される
+    db.videos_mark_read(&["tw:live:shroud".to_string()])
+        .unwrap();
+    let out_same = db
+        .twitch_sync_streams(
+            &[tw_ch.to_string()],
+            &[TwitchLiveEntry {
+                video_id: "tw:live:shroud",
+                channel_id: tw_ch,
+                channel_title: "shroud",
+                title: "Live Now Renamed",
+                thumbnail_url: None,
+                published_at: Some("2026-12-27T08:00:00+00:00"),
+                broadcast_start_ms: Some(1_798_358_400_000),
+            }],
+            1_798_358_600_000,
+        )
+        .unwrap();
+    assert_eq!(out_same.inserted, 0);
+    assert_eq!(out_same.state_changed, 0);
+    let live_after_same = db
+        .feed_list_filtered(
+            &FeedFilter {
+                service: Some("twitch".to_string()),
+                ..FeedFilter::default()
+            },
+            true,
+            FEED_LIST_LIMIT,
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(live_after_same.len(), 1);
+    assert!(live_after_same[0].is_read);
+    assert_eq!(live_after_same[0].title, "Live Now Renamed");
+
+    // 配信終了 -> broadcast_state = 'ended' 化 & ended_channel_ids 通知、アーカイブ VOD 投入
+    let out_end = db
+        .twitch_sync_streams(&[tw_ch.to_string()], &[], 1_798_360_000_000)
+        .unwrap();
+    assert_eq!(out_end.state_changed, 1);
+    assert_eq!(out_end.ended_channel_ids, vec![tw_ch.to_string()]);
+    db.feed_ingest(
+        tw_ch,
+        &[mk_video(
+            "tw:vod:555111",
+            tw_ch,
+            Some("2026-12-27T09:00:00+00:00"),
+            "video",
+        )],
+        None,
+        None,
+    )
+    .unwrap();
+
+    // service フィルタ（youtube / twitch / 不正値 / None）
+    let only_yt = db
+        .feed_list_filtered(
+            &FeedFilter {
+                service: Some("youtube".to_string()),
+                ..FeedFilter::default()
+            },
+            true,
+            FEED_LIST_LIMIT,
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(
+        only_yt
+            .iter()
+            .map(|i| i.video_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ytmixvid001"]
+    );
+
+    let only_tw = db
+        .feed_list_filtered(
+            &FeedFilter {
+                service: Some("twitch".to_string()),
+                ..FeedFilter::default()
+            },
+            true,
+            FEED_LIST_LIMIT,
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(
+        only_tw
+            .iter()
+            .map(|i| (i.video_id.as_str(), i.broadcast_state.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("tw:vod:555111", None), ("tw:live:shroud", Some("ended"))]
+    );
+
+    let bad_svc = db
+        .feed_list_filtered(
+            &FeedFilter {
+                service: Some("unknown".to_string()),
+                ..FeedFilter::default()
+            },
+            true,
+            FEED_LIST_LIMIT,
+            |_| true,
+        )
+        .unwrap();
+    assert!(bad_svc.is_empty());
+}
+
+#[test]
+fn twitch_sync_streams_ends_stale_login_and_ui_filters_channel_with_service() {
+    let db = Db::connect_in_memory().unwrap();
+    let tw_ch = "tw:u:37402112";
+    let yt_ch = "UCytchan0000000000000002";
+    subscribe_with(&db, tw_ch, "Shroud", None, &[]);
+    subscribe_with(&db, yt_ch, "YT", None, &[]);
+    db.feed_ingest(
+        yt_ch,
+        &[NewVideo {
+            video_id: "ytchanvid01",
+            channel_id: yt_ch,
+            channel_title: "YT",
+            title: "YT Video",
+            thumbnail_url: None,
+            published_at: Some("2026-12-27T01:00:00+00:00"),
+            kind: "video",
+        }],
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 旧 login でライブ開始
+    let start_out = db
+        .twitch_sync_streams(
+            &[tw_ch.to_string()],
+            &[crate::db::TwitchLiveEntry {
+                video_id: "tw:live:oldshroud",
+                channel_id: tw_ch,
+                channel_title: "Shroud",
+                title: "Before rename",
+                thumbnail_url: None,
+                published_at: Some("2026-12-27T01:00:00+00:00"),
+                broadcast_start_ms: Some(1_766_797_200_000),
+            }],
+            1_766_797_300_000,
+        )
+        .unwrap();
+    assert_eq!(start_out.inserted, 1);
+
+    // 同一 broadcaster_id のまま login 変更して配信継続: 旧 tw:live:oldshroud は ended 化される
+    let rename_out = db
+        .twitch_sync_streams(
+            &[tw_ch.to_string()],
+            &[crate::db::TwitchLiveEntry {
+                video_id: "tw:live:newshroud",
+                channel_id: tw_ch,
+                channel_title: "Shroud",
+                title: "After rename",
+                thumbnail_url: None,
+                published_at: Some("2026-12-27T01:00:00+00:00"),
+                broadcast_start_ms: Some(1_766_797_200_000),
+            }],
+            1_766_797_400_000,
+        )
+        .unwrap();
+    assert_eq!(rename_out.inserted, 1);
+    assert_eq!(rename_out.state_changed, 1);
+    assert!(rename_out.ended_channel_ids.is_empty());
+
+    // UI 向け経路で channel_id + service (?7 + ?8) を検証
+    let tw_rows = db
+        .feed_list_filtered_for_ui(
+            &FeedFilter {
+                channel_id: Some(tw_ch.to_string()),
+                service: Some("twitch".to_string()),
+                ..FeedFilter::default()
+            },
+            true,
+            FEED_LIST_LIMIT,
+            false,
+            |_, _| true,
+        )
+        .unwrap();
+    assert_eq!(
+        tw_rows
+            .iter()
+            .map(|i| (i.video_id.as_str(), i.broadcast_state.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("tw:live:newshroud", Some("live")),
+            ("tw:live:oldshroud", Some("ended")),
+        ]
+    );
+
+    // channel_id と service の不一致は 0 件
+    let mismatch = db
+        .feed_list_filtered_for_ui(
+            &FeedFilter {
+                channel_id: Some(tw_ch.to_string()),
+                service: Some("youtube".to_string()),
+                ..FeedFilter::default()
+            },
+            true,
+            FEED_LIST_LIMIT,
+            false,
+            |_, _| true,
+        )
+        .unwrap();
+    assert!(mismatch.is_empty());
 }

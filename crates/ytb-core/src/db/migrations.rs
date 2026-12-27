@@ -583,4 +583,17 @@ pub const MIGRATIONS: &[Migration] = &[
               CREATE INDEX idx_history_recent ON watch_history(last_watched_at);
               CREATE INDEX idx_playlist_items_video ON playlist_items(video_id);",
     },
+    // Phase 4 (Issue #675): マルチサービス対応の service / handle 列とサービス絞込索引を追加する。
+    // 既存 YouTube 行は DEFAULT 'youtube' のまま非破壊維持し、Phase 1〜3 で再生済みの tw:* 行は 'twitch' へ正規化する。
+    Migration {
+        version: 30,
+        name: "multi_service_columns_and_indexes",
+        sql: "ALTER TABLE channels ADD COLUMN service TEXT NOT NULL DEFAULT 'youtube';
+              ALTER TABLE channels ADD COLUMN handle TEXT;
+              ALTER TABLE videos ADD COLUMN service TEXT NOT NULL DEFAULT 'youtube';
+              UPDATE channels SET service = 'twitch' WHERE channel_id GLOB 'tw:*';
+              UPDATE videos SET service = 'twitch' WHERE video_id GLOB 'tw:*';
+              CREATE INDEX idx_channels_service ON channels(service);
+              CREATE INDEX idx_videos_service ON videos(service);",
+    },
 ];

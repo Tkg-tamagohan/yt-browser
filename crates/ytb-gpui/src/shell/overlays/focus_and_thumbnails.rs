@@ -22,7 +22,7 @@ use crate::logic::feed::{
 };
 use crate::logic::library::{
     normalize_library_search_query, video_ref_from_favorite, video_ref_from_history,
-    video_ref_from_library_search, video_ref_from_watch_later, LibraryTab,
+    video_ref_from_library_search, video_ref_from_watch_later, LibraryServiceFilter, LibraryTab,
 };
 use crate::logic::overlays::{
     can_restore_seek_bar_focus, can_restore_text_input_focus, capture_modal_prev_focus_target,
@@ -441,32 +441,45 @@ impl ShellView {
             NavTab::Search => VisibleVideoRowsIter::Search(
                 self.search.session.pagination.results.iter().enumerate(),
             ),
-            NavTab::Library => match self.library.session.active_tab {
-                LibraryTab::History => VisibleVideoRowsIter::LibraryHistory(
-                    self.library.session.history.iter().enumerate(),
-                ),
-                LibraryTab::Favorites => VisibleVideoRowsIter::LibraryFavorite(
-                    self.library.session.favorites.iter().enumerate(),
-                ),
-                LibraryTab::WatchLater => VisibleVideoRowsIter::LibraryWatchLater(
-                    self.library.session.watch_later.iter().enumerate(),
-                ),
-                LibraryTab::Search => {
-                    if !normalize_library_search_query(&self.library.session.search_query)
-                        .is_empty()
-                    {
-                        VisibleVideoRowsIter::LibrarySearch(
-                            self.library.session.search_items.iter().enumerate(),
-                        )
-                    } else {
-                        VisibleVideoRowsIter::Empty
+            NavTab::Library => {
+                let svc = self.library.session.service_filter;
+                match self.library.session.active_tab {
+                    LibraryTab::History => VisibleVideoRowsIter::LibraryHistory {
+                        service: svc,
+                        next_row_idx: 0,
+                        iter: self.library.session.history.iter(),
+                    },
+                    LibraryTab::Favorites => VisibleVideoRowsIter::LibraryFavorite {
+                        service: svc,
+                        next_row_idx: 0,
+                        iter: self.library.session.favorites.iter(),
+                    },
+                    LibraryTab::WatchLater => VisibleVideoRowsIter::LibraryWatchLater {
+                        service: svc,
+                        next_row_idx: 0,
+                        iter: self.library.session.watch_later.iter(),
+                    },
+                    LibraryTab::Search => {
+                        if !normalize_library_search_query(&self.library.session.search_query)
+                            .is_empty()
+                        {
+                            VisibleVideoRowsIter::LibrarySearch {
+                                service: svc,
+                                next_row_idx: 0,
+                                iter: self.library.session.search_items.iter(),
+                            }
+                        } else {
+                            VisibleVideoRowsIter::Empty
+                        }
                     }
+                    LibraryTab::Playlists => VisibleVideoRowsIter::LibraryPlaylist {
+                        service: svc,
+                        next_row_idx: 0,
+                        iter: self.library.session.playlist.items.iter(),
+                    },
+                    LibraryTab::Stats => VisibleVideoRowsIter::Empty,
                 }
-                LibraryTab::Playlists => VisibleVideoRowsIter::LibraryPlaylist(
-                    self.library.session.playlist.items.iter().enumerate(),
-                ),
-                LibraryTab::Stats => VisibleVideoRowsIter::Empty,
-            },
+            }
             NavTab::Settings => VisibleVideoRowsIter::Empty,
         }
     }
@@ -561,7 +574,9 @@ impl ShellView {
                         .any(|it| it.video_id == *sel_vid)
             }
             ShortcutRowKey::Library(sel_tab, sel_vid) => {
+                let svc = self.library.session.service_filter;
                 self.active_tab == NavTab::Library
+                    && svc.matches_video_id(sel_vid)
                     && match sel_tab {
                         LibraryShortcutTab::History => {
                             self.library.session.active_tab == LibraryTab::History
@@ -1264,12 +1279,48 @@ enum VisibleVideoRowsIter<'a> {
         items: &'a [FeedItem],
     },
     Search(std::iter::Enumerate<std::slice::Iter<'a, SearchResult>>),
-    LibraryHistory(std::iter::Enumerate<std::slice::Iter<'a, WatchHistory>>),
-    LibraryFavorite(std::iter::Enumerate<std::slice::Iter<'a, FavoriteEntry>>),
-    LibraryWatchLater(std::iter::Enumerate<std::slice::Iter<'a, WatchLaterEntry>>),
-    LibrarySearch(std::iter::Enumerate<std::slice::Iter<'a, LibrarySearchItem>>),
-    LibraryPlaylist(std::iter::Enumerate<std::slice::Iter<'a, PlaylistEntry>>),
+    LibraryHistory {
+        service: LibraryServiceFilter,
+        next_row_idx: usize,
+        iter: std::slice::Iter<'a, WatchHistory>,
+    },
+    LibraryFavorite {
+        service: LibraryServiceFilter,
+        next_row_idx: usize,
+        iter: std::slice::Iter<'a, FavoriteEntry>,
+    },
+    LibraryWatchLater {
+        service: LibraryServiceFilter,
+        next_row_idx: usize,
+        iter: std::slice::Iter<'a, WatchLaterEntry>,
+    },
+    LibrarySearch {
+        service: LibraryServiceFilter,
+        next_row_idx: usize,
+        iter: std::slice::Iter<'a, LibrarySearchItem>,
+    },
+    LibraryPlaylist {
+        service: LibraryServiceFilter,
+        next_row_idx: usize,
+        iter: std::slice::Iter<'a, PlaylistEntry>,
+    },
     Empty,
+}
+
+fn next_filtered_library_row<'a, T>(
+    iter: &mut std::slice::Iter<'a, T>,
+    next_row_idx: &mut usize,
+    service: LibraryServiceFilter,
+    video_id: impl Fn(&T) -> &str,
+) -> Option<(usize, &'a T)> {
+    for item in iter.by_ref() {
+        if service.matches_video_id(video_id(item)) {
+            let row_idx = *next_row_idx;
+            *next_row_idx += 1;
+            return Some((row_idx, item));
+        }
+    }
+    None
 }
 
 impl<'a> Iterator for VisibleVideoRowsIter<'a> {
@@ -1307,20 +1358,35 @@ impl<'a> Iterator for VisibleVideoRowsIter<'a> {
             Self::Search(iter) => iter
                 .next()
                 .map(|(row_idx, item)| VisibleVideoRowRef::Search { row_idx, item }),
-            Self::LibraryHistory(iter) => iter
-                .next()
+            Self::LibraryHistory {
+                service,
+                next_row_idx,
+                iter,
+            } => next_filtered_library_row(iter, next_row_idx, *service, |it| &it.video_id)
                 .map(|(row_idx, item)| VisibleVideoRowRef::LibraryHistory { row_idx, item }),
-            Self::LibraryFavorite(iter) => iter
-                .next()
+            Self::LibraryFavorite {
+                service,
+                next_row_idx,
+                iter,
+            } => next_filtered_library_row(iter, next_row_idx, *service, |it| &it.video_id)
                 .map(|(row_idx, item)| VisibleVideoRowRef::LibraryFavorite { row_idx, item }),
-            Self::LibraryWatchLater(iter) => iter
-                .next()
+            Self::LibraryWatchLater {
+                service,
+                next_row_idx,
+                iter,
+            } => next_filtered_library_row(iter, next_row_idx, *service, |it| &it.video_id)
                 .map(|(row_idx, item)| VisibleVideoRowRef::LibraryWatchLater { row_idx, item }),
-            Self::LibrarySearch(iter) => iter
-                .next()
+            Self::LibrarySearch {
+                service,
+                next_row_idx,
+                iter,
+            } => next_filtered_library_row(iter, next_row_idx, *service, |it| &it.video_id)
                 .map(|(row_idx, item)| VisibleVideoRowRef::LibrarySearch { row_idx, item }),
-            Self::LibraryPlaylist(iter) => iter
-                .next()
+            Self::LibraryPlaylist {
+                service,
+                next_row_idx,
+                iter,
+            } => next_filtered_library_row(iter, next_row_idx, *service, |it| &it.video_id)
                 .map(|(row_idx, item)| VisibleVideoRowRef::LibraryPlaylist { row_idx, item }),
             Self::Empty => None,
         }
@@ -1591,5 +1657,55 @@ mod tests {
             Some(ModalPrevFocus(ModalPrevFocusKind::NavTab(3)))
         ));
         assert!(modal_prev.is_none());
+    }
+
+    #[test]
+    fn visible_video_rows_iter_library_filters_service_and_compacts_row_idx() {
+        let mk_hist = |vid: &str| WatchHistory {
+            video_id: vid.to_string(),
+            title: format!("Title {vid}"),
+            channel_id: None,
+            channel_title: None,
+            position_sec: 0,
+            duration_sec: None,
+            completed: false,
+            last_watched_at: String::new(),
+        };
+        let history = [
+            mk_hist("dQw4w9WgXcQ"),
+            mk_hist("tw:vod:101"),
+            mk_hist("jNQXAC9IVRw"),
+            mk_hist("tw:live:shroud"),
+        ];
+        let rows: Vec<VisibleVideoRow> = VisibleVideoRowsIter::LibraryHistory {
+            service: LibraryServiceFilter::Twitch,
+            next_row_idx: 0,
+            iter: history.iter(),
+        }
+        .map(|r| r.to_owned_row())
+        .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].key,
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "tw:vod:101".into())
+        );
+        assert!(matches!(
+            rows[0].scroll_target,
+            ShortcutScrollTarget::Library {
+                tab: LibraryShortcutTab::History,
+                row_idx: 0
+            }
+        ));
+        assert_eq!(
+            rows[1].key,
+            ShortcutRowKey::Library(LibraryShortcutTab::History, "tw:live:shroud".into())
+        );
+        assert!(matches!(
+            rows[1].scroll_target,
+            ShortcutScrollTarget::Library {
+                tab: LibraryShortcutTab::History,
+                row_idx: 1
+            }
+        ));
     }
 }

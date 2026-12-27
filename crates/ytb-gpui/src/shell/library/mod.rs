@@ -25,7 +25,7 @@ use crate::logic::feed::{
     DEFAULT_PREFETCH_VISIBLE_COUNT,
 };
 use crate::logic::library::{
-    clamped_library_visible_range, normalize_library_search_query, LibraryTab,
+    clamped_library_visible_range, normalize_library_search_query, LibraryServiceFilter, LibraryTab,
 };
 use crate::logic::playlist::BulkPlaylistOp;
 use crate::logic::shortcuts::{LibraryShortcutTab, ShortcutRowKey};
@@ -45,18 +45,35 @@ use super::{
     fetch_video_action_snapshot, push_protected_thumb_urls, NavTab, ProtectedThumbScope, ShellView,
 };
 
+fn filtered_indices<T>(
+    items: &[T],
+    service: LibraryServiceFilter,
+    video_id: impl Fn(&T) -> &str,
+) -> Vec<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| service.matches_video_id(video_id(it)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn collect_library_prefetch_targets<T>(
     items: &[T],
+    service: LibraryServiceFilter,
     guard: &mut PrefetchGuard,
     anchor: usize,
     visible_count: usize,
     extract: impl Fn(&T) -> (String, Option<String>),
 ) -> Vec<(String, Option<String>)> {
-    let Some(visible_range) = clamped_library_visible_range(items.len(), anchor, visible_count)
-    else {
+    let matched: Vec<&T> = items
+        .iter()
+        .filter(|it| service.matches_video_id(&extract(it).0))
+        .collect();
+    let len = matched.len();
+    let Some(visible_range) = clamped_library_visible_range(len, anchor, visible_count) else {
         return Vec::new();
     };
-    let len = items.len();
     let covered = prefetch_window_for_visible(
         len,
         visible_range.start,
@@ -72,7 +89,7 @@ fn collect_library_prefetch_targets<T>(
     guard.record(visible_range, LIBRARY_PREFETCH_BUCKET_SIZE, covered);
     indices
         .into_iter()
-        .filter_map(|idx| items.get(idx).map(&extract))
+        .filter_map(|idx| matched.get(idx).map(|it| extract(it)))
         .collect()
 }
 
@@ -194,9 +211,11 @@ impl ShellView {
             return;
         }
         let s = &mut self.library.session;
+        let svc = s.service_filter;
         let pending: Vec<(String, Option<String>)> = match tab {
             LibraryTab::History => collect_library_prefetch_targets(
                 &s.history,
+                svc,
                 &mut s.history_prefetch_guard,
                 anchor,
                 visible_count,
@@ -204,6 +223,7 @@ impl ShellView {
             ),
             LibraryTab::Favorites => collect_library_prefetch_targets(
                 &s.favorites,
+                svc,
                 &mut s.favorites_prefetch_guard,
                 anchor,
                 visible_count,
@@ -211,6 +231,7 @@ impl ShellView {
             ),
             LibraryTab::WatchLater => collect_library_prefetch_targets(
                 &s.watch_later,
+                svc,
                 &mut s.watch_later_prefetch_guard,
                 anchor,
                 visible_count,
@@ -218,6 +239,7 @@ impl ShellView {
             ),
             LibraryTab::Search => collect_library_prefetch_targets(
                 &s.search_items,
+                svc,
                 &mut s.search_prefetch_guard,
                 anchor,
                 visible_count,
@@ -225,6 +247,7 @@ impl ShellView {
             ),
             LibraryTab::Playlists => collect_library_prefetch_targets(
                 &s.playlist.items,
+                svc,
                 &mut s.playlist.prefetch_guard,
                 anchor,
                 visible_count,
@@ -521,7 +544,10 @@ impl ShellView {
 
         let list_element: Option<AnyElement> = match self.library.session.active_tab {
             LibraryTab::History => {
-                let count = self.library.session.history_virtual_row_count();
+                let svc = self.library.session.service_filter;
+                let vis = filtered_indices(&self.library.session.history, svc, |i| &i.video_id);
+                let item_count = vis.len();
+                let count = item_count + usize::from(self.library.session.history_has_more);
                 if count > 0 {
                     let scroll_handle = self.library.history_scroll_handle.clone();
                     let row_cbs = row_callbacks;
@@ -533,7 +559,12 @@ impl ShellView {
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
-                            let len = this.library.session.history.len();
+                            let cur_svc = this.library.session.service_filter;
+                            let indices =
+                                filtered_indices(&this.library.session.history, cur_svc, |i| {
+                                    &i.video_id
+                                });
+                            let len = indices.len();
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::History,
                                 len,
@@ -542,13 +573,15 @@ impl ShellView {
                                 cx,
                             );
                             let mut protected_urls = Vec::with_capacity(range.len());
-                            for idx in range.clone() {
-                                if let Some(item) = this.library.session.history.get(idx) {
-                                    push_protected_thumb_urls(
-                                        &mut protected_urls,
-                                        &item.video_id,
-                                        None,
-                                    );
+                            for vidx in range.clone() {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) = this.library.session.history.get(real_idx) {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            None,
+                                        );
+                                    }
                                 }
                             }
                             this.sync_protected_thumbnail_keys(ProtectedThumbScope {
@@ -563,17 +596,19 @@ impl ShellView {
                                 .map(str::to_string);
                             let rctx = this.make_library_row_render_ctx(selected_vid.as_deref());
                             let mut out = Vec::with_capacity(range.len());
-                            for idx in range {
-                                if let Some(item) = this.library.session.history.get(idx) {
-                                    out.push(render_library_history_row(
-                                        idx,
-                                        item,
-                                        &rctx,
-                                        &row_cbs,
-                                        Some(row_height),
-                                        row_actions_placement,
-                                    ));
-                                } else if this.library.session.history_has_more && idx == len {
+                            for vidx in range {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) = this.library.session.history.get(real_idx) {
+                                        out.push(render_library_history_row(
+                                            real_idx,
+                                            item,
+                                            &rctx,
+                                            &row_cbs,
+                                            Some(row_height),
+                                            row_actions_placement,
+                                        ));
+                                    }
+                                } else if this.library.session.history_has_more && vidx == len {
                                     out.push(render_library_history_load_more_row(
                                         this.library.session.history_loading
                                             || this.library.session.history_loading_more,
@@ -606,7 +641,9 @@ impl ShellView {
                 }
             }
             LibraryTab::Favorites => {
-                let count = self.library.session.favorites.len();
+                let svc = self.library.session.service_filter;
+                let count =
+                    filtered_indices(&self.library.session.favorites, svc, |i| &i.video_id).len();
                 if count > 0 {
                     let scroll_handle = self.library.favorites_scroll_handle.clone();
                     let row_cbs = row_callbacks;
@@ -617,23 +654,30 @@ impl ShellView {
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
-                            let len = this.library.session.favorites.len();
+                            let cur_svc = this.library.session.service_filter;
+                            let indices =
+                                filtered_indices(&this.library.session.favorites, cur_svc, |i| {
+                                    &i.video_id
+                                });
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::Favorites,
-                                len,
+                                indices.len(),
                                 &range,
                                 window,
                                 cx,
                             );
                             let mut protected_urls =
                                 Vec::with_capacity(range.len().saturating_mul(2));
-                            for idx in range.clone() {
-                                if let Some(item) = this.library.session.favorites.get(idx) {
-                                    push_protected_thumb_urls(
-                                        &mut protected_urls,
-                                        &item.video_id,
-                                        item.thumbnail_url.as_deref(),
-                                    );
+                            for vidx in range.clone() {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) = this.library.session.favorites.get(real_idx)
+                                    {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            item.thumbnail_url.as_deref(),
+                                        );
+                                    }
                                 }
                             }
                             this.sync_protected_thumbnail_keys(ProtectedThumbScope {
@@ -648,16 +692,19 @@ impl ShellView {
                                 .map(str::to_string);
                             let rctx = this.make_library_row_render_ctx(selected_vid.as_deref());
                             let mut out = Vec::with_capacity(range.len());
-                            for idx in range {
-                                if let Some(item) = this.library.session.favorites.get(idx) {
-                                    out.push(render_library_favorite_row(
-                                        idx,
-                                        item,
-                                        &rctx,
-                                        &row_cbs,
-                                        Some(row_height),
-                                        row_actions_placement,
-                                    ));
+                            for vidx in range {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) = this.library.session.favorites.get(real_idx)
+                                    {
+                                        out.push(render_library_favorite_row(
+                                            real_idx,
+                                            item,
+                                            &rctx,
+                                            &row_cbs,
+                                            Some(row_height),
+                                            row_actions_placement,
+                                        ));
+                                    }
                                 }
                             }
                             out
@@ -682,7 +729,9 @@ impl ShellView {
                 }
             }
             LibraryTab::WatchLater => {
-                let count = self.library.session.watch_later.len();
+                let svc = self.library.session.service_filter;
+                let count =
+                    filtered_indices(&self.library.session.watch_later, svc, |i| &i.video_id).len();
                 if count > 0 {
                     let scroll_handle = self.library.watch_later_scroll_handle.clone();
                     let row_cbs = row_callbacks;
@@ -693,23 +742,31 @@ impl ShellView {
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
-                            let len = this.library.session.watch_later.len();
+                            let cur_svc = this.library.session.service_filter;
+                            let indices =
+                                filtered_indices(&this.library.session.watch_later, cur_svc, |i| {
+                                    &i.video_id
+                                });
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::WatchLater,
-                                len,
+                                indices.len(),
                                 &range,
                                 window,
                                 cx,
                             );
                             let mut protected_urls =
                                 Vec::with_capacity(range.len().saturating_mul(2));
-                            for idx in range.clone() {
-                                if let Some(item) = this.library.session.watch_later.get(idx) {
-                                    push_protected_thumb_urls(
-                                        &mut protected_urls,
-                                        &item.video_id,
-                                        item.thumbnail_url.as_deref(),
-                                    );
+                            for vidx in range.clone() {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) =
+                                        this.library.session.watch_later.get(real_idx)
+                                    {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            item.thumbnail_url.as_deref(),
+                                        );
+                                    }
                                 }
                             }
                             this.sync_protected_thumbnail_keys(ProtectedThumbScope {
@@ -724,16 +781,20 @@ impl ShellView {
                                 .map(str::to_string);
                             let rctx = this.make_library_row_render_ctx(selected_vid.as_deref());
                             let mut out = Vec::with_capacity(range.len());
-                            for idx in range {
-                                if let Some(item) = this.library.session.watch_later.get(idx) {
-                                    out.push(render_library_watch_later_row(
-                                        idx,
-                                        item,
-                                        &rctx,
-                                        &row_cbs,
-                                        Some(row_height),
-                                        row_actions_placement,
-                                    ));
+                            for vidx in range {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) =
+                                        this.library.session.watch_later.get(real_idx)
+                                    {
+                                        out.push(render_library_watch_later_row(
+                                            real_idx,
+                                            item,
+                                            &rctx,
+                                            &row_cbs,
+                                            Some(row_height),
+                                            row_actions_placement,
+                                        ));
+                                    }
                                 }
                             }
                             out
@@ -758,7 +819,10 @@ impl ShellView {
                 }
             }
             LibraryTab::Search => {
-                let count = self.library.session.search_items.len();
+                let svc = self.library.session.service_filter;
+                let count =
+                    filtered_indices(&self.library.session.search_items, svc, |i| &i.video_id)
+                        .len();
                 if count > 0 {
                     let scroll_handle = self.library.search_scroll_handle.clone();
                     let row_cbs = row_callbacks;
@@ -769,23 +833,32 @@ impl ShellView {
                         &scroll_handle,
                         cx,
                         move |this, range, window, cx| {
-                            let len = this.library.session.search_items.len();
+                            let cur_svc = this.library.session.service_filter;
+                            let indices = filtered_indices(
+                                &this.library.session.search_items,
+                                cur_svc,
+                                |i| &i.video_id,
+                            );
                             this.schedule_library_vlist_prefetch(
                                 LibraryTab::Search,
-                                len,
+                                indices.len(),
                                 &range,
                                 window,
                                 cx,
                             );
                             let mut protected_urls =
                                 Vec::with_capacity(range.len().saturating_mul(2));
-                            for idx in range.clone() {
-                                if let Some(item) = this.library.session.search_items.get(idx) {
-                                    push_protected_thumb_urls(
-                                        &mut protected_urls,
-                                        &item.video_id,
-                                        item.thumbnail_url.as_deref(),
-                                    );
+                            for vidx in range.clone() {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) =
+                                        this.library.session.search_items.get(real_idx)
+                                    {
+                                        push_protected_thumb_urls(
+                                            &mut protected_urls,
+                                            &item.video_id,
+                                            item.thumbnail_url.as_deref(),
+                                        );
+                                    }
                                 }
                             }
                             this.sync_protected_thumbnail_keys(ProtectedThumbScope {
@@ -800,16 +873,20 @@ impl ShellView {
                                 .map(str::to_string);
                             let rctx = this.make_library_row_render_ctx(selected_vid.as_deref());
                             let mut out = Vec::with_capacity(range.len());
-                            for idx in range {
-                                if let Some(item) = this.library.session.search_items.get(idx) {
-                                    out.push(render_library_search_row(
-                                        idx,
-                                        item,
-                                        &rctx,
-                                        &row_cbs,
-                                        Some(row_height),
-                                        row_actions_placement,
-                                    ));
+                            for vidx in range {
+                                if let Some(&real_idx) = indices.get(vidx) {
+                                    if let Some(item) =
+                                        this.library.session.search_items.get(real_idx)
+                                    {
+                                        out.push(render_library_search_row(
+                                            real_idx,
+                                            item,
+                                            &rctx,
+                                            &row_cbs,
+                                            Some(row_height),
+                                            row_actions_placement,
+                                        ));
+                                    }
                                 }
                             }
                             out
@@ -834,7 +911,11 @@ impl ShellView {
                 }
             }
             LibraryTab::Playlists => {
-                let count = self.library.session.playlist_virtual_row_count();
+                let svc = self.library.session.service_filter;
+                let item_count =
+                    filtered_indices(&self.library.session.playlist.items, svc, |i| &i.video_id)
+                        .len();
+                let count = item_count + usize::from(self.library.session.playlist.pl_has_more);
                 if let Some(pl_id) = self.library.session.playlist.selected_id {
                     if count > 0 {
                         let scroll_handle = self.library.playlist_items_scroll_handle.clone();
@@ -847,7 +928,13 @@ impl ShellView {
                             &scroll_handle,
                             cx,
                             move |this, range, window, cx| {
-                                let len = this.library.session.playlist.items.len();
+                                let cur_svc = this.library.session.service_filter;
+                                let indices = filtered_indices(
+                                    &this.library.session.playlist.items,
+                                    cur_svc,
+                                    |i| &i.video_id,
+                                );
+                                let len = indices.len();
                                 this.schedule_library_vlist_prefetch(
                                     LibraryTab::Playlists,
                                     len,
@@ -857,14 +944,17 @@ impl ShellView {
                                 );
                                 let mut protected_urls =
                                     Vec::with_capacity(range.len().saturating_mul(2));
-                                for idx in range.clone() {
-                                    if let Some(item) = this.library.session.playlist.items.get(idx)
-                                    {
-                                        push_protected_thumb_urls(
-                                            &mut protected_urls,
-                                            &item.video_id,
-                                            item.thumbnail_url.as_deref(),
-                                        );
+                                for vidx in range.clone() {
+                                    if let Some(&real_idx) = indices.get(vidx) {
+                                        if let Some(item) =
+                                            this.library.session.playlist.items.get(real_idx)
+                                        {
+                                            push_protected_thumb_urls(
+                                                &mut protected_urls,
+                                                &item.video_id,
+                                                item.thumbnail_url.as_deref(),
+                                            );
+                                        }
                                     }
                                 }
                                 this.sync_protected_thumbnail_keys(ProtectedThumbScope {
@@ -880,24 +970,27 @@ impl ShellView {
                                 let rctx =
                                     this.make_library_row_render_ctx(selected_vid.as_deref());
                                 let mut out = Vec::with_capacity(range.len());
-                                for idx in range {
-                                    if let Some(item) = this.library.session.playlist.items.get(idx)
-                                    {
-                                        let q_playing = this
-                                            .queue_store
-                                            .is_playlist_playing_at(pl_id, &item.video_id);
-                                        out.push(render_library_playlist_item_row(
-                                            idx,
-                                            pl_id,
-                                            item,
-                                            q_playing,
-                                            &rctx,
-                                            &row_cbs,
-                                            Some(playlist_row_height),
-                                            playlist_actions_placement,
-                                        ));
+                                for vidx in range {
+                                    if let Some(&real_idx) = indices.get(vidx) {
+                                        if let Some(item) =
+                                            this.library.session.playlist.items.get(real_idx)
+                                        {
+                                            let q_playing = this
+                                                .queue_store
+                                                .is_playlist_playing_at(pl_id, &item.video_id);
+                                            out.push(render_library_playlist_item_row(
+                                                real_idx,
+                                                pl_id,
+                                                item,
+                                                q_playing,
+                                                &rctx,
+                                                &row_cbs,
+                                                Some(playlist_row_height),
+                                                playlist_actions_placement,
+                                            ));
+                                        }
                                     } else if this.library.session.playlist.pl_has_more
-                                        && idx == len
+                                        && vidx == len
                                     {
                                         out.push(render_library_playlist_load_more_row(
                                             !this.library.session.playlist.can_load_more(pl_id),
@@ -977,6 +1070,7 @@ impl ShellView {
         let e_pl_qstop = cx.entity().clone();
         let e_pl_sort = cx.entity().clone();
         let e_pl_rev = cx.entity().clone();
+        let e_svc = cx.entity().clone();
 
         render_library_page(
             &self.library,
@@ -992,6 +1086,24 @@ impl ShellView {
             LibraryPageCallbacks {
                 on_select_tab: Rc::new(move |tab, win, cx| {
                     e_tab.update(cx, |this, cx| this.library_switch_tab(tab, win, cx));
+                }),
+                on_select_service: Rc::new(move |svc, _, cx| {
+                    e_svc.update(cx, |this, cx| {
+                        if this.library.session.service_filter != svc {
+                            this.library.session.service_filter = svc;
+                            this.library.session.reset_prefetch_buckets();
+                            this.prune_shortcut_selection();
+                            this.close_video_context_menu(cx);
+                            let active = this.library.session.active_tab;
+                            this.ensure_library_thumbnails_around(
+                                active,
+                                0,
+                                DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    });
                 }),
                 on_history_load_more,
                 on_stats_reload: Rc::new(move |_, cx| {
@@ -1050,5 +1162,53 @@ impl ShellView {
             },
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_prefetch_targets_filter_by_service_before_indexing() {
+        let items = vec![
+            ("dQw4w9WgXcQ".to_string(), None),
+            ("jNQXAC9IVRw".to_string(), None),
+            ("tw:vod:1001".to_string(), None),
+            ("tw:live:shroud".to_string(), None),
+        ];
+        let mut guard = PrefetchGuard::default();
+        let tw_targets = collect_library_prefetch_targets(
+            &items,
+            LibraryServiceFilter::Twitch,
+            &mut guard,
+            0,
+            2,
+            |it| it.clone(),
+        );
+        assert_eq!(
+            tw_targets
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tw:vod:1001", "tw:live:shroud"]
+        );
+
+        let mut yt_guard = PrefetchGuard::default();
+        let yt_targets = collect_library_prefetch_targets(
+            &items,
+            LibraryServiceFilter::YouTube,
+            &mut yt_guard,
+            0,
+            2,
+            |it| it.clone(),
+        );
+        assert_eq!(
+            yt_targets
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dQw4w9WgXcQ", "jNQXAC9IVRw"]
+        );
     }
 }

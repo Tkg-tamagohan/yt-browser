@@ -9,9 +9,10 @@
 use super::library::MAX_PLAYLIST_ITEM_POSITION;
 use super::*;
 use crate::model::{
-    is_playlist_source_id, is_valid_channel_key, is_valid_media_id, Category, ExportChannel,
-    ExportDump, ExportPlaylist, ExportPlaylistItem, ExportSetting, EXPORT_FORMAT_VERSION,
-    MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
+    is_playlist_source_id, is_valid_channel_key, is_valid_media_id, Category, ChannelKey,
+    ExportChannel, ExportDump, ExportPlaylist, ExportPlaylistItem, ExportSetting,
+    EXPORT_FORMAT_VERSION, MAX_PLAYLIST_NAME_LEN, MAX_SETTING_KEY_LEN, MAX_SETTING_VALUE_LEN,
+    MAX_TWITCH_LOGIN_LEN,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -73,7 +74,8 @@ impl Db {
                 let mut stmt = conn.prepare(
                     "SELECT channel_id, title, thumbnail_url, category_id,
                             subscribed_at, last_polled_at, rss_etag, rss_last_modified,
-                            backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos
+                            backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos,
+                            service, handle
                      FROM channels ORDER BY channel_id",
                 )?;
                 let mut rows = stmt.query([])?;
@@ -91,6 +93,8 @@ impl Db {
                         backfill_videos_pos: row.get(8)?,
                         backfill_streams_pos: row.get(9)?,
                         backfill_shorts_pos: row.get(10)?,
+                        service: Some(row.get(11)?),
+                        handle: row.get(12)?,
                     });
                 }
                 out
@@ -270,10 +274,19 @@ impl Db {
                     "INSERT INTO channels
                    (channel_id, title, thumbnail_url, category_id, subscribed_at,
                     last_polled_at, rss_etag, rss_last_modified,
-                    backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    backfill_videos_pos, backfill_streams_pos, backfill_shorts_pos,
+                    service, handle)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?;
                 for ch in &dump.channels {
+                    let derived_service = ChannelKey::parse(&ch.channel_id)
+                        .map(|k| k.service().as_str())
+                        .unwrap_or("youtube");
+                    let handle = ch
+                        .handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     ch_stmt.execute(rusqlite::params![
                         ch.channel_id,
                         ch.title,
@@ -286,6 +299,8 @@ impl Db {
                         ch.backfill_videos_pos,
                         ch.backfill_streams_pos,
                         ch.backfill_shorts_pos,
+                        derived_service,
+                        handle,
                     ])?;
                 }
             }
@@ -436,11 +451,27 @@ fn validate_dump(dump: &ExportDump) -> Result<(), DbError> {
                 "チャンネル ID またはタイトルが空の行があります",
             ));
         }
-        if !is_valid_channel_key(&ch.channel_id) {
+        let Some(parsed_key) = ChannelKey::parse(&ch.channel_id) else {
             return Err(import_error(format!(
                 "チャンネル ID {} の形式が不正です",
                 ch.channel_id
             )));
+        };
+        if let Some(ref svc) = ch.service {
+            if svc != parsed_key.service().as_str() {
+                return Err(import_error(format!(
+                    "チャンネル {} の service ({svc}) が ID 種別と一致しません",
+                    ch.channel_id
+                )));
+            }
+        }
+        if let Some(ref h) = ch.handle {
+            if h.len() > MAX_TWITCH_LOGIN_LEN * 2 || h.chars().any(char::is_control) {
+                return Err(import_error(format!(
+                    "チャンネル {} の handle 形式が不正です",
+                    ch.channel_id
+                )));
+            }
         }
         if !channel_ids.insert(ch.channel_id.as_str()) {
             return Err(import_error(format!(

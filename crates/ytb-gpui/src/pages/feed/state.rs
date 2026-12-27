@@ -14,7 +14,7 @@ use crate::logic::feed::{
     build_feed_display_rows, can_load_more_feed, channel_matches_category_filter, feed_filter_key,
     fmt_published_date_time, mark_feed_item_read, merge_feed_load_more, merge_feed_reload,
     ChannelCategoryQueue, FeedDisplayRow, FeedKindFilter, FeedLoadMoreParams, FeedReloadParams,
-    PrefetchGuard,
+    FeedServiceFilter, PrefetchGuard,
 };
 use crate::logic::video_actions::{video_ref_from_feed, VideoActionState};
 use crate::theme::Theme;
@@ -282,6 +282,7 @@ pub struct FeedPageState {
     /// `None` = すべて / `Some(0)` = 未分類 / `Some(id)` = カテゴリ ID。
     pub filter_cat: Option<i64>,
     pub filter_kind: FeedKindFilter,
+    pub filter_service: FeedServiceFilter,
     /// 登録チャンネル一覧の表示用カテゴリ絞込（`None` = すべて / `Some(0)` = 未分類 / `Some(id)`）。
     pub chan_cat_filter: Option<i64>,
     pub group_by_channel: bool,
@@ -366,6 +367,7 @@ impl FeedPageState {
             unread_only: true,
             filter_cat: None,
             filter_kind: FeedKindFilter::All,
+            filter_service: FeedServiceFilter::All,
             chan_cat_filter: None,
             group_by_channel: false,
             filter_channel: None,
@@ -419,6 +421,7 @@ impl FeedPageState {
             kind: self.filter_kind.as_api_str().map(str::to_string),
             cursor,
             channel_id: self.filter_channel.as_ref().map(|c| c.channel_id.clone()),
+            service: self.filter_service.as_api_str().map(str::to_string),
         }
     }
 
@@ -429,6 +432,7 @@ impl FeedPageState {
             self.filter_cat,
             self.filter_kind,
             self.filter_channel.as_ref().map(|c| c.channel_id.as_str()),
+            self.filter_service,
         )
     }
 
@@ -772,12 +776,22 @@ impl FeedPageState {
         self.remove_channel_items(channel_id);
     }
 
-    /// チャンネル別フィードへ切り替える（カテゴリ解除＋未読のみ解除）。
+    /// チャンネル別フィードへ切り替える（カテゴリ解除＋未読のみ解除＋異サービス絞り込み解除）。
     pub fn select_channel_feed(&mut self, ch: Channel) {
+        reconcile_service_on_channel_select(&mut self.filter_service, &ch.service);
         self.filter_channel = Some(ch);
         self.filter_cat = None;
         self.unread_only = false;
         self.dropdown = None;
+    }
+
+    /// サービス絞り込みを切り替える。選択中チャンネルが別サービスならチャンネル絞り込みも解除する。
+    pub fn select_service_filter(&mut self, svc: FeedServiceFilter) -> bool {
+        if !apply_service_filter_change(&mut self.filter_service, &mut self.filter_channel, svc) {
+            return false;
+        }
+        self.dropdown = None;
+        true
     }
 
     /// チャンネル絞り込みを解除する。
@@ -875,13 +889,64 @@ impl FeedPageState {
 
     /// `data_import` 後の全再同期向けに選択フィルタ・一覧・カーソルを初期化する。
     pub fn reset_for_import(&mut self) {
-        self.filter_cat = None;
-        self.chan_cat_filter = None;
+        reset_feed_filters_for_import(
+            &mut self.filter_cat,
+            &mut self.filter_service,
+            &mut self.chan_cat_filter,
+            &mut self.sub_category,
+            &mut self.filter_channel,
+            &mut self.dropdown,
+        );
         self.rebuild_visible_channel_indices();
-        self.sub_category = None;
-        self.filter_channel = None;
-        self.dropdown = None;
         self.snapshot_cache.reset_show_shorts_tracking();
         self.reset_for_m6_run();
     }
+}
+
+pub(super) fn reconcile_service_on_channel_select(
+    filter_service: &mut FeedServiceFilter,
+    channel_service: &str,
+) {
+    if filter_service
+        .as_api_str()
+        .is_some_and(|svc| !svc.eq_ignore_ascii_case(channel_service))
+    {
+        *filter_service = FeedServiceFilter::All;
+    }
+}
+
+pub(super) fn apply_service_filter_change(
+    filter_service: &mut FeedServiceFilter,
+    filter_channel: &mut Option<Channel>,
+    next: FeedServiceFilter,
+) -> bool {
+    if *filter_service == next {
+        return false;
+    }
+    *filter_service = next;
+    if let Some(api_svc) = next.as_api_str() {
+        if filter_channel
+            .as_ref()
+            .is_some_and(|c| !c.service.eq_ignore_ascii_case(api_svc))
+        {
+            *filter_channel = None;
+        }
+    }
+    true
+}
+
+pub(super) fn reset_feed_filters_for_import(
+    filter_cat: &mut Option<i64>,
+    filter_service: &mut FeedServiceFilter,
+    chan_cat_filter: &mut Option<i64>,
+    sub_category: &mut Option<i64>,
+    filter_channel: &mut Option<Channel>,
+    dropdown: &mut Option<FeedDropdownState>,
+) {
+    *filter_cat = None;
+    *filter_service = FeedServiceFilter::All;
+    *chan_cat_filter = None;
+    *sub_category = None;
+    *filter_channel = None;
+    *dropdown = None;
 }

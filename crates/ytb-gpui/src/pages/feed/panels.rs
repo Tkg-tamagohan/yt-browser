@@ -12,7 +12,7 @@ use crate::components::scrollbar::{
 use crate::components::toggle::toggle;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt, Language};
-use crate::logic::feed::{should_show_empty_load_more, FeedKindFilter};
+use crate::logic::feed::{should_show_empty_load_more, FeedKindFilter, FeedServiceFilter};
 use crate::theme::Theme;
 
 use super::layout::{
@@ -435,13 +435,32 @@ pub(super) fn render_feed_right_panel(
                 )),
         );
 
+    let mut service_chips = div().flex().items_center().gap_1();
+    for &svc in FeedServiceFilter::ALL {
+        let active = state.filter_service == svc;
+        let on_svc = Rc::clone(&callbacks.on_select_service);
+        service_chips = service_chips.child(button(
+            ("feed-filter-svc", svc as usize),
+            SharedString::new_static(t(lang, svc.label_key())),
+            if active {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Ghost
+            },
+            false,
+            theme,
+            move |_, win, cx| on_svc(svc, win, cx),
+        ));
+    }
+
     let filter_bar = div()
         .w_full()
         .flex()
         .flex_col()
         .gap_2p5()
         .child(filter_row_top)
-        .child(filter_row_bottom);
+        .child(filter_row_bottom)
+        .child(service_chips);
 
     let mut right_panel = div()
         .p_3()

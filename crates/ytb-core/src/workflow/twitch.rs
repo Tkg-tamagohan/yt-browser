@@ -603,6 +603,171 @@ pub async fn twitch_sign_out(
     Ok((final_status, revoke_warning))
 }
 
+/// フォロー中 Twitch チャンネルの一括取り込み結果（Issue #675）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowedImportOutcome {
+    pub total_followed: usize,
+    pub imported: usize,
+    pub skipped_existing: usize,
+    pub truncated: bool,
+}
+
+/// 認証済みユーザーのフォロー中 Twitch チャンネルを一括購読する（Issue #675）。
+/// 既存購読は上書きスキップし、新規分のみ `/users` でアイコンを補完して `tw:u:<id>` + `handle` 登録する。
+pub async fn twitch_import_followed_channels(
+    db: &Db,
+    session: &crate::twitch_session::TwitchHelixSession,
+    category_id: Option<i64>,
+    feed_poller: &crate::feed::FeedPoller,
+) -> Result<FollowedImportOutcome, WorkflowError> {
+    let (initial_cid, initial_uid) = run_db(db, |db| {
+        let status = twitch_auth_status_sync(db)?;
+        match status.state {
+            TwitchConnectionState::Connected => {
+                let cid = resolve_effective_client_id_sync(db)?;
+                Ok((cid, status.user_id))
+            }
+            TwitchConnectionState::Unreadable => Err(WorkflowError::TwitchSession(
+                crate::twitch_session::TwitchSessionError::Unreadable,
+            )),
+            TwitchConnectionState::Disconnected => Err(WorkflowError::TwitchSession(
+                crate::twitch_session::TwitchSessionError::NotConnected,
+            )),
+        }
+    })
+    .await?;
+
+    let followed = session
+        .call_with_user_and_refresh(|helix, auth, user_id| async move {
+            helix
+                .get_followed_channels(
+                    &auth,
+                    &user_id,
+                    crate::twitch::helix::DEFAULT_MAX_FOLLOW_PAGES,
+                )
+                .await
+        })
+        .await?;
+    let total_followed = followed.channels.len();
+    let truncated = followed.truncated;
+
+    let existing_ids: std::collections::HashSet<String> = run_db(db, |db| {
+        Ok(db
+            .channel_list()?
+            .into_iter()
+            .map(|c| c.channel_id)
+            .collect())
+    })
+    .await?;
+
+    let to_import: Vec<_> = followed
+        .channels
+        .into_iter()
+        .filter(|ch| !existing_ids.contains(&ch.channel_key().to_string()))
+        .collect();
+    let skipped_existing = total_followed.saturating_sub(to_import.len());
+    if to_import.is_empty() {
+        return Ok(FollowedImportOutcome {
+            total_followed,
+            imported: 0,
+            skipped_existing,
+            truncated,
+        });
+    }
+
+    let ids: Vec<String> = to_import.iter().map(|c| c.broadcaster_id.clone()).collect();
+    let profile_map: std::collections::HashMap<String, Option<String>> = session
+        .call_with_refresh(|helix, auth| {
+            let list = ids.clone();
+            async move {
+                let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+                helix.get_users_by_ids(&auth, &refs).await
+            }
+        })
+        .await
+        .map(|users| {
+            users
+                .into_iter()
+                .map(|u| (u.id, u.profile_image_url))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (imported, skipped_late) = run_db(db, move |db| {
+        let ensure_session_unchanged = || -> Result<(), WorkflowError> {
+            let cur_status = twitch_auth_status_sync(db)?;
+            match cur_status.state {
+                TwitchConnectionState::Connected => {}
+                TwitchConnectionState::Unreadable => {
+                    return Err(WorkflowError::TwitchSession(
+                        crate::twitch_session::TwitchSessionError::Unreadable,
+                    ));
+                }
+                TwitchConnectionState::Disconnected => {
+                    return Err(WorkflowError::TwitchSession(
+                        crate::twitch_session::TwitchSessionError::NotConnected,
+                    ));
+                }
+            }
+            let cur_cid = resolve_effective_client_id_sync(db)?;
+            if cur_cid != initial_cid
+                || (initial_uid.is_some() && cur_status.user_id != initial_uid)
+            {
+                return Err(WorkflowError::TwitchSession(
+                    crate::twitch_session::TwitchSessionError::NotConnected,
+                ));
+            }
+            Ok(())
+        };
+        ensure_session_unchanged()?;
+        let mut count = 0usize;
+        let mut skipped = 0usize;
+        for ch in to_import {
+            ensure_session_unchanged()?;
+            let ch_key = ch.channel_key().to_string();
+            // `/users` 取得中に別経路で購読されたチャンネルはタイトル・カテゴリを上書きせずスキップする
+            if db.channel_get(&ch_key)?.is_some() {
+                skipped += 1;
+                continue;
+            }
+            let thumb = profile_map
+                .get(&ch.broadcaster_id)
+                .and_then(Option::as_deref);
+            let title = if ch.broadcaster_name.trim().is_empty() {
+                &ch.broadcaster_login
+            } else {
+                &ch.broadcaster_name
+            };
+            db.feed_subscribe_with_handle(
+                &crate::db::SubscribeArgs {
+                    channel_id: &ch_key,
+                    title,
+                    thumbnail_url: thumb,
+                    category_id,
+                    entries: &[],
+                    etag: None,
+                    last_modified: None,
+                },
+                Some(&ch.broadcaster_login),
+            )?;
+            count += 1;
+        }
+        Ok((count, skipped))
+    })
+    .await?;
+
+    let skipped_existing = skipped_existing.saturating_add(skipped_late);
+    if imported > 0 {
+        feed_poller.wake_twitch_now();
+    }
+    Ok(FollowedImportOutcome {
+        total_followed,
+        imported,
+        skipped_existing,
+        truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -1387,5 +1552,421 @@ mod tests {
                 assert_eq!(db2.setting_get(k).expect("get").as_deref(), Some(""), "{k}");
             }
         }
+    }
+
+    /// WFTW-01: フォロー一括取り込みが複数ページを取得し、既存購読をタイトル非破壊でスキップし、
+    /// 新規分のみ `/users` のアイコンと `handle` 付きで登録する。
+    #[tokio::test]
+    async fn wftw_01_import_followed_channels_paginates_and_skips_existing() {
+        let db = Db::connect_in_memory().expect("db");
+        db.feed_subscribe_with_handle(
+            &crate::db::SubscribeArgs {
+                channel_id: "tw:u:111",
+                title: "Custom Title",
+                thumbnail_url: None,
+                category_id: None,
+                entries: &[],
+                etag: None,
+                last_modified: None,
+            },
+            Some("existing_one"),
+        )
+        .expect("seed existing");
+
+        let cid = format!("{}{}", "cid_", "wftw01");
+        let tok = format!("{}{}", "at_", "wftw01");
+        let rt = format!("{}{}", "rt_", "wftw01");
+        let exp = (now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (SETTING_TWITCH_USER_ID, "999"),
+            (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .expect("seed session");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/channels/followed") {
+                        if path.contains("after=page2") {
+                            serde_json::json!({
+                                "data": [{
+                                    "broadcaster_id": "333",
+                                    "broadcaster_login": "three",
+                                    "broadcaster_name": "Three",
+                                    "followed_at": "2026-01-03T00:00:00Z"
+                                }],
+                                "pagination": {}
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({
+                                "data": [
+                                    {
+                                        "broadcaster_id": "111",
+                                        "broadcaster_login": "existing_one",
+                                        "broadcaster_name": "Upstream Name",
+                                        "followed_at": "2026-01-01T00:00:00Z"
+                                    },
+                                    {
+                                        "broadcaster_id": "222",
+                                        "broadcaster_login": "two",
+                                        "broadcaster_name": "Two",
+                                        "followed_at": "2026-01-02T00:00:00Z"
+                                    }
+                                ],
+                                "pagination": { "cursor": "page2" }
+                            })
+                            .to_string()
+                        }
+                    } else if path.starts_with("/users") {
+                        assert!(
+                            !path.contains("id=111"),
+                            "existing channel should not be fetched in /users: {path}"
+                        );
+                        serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "222",
+                                    "login": "two",
+                                    "display_name": "Two",
+                                    "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/two.png"
+                                },
+                                {
+                                    "id": "333",
+                                    "login": "three",
+                                    "display_name": "Three",
+                                    "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/three.png"
+                                }
+                            ]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        crate::util::http::ensure_rustls_provider();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth = TwitchAuthClient::with_endpoints(
+            http.clone(),
+            TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            http,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let sink = Arc::new(crate::ports::NoopEventSink);
+        let session = crate::twitch_session::TwitchHelixSession::new(db.clone(), auth, helix, sink);
+        let poller = crate::feed::FeedPoller::new_test(db.clone());
+
+        let outcome = twitch_import_followed_channels(&db, session.as_ref(), None, &poller)
+            .await
+            .expect("import succeeds");
+        assert_eq!(
+            outcome,
+            FollowedImportOutcome {
+                total_followed: 3,
+                imported: 2,
+                skipped_existing: 1,
+                truncated: false,
+            }
+        );
+
+        let existing = db.channel_get("tw:u:111").unwrap().unwrap();
+        assert_eq!(existing.title, "Custom Title");
+        let two = db.channel_get("tw:u:222").unwrap().unwrap();
+        assert_eq!(two.service, "twitch");
+        assert_eq!(two.handle.as_deref(), Some("two"));
+        assert_eq!(
+            two.thumbnail_url.as_deref(),
+            Some("https://static-cdn.jtvnw.net/jtv_user_pictures/two.png")
+        );
+        let three = db.channel_get("tw:u:333").unwrap().unwrap();
+        assert_eq!(three.handle.as_deref(), Some("three"));
+        srv.abort();
+    }
+
+    /// WFTW-02: `/users` 取得中に別経路で購読されたチャンネルは上書きせず `skipped_existing` に計上する。
+    #[tokio::test]
+    async fn wftw_02_import_followed_skips_channel_subscribed_during_users_fetch() {
+        let db = Db::connect_in_memory().expect("db");
+        let cid = format!("{}{}", "cid_", "wftw02");
+        let tok = format!("{}{}", "at_", "wftw02");
+        let rt = format!("{}{}", "rt_", "wftw02");
+        let exp = (now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (SETTING_TWITCH_USER_ID, "999"),
+            (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .expect("seed session");
+
+        let db_race = db.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let db_in = db_race.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/channels/followed") {
+                        serde_json::json!({
+                            "data": [{
+                                "broadcaster_id": "222",
+                                "broadcaster_login": "two",
+                                "broadcaster_name": "Upstream Two",
+                                "followed_at": "2026-01-02T00:00:00Z"
+                            }],
+                            "pagination": {}
+                        })
+                        .to_string()
+                    } else if path.starts_with("/users") {
+                        // `/users` 取得中に別経路で同一チャンネルが購読された状況を再現する
+                        db_in
+                            .feed_subscribe_with_handle(
+                                &crate::db::SubscribeArgs {
+                                    channel_id: "tw:u:222",
+                                    title: "Race Custom Title",
+                                    thumbnail_url: None,
+                                    category_id: None,
+                                    entries: &[],
+                                    etag: None,
+                                    last_modified: None,
+                                },
+                                Some("two"),
+                            )
+                            .expect("concurrent subscribe");
+                        serde_json::json!({
+                            "data": [{
+                                "id": "222",
+                                "login": "two",
+                                "display_name": "Upstream Two",
+                                "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/two.png"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        crate::util::http::ensure_rustls_provider();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth = TwitchAuthClient::with_endpoints(
+            http.clone(),
+            TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            http,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let sink = Arc::new(crate::ports::NoopEventSink);
+        let session = crate::twitch_session::TwitchHelixSession::new(db.clone(), auth, helix, sink);
+        let poller = crate::feed::FeedPoller::new_test(db.clone());
+
+        let outcome = twitch_import_followed_channels(&db, session.as_ref(), None, &poller)
+            .await
+            .expect("import succeeds");
+        assert_eq!(
+            outcome,
+            FollowedImportOutcome {
+                total_followed: 1,
+                imported: 0,
+                skipped_existing: 1,
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            db.channel_get("tw:u:222").unwrap().unwrap().title,
+            "Race Custom Title"
+        );
+        srv.abort();
+    }
+
+    /// WFTW-03: `/users` 通信中にサインアウト（または Client ID 変更）が起きた場合、
+    /// DB 書込を中断し切断済みセッションのフォロー行を混入させない。
+    #[tokio::test]
+    async fn wftw_03_import_followed_aborts_when_session_changes_during_users_fetch() {
+        let db = Db::connect_in_memory().unwrap();
+        let cid = format!("{}{}", "cid_", "wftw03");
+        let tok = format!("{}{}", "at_", "wftw03");
+        let rt = format!("{}{}", "rt_", "wftw03");
+        let exp = (crate::twitch::auth::now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (SETTING_TWITCH_USER_ID, "999"),
+            (SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let db_srv = db.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let db_req = db_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = if path.starts_with("/channels/followed") {
+                        serde_json::json!({
+                            "data": [{
+                                "broadcaster_id": "333",
+                                "broadcaster_login": "three",
+                                "broadcaster_name": "Three",
+                                "followed_at": "2026-12-01T00:00:00Z"
+                            }],
+                            "pagination": {}
+                        })
+                        .to_string()
+                    } else if path.starts_with("/users") {
+                        // /users 待機中に別経路で Client ID 変更（切断）された競合を再現
+                        db_req
+                            .setting_set(SETTING_TWITCH_CLIENT_ID, "cid_changed")
+                            .unwrap();
+                        serde_json::json!({
+                            "data": [{
+                                "id": "333",
+                                "login": "three",
+                                "display_name": "Three"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        crate::util::http::ensure_rustls_provider();
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth = TwitchAuthClient::with_endpoints(
+            http.clone(),
+            TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            http,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let sink = Arc::new(crate::ports::NoopEventSink);
+        let session = crate::twitch_session::TwitchHelixSession::new(db.clone(), auth, helix, sink);
+        let poller = crate::feed::FeedPoller::new_test(db.clone());
+
+        let err = twitch_import_followed_channels(&db, session.as_ref(), None, &poller)
+            .await
+            .expect_err("import must abort after sign-out");
+        assert!(matches!(
+            err,
+            WorkflowError::TwitchSession(crate::twitch_session::TwitchSessionError::NotConnected)
+        ));
+        assert!(db.channel_get("tw:u:333").unwrap().is_none());
+        srv.abort();
     }
 }

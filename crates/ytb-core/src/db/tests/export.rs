@@ -1384,6 +1384,8 @@ fn validate_dump_accepts_twitch_ids_under_format_v1_and_rejects_invalid_keys() {
         backfill_videos_pos: 0,
         backfill_streams_pos: 0,
         backfill_shorts_pos: 0,
+        service: Some("twitch".to_string()),
+        handle: Some("shroud".to_string()),
     });
     ok.channels.push(ExportChannel {
         channel_id: "tw:l:summit1g".to_string(),
@@ -1397,6 +1399,8 @@ fn validate_dump_accepts_twitch_ids_under_format_v1_and_rejects_invalid_keys() {
         backfill_videos_pos: 0,
         backfill_streams_pos: 0,
         backfill_shorts_pos: 0,
+        service: None,
+        handle: None,
     });
     ok.playlists[0].items.push(ExportPlaylistItem {
         video_id: "tw:live:shroud".to_string(),
@@ -1570,4 +1574,81 @@ fn db_ld_43_twitch_protected_settings_excluded_and_preserved() {
     ] {
         assert_eq!(clean.setting_get(k).unwrap(), None, "{k} must stay unset");
     }
+}
+
+#[test]
+fn export_v1_preserves_service_and_handle_and_accepts_legacy_dumps() {
+    let db = Db::connect_in_memory().unwrap();
+    db.feed_subscribe(&SubscribeArgs {
+        channel_id: "UCexpv300000000000000001",
+        title: "YT Channel",
+        thumbnail_url: None,
+        category_id: None,
+        entries: &[],
+        etag: None,
+        last_modified: None,
+    })
+    .unwrap();
+    db.feed_subscribe_with_handle(
+        &SubscribeArgs {
+            channel_id: "tw:u:37402112",
+            title: "Shroud",
+            thumbnail_url: None,
+            category_id: None,
+            entries: &[],
+            etag: None,
+            last_modified: None,
+        },
+        Some("shroud"),
+    )
+    .unwrap();
+
+    let dump = db.export_dump().unwrap();
+    assert_eq!(dump.version, EXPORT_FORMAT_VERSION);
+    let json = serde_json::to_string(&dump).unwrap();
+
+    let dst = Db::connect_in_memory().unwrap();
+    let parsed: ExportDump = serde_json::from_str(&json).unwrap();
+    dst.import_dump(&parsed).unwrap();
+    let tw = dst.channel_get("tw:u:37402112").unwrap().unwrap();
+    assert_eq!(tw.service, "twitch");
+    assert_eq!(tw.handle.as_deref(), Some("shroud"));
+    let yt = dst
+        .channel_get("UCexpv300000000000000001")
+        .unwrap()
+        .unwrap();
+    assert_eq!(yt.service, "youtube");
+    assert_eq!(yt.handle, None);
+
+    // service / handle 欠落の旧 v1 ダンプも受理し、channel_id から service を復元する
+    let mut raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for ch in raw["channels"].as_array_mut().unwrap() {
+        let obj = ch.as_object_mut().unwrap();
+        obj.remove("service");
+        obj.remove("handle");
+    }
+    let legacy: ExportDump = serde_json::from_value(raw).unwrap();
+    let dst_legacy = Db::connect_in_memory().unwrap();
+    dst_legacy.import_dump(&legacy).unwrap();
+    assert_eq!(
+        dst_legacy
+            .channel_get("tw:u:37402112")
+            .unwrap()
+            .unwrap()
+            .service,
+        "twitch"
+    );
+    assert_eq!(
+        dst_legacy
+            .channel_get("UCexpv300000000000000001")
+            .unwrap()
+            .unwrap()
+            .service,
+        "youtube"
+    );
+
+    // service と channel_id 種別の不一致は拒否する
+    let mut bad = parsed;
+    bad.channels[0].service = Some("twitch".to_string());
+    assert!(dst_legacy.import_dump(&bad).is_err());
 }

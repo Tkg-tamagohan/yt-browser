@@ -242,6 +242,7 @@ pub struct SettingsPageState {
     pub twitch_login_req: RequestGeneration,
     pub twitch_login_cancel: Option<tokio::sync::watch::Sender<bool>>,
     pub twitch_signing_out: bool,
+    pub twitch_importing_follows: bool,
     pub twitch_validating: bool,
     pub twitch_login_error: Option<String>,
     pub twitch_code_copied: bool,
@@ -375,6 +376,7 @@ impl SettingsPageState {
             twitch_login_req: RequestGeneration::new(),
             twitch_login_cancel: None,
             twitch_signing_out: false,
+            twitch_importing_follows: false,
             twitch_validating: false,
             twitch_login_error: None,
             twitch_code_copied: false,
@@ -640,6 +642,7 @@ pub struct SettingsCallbacks {
     pub on_twitch_copy_code: UnitCb,
     pub on_twitch_open_verification: UnitCb,
     pub on_twitch_sign_out: UnitCb,
+    pub on_twitch_import_follows: UnitCb,
     pub on_refresh_deps: UnitCb,
     pub on_install_managed_tool: ManagedToolCb,
     pub on_cancel_managed_tool: ManagedToolCb,
@@ -915,7 +918,8 @@ pub fn render_settings_page(
     let pad = metrics.row_pad_y + 6.0;
     let busy = !can_edit_or_save_settings(state.initialized, state.loading, state.saving)
         || state.mgmt.ops_busy.is_active()
-        || state.mgmt.ops_dialog_open;
+        || state.mgmt.ops_dialog_open
+        || state.twitch_importing_follows;
     let changes = if state.initialized {
         state.changes(lang)
     } else {

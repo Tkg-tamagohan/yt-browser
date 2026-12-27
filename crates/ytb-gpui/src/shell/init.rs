@@ -559,8 +559,8 @@ impl ShellView {
         // 既存プレイヤー一覧を初期同期する
         let initial_players = init.players.list();
 
-        let twitch_auth =
-            ytb_core::twitch::auth::TwitchAuthClient::new(init.http_clients.no_redirect.clone());
+        let twitch_auth = init.twitch_auth;
+        let twitch_session = init.twitch_session;
         let mut view = Self {
             main_window_handle: window.window_handle(),
             db: init.db,
@@ -574,6 +574,7 @@ impl ShellView {
             ytdlp_resolver: init.ytdlp_resolver,
             ytapi: init.ytapi,
             twitch_auth,
+            twitch_session,
             innertube: init.innertube,
             ng: init.ng,
             feed_poller: init.feed_poller,

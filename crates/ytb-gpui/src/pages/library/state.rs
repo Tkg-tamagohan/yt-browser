@@ -13,7 +13,9 @@ use crate::components::text_input::TextInput;
 use crate::i18n::{t, Language};
 use crate::logic::async_guard::{GenerationToken, InFlightTracker, RequestGeneration};
 use crate::logic::feed::PrefetchGuard;
-use crate::logic::library::{merge_history_page, normalize_library_search_query, LibraryTab};
+use crate::logic::library::{
+    merge_history_page, normalize_library_search_query, LibraryServiceFilter, LibraryTab,
+};
 use crate::logic::playlist::PlaylistTabState;
 use crate::logic::video_actions::VideoActionState;
 use crate::theme::Theme;
@@ -22,6 +24,7 @@ use crate::theme::Theme;
 #[derive(Debug)]
 pub struct LibrarySessionState {
     pub active_tab: LibraryTab,
+    pub service_filter: LibraryServiceFilter,
     pub initialized: bool,
     /// 行アクション（お気に入り・プレイリスト・あとで見る）の状態。
     pub video_actions: VideoActionState,
@@ -78,6 +81,7 @@ impl LibrarySessionState {
     pub fn new() -> Self {
         Self {
             active_tab: LibraryTab::History,
+            service_filter: LibraryServiceFilter::All,
             initialized: false,
             video_actions: VideoActionState::new(true),
             history: Vec::new(),

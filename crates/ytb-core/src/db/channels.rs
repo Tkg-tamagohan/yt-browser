@@ -12,12 +12,23 @@ pub struct PollTarget {
     pub rss_last_modified: Option<String>,
 }
 
+/// Twitch Helix ポーラーが巡回するチャンネル情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwitchPollTarget {
+    /// DB 主キー（`tw:u:<broadcaster_id>`）。
+    pub channel_id: String,
+    /// Helix API へ渡す数値 `broadcaster_id`。
+    pub broadcaster_id: String,
+    pub title: String,
+    pub handle: Option<String>,
+}
+
 impl Db {
     pub fn channel_get(&self, channel_id: &str) -> Result<Option<Channel>, DbError> {
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT channel_id, title, thumbnail_url, category_id,
-                        subscribed_at, last_polled_at
+                        subscribed_at, last_polled_at, service, handle
                  FROM channels WHERE channel_id = ?1",
             )?;
             let mut rows = stmt.query([channel_id])?;
@@ -29,6 +40,8 @@ impl Db {
                     category_id: row.get(3)?,
                     subscribed_at: row.get(4)?,
                     last_polled_at: row.get(5)?,
+                    service: row.get(6)?,
+                    handle: row.get(7)?,
                 })),
                 None => Ok(None),
             }
@@ -38,7 +51,7 @@ impl Db {
     pub(super) fn channel_list_conn(conn: &Connection) -> Result<Vec<Channel>, DbError> {
         let mut stmt = conn.prepare_cached(
             "SELECT channel_id, title, thumbnail_url, category_id,
-                    subscribed_at, last_polled_at
+                    subscribed_at, last_polled_at, service, handle
              FROM channels ORDER BY title COLLATE NOCASE",
         )?;
         let mut rows = stmt.query([])?;
@@ -51,6 +64,8 @@ impl Db {
                 category_id: row.get(3)?,
                 subscribed_at: row.get(4)?,
                 last_polled_at: row.get(5)?,
+                service: row.get(6)?,
+                handle: row.get(7)?,
             });
         }
         Ok(out)
@@ -59,6 +74,36 @@ impl Db {
     /// 購読一覧（UI 用）。
     pub fn channel_list(&self) -> Result<Vec<Channel>, DbError> {
         self.with_read_conn(Self::channel_list_conn)
+    }
+
+    /// Twitch Helix ポーラー用: `tw:u:<broadcaster_id>` 形式の購読チャンネル一覧。
+    pub fn twitch_channel_poll_targets(&self) -> Result<Vec<TwitchPollTarget>, DbError> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT channel_id, title, handle
+                 FROM channels
+                 WHERE channel_id GLOB 'tw:u:*'
+                 ORDER BY channel_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let channel_id: String = row.get(0)?;
+                if let Some(broadcaster_id) = channel_id.strip_prefix("tw:u:") {
+                    if !broadcaster_id.is_empty()
+                        && broadcaster_id.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        out.push(TwitchPollTarget {
+                            broadcaster_id: broadcaster_id.to_string(),
+                            channel_id,
+                            title: row.get(1)?,
+                            handle: row.get(2)?,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// ポーラー用: 全購読チャンネルの条件付き取得メタ。

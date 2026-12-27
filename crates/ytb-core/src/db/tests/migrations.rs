@@ -844,3 +844,84 @@ fn v28_normalizes_videos_published_at_to_utc() {
     let fresh = Db::connect_in_memory().unwrap();
     assert!(fresh.schema_version().unwrap() >= 28);
 }
+
+#[test]
+fn migrate_v29_to_v30_adds_service_handle_and_backfills_twitch() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    for m in migrations::MIGRATIONS.iter().filter(|m| m.version <= 29) {
+        conn.execute_batch(m.sql).unwrap();
+    }
+
+    conn.execute(
+        "INSERT INTO channels (channel_id, title) VALUES ('UCv30yt00000000000000001', 'YT CH')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO channels (channel_id, title) VALUES ('tw:u:37402112', 'Shroud')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO videos (video_id, channel_id, title, kind, ingested)
+         VALUES ('ytv30vid001', 'UCv30yt00000000000000001', 'YT Vid', 'video', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO videos (video_id, channel_id, title, kind, ingested)
+         VALUES ('tw:vod:998877', 'tw:u:37402112', 'TW VOD', 'video', 1)",
+        [],
+    )
+    .unwrap();
+
+    for m in migrations::MIGRATIONS.iter().filter(|m| m.version >= 30) {
+        conn.execute_batch(m.sql).unwrap();
+    }
+
+    let yt_ch: (String, Option<String>) = conn
+        .query_row(
+            "SELECT service, handle FROM channels WHERE channel_id = 'UCv30yt00000000000000001'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(yt_ch, ("youtube".to_string(), None));
+
+    let tw_ch: (String, Option<String>) = conn
+        .query_row(
+            "SELECT service, handle FROM channels WHERE channel_id = 'tw:u:37402112'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(tw_ch, ("twitch".to_string(), None));
+
+    let yt_vid_svc: String = conn
+        .query_row(
+            "SELECT service FROM videos WHERE video_id = 'ytv30vid001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(yt_vid_svc, "youtube");
+
+    let tw_vid_svc: String = conn
+        .query_row(
+            "SELECT service FROM videos WHERE video_id = 'tw:vod:998877'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tw_vid_svc, "twitch");
+
+    let idx_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_channels_service', 'idx_videos_service')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 2);
+}

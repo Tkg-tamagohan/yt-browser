@@ -21,7 +21,7 @@ use crate::components::scrollbar::AutoScrollBind;
 use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::Language;
 use crate::image_cache::ImageCache;
-use crate::logic::feed::FeedKindFilter;
+use crate::logic::feed::{FeedKindFilter, FeedServiceFilter};
 use crate::theme::{DensityMetrics, Theme};
 
 pub use layout::{
@@ -67,6 +67,8 @@ pub struct FeedRowCallbacks {
     pub on_toggle_live_wait: FeedVideoToggleCb,
 }
 
+pub type FeedServiceSelectCb = Rc<dyn Fn(FeedServiceFilter, &mut Window, &mut App) + 'static>;
+
 /// `/feed` 画面全体の操作コールバック群。
 pub struct FeedPageCallbacks {
     pub on_subscribe: FeedClickCb,
@@ -76,6 +78,7 @@ pub struct FeedPageCallbacks {
     pub on_unsubscribe: FeedChannelCb,
     pub on_toggle_unread_only: FeedClickCb,
     pub on_toggle_group_by_channel: FeedClickCb,
+    pub on_select_service: FeedServiceSelectCb,
     pub on_refresh_now: FeedClickCb,
     pub on_mark_all_read: FeedClickCb,
     pub on_backfill: FeedClickCb,

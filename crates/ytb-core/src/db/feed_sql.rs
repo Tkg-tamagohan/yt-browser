@@ -393,6 +393,20 @@ pub(crate) fn feed_list_filtered_sql_with_desc(
     }
 }
 
+/// 既存 SQL 文字列の末尾 `ORDER BY` 直前へ `AND v.service = ?7`（チャンネル指定時は `?8`）を挿入する。
+/// `filter.service == None` の通常経路では呼び出さないため、既存 `&'static str` 計画へ一切影響しない。
+pub(crate) fn feed_sql_with_service(base_sql: &str, has_channel_id: bool) -> String {
+    let clause = if has_channel_id {
+        "               AND v.service = ?8\n"
+    } else {
+        "               AND v.service = ?7\n"
+    };
+    match base_sql.rfind("ORDER BY ") {
+        Some(pos) => format!("{}{clause}{}", &base_sql[..pos], &base_sql[pos..]),
+        None => base_sql.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +482,17 @@ mod tests {
                                 state, unread, ch, has_days, need_desc,
                             );
                             conn.prepare(sql).expect("broadcast SQL should prepare");
+                            let svc_sql = feed_sql_with_service(sql, ch);
+                            assert!(
+                                svc_sql.contains(if ch {
+                                    "AND v.service = ?8"
+                                } else {
+                                    "AND v.service = ?7"
+                                }),
+                                "missing service bind in {svc_sql}"
+                            );
+                            conn.prepare(&svc_sql)
+                                .expect("broadcast service SQL should prepare");
                         }
                     }
                 }
@@ -475,6 +500,17 @@ mod tests {
                     for ch in [false, true] {
                         let sql = feed_list_filtered_sql_with_desc(unread, ch, has_days, need_desc);
                         conn.prepare(sql).expect("filtered SQL should prepare");
+                        let svc_sql = feed_sql_with_service(sql, ch);
+                        assert!(
+                            svc_sql.contains(if ch {
+                                "AND v.service = ?8"
+                            } else {
+                                "AND v.service = ?7"
+                            }),
+                            "missing service bind in {svc_sql}"
+                        );
+                        conn.prepare(&svc_sql)
+                            .expect("filtered service SQL should prepare");
                     }
                 }
             }

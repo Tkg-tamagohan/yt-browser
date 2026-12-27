@@ -19,6 +19,40 @@ pub const LIBRARY_SEARCH_LIMIT: u32 = 200;
 /// 履歴検索・横断検索の入力デバウンス時間（ms、Svelte 版 `SEARCH_DEBOUNCE_MS` 準拠）。
 pub const LIBRARY_SEARCH_DEBOUNCE_MS: u64 = 180;
 
+/// ライブラリ画面のサービス絞り込み選択肢。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LibraryServiceFilter {
+    #[default]
+    All,
+    YouTube,
+    Twitch,
+}
+
+impl LibraryServiceFilter {
+    pub const ALL: &'static [LibraryServiceFilter] = &[
+        LibraryServiceFilter::All,
+        LibraryServiceFilter::YouTube,
+        LibraryServiceFilter::Twitch,
+    ];
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "feed.filters.serviceAll",
+            Self::YouTube => "feed.filters.serviceYoutube",
+            Self::Twitch => "feed.filters.serviceTwitch",
+        }
+    }
+
+    pub fn matches_video_id(self, video_id: &str) -> bool {
+        let kind = ytb_core::model::service_kind_for_media_id(video_id);
+        match self {
+            Self::All => true,
+            Self::YouTube => kind != Some(ytb_core::model::ServiceKind::Twitch),
+            Self::Twitch => kind == Some(ytb_core::model::ServiceKind::Twitch),
+        }
+    }
+}
+
 /// `/library` 画面の 6 タブ種別。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LibraryTab {
@@ -685,5 +719,18 @@ mod tests {
 
         assert_eq!(find_playlist_name(&base, 2), "Beta");
         assert_eq!(find_playlist_name(&base, 999), "");
+    }
+
+    #[test]
+    fn library_service_filter_matches_youtube_and_twitch_ids() {
+        assert!(LibraryServiceFilter::All.matches_video_id("dQw4w9WgXcQ"));
+        assert!(LibraryServiceFilter::All.matches_video_id("tw:vod:12345"));
+        assert!(LibraryServiceFilter::YouTube.matches_video_id("dQw4w9WgXcQ"));
+        assert!(!LibraryServiceFilter::YouTube.matches_video_id("tw:live:shroud"));
+        assert!(!LibraryServiceFilter::YouTube.matches_video_id("tw:vod:12345"));
+        assert!(LibraryServiceFilter::Twitch.matches_video_id("tw:live:shroud"));
+        assert!(LibraryServiceFilter::Twitch.matches_video_id("tw:vod:12345"));
+        assert!(LibraryServiceFilter::Twitch.matches_video_id("tw:clip:FunSlug-1"));
+        assert!(!LibraryServiceFilter::Twitch.matches_video_id("dQw4w9WgXcQ"));
     }
 }

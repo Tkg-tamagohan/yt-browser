@@ -25,6 +25,8 @@ fn sample_channel(id: &str, category_id: Option<i64>) -> Channel {
         category_id,
         subscribed_at: String::new(),
         last_polled_at: None,
+        service: "youtube".to_string(),
+        handle: None,
     }
 }
 
@@ -644,4 +646,77 @@ fn fp_14_local_read_invalidates_only_while_reloading() {
     assert!(cache.on_local_read(true));
     cache.finish_reload_ok();
     assert!(!cache.can_reuse("u=1", "u=1"));
+}
+
+/// FP-15: 異サービスのチャンネル選択・サービスチップ切替・`reset_for_import` が
+/// 矛盾した `channel_id + service` 0 件固定を生まないよう連動すること。
+#[test]
+fn fp_15_service_filter_reconciles_channel_and_import_reset() {
+    use super::state::{
+        apply_service_filter_change, reconcile_service_on_channel_select,
+        reset_feed_filters_for_import,
+    };
+    use crate::logic::feed::FeedServiceFilter;
+
+    let yt_ch = sample_channel("UCyt00000000000000000001", None);
+    let mut tw_ch = sample_channel("tw:u:37402112", None);
+    tw_ch.service = "twitch".to_string();
+
+    let mut filter_service = FeedServiceFilter::Twitch;
+
+    // Twitch 絞込中に YouTube チャンネル選択 -> filter_service を All へ戻す
+    reconcile_service_on_channel_select(&mut filter_service, &yt_ch.service);
+    let mut filter_channel = Some(yt_ch);
+    assert_eq!(filter_service, FeedServiceFilter::All);
+    assert_eq!(
+        filter_channel.as_ref().map(|c| c.channel_id.as_str()),
+        Some("UCyt00000000000000000001")
+    );
+
+    // YouTube チャンネル選択中に Twitch 絞込へ切替 -> filter_channel を解除する
+    assert!(apply_service_filter_change(
+        &mut filter_service,
+        &mut filter_channel,
+        FeedServiceFilter::Twitch
+    ));
+    assert_eq!(filter_service, FeedServiceFilter::Twitch);
+    assert!(filter_channel.is_none());
+
+    // Twitch チャンネル選択中に Twitch 絞込再選択は変化なし、YouTube 切替で解除
+    filter_channel = Some(tw_ch);
+    assert!(!apply_service_filter_change(
+        &mut filter_service,
+        &mut filter_channel,
+        FeedServiceFilter::Twitch
+    ));
+    assert!(filter_channel.is_some());
+    assert!(apply_service_filter_change(
+        &mut filter_service,
+        &mut filter_channel,
+        FeedServiceFilter::YouTube
+    ));
+    assert!(filter_channel.is_none());
+
+    // data_import 後のリセットで filter_service も All に戻る
+    let mut filter_cat = Some(1);
+    let mut chan_cat_filter = Some(2);
+    let mut sub_category = Some(3);
+    let mut dropdown = Some(dropdown_state(FeedDropdownKind::ChannelCategory(
+        "UC_A".to_string(),
+    )));
+    filter_service = FeedServiceFilter::Twitch;
+    reset_feed_filters_for_import(
+        &mut filter_cat,
+        &mut filter_service,
+        &mut chan_cat_filter,
+        &mut sub_category,
+        &mut filter_channel,
+        &mut dropdown,
+    );
+    assert_eq!(filter_cat, None);
+    assert_eq!(filter_service, FeedServiceFilter::All);
+    assert_eq!(chan_cat_filter, None);
+    assert_eq!(sub_category, None);
+    assert!(filter_channel.is_none());
+    assert!(dropdown.is_none());
 }

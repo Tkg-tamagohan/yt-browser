@@ -95,7 +95,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -203,7 +203,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -302,7 +302,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -403,7 +403,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -503,7 +503,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -668,7 +668,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -695,7 +695,7 @@ impl ShellView {
                 if can_start_settings_ops(
                     view.settings.mgmt.ops_busy.is_active(),
                     view.settings.mgmt.ops_dialog_open,
-                    view.settings.saving,
+                    view.settings.saving || view.settings.twitch_importing_follows,
                 ) {
                     permit = view.try_enter_ops_busy(cx);
                 }
@@ -746,7 +746,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) || self.is_modal_open()
         {
             return;
@@ -767,7 +767,7 @@ impl ShellView {
                     || !can_start_settings_ops(
                         view.settings.mgmt.ops_busy.is_active(),
                         view.settings.mgmt.ops_dialog_open,
-                        view.settings.saving,
+                        view.settings.saving || view.settings.twitch_importing_follows,
                     )
                     || view.settings_leave_target.is_some()
                     || view.settings_ops_confirm.is_some()
@@ -796,7 +796,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -945,7 +945,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -976,7 +976,7 @@ impl ShellView {
                 if can_start_settings_ops(
                     view.settings.mgmt.ops_busy.is_active(),
                     view.settings.mgmt.ops_dialog_open,
-                    view.settings.saving,
+                    view.settings.saving || view.settings.twitch_importing_follows,
                 ) {
                     permit = view.try_enter_ops_busy(cx);
                 }
@@ -1046,7 +1046,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -1164,7 +1164,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -1242,7 +1242,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) || self.is_modal_open()
         {
             return;
@@ -1264,7 +1264,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }
@@ -1359,7 +1359,7 @@ impl ShellView {
         if !can_start_settings_ops(
             self.settings.mgmt.ops_busy.is_active(),
             self.settings.mgmt.ops_dialog_open,
-            self.settings.saving,
+            self.settings.saving || self.settings.twitch_importing_follows,
         ) {
             return;
         }

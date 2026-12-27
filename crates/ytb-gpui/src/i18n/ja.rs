@@ -361,7 +361,13 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     // ---- 購読フィード画面 `/feed` (Phase 4-4) ----
     ("feed.title", "購読フィード"),
     ("feed.subscribe.title", "チャンネルを購読"),
-    ("feed.subscribe.placeholder", "チャンネル ID (UC...) / URL / @handle"),
+    (
+        "feed.subscribe.placeholder",
+        "チャンネル ID (UC...) / @handle / YouTube・Twitch URL",
+    ),
+    ("feed.filters.serviceAll", "すべて"),
+    ("feed.filters.serviceYoutube", "YouTube"),
+    ("feed.filters.serviceTwitch", "Twitch"),
     ("feed.subscribe.button", "購読"),
     ("feed.subscribed", "{title} を購読しました"),
     ("feed.subscribeFailed", "購読に失敗: {message}"),
@@ -879,6 +885,24 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     (
         "settings.twitch.unreadableKeyLabel",
         "保存済みの {key} を復号できません。元の暗号文は温存されています",
+    ),
+    ("settings.twitch.importFollows", "フォロー中チャンネルを取り込み"),
+    ("settings.twitch.importingFollows", "取り込み中…"),
+    (
+        "settings.twitch.importFollowsDone",
+        "フォロー中 {total} 件中 {imported} 件を新規購読しました（既存スキップ {skipped} 件）",
+    ),
+    (
+        "settings.twitch.importFollowsTruncated",
+        "フォロー中 {total} 件中 {imported} 件を新規購読しました（既存スキップ {skipped} 件・ページ上限等で一部打ち切り）",
+    ),
+    (
+        "settings.twitch.importFollowsEmpty",
+        "取り込める新規フォロー中チャンネルはありませんでした（既存 {skipped} 件）",
+    ),
+    (
+        "settings.twitch.importFollowsFailed",
+        "フォロー中チャンネルの取り込みに失敗しました: {message}",
     ),
     ("settings.diag.title", "診断"),
     ("settings.notices.title", "通知履歴"),

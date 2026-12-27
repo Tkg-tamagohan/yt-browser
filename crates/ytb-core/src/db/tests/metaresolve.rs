@@ -393,6 +393,7 @@ fn feed_filter_live_covers_broadcast_kinds() {
         kind: Some("live".to_string()),
         cursor: None,
         channel_id: None,
+        service: None,
     };
     let mut ids: Vec<String> = db
         .feed_list_filtered(&filter, true, FEED_LIST_LIMIT, |_| true)

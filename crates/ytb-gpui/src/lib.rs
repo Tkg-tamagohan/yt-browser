@@ -403,6 +403,16 @@ pub fn run() {
         let resolver = Arc::clone(&meta_resolver);
         Arc::new(move || resolver.wake_now())
     };
+    let twitch_auth =
+        ytb_core::twitch::auth::TwitchAuthClient::new(http_clients.no_redirect.clone());
+    let twitch_helix =
+        ytb_core::twitch::helix::TwitchHelixClient::new(http_clients.no_redirect.clone());
+    let twitch_session = ytb_core::twitch_session::TwitchHelixSession::new(
+        db.clone(),
+        twitch_auth.clone(),
+        twitch_helix,
+        Arc::clone(&event_sink),
+    );
     let feed_poller = feed::FeedPoller::new(
         db.clone(),
         Arc::clone(&event_sink),
@@ -410,6 +420,7 @@ pub fn run() {
         meta_wake_hook,
         http_clients.clone(),
     );
+    feed_poller.set_twitch_session(Arc::clone(&twitch_session));
     let live_wait = livewait::LiveWaitPoller::new(
         db.clone(),
         Arc::clone(&event_sink),
@@ -417,6 +428,7 @@ pub fn run() {
         Arc::clone(&ytapi),
         Arc::clone(&innertube),
     );
+    live_wait.set_twitch_session(Arc::clone(&twitch_session));
 
     let isolated_scenario = if paths.isolated_perf {
         parse_isolated_perf_scenario(|key| std::env::var(key).ok())
@@ -534,6 +546,8 @@ pub fn run() {
         subscribe_events,
         ytdlp_resolver,
         ytapi,
+        twitch_auth,
+        twitch_session,
         innertube,
         ng,
         feed_poller,

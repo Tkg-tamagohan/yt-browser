@@ -6,9 +6,10 @@ use crate::db::{Db, NewVideo, SubscribeArgs};
 use crate::feed::{self, FeedError, FeedPoller};
 use crate::innertube::InnerTube;
 use crate::model::{
-    is_channel_id, parse_channel_ref, service_kind_for_media_id, Channel, ChannelRef,
-    PlayingChannel, ServiceKind,
+    is_channel_id, parse_channel_ref, parse_twitch_channel_ref, service_kind_for_media_id, Channel,
+    ChannelRef, PlayingChannel, ServiceKind, TwitchChannelRef,
 };
+use crate::twitch_session::TwitchHelixSession;
 use crate::yt::{self, YtDlpResolver};
 use crate::ytapi::{QuotaBucket, YtApi, YtApiError};
 
@@ -236,8 +237,7 @@ pub struct SubscribeResult {
     pub touched_count: usize,
 }
 
-/// チャンネル購読と初回 RSS 投入の共通ワークフロー。
-/// `feed://new_items` イベントの発行要否は呼び出し側（Tauri サスペンド抑止 / GPUI EventSink）へ委ねる。
+/// チャンネル購読と初回 RSS / Helix 投入の共通ワークフロー（Twitch 未注入時の互換ラッパ）。
 pub async fn subscribe_channel(
     input: &str,
     category_id: Option<i64>,
@@ -246,10 +246,28 @@ pub async fn subscribe_channel(
     ytapi: &YtApi,
     resolver: &YtDlpResolver,
 ) -> Result<SubscribeResult, WorkflowError> {
+    subscribe_channel_with_twitch(input, category_id, db, poller, ytapi, resolver, None).await
+}
+
+/// チャンネル購読と初回 RSS / Twitch Helix 投入の共通ワークフロー。
+/// `feed://new_items` イベントの発行要否は呼び出し側（Tauri サスペンド抑止 / GPUI EventSink）へ委ねる。
+#[allow(clippy::too_many_arguments)]
+pub async fn subscribe_channel_with_twitch(
+    input: &str,
+    category_id: Option<i64>,
+    db: &Db,
+    poller: &FeedPoller,
+    ytapi: &YtApi,
+    resolver: &YtDlpResolver,
+    twitch: Option<&TwitchHelixSession>,
+) -> Result<SubscribeResult, WorkflowError> {
     let input = input.trim().to_string();
+    if let Some(tw_ref) = parse_twitch_channel_ref(&input) {
+        return subscribe_twitch_channel(tw_ref, category_id, db, poller, twitch).await;
+    }
     let r = parse_channel_ref(&input).ok_or_else(|| {
         WorkflowError::invalid_input(
-            "チャンネル ID（UC...）、youtube.com/channel/UC...、または @handle を入力してください",
+            "チャンネル ID（UC...）、@handle、YouTube / Twitch チャンネル URL を入力してください",
         )
     })?;
     let channel_id = resolve_channel_ref(r, db, ytapi, resolver).await?;
@@ -305,6 +323,181 @@ pub async fn subscribe_channel(
             Err(WorkflowError::internal("初回取得が NotModified を返した"))
         }
     }
+}
+
+async fn subscribe_twitch_channel(
+    tw_ref: TwitchChannelRef,
+    category_id: Option<i64>,
+    db: &Db,
+    poller: &FeedPoller,
+    twitch: Option<&TwitchHelixSession>,
+) -> Result<SubscribeResult, WorkflowError> {
+    let session = twitch.ok_or_else(|| {
+        WorkflowError::invalid_input(
+            "Twitch チャンネルの購読には、設定画面の「外部サービス連携（Twitch）」からアカウントを接続してください",
+        )
+    })?;
+    let users = session
+        .call_with_refresh(|helix, auth| {
+            let r = tw_ref.clone();
+            async move {
+                match r {
+                    TwitchChannelRef::UserId(id) => helix.get_users_by_ids(&auth, &[&id]).await,
+                    TwitchChannelRef::Login(login) => {
+                        helix.get_users_by_logins(&auth, &[&login]).await
+                    }
+                }
+            }
+        })
+        .await?;
+    let user = users.into_iter().next().ok_or(FeedError::NotFound)?;
+    let channel_key = user.channel_key().to_string();
+    let user_id = user.id.clone();
+
+    let streams = session
+        .call_with_refresh(|helix, auth| {
+            let uid = user_id.clone();
+            async move { helix.get_streams_by_user_ids(&auth, &[&uid]).await }
+        })
+        .await
+        .ok();
+    let streams_ok = streams.is_some();
+    let videos_res = session
+        .call_with_refresh(|helix, auth| {
+            let uid = user_id.clone();
+            async move { helix.get_archive_videos(&auth, &uid, 20).await }
+        })
+        .await;
+    let videos_ok = videos_res.is_ok();
+    let videos = videos_res.unwrap_or_default();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ch_key_db = channel_key.clone();
+    let (touched_count, channel) = run_db(db, move |db| {
+        struct OwnedVod {
+            video_id: String,
+            channel_id: String,
+            channel_title: String,
+            title: String,
+            thumbnail_url: Option<String>,
+            published_at: Option<String>,
+        }
+        struct OwnedLive {
+            video_id: String,
+            channel_id: String,
+            channel_title: String,
+            title: String,
+            thumbnail_url: Option<String>,
+            published_at: Option<String>,
+            broadcast_start_ms: Option<i64>,
+        }
+        let owned_vods: Vec<OwnedVod> = videos
+            .into_iter()
+            .map(|v| {
+                let video_id = v.media_id().to_string();
+                let channel_id = v.channel_key().to_string();
+                let channel_title = if v.user_name.is_empty() {
+                    user.display_name.clone()
+                } else {
+                    v.user_name
+                };
+                let title = if v.title.is_empty() { v.id } else { v.title };
+                let published_at = v.published_at.or(v.created_at);
+                OwnedVod {
+                    video_id,
+                    channel_id,
+                    channel_title,
+                    title,
+                    thumbnail_url: v.thumbnail_url,
+                    published_at,
+                }
+            })
+            .collect();
+        let vod_entries: Vec<NewVideo<'_>> = owned_vods
+            .iter()
+            .map(|v| NewVideo {
+                video_id: &v.video_id,
+                channel_id: &v.channel_id,
+                channel_title: &v.channel_title,
+                title: &v.title,
+                thumbnail_url: v.thumbnail_url.as_deref(),
+                published_at: v.published_at.as_deref(),
+                kind: "video",
+            })
+            .collect();
+        let out = db.feed_subscribe_with_handle(
+            &SubscribeArgs {
+                channel_id: &ch_key_db,
+                title: &user.display_name,
+                thumbnail_url: user.profile_image_url.as_deref(),
+                category_id,
+                entries: &vod_entries,
+                etag: None,
+                last_modified: None,
+            },
+            Some(&user.login),
+        )?;
+        let sync_inserted = if let Some(streams) = streams {
+            let owned_live: Vec<OwnedLive> = streams
+                .into_iter()
+                .filter(|s| s.is_live())
+                .map(|s| {
+                    let video_id = s.media_id().to_string();
+                    let channel_id = s.channel_key().to_string();
+                    let title = if s.title.is_empty() {
+                        user.display_name.clone()
+                    } else {
+                        s.title
+                    };
+                    OwnedLive {
+                        video_id,
+                        channel_id,
+                        channel_title: s.user_name,
+                        title,
+                        thumbnail_url: s.thumbnail_url,
+                        published_at: s.started_at,
+                        broadcast_start_ms: s.started_at_ms,
+                    }
+                })
+                .collect();
+            let live_entries: Vec<crate::db::TwitchLiveEntry<'_>> = owned_live
+                .iter()
+                .map(|e| crate::db::TwitchLiveEntry {
+                    video_id: &e.video_id,
+                    channel_id: &e.channel_id,
+                    channel_title: &e.channel_title,
+                    title: &e.title,
+                    thumbnail_url: e.thumbnail_url.as_deref(),
+                    published_at: e.published_at.as_deref(),
+                    broadcast_start_ms: e.broadcast_start_ms,
+                })
+                .collect();
+            let sync_out =
+                db.twitch_sync_streams(std::slice::from_ref(&ch_key_db), &live_entries, now_ms)?;
+            sync_out.inserted + sync_out.state_changed
+        } else {
+            0
+        };
+        let channel = db
+            .channel_get(&ch_key_db)?
+            .ok_or_else(|| WorkflowError::internal("購読登録直後の Twitch チャンネル取得に失敗"))?;
+        Ok((out.inserted + out.unread_changed + sync_inserted, channel))
+    })
+    .await?;
+
+    if videos_ok {
+        poller.mark_twitch_vod_polled(&channel_key);
+    }
+    if !streams_ok || !videos_ok {
+        poller.wake_twitch_now();
+    }
+    Ok(SubscribeResult {
+        channel,
+        touched_count,
+    })
 }
 
 /// 再生中動画のチャンネル解決（FR-12、仕様決定 U・DY）。
@@ -533,6 +726,211 @@ mod tests {
         assert!(!ch.subscribed);
 
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    /// WFCH-01: Twitch 購読は未接続時に OAuth 案内エラーを返し、認証済み時は
+    /// `/users`・`/streams`・`/videos` を登録して直後の `/videos` 重複取得を抑止し、再ライブ遷移も件数へ含める。
+    #[tokio::test]
+    async fn wfch_01_subscribe_twitch_channel_requires_auth_and_registers_channel_and_vods() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let db = Db::connect_in_memory().unwrap();
+        let poller = FeedPoller::new_test(db.clone());
+        let ytapi = YtApi::with_test_base_url(None, "http://127.0.0.1:1".to_string());
+        let resolver = YtDlpResolver::new(None);
+
+        // 1. セッション未注入はエラー
+        let err_none = subscribe_channel_with_twitch(
+            "https://www.twitch.tv/shroud",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            None,
+        )
+        .await
+        .err()
+        .expect("must reject unauthenticated");
+        assert!(err_none.to_string().contains("Twitch"));
+        assert!(db.channel_list().unwrap().is_empty());
+
+        // 2. モック Helix + 認証済みセッション
+        let vod_hits = Arc::new(AtomicUsize::new(0));
+        let vod_hits_bg = Arc::clone(&vod_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let vh = Arc::clone(&vod_hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/users") {
+                        serde_json::json!({
+                            "data": [{
+                                "id": "37402112",
+                                "login": "shroud",
+                                "display_name": "Shroud",
+                                "profile_image_url": "https://static-cdn.jtvnw.net/jtv_user_pictures/shroud.png"
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/streams") {
+                        serde_json::json!({
+                            "data": [{
+                                "id": "9001",
+                                "user_id": "37402112",
+                                "user_login": "shroud",
+                                "user_name": "Shroud",
+                                "type": "live",
+                                "title": "On Air",
+                                "started_at": "2026-12-27T01:00:00Z",
+                                "thumbnail_url": "https://static-cdn.jtvnw.net/previews-ttv/live_user_shroud-{width}x{height}.jpg"
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/videos") {
+                        vh.fetch_add(1, Ordering::SeqCst);
+                        serde_json::json!({
+                            "data": [{
+                                "id": "888001",
+                                "user_id": "37402112",
+                                "user_login": "shroud",
+                                "user_name": "Shroud",
+                                "title": "Yesterday VOD",
+                                "published_at": "2026-12-26T20:00:00Z",
+                                "type": "archive",
+                                "thumbnail_url": "https://static-cdn.jtvnw.net/cf_vods/a-%{width}x%{height}.jpg"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "data": [] }).to_string()
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(wire.as_bytes()).await;
+                });
+            }
+        });
+
+        crate::util::http::ensure_rustls_provider();
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let auth_client = crate::twitch::auth::TwitchAuthClient::with_endpoints(
+            client.clone(),
+            crate::twitch::auth::TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+            Duration::from_millis(10),
+        );
+        let helix_client = crate::twitch::helix::TwitchHelixClient::with_base_url_and_config(
+            client,
+            base,
+            Duration::from_secs(3),
+            3,
+            Duration::from_secs(30),
+        );
+        let session = TwitchHelixSession::new(
+            db.clone(),
+            auth_client,
+            helix_client,
+            Arc::new(crate::ports::NoopEventSink),
+        );
+        poller.set_twitch_session(Arc::clone(&session));
+
+        // セッション注入済みでも DB 未接続なら NotConnected エラー
+        let err_unauth = subscribe_channel_with_twitch(
+            "tw:l:shroud",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            Some(session.as_ref()),
+        )
+        .await
+        .err()
+        .expect("must reject NotConnected");
+        assert!(matches!(
+            err_unauth,
+            WorkflowError::TwitchSession(crate::twitch_session::TwitchSessionError::NotConnected)
+        ));
+
+        let cid = format!("{}{}", "cid_", "wfch01");
+        let tok = format!("{}{}", "at_", "wfch01");
+        let rt = format!("{}{}", "rt_", "wfch01");
+        let exp = (crate::twitch::auth::now_utc_epoch_sec() + 3600).to_string();
+        db.settings_set_batch(&[
+            (crate::twitch::auth::SETTING_TWITCH_CLIENT_ID, &cid),
+            (crate::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN, &tok),
+            (crate::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN, &rt),
+            (crate::twitch::auth::SETTING_TWITCH_TOKEN_EXPIRES_AT, &exp),
+            (crate::twitch::auth::SETTING_TWITCH_USER_ID, "100"),
+            (crate::twitch::auth::SETTING_TWITCH_USER_LOGIN, "viewer"),
+        ])
+        .unwrap();
+
+        let sub = subscribe_channel_with_twitch(
+            "https://www.twitch.tv/Shroud",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            Some(session.as_ref()),
+        )
+        .await
+        .expect("subscribe succeeds");
+        assert_eq!(sub.channel.channel_id, "tw:u:37402112");
+        assert_eq!(sub.channel.service, "twitch");
+        assert_eq!(sub.channel.handle.as_deref(), Some("shroud"));
+        assert_eq!(sub.touched_count, 2); // VOD 1 + live 1
+        assert_eq!(vod_hits.load(Ordering::SeqCst), 1);
+
+        // 直後のポーリングでは /videos を重複取得しない
+        poller.poll_twitch_due().await;
+        assert_eq!(vod_hits.load(Ordering::SeqCst), 1);
+
+        // ended -> 再購読で live に戻る場合は state_changed も touched_count へ計上する
+        db.twitch_sync_streams(&["tw:u:37402112".to_string()], &[], 1_766_797_999_000)
+            .unwrap();
+        let resub = subscribe_channel_with_twitch(
+            "tw:u:37402112",
+            None,
+            &db,
+            &poller,
+            &ytapi,
+            &resolver,
+            Some(session.as_ref()),
+        )
+        .await
+        .expect("resubscribe succeeds");
+        assert!(
+            resub.touched_count >= 1,
+            "expected state_changed counted in touched_count"
+        );
         srv.abort();
     }
 }

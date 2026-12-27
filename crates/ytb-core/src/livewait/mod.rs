@@ -189,6 +189,7 @@ pub struct LiveWaitPoller {
     players: Option<Arc<PlayerManager>>,
     ytapi: Arc<YtApi>,
     innertube: Arc<InnerTube>,
+    twitch: std::sync::OnceLock<Arc<crate::twitch_session::TwitchHelixSession>>,
     /// video_id → 次回ポーリング予定と失敗回数。
     sched: Mutex<HashMap<String, WaitSchedule>>,
     /// 新規登録時に即時巡回を起こすための通知。
@@ -219,6 +220,7 @@ impl LiveWaitPoller {
             players: Some(players),
             ytapi,
             innertube,
+            twitch: std::sync::OnceLock::new(),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             #[cfg(test)]
@@ -242,6 +244,7 @@ impl LiveWaitPoller {
             players: None,
             ytapi,
             innertube,
+            twitch: std::sync::OnceLock::new(),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_network: false,
@@ -264,6 +267,7 @@ impl LiveWaitPoller {
             players: None,
             ytapi,
             innertube,
+            twitch: std::sync::OnceLock::new(),
             sched: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             test_skip_network: true,
@@ -272,6 +276,11 @@ impl LiveWaitPoller {
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Twitch Helix 認証セッションを注入する（`C-07` 遵守のため上位層から設定）。
+    pub fn set_twitch_session(&self, session: Arc<crate::twitch_session::TwitchHelixSession>) {
+        let _ = self.twitch.set(session);
     }
 
     fn emit_changed_opt(&self, video_id: Option<&str>) {
@@ -403,7 +412,7 @@ impl LiveWaitPoller {
     }
 
     /// 期限の来た項目をすべて処理する。
-    async fn poll_due(&self) {
+    pub(crate) async fn poll_due(&self) {
         let waits = match self.db.live_wait_list() {
             Ok(w) => w,
             Err(e) => {
@@ -455,7 +464,17 @@ impl LiveWaitPoller {
             return;
         }
 
-        for chunk in active_due.chunks(VIDEOS_BATCH_MAX) {
+        let (yt_due, tw_due): (Vec<LiveWait>, Vec<LiveWait>) =
+            active_due.into_iter().partition(|w| {
+                crate::model::service_kind_for_media_id(&w.video_id)
+                    != Some(crate::model::ServiceKind::Twitch)
+            });
+
+        if !tw_due.is_empty() {
+            self.poll_twitch_due(&tw_due).await;
+        }
+
+        for chunk in yt_due.chunks(VIDEOS_BATCH_MAX) {
             if self.ytapi.can_use(QuotaBucket::Shared) {
                 let ids: Vec<&str> = chunk.iter().map(|w| w.video_id.as_str()).collect();
                 match self.ytapi.videos_list(&ids).await {
@@ -495,6 +514,166 @@ impl LiveWaitPoller {
                 }
             }
             self.poll_chunk_innertube(chunk).await;
+        }
+    }
+
+    async fn poll_twitch_due(&self, waits: &[LiveWait]) {
+        let Some(session) = self.twitch.get() else {
+            for wait in waits {
+                self.reschedule(&wait.video_id, POLL_BASE_MS);
+            }
+            return;
+        };
+        let mut by_uid: Vec<(&LiveWait, String)> = Vec::new();
+        let mut by_login: Vec<(&LiveWait, String)> = Vec::new();
+        for wait in waits {
+            if let Some(crate::model::ChannelKey::TwitchUser(uid)) = wait
+                .channel_id
+                .as_deref()
+                .and_then(crate::model::ChannelKey::parse)
+            {
+                by_uid.push((wait, uid));
+            } else if let Some(crate::model::MediaId::TwitchLive(login)) =
+                crate::model::MediaId::parse(&wait.video_id)
+            {
+                by_login.push((wait, login));
+            } else {
+                self.reschedule(&wait.video_id, POLL_BASE_MS);
+            }
+        }
+
+        if !by_uid.is_empty() {
+            let ids: Vec<String> = by_uid.iter().map(|(_, uid)| uid.clone()).collect();
+            let res = session
+                .call_with_refresh(|helix, auth| {
+                    let list = ids.clone();
+                    async move {
+                        let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+                        helix.get_streams_by_user_ids(&auth, &refs).await
+                    }
+                })
+                .await;
+            match res {
+                Ok(streams) => {
+                    let live_by_uid: HashMap<String, String> = streams
+                        .into_iter()
+                        .filter(|s| s.is_live())
+                        .map(|s| (s.user_id, s.user_login))
+                        .collect();
+                    for (wait, uid) in &by_uid {
+                        if !self.ensure_wait_exists(&wait.video_id) {
+                            continue;
+                        }
+                        self.after_success(wait);
+                        if let Some(live_login) = live_by_uid.get(uid) {
+                            let play_id =
+                                crate::model::MediaId::TwitchLive(live_login.clone()).to_string();
+                            self.on_live_with_play_id(wait, &play_id).await;
+                        } else {
+                            self.reschedule(&wait.video_id, POLL_BASE_MS);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let remaining_login: Vec<&LiveWait> =
+                        by_login.iter().map(|(w, _)| *w).collect();
+                    let uid_waits: Vec<&LiveWait> = by_uid.iter().map(|(w, _)| *w).collect();
+                    self.handle_twitch_wait_error(&uid_waits, &err);
+                    if Self::is_global_twitch_wait_error(&err) {
+                        self.handle_twitch_wait_error(&remaining_login, &err);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !by_login.is_empty() {
+            let logins: Vec<String> = by_login.iter().map(|(_, l)| l.clone()).collect();
+            let res = session
+                .call_with_refresh(|helix, auth| {
+                    let list = logins.clone();
+                    async move {
+                        let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+                        helix.get_streams_by_user_logins(&auth, &refs).await
+                    }
+                })
+                .await;
+            match res {
+                Ok(streams) => {
+                    let live_logins: HashMap<String, String> = streams
+                        .into_iter()
+                        .filter(|s| s.is_live())
+                        .map(|s| {
+                            let key = s.user_login.clone();
+                            (key, s.user_login)
+                        })
+                        .collect();
+                    for (wait, login) in &by_login {
+                        if !self.ensure_wait_exists(&wait.video_id) {
+                            continue;
+                        }
+                        self.after_success(wait);
+                        if let Some(live_login) = live_logins.get(login) {
+                            let play_id =
+                                crate::model::MediaId::TwitchLive(live_login.clone()).to_string();
+                            self.on_live_with_play_id(wait, &play_id).await;
+                        } else {
+                            self.reschedule(&wait.video_id, POLL_BASE_MS);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let login_waits: Vec<&LiveWait> = by_login.iter().map(|(w, _)| *w).collect();
+                    self.handle_twitch_wait_error(&login_waits, &err);
+                }
+            }
+        }
+    }
+
+    fn is_global_twitch_wait_error(err: &crate::twitch_session::TwitchSessionError) -> bool {
+        use crate::twitch::helix::HelixError;
+        use crate::twitch_session::TwitchSessionError;
+        err.is_auth_unavailable()
+            || matches!(
+                err,
+                TwitchSessionError::Auth(_)
+                    | TwitchSessionError::Helix(
+                        HelixError::RateLimited { .. }
+                            | HelixError::CircuitOpen { .. }
+                            | HelixError::Unauthorized
+                            | HelixError::InvalidCredential
+                    )
+            )
+    }
+
+    fn handle_twitch_wait_error(
+        &self,
+        waits: &[&LiveWait],
+        err: &crate::twitch_session::TwitchSessionError,
+    ) {
+        use crate::twitch::helix::HelixError;
+        use crate::twitch_session::TwitchSessionError;
+        let delay_ms = match err {
+            TwitchSessionError::Helix(
+                HelixError::RateLimited { retry_after_secs }
+                | HelixError::CircuitOpen { retry_after_secs },
+            ) => (*retry_after_secs as i64)
+                .saturating_mul(1000)
+                .max(POLL_SHORT_MS),
+            _ => POLL_BASE_MS,
+        };
+        if err.is_auth_unavailable() {
+            tracing::info!(error = %err, "Twitch 未接続のためライブ待機確認を先送り");
+            for wait in waits {
+                self.reschedule(&wait.video_id, delay_ms);
+            }
+        } else {
+            for wait in waits {
+                self.after_failure(wait, err.to_string());
+                if delay_ms > POLL_BASE_MS {
+                    self.reschedule(&wait.video_id, delay_ms);
+                }
+            }
         }
     }
 
@@ -570,12 +749,17 @@ impl LiveWaitPoller {
     /// 開始検出（仕様決定 BT(3)）。待機を解除してから動作へ移る。
     /// `play` は新規インスタンスの自動再生、`notify` はトースト通知のみ。
     async fn on_live(&self, wait: &LiveWait) {
+        self.on_live_with_play_id(wait, &wait.video_id).await;
+    }
+
+    /// 待機 DB 行は元の `wait.video_id` で解除しつつ、Twitch `login` 変更時は最新 `play_video_id` で再生する。
+    async fn on_live_with_play_id(&self, wait: &LiveWait, play_video_id: &str) {
         if !matches!(self.remove_entry(&wait.video_id), Ok(true)) {
             return;
         }
         let action = wait_action_of(self.db.setting_get(SETTING_LIVE_WAIT_ACTION).ok().flatten());
         match action {
-            WaitAction::Play => match self.auto_play(wait).await {
+            WaitAction::Play => match self.auto_play_with_id(wait, play_video_id).await {
                 Ok(()) => self.emit_status_opt(
                     Some(&wait.video_id),
                     "info",
@@ -600,7 +784,11 @@ impl LiveWaitPoller {
 
     /// 新規インスタンスでの自動再生。`play_video` と同じ解決順（`quality.format`）で起動引数を作る。
     /// レジューム位置は使わない（配信は先頭・ライブ端で開く）。
-    async fn auto_play(&self, wait: &LiveWait) -> Result<(), crate::mpv::MpvError> {
+    async fn auto_play_with_id(
+        &self,
+        wait: &LiveWait,
+        play_video_id: &str,
+    ) -> Result<(), crate::mpv::MpvError> {
         let global = self
             .db
             .setting_get(crate::yt::SETTING_QUALITY_FORMAT)
@@ -612,7 +800,7 @@ impl LiveWaitPoller {
         };
         players
             .play_with_channel_hint(
-                &wait.video_id,
+                play_video_id,
                 0.0,
                 ytdl_format,
                 Some(crate::mpv::HistoryChannelHint {

@@ -117,9 +117,12 @@ impl Db {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|s| crate::util::iso8601_ms(s).map(crate::util::iso_utc));
+        let service = crate::model::service_kind_for_media_id(video_id)
+            .unwrap_or(crate::model::ServiceKind::YouTube)
+            .as_str();
         let mut stmt = conn.prepare_cached(
-            "INSERT INTO videos (video_id, channel_id, channel_title, title, thumbnail_url, published_at, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'video')
+            "INSERT INTO videos (video_id, channel_id, channel_title, title, thumbnail_url, published_at, kind, service)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'video', ?7)
              ON CONFLICT (video_id) DO UPDATE SET
                channel_id = CASE WHEN excluded.channel_id <> ''
                                  THEN excluded.channel_id ELSE videos.channel_id END,
@@ -127,7 +130,8 @@ impl Db {
                title = CASE WHEN excluded.title <> ''
                             THEN excluded.title ELSE videos.title END,
                thumbnail_url = COALESCE(excluded.thumbnail_url, videos.thumbnail_url),
-               published_at = COALESCE(videos.published_at, excluded.published_at)",
+               published_at = COALESCE(videos.published_at, excluded.published_at),
+               service = excluded.service",
         )?;
         stmt.execute(rusqlite::params![
             video_id,
@@ -136,6 +140,7 @@ impl Db {
             title,
             thumbnail_url,
             published_at,
+            service,
         ])?;
         Ok(())
     }

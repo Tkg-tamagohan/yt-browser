@@ -49,13 +49,16 @@ pub struct StartupMeta {
     pub local_tz_offset_minutes: i32,
 }
 
-pub use channels::PollTarget;
+pub use channels::{PollTarget, TwitchPollTarget};
 pub use library::PlaylistImportItem;
 pub use settings::SecretSettingState;
 // IngestOutcome と BroadcastRefreshTarget は戻り値型としてのみ使われ外部から名前参照されないが、
 // 公開面（crate::db::IngestOutcome 等）を維持するため re-export する。
 #[allow(unused_imports)]
-pub use feed::{FeedEnterSnapshot, IngestOutcome, NewVideo, SubscribeArgs, FEED_LIST_LIMIT};
+pub use feed::{
+    FeedEnterSnapshot, IngestOutcome, NewVideo, SubscribeArgs, TwitchLiveEntry,
+    TwitchStreamSyncOutcome, FEED_LIST_LIMIT,
+};
 #[allow(unused_imports)]
 pub use feed_meta::{BroadcastRefreshTarget, MetaResolveTarget, ResolveMetaParams};
 

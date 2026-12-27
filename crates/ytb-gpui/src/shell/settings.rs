@@ -245,6 +245,7 @@ impl ShellView {
             self.settings.saving,
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
         {
             return;
         }
@@ -328,6 +329,7 @@ impl ShellView {
             self.settings.saving,
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
         {
             return;
         }
@@ -740,6 +742,7 @@ impl ShellView {
         if self.settings.saving
             || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
         {
             return;
         }
@@ -936,6 +939,7 @@ impl ShellView {
     pub(super) fn settings_twitch_validate_if_connected(&mut self, cx: &mut Context<Self>) {
         if self.settings.twitch_validating
             || self.settings.twitch_signing_out
+            || self.settings.twitch_importing_follows
             || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
             || !self.settings.discarding_secret_keys.is_empty()
         {
@@ -965,6 +969,7 @@ impl ShellView {
                 view.settings.twitch_validating = false;
                 if !view.settings.twitch_login_req.is_current(login_gen)
                     || view.settings.twitch_signing_out
+                    || view.settings.twitch_importing_follows
                     || !matches!(view.settings.twitch_login_phase, TwitchLoginPhase::Idle)
                 {
                     return;
@@ -995,6 +1000,7 @@ impl ShellView {
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
             || self.settings.twitch_signing_out
+            || self.settings.twitch_importing_follows
             || !self.settings.discarding_secret_keys.is_empty()
             || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
         {
@@ -1148,6 +1154,8 @@ impl ShellView {
                         let login = status.user_login.clone().unwrap_or_default();
                         view.settings.twitch_auth_status = Some(status);
                         view.settings.twitch_login_error = None;
+                        view.feed_poller.wake_twitch_now();
+                        view.live_wait.wake_now();
                         view.push_toast(
                             t_fmt(view.lang, "settings.twitch.loginOk", &[("login", &login)]),
                             ToastKind::Info,
@@ -1249,6 +1257,7 @@ impl ShellView {
         ) || self.settings.mgmt.ops_busy.is_active()
             || self.settings.mgmt.ops_dialog_open
             || self.settings.twitch_signing_out
+            || self.settings.twitch_importing_follows
             || !self.settings.discarding_secret_keys.is_empty()
             || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
         {
@@ -1330,6 +1339,147 @@ impl ShellView {
                             t_fmt(
                                 view.lang,
                                 "settings.twitch.signOutFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn settings_twitch_import_follows(&mut self, cx: &mut Context<Self>) {
+        if !can_edit_or_save_settings(
+            self.settings.initialized,
+            self.settings.loading,
+            self.settings.saving,
+        ) || self.settings.mgmt.ops_busy.is_active()
+            || self.settings.mgmt.ops_dialog_open
+            || self.settings.twitch_importing_follows
+            || self.settings.twitch_signing_out
+            || !self.settings.discarding_secret_keys.is_empty()
+            || !matches!(self.settings.twitch_login_phase, TwitchLoginPhase::Idle)
+        {
+            return;
+        }
+        let has_unreadable = self
+            .settings
+            .unreadable_secrets
+            .contains(ytb_core::twitch::auth::SETTING_TWITCH_ACCESS_TOKEN)
+            || self
+                .settings
+                .unreadable_secrets
+                .contains(ytb_core::twitch::auth::SETTING_TWITCH_REFRESH_TOKEN)
+            || self
+                .settings
+                .twitch_auth_status
+                .as_ref()
+                .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Unreadable);
+        let is_connected = self
+            .settings
+            .twitch_auth_status
+            .as_ref()
+            .is_some_and(|s| s.state == ytb_core::model::TwitchConnectionState::Connected);
+        if has_unreadable || !is_connected {
+            return;
+        }
+        let import_gen = self.settings.mgmt.import_gen.current();
+        self.settings.twitch_importing_follows = true;
+        cx.notify();
+
+        let db = self.db.clone();
+        let session = std::sync::Arc::clone(&self.twitch_session);
+        let poller = std::sync::Arc::clone(&self.feed_poller);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    workflow::twitch::twitch_import_followed_channels(
+                        &db,
+                        session.as_ref(),
+                        None,
+                        &poller,
+                    )
+                    .await
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.settings.twitch_importing_follows = false;
+                if !view.settings.mgmt.import_gen.is_current(import_gen) {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(Ok(out)) => {
+                        if out.imported > 0 {
+                            view.feed_refresh_meta(cx);
+                            view.feed_load_items(cx);
+                        }
+                        let total = out.total_followed.to_string();
+                        let imported = out.imported.to_string();
+                        let skipped = out.skipped_existing.to_string();
+                        if out.imported == 0 && !out.truncated {
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.twitch.importFollowsEmpty",
+                                    &[("skipped", &skipped)],
+                                ),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        } else if out.truncated {
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.twitch.importFollowsTruncated",
+                                    &[
+                                        ("total", &total),
+                                        ("imported", &imported),
+                                        ("skipped", &skipped),
+                                    ],
+                                ),
+                                ToastKind::Warn,
+                                cx,
+                            );
+                        } else {
+                            view.push_toast(
+                                t_fmt(
+                                    view.lang,
+                                    "settings.twitch.importFollowsDone",
+                                    &[
+                                        ("total", &total),
+                                        ("imported", &imported),
+                                        ("skipped", &skipped),
+                                    ],
+                                ),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.importFollowsFailed",
+                                &[("message", &msg)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    }
+                    Err(join_err) => {
+                        let msg = join_err.to_string();
+                        view.push_toast(
+                            t_fmt(
+                                view.lang,
+                                "settings.twitch.importFollowsFailed",
                                 &[("message", &msg)],
                             ),
                             ToastKind::Danger,
@@ -1593,6 +1743,9 @@ impl ShellView {
                 this.settings_twitch_open_verification(cx)
             }),
             on_twitch_sign_out: mk_unit(|this, _, cx| this.settings_twitch_sign_out(cx)),
+            on_twitch_import_follows: mk_unit(|this, _, cx| {
+                this.settings_twitch_import_follows(cx)
+            }),
             on_refresh_deps: mk_unit(|this, _, cx| this.refresh_deps_status(cx)),
             on_install_managed_tool: Rc::new(move |tool, _, cx| {
                 e_install_tool.update(cx, |this, cx| this.start_managed_tool_install(tool, cx));

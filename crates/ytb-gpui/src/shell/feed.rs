@@ -358,7 +358,7 @@ impl ShellView {
         .detach();
     }
 
-    fn feed_refresh_meta(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn feed_refresh_meta(&mut self, cx: &mut Context<Self>) {
         let meta_seq = self.feed.bump_meta_seq();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
@@ -431,19 +431,21 @@ impl ShellView {
         let poller = Arc::clone(&self.feed_poller);
         let ytapi = Arc::clone(&self.ytapi);
         let resolver = self.ytdlp_resolver.clone();
+        let twitch = Arc::clone(&self.twitch_session);
         let rt = self.rt_handle.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let sub = workflow::channel::subscribe_channel(
+                    let sub = workflow::channel::subscribe_channel_with_twitch(
                         &input,
                         category_id,
                         &db,
                         &poller,
                         &ytapi,
                         &resolver,
+                        Some(twitch.as_ref()),
                     )
                     .await?;
                     Ok::<_, workflow::WorkflowError>(sub.channel)
@@ -1252,6 +1254,7 @@ impl ShellView {
         let e_unsub = cx.entity().clone();
         let e_unread = cx.entity().clone();
         let e_group = cx.entity().clone();
+        let e_svc = cx.entity().clone();
         let e_refresh = cx.entity().clone();
         let e_mark_all = cx.entity().clone();
         let e_bf = cx.entity().clone();
@@ -1301,6 +1304,14 @@ impl ShellView {
                         this.feed.toggle_group_by_channel();
                         this.ensure_feed_thumbnails_around(0, DEFAULT_PREFETCH_VISIBLE_COUNT, cx);
                         cx.notify();
+                    });
+                }),
+                on_select_service: Rc::new(move |svc, _, cx| {
+                    e_svc.update(cx, |this, cx| {
+                        if this.feed.select_service_filter(svc) {
+                            this.feed_load_items(cx);
+                            cx.notify();
+                        }
                     });
                 }),
                 on_refresh_now: Rc::new(move |_, cx| {
