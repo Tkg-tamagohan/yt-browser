@@ -447,6 +447,10 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
         "選択したサービスの項目はありません",
     ),
     (
+        "library.serviceFilter.emptyLoaded",
+        "読み込んだ範囲に選択したサービスの項目はありません",
+    ),
+    (
         "library.search.hint",
         "タイトルまたはチャンネル名を入力すると、履歴・お気に入り・プレイリスト・あとで見るを横断検索します",
     ),

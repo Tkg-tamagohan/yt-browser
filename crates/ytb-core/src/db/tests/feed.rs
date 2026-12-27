@@ -1267,6 +1267,11 @@ fn twitch_subscribe_merges_legacy_login_channel_into_user_id() {
         )
         .unwrap();
         conn.execute(
+            "UPDATE channels SET subscribed_at = '2020-01-01 00:00:00' WHERE channel_id = ?1",
+            [legacy_ch],
+        )
+        .unwrap();
+        conn.execute(
             "UPDATE videos SET is_read = 1 WHERE video_id = 'tw:vod:1001'",
             [],
         )
@@ -1299,11 +1304,56 @@ fn twitch_subscribe_merges_legacy_login_channel_into_user_id() {
     assert!(db.channel_get(legacy_ch).unwrap().is_none());
     let merged = db.channel_get(new_ch).unwrap().expect("merged channel");
     assert_eq!(merged.category_id, Some(cat_id));
+    assert_eq!(merged.subscribed_at, "2020-01-01 00:00:00");
     assert_eq!(
         merged.thumbnail_url.as_deref(),
         Some("https://static-cdn.jtvnw.net/old.png")
     );
     assert_eq!(merged.handle.as_deref(), Some("shroud"));
+
+    // 既に tw:u:<id> が存在する状態（別カテゴリ付き）でも旧 tw:l:<login> 行を統合し、
+    // 既存 tw:u:<id> 側カテゴリを保持しつつ subscribed_at は古い方を維持する
+    let cat_id_2 = db.category_create("FPS").unwrap().id;
+    let leg2 = "tw:l:summit1g";
+    let uid2 = "tw:u:26490481";
+    db.feed_subscribe_with_handle(
+        &SubscribeArgs {
+            channel_id: leg2,
+            title: "Summit Legacy",
+            thumbnail_url: None,
+            category_id: Some(cat_id),
+            entries: &[],
+            etag: None,
+            last_modified: None,
+        },
+        Some("summit1g"),
+    )
+    .unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE channels SET subscribed_at = '2021-05-01 00:00:00' WHERE channel_id = ?1",
+            [leg2],
+        )
+        .unwrap();
+    }
+    db.feed_subscribe_with_handle(
+        &SubscribeArgs {
+            channel_id: uid2,
+            title: "summit1g",
+            thumbnail_url: None,
+            category_id: Some(cat_id_2),
+            entries: &[],
+            etag: None,
+            last_modified: None,
+        },
+        Some("summit1g"),
+    )
+    .unwrap();
+    assert!(db.channel_get(leg2).unwrap().is_none());
+    let merged2 = db.channel_get(uid2).unwrap().expect("merged2");
+    assert_eq!(merged2.category_id, Some(cat_id_2));
+    assert_eq!(merged2.subscribed_at, "2021-05-01 00:00:00");
 
     let conn = db.lock().unwrap();
     let v_ch: String = conn

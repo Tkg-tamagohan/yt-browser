@@ -383,7 +383,11 @@ pub fn render_library_page(
                     div().text_xs().text_color(theme.fg_muted).child(
                         t(
                             lang,
-                            library_empty_message_key(state.session.service_filter, empty_key),
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                empty_key,
+                                state.session.history_has_more,
+                            ),
                         )
                         .to_string(),
                     ),
@@ -448,6 +452,7 @@ pub fn render_library_page(
                             library_empty_message_key(
                                 state.session.service_filter,
                                 "library.favorite.empty",
+                                false,
                             ),
                         )
                         .to_string(),
@@ -498,6 +503,7 @@ pub fn render_library_page(
                             library_empty_message_key(
                                 state.session.service_filter,
                                 "library.watchLater.empty",
+                                false,
                             ),
                         )
                         .to_string(),
@@ -544,6 +550,7 @@ pub fn render_library_page(
                             library_empty_message_key(
                                 state.session.service_filter,
                                 "library.search.empty",
+                                false,
                             ),
                         )
                         .to_string(),
@@ -585,12 +592,16 @@ pub fn render_library_page(
 }
 
 /// サービス絞り込み適用中の 0 件表示メッセージを専用キーへ切り替える。
+/// 未読込ページが残っている場合は「読み込んだ範囲にない」文言へ切り替える。
 pub(super) fn library_empty_message_key(
     service_filter: LibraryServiceFilter,
     default_key: &'static str,
+    has_more: bool,
 ) -> &'static str {
     if service_filter == LibraryServiceFilter::All {
         default_key
+    } else if has_more {
+        "library.serviceFilter.emptyLoaded"
     } else {
         "library.serviceFilter.empty"
     }
@@ -688,20 +699,28 @@ mod ux_tests {
         );
     }
 
-    /// LB-EMPTY-02: サービス絞り込み中は 0 件メッセージを専用キーへ切り替え、`All` ではタブ既定キーを保つ。
+    /// LB-EMPTY-02: サービス絞り込み中は 0 件メッセージを専用キーへ切り替え（未読込ページ残あり時はLoaded文言）、`All` ではタブ既定キーを保つ。
     #[test]
     fn lb_empty_02_service_filter_empty_message_key() {
         assert_eq!(
-            library_empty_message_key(LibraryServiceFilter::All, "library.history.empty"),
+            library_empty_message_key(LibraryServiceFilter::All, "library.history.empty", false),
             "library.history.empty"
         );
         assert_eq!(
-            library_empty_message_key(LibraryServiceFilter::YouTube, "library.history.empty"),
+            library_empty_message_key(LibraryServiceFilter::All, "library.history.empty", true),
+            "library.history.empty"
+        );
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::YouTube,
+                "library.history.empty",
+                false
+            ),
             "library.serviceFilter.empty"
         );
         assert_eq!(
-            library_empty_message_key(LibraryServiceFilter::Twitch, "library.playlist.empty"),
-            "library.serviceFilter.empty"
+            library_empty_message_key(LibraryServiceFilter::Twitch, "library.playlist.empty", true),
+            "library.serviceFilter.emptyLoaded"
         );
     }
 }
