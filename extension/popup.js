@@ -14,6 +14,7 @@ import {
   formatPositionPreview,
   hasUsablePosition,
   resolveTimedOpenUrl,
+  runWithTimeout,
   withTimeParam,
 } from "./shared.js";
 
@@ -25,7 +26,9 @@ const plAddBtn = document.getElementById("plAdd");
 const statusMsg = document.getElementById("statusMsg");
 
 const OPEN_TIME_DEFAULT_LABEL = "再生位置を引き継いで開く";
+const VIDEO_POSITION_TIMEOUT_MS = 1000;
 const statusMessages = [];
+let openTimeSubmitting = false;
 
 function showStatus(text) {
   const normalized = typeof text === "string" ? text.trim() : "";
@@ -178,31 +181,50 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
 
 openBtn.addEventListener("click", () => invoke("open"));
 openTimeBtn.addEventListener("click", () => {
-  if (timedUrl === null) return;
+  if (timedUrl === null || openTimeSubmitting) return;
+  openTimeSubmitting = true;
+  openTimeBtn.disabled = true;
   if (activeTabId === undefined || activeUrl === null) {
     invoke("open", { url: timedUrl });
     return;
   }
   // 開口後も動画が進んでいるため、クリック時にも最新位置を再取得し、
   // 応答後にアクティブタブの ID・URL が一致するときだけ最新位置を反映する。
-  // 失敗・無効値・タブ切替・遷移発生時は開口時の取得値へフォールバックする
-  chrome.tabs.sendMessage(activeTabId, { type: "video_position" }, (pos) => {
-    if (chrome.runtime.lastError || !pos || !hasUsablePosition(pos.position)) {
-      invoke("open", { url: timedUrl });
-      return;
-    }
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const freshUrl = resolveTimedOpenUrl({
-        activeTabId,
-        activeUrl,
-        fallbackUrl: timedUrl,
-        latestTab: tabs?.[0],
-        positionResponse: pos,
-        hasError: Boolean(chrome.runtime.lastError),
+  // タイムアウト・失敗・無効値・タブ切替・遷移発生時は開口時の取得値へフォールバックする
+  runWithTimeout(
+    (done) => {
+      try {
+        chrome.tabs.sendMessage(
+          activeTabId,
+          { type: "video_position" },
+          (pos) => {
+            const err = chrome.runtime.lastError;
+            done(pos, err ? new Error(err.message) : null);
+          },
+        );
+      } catch (syncErr) {
+        done(null, syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+      }
+    },
+    VIDEO_POSITION_TIMEOUT_MS,
+    (err, pos) => {
+      if (err || !pos || !hasUsablePosition(pos.position)) {
+        invoke("open", { url: timedUrl });
+        return;
+      }
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const freshUrl = resolveTimedOpenUrl({
+          activeTabId,
+          activeUrl,
+          fallbackUrl: timedUrl,
+          latestTab: tabs?.[0],
+          positionResponse: pos,
+          hasError: Boolean(chrome.runtime.lastError),
+        });
+        invoke("open", { url: freshUrl });
       });
-      invoke("open", { url: freshUrl });
-    });
-  });
+    },
+  );
 });
 queueBtn.addEventListener("click", () => invoke("queue"));
 plAddBtn.addEventListener("click", () => {

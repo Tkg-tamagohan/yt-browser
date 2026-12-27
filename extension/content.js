@@ -13,7 +13,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     ((host === "twitch.tv" ||
       host === "www.twitch.tv" ||
       host === "m.twitch.tv") &&
-      !/^\/videos\/\d+(?:\/|$)/.test(location.pathname))
+      !/^\/videos\/\d+\/?$/.test(location.pathname))
   ) {
     sendResponse({ position: null });
     return;

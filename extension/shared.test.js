@@ -8,6 +8,7 @@
 // CB-07: shouldApplyActionState — アクション状態同期の世代ガードと競合回帰
 // CB-08: resolveTimedOpenUrl — クリック時再取得のタブ ID/URL 一致確認とフォールバック
 // CB-09: Twitch URL 判定・時間引き継ぎ・manifest 整合・content.js VOD 位置制御
+// EXT-01〜04: invoke 検証エラー応答・video_position タイムアウト/二重押下抑止・openViaScheme 許可リスト・list_playlists 正規化
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -17,12 +18,15 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import * as sharedExports from "./shared.js";
 import {
+  ALLOWED_INVOKE_ACTIONS,
   classify,
   classifyKind,
   formatNativeErrorReason,
   formatPositionPreview,
   hasUsablePosition,
+  isAllowedInvokeAction,
   isTrustedExtensionSender,
+  normalizePlaylists,
   resolveTimedOpenUrl,
   runWithTimeout,
   schemePrefix,
@@ -407,9 +411,9 @@ async function loadBackgroundWithStub(overrides = {}) {
       },
       onInstalled: { addListener() {} },
       onStartup: { addListener() {} },
-      sendNativeMessage(_host, _msg, cb) {
+      sendNativeMessage(_host, msg, cb) {
         if (overrides.sendNativeMessage) {
-          overrides.sendNativeMessage(cb);
+          overrides.sendNativeMessage(cb, msg);
           return;
         }
         cb({ ok: false, error: "host_failed" });
@@ -460,7 +464,7 @@ async function loadBackgroundWithStub(overrides = {}) {
   const prevChrome = globalThis.chrome;
   globalThis.chrome = chromeStub;
   backgroundImportCounter += 1;
-  await import(`./background.js?case=${backgroundImportCounter}`);
+  const mod = await import(`./background.js?case=${backgroundImportCounter}`);
   await flushMicrotasks();
 
   const sendTrustedMessage = (msg) =>
@@ -476,7 +480,7 @@ async function loadBackgroundWithStub(overrides = {}) {
     }
   };
 
-  return { listeners, actionCalls, sendTrustedMessage, restore };
+  return { listeners, actionCalls, sendTrustedMessage, restore, mod };
 }
 
 describe("EI-03 showFailure 失敗・閉鎖競合ガード", () => {
@@ -773,6 +777,9 @@ describe("CB-09 Twitch URL 判定・時間引き継ぎ・manifest 整合", () =>
     assert.equal(runAt("www.twitch.tv", "/shroud/clip/FunSlug-1", 12.0), null);
     assert.equal(runAt("www.twitch.tv", "/videos/123456789", 87.3), 87.3);
     assert.equal(runAt("www.twitch.tv", "/videos/123456789/", 87.3), 87.3);
+    assert.equal(runAt("www.twitch.tv", "/videos/123456789/extra", 87.3), null);
+    assert.equal(runAt("www.twitch.tv", "/videos/123456789/comments", 87.3), null);
+    assert.equal(runAt("www.twitch.tv", "/videos/123456789//", 87.3), null);
     assert.equal(runAt("www.youtube.com", "/watch", 19.5), 19.5);
   });
 
@@ -795,5 +802,369 @@ describe("CB-09 Twitch URL 判定・時間引き継ぎ・manifest 整合", () =>
       classifyKind(`https://clips.twitch.tv/${"c".repeat(129)}`),
       null,
     );
+  });
+});
+
+let popupImportCounter = 0;
+
+describe("EXT-01 invoke 検証エラー応答", () => {
+  test("不正な url / action / 条件不一致では { ok: false, error } を返しネイティブ送信しない", async () => {
+    const sent = [];
+    const created = [];
+    let harness;
+    try {
+      harness = await loadBackgroundWithStub({
+        sendNativeMessage: (cb, msg) => {
+          sent.push(msg);
+          cb({ ok: true });
+        },
+        create: (opts, cb) => {
+          created.push(opts);
+          cb?.({ id: 1 });
+        },
+      });
+      const cases = [
+        { msg: { type: "invoke", action: "open" }, error: "invalid_url" },
+        {
+          msg: { type: "invoke", url: 123, action: "open" },
+          error: "invalid_url",
+        },
+        {
+          msg: { type: "invoke", url: WATCH, action: "evil" },
+          error: "invalid_action",
+        },
+        {
+          msg: { type: "invoke", url: WATCH, action: "toString" },
+          error: "invalid_action",
+        },
+        {
+          msg: { type: "invoke", url: WATCH, action: "__proto__" },
+          error: "invalid_action",
+        },
+        {
+          msg: { type: "invoke", url: "https://example.com/", action: "open" },
+          error: "unsupported_url",
+        },
+        {
+          msg: {
+            type: "invoke",
+            url: "https://www.youtube.com/playlist?list=PL12345",
+            action: "queue",
+          },
+          error: "unsupported_url",
+        },
+        {
+          msg: {
+            type: "invoke",
+            url: "https://www.youtube.com/playlist?list=PL12345",
+            action: "playlist_add",
+            playlistId: 1,
+          },
+          error: "unsupported_url",
+        },
+        {
+          msg: {
+            type: "invoke",
+            url: WATCH,
+            action: "playlist_add",
+            playlistId: 0,
+          },
+          error: "invalid_playlist_id",
+        },
+        {
+          msg: {
+            type: "invoke",
+            url: WATCH,
+            action: "playlist_add",
+            playlistId: -2,
+          },
+          error: "invalid_playlist_id",
+        },
+        {
+          msg: {
+            type: "invoke",
+            url: WATCH,
+            action: "playlist_add",
+            playlistId: 1.5,
+          },
+          error: "invalid_playlist_id",
+        },
+        {
+          msg: {
+            type: "invoke",
+            url: WATCH,
+            action: "playlist_add",
+            playlistId: "1",
+          },
+          error: "invalid_playlist_id",
+        },
+      ];
+      for (const { msg, error } of cases) {
+        const res = await harness.sendTrustedMessage(msg);
+        assert.deepEqual(res, { ok: false, error }, JSON.stringify(msg));
+      }
+      assert.equal(sent.length, 0);
+      assert.equal(created.length, 0);
+
+      // 正常系 3 種は { ok: true } を返し送信される
+      assert.deepEqual(
+        await harness.sendTrustedMessage({
+          type: "invoke",
+          url: "https://www.youtube.com/playlist?list=PL12345",
+          action: "open",
+        }),
+        { ok: true },
+      );
+      assert.deepEqual(
+        await harness.sendTrustedMessage({
+          type: "invoke",
+          url: WATCH,
+          action: "queue",
+        }),
+        { ok: true },
+      );
+      assert.deepEqual(
+        await harness.sendTrustedMessage({
+          type: "invoke",
+          url: WATCH,
+          action: "playlist_add",
+          playlistId: 7,
+        }),
+        { ok: true },
+      );
+      assert.equal(sent.length, 3);
+      assert.deepEqual(sent[2], {
+        url: WATCH,
+        action: "playlist_add",
+        playlist_id: 7,
+      });
+      await flushMicrotasks();
+    } finally {
+      harness?.restore();
+    }
+  });
+});
+
+describe("EXT-02 popup.js video_position タイムアウトと二重押下抑止", () => {
+  const makeElement = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      disabled: true,
+      hidden: true,
+      title: "",
+      textContent: "",
+      value: "",
+      children: [],
+      replaceChildren() {
+        this.children = [];
+      },
+      append(el) {
+        this.children.push(el);
+      },
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      click() {
+        listeners.get("click")?.();
+      },
+    };
+  };
+
+  test("無応答タブではタイムアウトで初期 timedUrl へフォールバックし二重押下を抑止する", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const elements = new Map(
+      ["open", "openWithTime", "queue", "plSelect", "plAdd", "statusMsg"].map(
+        (id) => [id, makeElement(id)],
+      ),
+    );
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevChrome = globalThis.chrome;
+    const invoked = [];
+    let closedCount = 0;
+    let sendMsgCount = 0;
+    let lateCb = null;
+
+    globalThis.document = {
+      getElementById: (id) => elements.get(id),
+      createElement: (tag) => makeElement(tag),
+    };
+    globalThis.window = {
+      close() {
+        closedCount += 1;
+      },
+    };
+    globalThis.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage(msg, cb) {
+          if (msg.type === "get_status") cb?.({ lastError: null });
+          else if (msg.type === "list_playlists") cb?.({ playlists: [] });
+          else if (msg.type === "invoke") {
+            invoked.push(msg);
+            cb?.({ ok: true });
+          }
+        },
+      },
+      tabs: {
+        query(_opts, cb) {
+          cb([{ id: 42, url: WATCH }]);
+        },
+        sendMessage(_tabId, _msg, cb) {
+          sendMsgCount += 1;
+          if (sendMsgCount === 1) {
+            cb({ position: 30.4 });
+          } else {
+            lateCb = cb;
+          }
+        },
+      },
+    };
+
+    try {
+      popupImportCounter += 1;
+      await import(`./popup.js?case=${popupImportCounter}`);
+      const openTimeBtn = elements.get("openWithTime");
+      assert.equal(openTimeBtn.disabled, false);
+
+      openTimeBtn.click();
+      assert.equal(openTimeBtn.disabled, true);
+      // 応答待ち中の二重押下を無視する
+      openTimeBtn.click();
+      assert.equal(sendMsgCount, 2);
+      assert.equal(invoked.length, 0);
+
+      t.mock.timers.tick(1000);
+      assert.equal(invoked.length, 1);
+      assert.equal(invoked[0].action, "open");
+      assert.equal(invoked[0].url, `${WATCH}&t=30`);
+      assert.equal(closedCount, 1);
+
+      // タイムアウト後に遅延到着した応答でも再起動しない
+      lateCb?.({ position: 99 });
+      assert.equal(invoked.length, 1);
+      assert.equal(closedCount, 1);
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      if (prevChrome === undefined) delete globalThis.chrome;
+      else globalThis.chrome = prevChrome;
+    }
+  });
+});
+
+describe("EXT-03 openViaScheme 許可アクション検証", () => {
+  test("isAllowedInvokeAction は許可 3 種のみを受理する", () => {
+    assert.deepEqual([...ALLOWED_INVOKE_ACTIONS], [
+      "open",
+      "queue",
+      "playlist_add",
+    ]);
+    for (const ok of ["open", "queue", "playlist_add"]) {
+      assert.equal(isAllowedInvokeAction(ok), true, ok);
+    }
+    for (const bad of [
+      "",
+      "open2",
+      "OPEN",
+      "toString",
+      "__proto__",
+      "constructor",
+      null,
+      undefined,
+      123,
+    ]) {
+      assert.equal(isAllowedInvokeAction(bad), false, String(bad));
+    }
+  });
+
+  test("openViaScheme は非許可アクションを拒否し playlist_id を playlist_add 正整数のみに限定する", async () => {
+    const created = [];
+    let harness;
+    try {
+      harness = await loadBackgroundWithStub({
+        create: (opts, cb) => {
+          created.push(opts);
+          cb?.(undefined);
+        },
+      });
+      const { openViaScheme } = harness.mod;
+      for (const bad of ["evil", "toString", "__proto__", "", null, undefined]) {
+        assert.equal(openViaScheme(WATCH, bad), false, String(bad));
+      }
+      assert.equal(created.length, 0);
+
+      assert.equal(openViaScheme(WATCH, "open", { playlistId: 9 }), true);
+      assert.equal(
+        openViaScheme(WATCH, "playlist_add", { playlistId: 0 }),
+        true,
+      );
+      assert.equal(
+        openViaScheme(WATCH, "playlist_add", { playlistId: 12 }),
+        true,
+      );
+      assert.deepEqual(
+        created.map((c) => c.url),
+        [
+          `yt-browser://open?url=${encodeURIComponent(WATCH)}`,
+          `yt-browser://playlist_add?url=${encodeURIComponent(WATCH)}`,
+          `yt-browser://playlist_add?url=${encodeURIComponent(WATCH)}&playlist_id=12`,
+        ],
+      );
+    } finally {
+      harness?.restore();
+    }
+  });
+});
+
+describe("EXT-04 list_playlists 応答型フィルタ・正規化", () => {
+  test("normalizePlaylists は不正要素を除外し余分なフィールドを落とす", () => {
+    assert.deepEqual(normalizePlaylists(null), []);
+    assert.deepEqual(normalizePlaylists({ id: 1, name: "a" }), []);
+    assert.deepEqual(
+      normalizePlaylists([
+        { id: 1, name: "Watch", extra: "dropped" },
+        { id: 0, name: "Zero" },
+        { id: -3, name: "Neg" },
+        { id: 1.5, name: "Float" },
+        { id: "2", name: "StrId" },
+        { id: 2, name: 999 },
+        { id: 3, name: null },
+        null,
+        undefined,
+        "bad",
+        { id: 4, name: "Favorites" },
+      ]),
+      [
+        { id: 1, name: "Watch" },
+        { id: 4, name: "Favorites" },
+      ],
+    );
+  });
+
+  test("background list_playlists ハンドラが不正要素を除外した配列を返す", async () => {
+    let harness;
+    try {
+      harness = await loadBackgroundWithStub({
+        sendNativeMessage: (cb) => {
+          cb({
+            ok: true,
+            playlists: [
+              { id: 10, name: "OK", leaked: true },
+              { id: 0, name: "BadId" },
+              { id: 11, name: 42 },
+              null,
+            ],
+          });
+        },
+      });
+      const res = await harness.sendTrustedMessage({ type: "list_playlists" });
+      assert.deepEqual(res, { playlists: [{ id: 10, name: "OK" }] });
+    } finally {
+      harness?.restore();
+    }
   });
 });

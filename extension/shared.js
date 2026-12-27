@@ -135,6 +135,39 @@ function isTwitchVideoUrl(rawUrl) {
   return false;
 }
 
+export const ALLOWED_INVOKE_ACTIONS = Object.freeze([
+  "open",
+  "queue",
+  "playlist_add",
+]);
+const ALLOWED_INVOKE_ACTION_SET = new Set(ALLOWED_INVOKE_ACTIONS);
+
+/**
+ * 許可された起動アクション（open / queue / playlist_add）かを検証する。
+ * プロトタイプチェーン上のキー（toString / __proto__ 等）を拒否するため Set で判定する
+ */
+export function isAllowedInvokeAction(action) {
+  return typeof action === "string" && ALLOWED_INVOKE_ACTION_SET.has(action);
+}
+
+/**
+ * Native Host の list_playlists 応答配列を検証・正規化する。
+ * 正の整数 id と文字列 name を持つ要素だけを残し、余計なフィールドを落とす
+ */
+export function normalizePlaylists(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (p) =>
+        Boolean(p) &&
+        typeof p === "object" &&
+        Number.isInteger(p.id) &&
+        p.id > 0 &&
+        typeof p.name === "string",
+    )
+    .map((p) => ({ id: p.id, name: p.name }));
+}
+
 /**
  * アクション別のスキームプレフィックス（native_host.rs の scheme_prefix と揃える）
  */
