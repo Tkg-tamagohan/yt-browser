@@ -90,6 +90,11 @@ impl HelixAuth {
         })
     }
 
+    /// 保持するアクセストークンが指定値と一致するか返す（401 多重リフレッシュ防止用）。
+    pub fn matches_access_token(&self, token: &str) -> bool {
+        self.access_token == token
+    }
+
     fn build_headers(&self) -> Result<HeaderMap, HelixError> {
         let mut auth_hv = HeaderValue::from_str(&format!("Bearer {}", self.access_token))
             .map_err(|_| HelixError::InvalidCredential)?;
@@ -946,11 +951,16 @@ impl TwitchHelixClient {
                 }
             }
 
-            let next_cursor = page
+            let Some(raw_cursor) = page
                 .pagination
                 .and_then(|p| p.cursor)
-                .and_then(|c| validate_cursor(&c));
-            let Some(next) = next_cursor else {
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+            else {
+                break;
+            };
+            let Some(next) = validate_cursor(&raw_cursor) else {
+                truncated = true;
                 break;
             };
             if !seen_cursors.insert(next.clone()) {

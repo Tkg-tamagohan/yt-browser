@@ -568,6 +568,31 @@ async fn helix_05_followed_channels_pagination_guards() {
     assert!(cap_res.truncated);
     assert_eq!(cap_res.channels.len(), 2);
     assert_eq!(cap_reqs.lock().expect("lock").len(), 2);
+
+    // 4. 非空かつ上限超過（不正）カーソルでも truncated = true として打ち切る
+    let oversized = "c".repeat(600);
+    let (base_bad_cur, _cap_bad_cur) = spawn_mock_helix(move |_idx, _req| {
+        MockResponse::json(
+            200,
+            serde_json::json!({
+                "data": [{
+                    "broadcaster_id": "501",
+                    "broadcaster_login": "badcur",
+                    "broadcaster_name": "BadCur",
+                    "followed_at": "2025-05-01T00:00:00Z"
+                }],
+                "pagination": { "cursor": oversized }
+            }),
+        )
+    })
+    .await;
+
+    let bad_cur_res = mock_client(&base_bad_cur)
+        .get_followed_channels(&auth, "999", 5)
+        .await
+        .expect("oversized cursor stops with truncated = true");
+    assert!(bad_cur_res.truncated);
+    assert_eq!(bad_cur_res.channels.len(), 1);
 }
 
 /// HELIX-06: HTTP 401 が `HelixError::Unauthorized` として明示区分され、
