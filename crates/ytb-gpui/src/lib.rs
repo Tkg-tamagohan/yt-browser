@@ -671,6 +671,7 @@ pub fn run() {
     }
     db.wait_lock_release_briefly(Duration::from_millis(200));
     db.try_optimize_on_exit();
+    db.try_wal_checkpoint_passive_on_exit();
     rt.shutdown_timeout(Duration::from_secs(2));
     drop(single_instance_guard);
     match platform::spawn_pending_installer_if_requested() {

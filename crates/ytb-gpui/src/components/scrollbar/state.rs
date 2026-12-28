@@ -4,8 +4,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    div, point, px, AnyElement, App, Bounds, Context, IntoElement, ListState, Pixels, Render,
-    ScrollHandle, UniformListScrollHandle, Window,
+    div, point, px, AnyElement, App, Bounds, Context, ElementId, IntoElement, ListState, Pixels,
+    Render, ScrollHandle, UniformListScrollHandle, Window,
 };
 
 use crate::logic::scrollbar::ScrollMetrics;
@@ -154,6 +154,37 @@ impl ScrollbarSource {
             state.scrollbar_drag_ended();
         }
     }
+
+    /// `sync_binding` 差し替え時に現在のドラッグ状態を継続してよいかを判定する（#710）。
+    ///
+    /// `gpui::ListState`（0.3.0）は内部 `Rc` の同一性比較 API を公開していないため、
+    /// `List` 同士は `ElementId` 一致かつ `next.is_scrollbar_dragging()` を継続条件とする。
+    /// 別 `id`・未ドラッグの新規 `ListState`・別バリアントへ差し替わる場合は `false` を返し、
+    /// 旧 `ListState` の高さ凍結を確実に解放させる。
+    /// （同一 `id` かつ双方とも別々にドラッグ中という構成は `gpui 0.3.0` では識別不能。）
+    pub(super) fn should_keep_drag_across_binding(
+        &self,
+        prev_id: &ElementId,
+        next_id: &ElementId,
+        next: &Self,
+    ) -> bool {
+        if prev_id != next_id {
+            return false;
+        }
+        match (self, next) {
+            (Self::List(_), Self::List(new_list)) => new_list.is_scrollbar_dragging(),
+            (Self::Scroll(_), Self::Scroll(_)) | (Self::Uniform(_), Self::Uniform(_)) => true,
+            (Self::List(_), _)
+            | (_, Self::List(_))
+            | (Self::Scroll(_), Self::Uniform(_))
+            | (Self::Uniform(_), Self::Scroll(_)) => false,
+            #[cfg(test)]
+            (Self::Mock(a), Self::Mock(b)) => Rc::ptr_eq(a, b),
+            #[cfg(test)]
+            (Self::Mock(_), Self::Scroll(_) | Self::Uniform(_))
+            | (Self::Scroll(_) | Self::Uniform(_), Self::Mock(_)) => false,
+        }
+    }
 }
 
 /// 1 スクロール領域のスクロールバー対話状態（`Render` 非実装）。
@@ -212,8 +243,9 @@ impl ScrollbarState {
         }
     }
 
-    pub(super) fn begin_drag(&mut self, grab_offset_y: f32) {
+    pub(super) fn begin_drag(&mut self, grab_offset_y: f32) -> bool {
         self.dragging_grab_offset_y = grab_offset_y.is_finite().then_some(grab_offset_y);
+        self.dragging_grab_offset_y.is_some()
     }
 
     pub(super) fn local_y_from_window(&self, window_y: f32) -> Option<f32> {

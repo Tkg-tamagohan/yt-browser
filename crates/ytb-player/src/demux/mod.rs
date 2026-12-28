@@ -82,6 +82,18 @@ pub struct OpenedDemuxer {
 #[cfg(test)]
 pub(super) type AfterReopenForReconnectHook = Arc<dyn Fn(&DemuxThreadState) + Send + Sync>;
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlWaitPoint {
+    EofRecv,
+    TryRecvDrain,
+    BeforeReconnectRecvTimeout,
+    ReconnectRecvTimeout,
+}
+
+#[cfg(test)]
+pub(super) type ControlWaitHook = Arc<dyn Fn(&DemuxThreadState, ControlWaitPoint) + Send + Sync>;
+
 pub(super) struct DemuxThreadState {
     pub(super) input: MediaInput,
     pub(super) cancel: Arc<AtomicBool>,
@@ -105,6 +117,8 @@ pub(super) struct DemuxThreadState {
     pub(super) after_reopen_for_reconnect_hook: Option<AfterReopenForReconnectHook>,
     #[cfg(test)]
     pub(super) after_reopen_for_seek_hook: Option<AfterReopenForReconnectHook>,
+    #[cfg(test)]
+    pub(super) control_wait_hook: Option<ControlWaitHook>,
 }
 
 /// 単一 Input 接続を維持し、映像・音声 packet queue へ振り分ける常駐 demuxer。
@@ -288,6 +302,8 @@ impl SharedPacketDemuxer {
             after_reopen_for_reconnect_hook: None,
             #[cfg(test)]
             after_reopen_for_seek_hook: None,
+            #[cfg(test)]
+            control_wait_hook: None,
         };
         let join = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
         let demuxer = Arc::new(Self {
@@ -553,6 +569,10 @@ fn run_demux_thread(
         if eof {
             match control_rx.recv() {
                 Ok(control) => {
+                    #[cfg(test)]
+                    if let Some(hook) = state.control_wait_hook.as_ref() {
+                        hook(&state, ControlWaitPoint::EofRecv);
+                    }
                     if state.cancel.load(Ordering::Acquire) {
                         return;
                     }
@@ -568,6 +588,10 @@ fn run_demux_thread(
         }
         let mut received_any_control = false;
         while let Ok(control) = control_rx.try_recv() {
+            #[cfg(test)]
+            if let Some(hook) = state.control_wait_hook.as_ref() {
+                hook(&state, ControlWaitPoint::TryRecvDrain);
+            }
             if state.cancel.load(Ordering::Acquire) {
                 return;
             }
@@ -585,8 +609,16 @@ fn run_demux_thread(
         if reconnect.needs_reopen && !eof {
             // バックオフ中断直後の送信側 `interrupt.store(true)` と `control_tx.send` の隙間を吸収する。
             if !received_any_control {
+                #[cfg(test)]
+                if let Some(hook) = state.control_wait_hook.as_ref() {
+                    hook(&state, ControlWaitPoint::BeforeReconnectRecvTimeout);
+                }
                 match control_rx.recv_timeout(RECONNECT_BACKOFF_POLL_INTERVAL) {
                     Ok(control) => {
+                        #[cfg(test)]
+                        if let Some(hook) = state.control_wait_hook.as_ref() {
+                            hook(&state, ControlWaitPoint::ReconnectRecvTimeout);
+                        }
                         if state.cancel.load(Ordering::Acquire) {
                             return;
                         }

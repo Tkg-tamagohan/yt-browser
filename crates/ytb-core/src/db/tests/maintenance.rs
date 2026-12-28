@@ -245,3 +245,62 @@ fn wal_checkpoint_passive_truncate_and_busy() {
         Some("w".repeat(1024).as_str())
     );
 }
+
+/// DB-LD-49: 終了時 `try_wal_checkpoint_passive_on_exit`（#710）。
+/// 未ロック時はインメモリ・ファイル接続ともに `PASSIVE` を実行し（`read_conn` を維持）、
+/// ロック競合時はブロックせず `None` でスキップし、外部読み取りスナップショット保持時も
+/// 阻害せず完了することを確認する。
+#[test]
+fn try_wal_checkpoint_passive_on_exit_runs_when_unlocked_and_skips_when_contended() {
+    let mem = Db::connect_in_memory().unwrap();
+    let mem_res = mem
+        .try_wal_checkpoint_passive_on_exit()
+        .expect("未ロック時のインメモリ DB は Some を返す");
+    assert!(!mem_res.busy);
+    assert_eq!(mem_res.log_frames, -1);
+    assert_eq!(mem_res.checkpointed_frames, -1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal_exit_ckpt.db");
+    let fdb = Db::connect(&path).unwrap();
+    for i in 0..40 {
+        fdb.setting_set(&format!("exit.ckpt.{i}"), &"x".repeat(256))
+            .unwrap();
+    }
+    let res = fdb
+        .try_wal_checkpoint_passive_on_exit()
+        .expect("未ロック時のファイル DB は Some を返す");
+    assert!(!res.busy);
+    assert!(res.log_frames > 0);
+    assert_eq!(res.checkpointed_frames, res.log_frames);
+    assert!(
+        fdb.read_conn.lock().unwrap().is_some(),
+        "終了時 PASSIVE 実行後も read_conn は維持されること"
+    );
+
+    // ロック保持中はブロックせず即座に None を返す
+    {
+        let _guard = fdb.lock().unwrap();
+        let fdb_clone = fdb.clone();
+        assert!(
+            fdb_clone.try_wal_checkpoint_passive_on_exit().is_none(),
+            "ロック競合時はブロックせず None でスキップすること"
+        );
+    }
+
+    // 外部読み取りトランザクション保持中でもブロックせず完了すること
+    let reader =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _count: i64 = reader
+        .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+        .unwrap();
+    fdb.setting_set("exit.ckpt.after_reader", &"y".repeat(512))
+        .unwrap();
+    let under_reader = fdb
+        .try_wal_checkpoint_passive_on_exit()
+        .expect("外部リーダー保持時も PASSIVE はブロックせず完了すること");
+    assert!(under_reader.checkpointed_frames <= under_reader.log_frames);
+    drop(reader);
+}
