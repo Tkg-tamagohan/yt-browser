@@ -1132,6 +1132,7 @@ mod tests {
         let proxy_sig = ["FAKE_PROXY_M_", "SIG_223344"].concat();
         let playback_sig = ["FAKE_PROXY_P_", "SIG_556677"].concat();
         let tail_secret = ["FAKE_ENC_TAIL_", "SECRET_889900"].concat();
+        let user_pass = ["FAKE_USER_", "PASS_123456"].concat();
 
         let cases = [
             // (a) %2F / %2f 大文字小文字非依存の分割と連鎖マスク（元の区切り表記保持）
@@ -1267,6 +1268,67 @@ mod tests {
                 "https://cdn.example.com/token%2F<redacted>%2Fapi%2Fmanifest/hls_playlist"
                     .to_string(),
                 vec![tail_secret.as_str()],
+            ),
+            // 追加境界: userinfo+port+%2F・混在大小文字連鎖の keep_end 境界・%2Fvideoplayback・%2Fv1%2Fplaylist・フェイルクローズ重複接頭辞
+            (
+                format!(
+                    "https://user:{user_pass}@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://user:<redacted>@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![user_pass.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token%2Fauth%2fapi/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/token%2F<redacted>%2f<redacted>/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token%2Fauth%2F{chain_secret}%2Fapi%2fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://cdn.example.com/token%2F<redacted>%2F<redacted>%2Fapi%2fmanifest%2Fhls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![chain_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2Fvideoplayback%2F{playback_sig}"),
+                "https://cdn.example.com%2Fvideoplayback%2F<redacted>".to_string(),
+                vec![playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fvideoplayback2%2Fvideoplayback%2F{playback_sig}"
+                ),
+                "https://cdn.example.com%2Fvideoplayback2%2Fvideoplayback%2F<redacted>".to_string(),
+                vec![playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fv1%2Fplaylist%2F{first_tok}%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://cdn.example.com%2Fv1%2Fplaylist%2F<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F{pre_secret}/v1/playlist/{second_sig}"),
+                "https://cdn.example.com/token%2F<redacted>/v1/playlist/<redacted>".to_string(),
+                vec![pre_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api/manifest%2Fapi/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/api/manifest%2Fapi/<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F{pre_secret}"),
+                "https://cdn.example.com/token%2F<redacted>".to_string(),
+                vec![pre_secret.as_str()],
             ),
         ];
 
