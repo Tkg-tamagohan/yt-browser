@@ -327,6 +327,8 @@ fn sv_tw_01_twitch_importing_follows_mutual_exclusion_and_release(cx: &mut TestA
             unreadable_keys: Vec::new(),
         });
         view.settings.mgmt.categories = vec![cat1.clone(), cat2.clone()];
+        view.settings.form.twitch_client_id = "test-client-id".to_string();
+        view.settings.saved_snapshot.twitch_client_id = "test-client-id".to_string();
         view.settings.form.wheel_delta = "7".to_string();
         view.settings.saved_snapshot.wheel_delta = "5".to_string();
         view.settings_twitch_import_follows(cx);
@@ -362,6 +364,14 @@ fn sv_tw_01_twitch_importing_follows_mutual_exclusion_and_release(cx: &mut TestA
         // 二重取込抑止
         view.settings_twitch_import_follows(cx);
         assert!(view.settings.twitch_importing_follows);
+        // サインアウト・再ログイン開始抑止
+        view.settings_twitch_sign_out(cx);
+        assert!(!view.settings.twitch_signing_out);
+        view.settings_twitch_start_login(cx);
+        assert!(matches!(
+            view.settings.twitch_login_phase,
+            TwitchLoginPhase::Idle
+        ));
     });
 
     // 応答を解放して取込完了とフラグ解除を待つ
@@ -469,13 +479,22 @@ fn sv_tw_02_twitch_login_completion_wakes_feed_and_live_wait(cx: &mut TestAppCon
         h.live_wait.test_wake_now_count() > live_before,
         "ログイン完了直後に live_wait.wake_now() が呼ばれること"
     );
-    let login = h.view.read_with(vcx, |view, _| {
-        view.settings
-            .twitch_auth_status
-            .as_ref()
-            .and_then(|s| s.user_login.clone())
+    let (login, phase_idle, cancel_cleared) = h.view.read_with(vcx, |view, _| {
+        (
+            view.settings
+                .twitch_auth_status
+                .as_ref()
+                .and_then(|s| s.user_login.clone()),
+            matches!(view.settings.twitch_login_phase, TwitchLoginPhase::Idle),
+            view.settings.twitch_login_cancel.is_none(),
+        )
     });
     assert_eq!(login.as_deref(), Some("mockuser"));
+    assert!(phase_idle, "ログイン完了後はフェーズが Idle へ戻ること");
+    assert!(
+        cancel_cleared,
+        "ログイン完了後はキャンセルチャネルが解放されること"
+    );
 
     h.shutdown();
 }
@@ -533,16 +552,80 @@ fn sv_guard_01_media_panel_guards_for_twitch_vod_clip_and_invalid_id(cx: &mut Te
             assert!(!entry.desc_loading, "{vid}: desc_resolve を開始しない");
             assert_eq!(entry.desc_req, 0, "{vid}: desc_req を進めない");
 
-            // 2. fetch_description_for_card: desc_loading=false のまま即復帰
+            // 2. fetch_description_for_card: desc_req を進めて desc_loading=false のまま即復帰
             view.fetch_description_for_card(inst, vid.to_string(), cx);
             let entry = view.cards.get(&inst).unwrap();
+            assert_eq!(
+                entry.desc_req, 1,
+                "{vid}: fetch_description が世代を進めて即復帰すること"
+            );
             assert!(!entry.desc_loading, "{vid}: fetch_description は抑止される");
             assert!(entry.desc_text.is_none());
             assert_eq!(entry.desc_video_id, vid);
 
-            // 3. toggle_related_panel: 関連動画取得を起こさず空で完了
-            view.toggle_related_panel(inst, cx);
+            // 1b. upsert_player_state（既存カード切替）: YouTube から切り替えた際に説明・関連状態を破棄して外部解決を抑止する
+            let prev_desc_req = entry.desc_req;
+            let prev_rel_gen = entry.related.generation;
+            let prev_ch_req = entry.channel_req;
+            {
+                let entry_mut = view.cards.get_mut(&inst).unwrap();
+                entry_mut.state.video_id = "dQw4w9WgXcQ".to_string();
+                entry_mut.channel_video_id = "dQw4w9WgXcQ".to_string();
+                entry_mut.desc_open = true;
+                entry_mut.desc_loading = true;
+                entry_mut.desc_text = Some("previous yt desc".to_string());
+                entry_mut.desc_video_id = "dQw4w9WgXcQ".to_string();
+                entry_mut.related.open = true;
+                entry_mut.related.loading = true;
+                entry_mut.related.items.push(ytb_core::model::SearchResult {
+                    video_id: "dQw4w9WgXcQ".to_string(),
+                    title: "Prev".to_string(),
+                    channel_id: None,
+                    uploader_id: None,
+                    channel_title: None,
+                    duration_sec: None,
+                    view_count: None,
+                    thumbnail_url: None,
+                });
+            }
+            let switch_state = PlayerState {
+                instance_id: inst,
+                video_id: vid.to_string(),
+                pause: false,
+                position: 0.0,
+                duration: 60.0,
+                fps: 30.0,
+                state: PlayStatus::Playing,
+                volume: 100.0,
+                mute: false,
+                speed: 1.0,
+                media_title: String::new(),
+                format: String::new(),
+                audio_device: "auto".to_string(),
+                sub_tracks: Vec::new().into(),
+                sid: "no".to_string(),
+                is_live: false,
+            };
+            let _ = view.upsert_player_state(switch_state, cx);
             let entry = view.cards.get(&inst).unwrap();
+            if vid == "bad!!id" {
+                assert_eq!(entry.channel_req, prev_ch_req);
+            } else {
+                assert_eq!(entry.channel_req, prev_ch_req + 1);
+            }
+            assert_eq!(entry.desc_req, prev_desc_req + 1);
+            assert!(!entry.desc_loading);
+            assert!(entry.desc_text.is_none());
+            assert_eq!(entry.desc_video_id, vid);
+            assert_eq!(entry.related.generation, prev_rel_gen + 1);
+            assert!(!entry.related.loading);
+            assert!(entry.related.items.is_empty());
+
+            // 3. toggle_related_panel: 関連動画取得を起こさず空で完了
+            view.toggle_related_panel(inst, cx); // open=true -> false
+            view.toggle_related_panel(inst, cx); // open=false -> true（非対応ガード経路）
+            let entry = view.cards.get(&inst).unwrap();
+            assert!(entry.related.open);
             assert!(!entry.related.loading, "{vid}: related 取得は抑止される");
             assert!(entry.related.items.is_empty());
 
