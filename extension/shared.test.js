@@ -735,9 +735,19 @@ describe("CB-09 Twitch URL 判定・時間引き継ぎ・manifest 整合", () =>
       readFileSync(join(extDir, "manifest.json"), "utf-8"),
     );
     const matches = manifest.content_scripts?.[0]?.matches ?? [];
-    assert.ok(matches.includes("*://*.youtube.com/*"));
-    assert.ok(matches.includes("*://twitch.tv/*"));
-    assert.ok(matches.includes("*://*.twitch.tv/*"));
+    assert.deepEqual(matches, [
+      "https://*.youtube.com/*",
+      "https://twitch.tv/*",
+      "https://*.twitch.tv/*",
+    ]);
+    for (const cs of manifest.content_scripts ?? []) {
+      for (const pattern of cs.matches ?? []) {
+        assert.ok(
+          pattern.startsWith("https://"),
+          `content_scripts.matches は https:// 限定である必要があります: ${pattern}`,
+        );
+      }
+    }
   });
 
   test("content.js は Twitch ライブ・クリップで再生位置を抑止し VOD では返す", () => {

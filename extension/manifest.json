@@ -13,9 +13,9 @@
   "content_scripts": [
     {
       "matches": [
-        "*://*.youtube.com/*",
-        "*://twitch.tv/*",
-        "*://*.twitch.tv/*"
+        "https://*.youtube.com/*",
+        "https://twitch.tv/*",
+        "https://*.twitch.tv/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"
