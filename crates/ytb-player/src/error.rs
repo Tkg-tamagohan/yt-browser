@@ -115,11 +115,24 @@ pub(crate) fn redact_manifest_error_text(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}' | '>'))
             .map_or(text.len(), |off| scheme_end + off);
         let rest = &text[scheme_end..url_end];
-        if let Some(q) = rest.find('?') {
-            masked_urls.push_str(&redact_url_path(&rest[..q]));
+        let (raw_path_part, has_query) = match rest.find('?') {
+            Some(q) => (&rest[..q], true),
+            None => (rest, false),
+        };
+        // パス境界の %2F 分割で userinfo 内の '@' を破壊しないよう、url_end 確定後に
+        // 先に userinfo パスワードを伏せてからパス伏せ字化へ渡す（<redacted> の '>' による途中切断を防ぐ）。
+        let authority_end = raw_path_part
+            .find(['/', '#'])
+            .unwrap_or(raw_path_part.len());
+        let mut userinfo_masked_rest = String::with_capacity(raw_path_part.len());
+        push_redacted_authority_userinfo(
+            &raw_path_part[..authority_end],
+            &mut userinfo_masked_rest,
+        );
+        userinfo_masked_rest.push_str(&raw_path_part[authority_end..]);
+        masked_urls.push_str(&redact_url_path(&userinfo_masked_rest));
+        if has_query {
             masked_urls.push_str("?<redacted>");
-        } else {
-            masked_urls.push_str(&redact_url_path(rest));
         }
         cursor = url_end;
     }
@@ -363,6 +376,18 @@ fn normalize_single_line(text: &str) -> String {
     output.trim().to_string()
 }
 
+fn push_redacted_authority_userinfo(authority: &str, output: &mut String) {
+    if let Some(at_offset) = authority.find('@') {
+        if let Some(colon_offset) = authority[..at_offset].find(':') {
+            output.push_str(&authority[..=colon_offset]);
+            output.push_str("<redacted>");
+            output.push_str(&authority[at_offset..]);
+            return;
+        }
+    }
+    output.push_str(authority);
+}
+
 fn redact_url_userinfo(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -378,21 +403,10 @@ fn redact_url_userinfo(text: &str) -> String {
             .find(|character: char| {
                 character == '/'
                     || character.is_whitespace()
-                    || matches!(character, '\'' | '"' | ')' | ']' | '}')
+                    || matches!(character, '\'' | '"' | ')' | ']' | '}' | '?' | '#' | '>')
             })
             .map_or(text.len(), |offset| authority_start + offset);
-        let authority = &text[authority_start..authority_end];
-        if let Some(at_offset) = authority.find('@') {
-            if let Some(colon_offset) = authority[..at_offset].find(':') {
-                output.push_str(&authority[..=colon_offset]);
-                output.push_str("<redacted>");
-                output.push_str(&authority[at_offset..]);
-            } else {
-                output.push_str(authority);
-            }
-        } else {
-            output.push_str(authority);
-        }
+        push_redacted_authority_userinfo(&text[authority_start..authority_end], &mut output);
         cursor = authority_end;
     }
     output
@@ -1133,6 +1147,8 @@ mod tests {
         let playback_sig = ["FAKE_PROXY_P_", "SIG_556677"].concat();
         let tail_secret = ["FAKE_ENC_TAIL_", "SECRET_889900"].concat();
         let user_pass = ["FAKE_USER_", "PASS_123456"].concat();
+        let user_pw_prefix = ["FAKE_PW_", "PREFIX_111"].concat();
+        let user_pw_tail = ["FAKE_PW_", "TAIL_222"].concat();
 
         let cases = [
             // (a) %2F / %2f 大文字小文字非依存の分割と連鎖マスク（元の区切り表記保持）
@@ -1330,6 +1346,89 @@ mod tests {
                 "https://cdn.example.com/token%2F<redacted>".to_string(),
                 vec![pre_secret.as_str()],
             ),
+            // userinfo 内 %2F の先行マスクと、%2F 署名パス内 '@' の非スキップ回帰（PR #713 レビュー指摘）
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Fapi%2Fmanifest%2Fhls_playlist%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Fapi%2Fmanifest%2Fhls_playlist%2F{user_pw_tail}@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://user:<redacted>@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_tail.as_str(),
+                    second_sig.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}@123"
+                ),
+                "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}:foo@123"
+                ),
+                "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                // 入力中のリテラル '>' は url_end 終端だが、直前の署名値は漏れなく伏せられる
+                format!(
+                    "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}:<redacted>@123"
+                ),
+                "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>>@123"
+                    .to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://CORP%2Fuser:{user_pass}@cdn.example.com/keep"),
+                "https://CORP%2Fuser:<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pass.as_str()],
+            ),
+            (
+                // "token" は authority 側に入るためパスワードを伏せつつホスト名を保持する
+                format!("https://token%2Fuser:{user_pass}@cdn.example.com/keep"),
+                "https://token%2Fuser:<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pass.as_str()],
+            ),
+            (
+                // ユーザー名内 %2F の後続セグメントが機微キーに一致する場合でも秘匿値は残らない（フェイルクローズ）
+                format!(
+                    "https://user%2Ftoken%2F{user_pw_tail}:{user_pass}@cdn.example.com/keep"
+                ),
+                "https://user%2Ftoken%2F<redacted>/keep".to_string(),
+                vec![user_pw_tail.as_str(), user_pass.as_str()],
+            ),
+            (
+                format!(
+                    "<https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com>"
+                ),
+                "<https://user:<redacted>@cdn.example.com>".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com#frag"
+                ),
+                "https://user:<redacted>@cdn.example.com#frag".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
         ];
 
         for (raw, expected, secrets) in cases {
@@ -1342,5 +1441,15 @@ mod tests {
             }
             assert_eq!(redacted, expected, "入力: {raw}");
         }
+
+        // redact_url_userinfo の '?' 終端でクエリ内別 URL の userinfo を誤結合しないことを確認
+        let nested =
+            format!("https://cdn.example.com?url=https://user:{user_pass}@other.example.com");
+        let nested_redacted = redact_ytdl_sensitive_text(&nested);
+        assert!(!nested_redacted.contains(&user_pass));
+        assert_eq!(
+            nested_redacted,
+            "https://cdn.example.com?url=https://user:<redacted>@other.example.com"
+        );
     }
 }
