@@ -1565,7 +1565,7 @@ fn db_bad_01_without_attr() {}
                 res = cdc.check_dev_assets_and_invariants(root)
                 self.assertEqual(res.worst(), cdc.OK, res.items)
 
-        # INV-UQ-01..06: #692 非修飾 `snake_case()` 呼び出し形の WARN 先行検査
+        # INV-UQ-01..10: #692 非修飾 `snake_case()` 呼び出し形の WARN 先行検査
         with self.subTest(case="INV-UQ-01_global_absent_method_warns"):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1653,13 +1653,16 @@ fn db_bad_01_without_attr() {}
                     {
                         "uq_qualified": make_q(
                             "Check Player::ghost_method(), modal.rs::ghost_fn(), "
-                            "crate::missing_mod::{ghost_a(), ghost_b()}, and foo_mod::missing_call().",
+                            "crate::missing_mod::{ghost_a, ghost_b}, and foo_mod::missing_call().",
                             path_globs=["crates/demo-crate/src/modal.rs"],
                         )
                     },
                 )
                 res = cdc.check_dev_assets_and_invariants(root)
                 self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                errs = "\n".join(msg for sev, msg in res.items if sev == cdc.ERROR)
+                self.assertIn("ghost_a", errs)
+                self.assertIn("ghost_b", errs)
                 warns = [msg for sev, msg in res.items if sev == cdc.WARN]
                 self.assertEqual(warns, [], res.items)
 
@@ -1726,6 +1729,44 @@ fn db_bad_01_without_attr() {}
                 )
                 res = cdc.check_dev_assets_and_invariants(root)
                 self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        with self.subTest(case="INV-UQ-09_unclosed_brace_does_not_mask_subsequent_calls"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_unclosed_brace": make_q(
+                            "Malformed foo_bar::{unclosed\nreal_missing_fn()",
+                            path_globs=["crates/demo-crate/src/modal.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.WARN, res.items)
+                warns = "\n".join(msg for sev, msg in res.items if sev == cdc.WARN)
+                self.assertIn("`real_missing_fn()`", warns)
+
+        with self.subTest(case="INV-UQ-10_call_shaped_brace_group_warns_without_masking"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_call_brace": make_q(
+                            "Check Player::{ghost_a(), ghost_b()} and "
+                            "modal.rs::{modal_ghost_a(), modal_ghost_b()}.",
+                            path_globs=["crates/demo-crate/src/modal.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.WARN, res.items)
+                warns = "\n".join(msg for sev, msg in res.items if sev == cdc.WARN)
+                self.assertIn("`ghost_a()`", warns)
+                self.assertIn("`ghost_b()`", warns)
+                self.assertIn("`modal_ghost_a()`", warns)
+                self.assertIn("`modal_ghost_b()`", warns)
 
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:

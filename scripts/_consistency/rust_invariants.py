@@ -1576,7 +1576,11 @@ def _mask_qualified_rust_refs(text: str) -> str:
         end = j
         if j < n and masked[j] == "{":
             brace_end = _skip_rust_balanced(masked, j, "{", "}")
-            if brace_end > j:
+            if (
+                brace_end > j + 1
+                and masked[brace_end - 1] == "}"
+                and _expand_brace_group_items(masked[j + 1 : brace_end - 1])
+            ):
                 end = brace_end
         elif j < n and masked[j] == "<":
             angle_end = _match_rust_angle_bracket(masked, j)
