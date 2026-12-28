@@ -104,7 +104,9 @@ from _consistency.rust_invariants import (  # noqa: E402, F401
     STD_DERIVE_OR_TRAIT_METHODS,
     STD_RUST_PREFIXES,
     check_invariant_rust_identifiers,
+    check_invariant_unqualified_rust_calls,
     extract_rust_invariant_refs,
+    extract_unqualified_rust_calls,
 )
 from _consistency.rust_lex import (  # noqa: E402, F401
     _blank_rust_comments_and_strings,

@@ -1562,6 +1562,125 @@ fn db_bad_01_without_attr() {}
                 res = cdc.check_dev_assets_and_invariants(root)
                 self.assertEqual(res.worst(), cdc.OK, res.items)
 
+        # INV-UQ-01..06: #692 非修飾 `snake_case()` 呼び出し形の WARN 先行検査
+        with self.subTest(case="INV-UQ-01_global_absent_method_warns"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_absent": make_q(
+                            "Must keep presented_pts() in sync.",
+                            path_globs=["crates/demo-crate/src/modal.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.WARN, res.items)
+                joined = "\n".join(msg for sev, msg in res.items if sev == cdc.WARN)
+                self.assertIn("`presented_pts()`", joined)
+                self.assertIn("crates/ 全体に存在しない", joined)
+                self.assertIn("Type::member", joined)
+
+        with self.subTest(case="INV-UQ-02_outside_path_globs_local_var_warns"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_outside": make_q(
+                            "Must keep presented_pts() in sync.",
+                            path_globs=["crates/demo-crate/src/modal.rs"],
+                        )
+                    },
+                    extra_files={
+                        "crates/demo-crate/src/other_session.rs": (
+                            "pub fn calc() -> u64 { let presented_pts = 1; presented_pts }\n"
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.WARN, res.items)
+                joined = "\n".join(msg for sev, msg in res.items if sev == cdc.WARN)
+                self.assertIn("`presented_pts()`", joined)
+                self.assertIn("他ファイルには存在", joined)
+
+        with self.subTest(case="INV-UQ-03_existing_bare_and_dot_calls_ok"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_ok": make_q(
+                            "Call modal_overlay_closable() and self.flush_pending_drag(), "
+                            "allowing items.collect::<Vec<_>>(), from_str(), clone_from(), "
+                            "and #[cfg(test)] test_only_helper().",
+                            path_globs=[
+                                "crates/demo-crate/src/lib.rs",
+                                "crates/demo-crate/src/modal.rs",
+                            ],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.OK, res.items)
+
+        with self.subTest(case="INV-UQ-04_unqualified_test_only_without_cfg_warns"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_test_only": make_q(
+                            "Avoid test_only_helper() in production.",
+                            path_globs=["crates/demo-crate/src/lib.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.WARN, res.items)
+                joined = "\n".join(msg for sev, msg in res.items if sev == cdc.WARN)
+                self.assertIn("`test_only_helper()`", joined)
+
+        with self.subTest(case="INV-UQ-05_qualified_paths_not_double_warned"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_qualified": make_q(
+                            "Check Player::ghost_method(), modal.rs::ghost_fn(), "
+                            "crate::missing_mod::{ghost_a(), ghost_b()}, and foo_mod::missing_call().",
+                            path_globs=["crates/demo-crate/src/modal.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                warns = [msg for sev, msg in res.items if sev == cdc.WARN]
+                self.assertEqual(warns, [], res.items)
+
+        with self.subTest(case="INV-UQ-06_nested_self_and_other_receiver"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_nested": make_q(
+                            "Check outer_missing(inner_missing()), self.dot_missing(), "
+                            "and other.ext_missing() / myself.ext_missing().",
+                            path_globs=["crates/demo-crate/src/modal.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.WARN, res.items)
+                joined = "\n".join(msg for sev, msg in res.items if sev == cdc.WARN)
+                self.assertIn("`outer_missing()`", joined)
+                self.assertIn("`inner_missing()`", joined)
+                self.assertIn("`dot_missing()`", joined)
+                self.assertNotIn("`ext_missing()`", joined)
+
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:
             _write_text(
@@ -2675,6 +2794,14 @@ pub const ENCRYPTED_LOCAL_SETTINGS: &[&str] = &["alpha.key"];
         self.assertIs(
             cdc.check_invariant_rust_identifiers,
             rust_invariants.check_invariant_rust_identifiers,
+        )
+        self.assertIs(
+            cdc.extract_unqualified_rust_calls,
+            rust_invariants.extract_unqualified_rust_calls,
+        )
+        self.assertIs(
+            cdc.check_invariant_unqualified_rust_calls,
+            rust_invariants.check_invariant_unqualified_rust_calls,
         )
 
 

@@ -1,4 +1,11 @@
-"""C-08 (dev-assets) 補助: .agents/invariants.json 内の Rust 識別子実在・型メンバー結合検査。"""
+"""C-08 (dev-assets) 補助: .agents/invariants.json 内の Rust 識別子実在・型メンバー結合検査。
+
+運用規約:
+    .agents/invariants.json の対象・許容リスト・EXCEPT 句に記載する Rust 関数・メソッド名は
+    原則として `Type::member` または `file.rs::Symbol` で修飾し、C-08 の ERROR 検査網へ載せる。
+    非修飾の `snake_case()`（および `self.snake_case()`）呼び出し形は WARN 先行で補助検出し、
+    他レシーバの `.method()` や自然文中の bare 識別子、ローカル変数名は誤検知回避のため対象外とする（既知の設計限界）。
+"""
 
 from __future__ import annotations
 
@@ -1523,3 +1530,127 @@ def check_invariant_rust_identifiers(
             _check_path_segments(q_name, ref.raw, ref.segments, scope, add_error)
 
     return checked, errors
+
+
+_UNQUALIFIED_RUST_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\("
+)
+_SELF_RECEIVER_RE = re.compile(r"(?<![A-Za-z0-9_])self\.$")
+
+
+def _mask_qualified_rust_refs(text: str) -> str:
+    """`file.rs::...` と `::` 修飾パス（波括弧・ジェネリクス含む）を等長空白でマスクする。"""
+    chars = list(text)
+    cursor = 0
+    for m in _FILE_PREFIX_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        mask_end, file_items, _ = _consume_file_symbol_suffix(
+            text, m.end(), m.group(1)
+        )
+        if not file_items:
+            continue
+        for idx in range(m.start(), mask_end):
+            if chars[idx] != "\n":
+                chars[idx] = " "
+        cursor = mask_end
+
+    masked = "".join(chars)
+    out = list(masked)
+    n = len(masked)
+    i = 0
+    while i < n - 1:
+        if masked[i] != ":" or masked[i + 1] != ":":
+            i += 1
+            continue
+        j = i + 2
+        end = j
+        if j < n and masked[j] == "{":
+            brace_end = _skip_rust_balanced(masked, j, "{", "}")
+            if brace_end > j:
+                end = brace_end
+        elif j < n and masked[j] == "<":
+            angle_end = _match_rust_angle_bracket(masked, j)
+            if angle_end is not None and "\n" not in masked[j:angle_end]:
+                end = angle_end
+        else:
+            ident_m = _IDENT_AT_RE.match(masked, j)
+            if ident_m is not None:
+                end = ident_m.end()
+        for idx in range(i, end):
+            if out[idx] != "\n":
+                out[idx] = " "
+        i = end
+    return "".join(out)
+
+
+def extract_unqualified_rust_calls(text: str) -> list[tuple[str, bool]]:
+    """非修飾の `snake_case()`（および `self.snake_case()`）呼び出し形を `(名前, cfg_test)` で抽出する。"""
+    masked = _mask_qualified_rust_refs(text)
+    calls: list[tuple[str, bool]] = []
+    for m in _UNQUALIFIED_RUST_CALL_RE.finditer(masked):
+        start = m.start()
+        # `a.as_any()` 等の任意レシーバ呼び出しは外部・トレイトメソッドの誤検知を避けるため除外し、
+        # `self.foo_bar()` のみ対象に含める。
+        if start > 0 and masked[start - 1] == ".":
+            if _SELF_RECEIVER_RE.search(masked[:start]) is None:
+                continue
+        calls.append((m.group(1), _is_cfg_test_qualified(text, start)))
+    return calls
+
+
+def check_invariant_unqualified_rust_calls(
+    q_name: str,
+    texts: list[str],
+    index: RustSymbolIndex,
+    target_files: frozenset[str],
+) -> list[str]:
+    """`path_globs` 配下の Rust 実装に照らし、非修飾 `snake_case()` の不在候補 WARN を返す。"""
+    if not target_files:
+        return []
+    warnings: list[str] = []
+    seen_warnings: set[str] = set()
+    prod_local: set[str] = set()
+    for fp in target_files:
+        prod_local.update(index.prod_scope.file_idents.get(fp, ()))
+    all_local: set[str] | None = None
+
+    def add_warn(msg: str) -> None:
+        if msg not in seen_warnings:
+            seen_warnings.add(msg)
+            warnings.append(msg)
+
+    for text in texts:
+        if not text:
+            continue
+        for name, cfg_test in extract_unqualified_rust_calls(text):
+            if name in STD_DERIVE_OR_TRAIT_METHODS:
+                continue
+            if cfg_test:
+                scope = index.all_scope()
+                if all_local is None:
+                    all_local = set()
+                    for fp in target_files:
+                        all_local.update(scope.file_idents.get(fp, ()))
+                local_idents = all_local
+                target_label = "path_globs 配下の Rust 実装（テスト込み）"
+            else:
+                scope = index.prod_scope
+                local_idents = prod_local
+                target_label = "path_globs 配下の非テスト Rust 実装"
+
+            if name in local_idents:
+                continue
+            if name not in scope.idents:
+                add_warn(
+                    f".agents/invariants.json: `{q_name}` の非修飾呼び出し `{name}()` が"
+                    f" {target_label}および crates/ 全体に存在しない"
+                    "（Type::member または file.rs::Symbol へ修飾してください）"
+                )
+            else:
+                add_warn(
+                    f".agents/invariants.json: `{q_name}` の非修飾呼び出し `{name}()` が"
+                    f" {target_label}に存在しない"
+                    "（他ファイルには存在。Type::member または file.rs::Symbol へ修飾してください）"
+                )
+    return warnings

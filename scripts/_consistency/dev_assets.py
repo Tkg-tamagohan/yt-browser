@@ -9,7 +9,11 @@ from pathlib import Path, PurePosixPath
 
 from .docs_and_syntax import SKIP_DIR_NAMES
 from .model import ERROR, Findings, ROOT, extract_section, names_in_cell, read_text
-from .rust_invariants import RustSymbolIndex, check_invariant_rust_identifiers
+from .rust_invariants import (
+    RustSymbolIndex,
+    check_invariant_rust_identifiers,
+    check_invariant_unqualified_rust_calls,
+)
 
 _SKILL_PATH_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])((?:scripts|docs|crates|extension|installer)[/\\][A-Za-z0-9_.*\\/-]+)"
@@ -548,6 +552,7 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                         f.error(f".agents/invariants.json: `{q_name}` に path_globs が無い")
                         continue
                     matched_rs = False
+                    matched_rs_paths: set[str] = set()
                     for pattern in globs:
                         if not isinstance(pattern, str) or not pattern:
                             f.error(f".agents/invariants.json: `{q_name}` に不正な path_globs 要素がある")
@@ -557,21 +562,34 @@ def check_dev_assets_and_invariants(root: Path = ROOT) -> Findings:
                             f.error(
                                 f".agents/invariants.json: `{q_name}` の path_globs `{pattern}` に一致する実ファイルが無い"
                             )
-                        elif any(p.suffix == ".rs" for p in matched_files):
-                            matched_rs = True
+                        else:
+                            for p in matched_files:
+                                if p.suffix == ".rs":
+                                    matched_rs = True
+                                    matched_rs_paths.add(p.relative_to(root).as_posix())
 
                     if matched_rs:
                         if rust_index is None:
                             rust_index = RustSymbolIndex.from_root(root)
                         checked_rust_invariants += 1
+                        invariant_texts = [instructions_str, true_desc_str, false_desc_str]
                         ref_count, ident_errors = check_invariant_rust_identifiers(
                             q_name,
-                            [instructions_str, true_desc_str, false_desc_str],
+                            invariant_texts,
                             rust_index,
                         )
                         checked_rust_refs += ref_count
                         for ident_err in ident_errors:
                             f.error(ident_err)
+                        # 非修飾 snake_case() は誤検知率確認のため WARN 先行で補助検出する
+                        # （Rust メソッド名は原則 Type::member または file.rs::Symbol で修飾する）
+                        for uq_warn in check_invariant_unqualified_rust_calls(
+                            q_name,
+                            invariant_texts,
+                            rust_index,
+                            frozenset(matched_rs_paths),
+                        ):
+                            f.warn(uq_warn)
 
     # 4. AGENTS.md の肥大化・単一箇条書き長・禁止定型文チェック
     agents_md = root / "AGENTS.md"
