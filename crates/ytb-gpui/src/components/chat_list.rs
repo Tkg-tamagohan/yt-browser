@@ -1,13 +1,13 @@
 //! チャットメッセージ一覧の共有仮想描画コンポーネント（`src/lib/ChatList.svelte` 準拠）。
 //!
-//! 埋め込みパネル（`show_author = true`, `show_badges = true`, `fill_height = false`［最大高 320px］）と
+//! 埋め込みパネル（`show_author = true`, `show_badges = true`, `fill_height = false`［非空時は高さ 320px 固定］）と
 //! 独立ポップアップ窓（`show_author` は設定連動, `show_badges = false`, `fill_height = true`）で共用する。
 //! メッセージ折り返しによる可変高を扱うため、GPUI の `list()`（`ListAlignment::Top` +
 //! `FollowMode::Tail`）で可視範囲のみを構築する。
 
 use gpui::{
     div, list, prelude::*, px, AnyElement, App, Entity, FollowMode, FontWeight, IntoElement,
-    ListAlignment, ListSizingBehavior, ListState, SharedString, Window,
+    ListAlignment, ListState, SharedString, Window,
 };
 use ytb_core::model::ChatKind;
 
@@ -313,14 +313,13 @@ pub fn render_chat_list(
         return wrap(empty.into_any_element(), cx);
     }
 
-    let list_el = list(list_state.clone(), render_item).w_full();
-    let list_el = if fill_height {
-        list_el.flex_1().min_h_0()
-    } else {
-        list_el
-            .with_sizing_behavior(ListSizingBehavior::Infer)
-            .max_h(px(CHAT_EMBEDDED_MAX_HEIGHT_PX))
-    };
+    // `gpui 0.3.0` の `ListSizingBehavior::Infer` は `available_width = None`（`MaxContent`）で計測するため、
+    // 折り返し行の高さが過小評価され `FollowMode::Tail` 初回も `overdraw`（200px）付近で頭打ちになる。
+    // 既定の `ListSizingBehavior::Auto` と明示高さ（埋め込み非空時 320px）で常に実幅計測させる。
+    let list_el = list(list_state.clone(), render_item)
+        .w_full()
+        .flex_1()
+        .min_h_0();
 
     let container = div()
         .id(opts.id)
@@ -332,7 +331,7 @@ pub fn render_chat_list(
     let container = if fill_height {
         container.flex_1().min_h_0()
     } else {
-        container.max_h(px(CHAT_EMBEDDED_MAX_HEIGHT_PX))
+        container.h(px(CHAT_EMBEDDED_MAX_HEIGHT_PX))
     };
 
     wrap(container.into_any_element(), cx)
@@ -438,6 +437,45 @@ mod tests {
         // リセット時は 0 件に戻り、Tail 追従が再有効化される
         reset_chat_list_state(&state);
         assert_eq!(state.item_count(), 0);
+        assert!(state.is_following_tail());
+
+        // 初回バーストで cap を超える場合（prev_len=0, appended=5, evicted_front=2, new_len=3）
+        let mut burst_buf = ChatBufferState::new();
+        assert!(enqueue_chat_events(
+            &mut burst_buf,
+            &[
+                sample_event("b1", "1"),
+                sample_event("b2", "2"),
+                sample_event("b3", "3"),
+                sample_event("b4", "4"),
+                sample_event("b5", "5"),
+            ],
+        ));
+        let d_burst = compact_chat_buffer_with_delta(&mut burst_buf, 3);
+        assert_eq!(d_burst.prev_len, 0);
+        assert_eq!(d_burst.appended, 5);
+        assert_eq!(d_burst.evicted_front, 2);
+        assert_eq!(d_burst.new_len, 3);
+        sync_chat_list_state(&state, &d_burst);
+        assert_eq!(state.item_count(), 3);
+        assert!(state.is_following_tail());
+
+        // 追加・切り落とし無しで削除のみが到達する場合
+        let del_only = ChatEvent {
+            kind: ChatKind::Deleted,
+            item_id: "del:b4".to_string(),
+            message: "b4".to_string(),
+            ..sample_event("b4", "")
+        };
+        assert!(enqueue_chat_events(&mut burst_buf, &[del_only]));
+        let d_del = compact_chat_buffer_with_delta(&mut burst_buf, 3);
+        assert_eq!(d_del.prev_len, 3);
+        assert_eq!(d_del.deleted_indices, vec![1]);
+        assert_eq!(d_del.appended, 0);
+        assert_eq!(d_del.evicted_front, 0);
+        assert_eq!(d_del.new_len, 3);
+        sync_chat_list_state(&state, &d_del);
+        assert_eq!(state.item_count(), 3);
         assert!(state.is_following_tail());
     }
 }

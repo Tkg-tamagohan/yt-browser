@@ -199,10 +199,10 @@ impl Render for EmbeddedChatView {
                 let Some(entity) = view_weak.upgrade() else {
                     return div().into_any_element();
                 };
-                let Some(item) = entity.read(cx).buffer.items.get(ix).cloned() else {
+                let Some(item) = entity.read(cx).buffer.items.get(ix) else {
                     return div().into_any_element();
                 };
-                render_chat_item(&item, &row_opts, theme, lang)
+                render_chat_item(item, &row_opts, theme, lang)
             },
             cx,
         ));

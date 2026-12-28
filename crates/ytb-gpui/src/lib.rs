@@ -1326,21 +1326,42 @@ mod tests {
         assert!(should_enable_stderr_layer_with(false, false, None, true));
     }
 
-    /// GPUI-02: 日次ローテーションログアペンダーが `MAX_LOG_FILES` 上限付きで初期化できること。
+    /// GPUI-02: 日次ローテーションログアペンダーが `MAX_LOG_FILES` を超える旧ログを剪定し、
+    /// 無関係なファイルは保持すること。
     #[test]
     fn gpui_02_rolling_log_appender_accepts_max_log_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         const { assert!(MAX_LOG_FILES > 0 && MAX_LOG_FILES <= 14) };
+        let old_count = MAX_LOG_FILES + 4;
+        for day in 1..=old_count {
+            let p = dir.path().join(format!("yt-browser.log.2026-11-{day:02}"));
+            std::fs::write(&p, format!("old log {day}\n")).expect("seed old log");
+        }
+        let unrelated = dir.path().join("keep-me.log");
+        std::fs::write(&unrelated, "keep\n").expect("seed unrelated");
+
         let appender = build_rolling_log_appender(dir.path()).expect("rolling appender");
         drop(appender);
-        let entries: Vec<_> = std::fs::read_dir(dir.path())
+
+        let matching: Vec<_> = std::fs::read_dir(dir.path())
             .expect("read_dir")
             .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("yt-browser.log.")
+            })
             .collect();
         assert!(
-            entries.len() <= MAX_LOG_FILES,
-            "initial log files must stay within MAX_LOG_FILES={MAX_LOG_FILES}, got {}",
-            entries.len()
+            matching.len() <= MAX_LOG_FILES,
+            "old log files must be pruned to <= MAX_LOG_FILES={MAX_LOG_FILES}, got {}",
+            matching.len()
         );
+        assert!(
+            matching.len() < old_count,
+            "expected pruning of seeded {old_count} log files, got {}",
+            matching.len()
+        );
+        assert!(unrelated.exists(), "unrelated log file must not be deleted");
     }
 }

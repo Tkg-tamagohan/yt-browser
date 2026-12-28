@@ -136,6 +136,21 @@ fn notify_scroll_targets(
     scrollbar.update(cx, |_, cx| cx.notify());
 }
 
+/// 非スクロール／極小領域化時にドラッグ・ホバーを解除し、`ListState` の高さ凍結も解放する。
+pub(super) fn reset_scrollbar_on_unavailable(
+    state: &mut ScrollbarState,
+    source: &ScrollbarSource,
+    dragging: bool,
+    hovered: bool,
+) {
+    if dragging {
+        source.scrollbar_drag_ended();
+    }
+    if dragging || hovered {
+        state.reset_interaction();
+    }
+}
+
 /// ホバー展開型の垂直スクロールバーオーバーレイ要素を構築する。
 ///
 /// 親コンテナは `.relative()` とし、必ず「先にスクロール本体、後に本オーバーレイ」の順で配置する。
@@ -185,8 +200,14 @@ pub fn vertical_scrollbar_overlay(
             let Some(geom) = geom_opt else {
                 // リサイズ・DPI 変更・コンテンツ減少等で非スクロール／極小領域になったらドラッグとホバーを安全解除する
                 if dragging_grab.is_some() || hovered {
+                    let dragging = dragging_grab.is_some();
                     state_paint.update(cx, |s, _| {
-                        s.state.reset_interaction();
+                        reset_scrollbar_on_unavailable(
+                            &mut s.state,
+                            &source_paint,
+                            dragging,
+                            hovered,
+                        );
                     });
                 }
                 return;
