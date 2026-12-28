@@ -130,6 +130,8 @@ pub struct PlaylistTabState {
     pub pl_loading_more_target: Option<(GenerationToken, i64)>,
     pub pl_tail_dirty: bool,
     pub items_removed_during_load: HashSet<String>,
+    /// サービス絞り込み適用中（`items` が部分集合のため並替・一括操作を抑止する、#703）。
+    pub items_service_filtered: bool,
     pub creating: bool,
     pub importing: bool,
     pub renaming_id: Option<i64>,
@@ -252,14 +254,16 @@ impl PlaylistTabState {
     }
 
     pub fn can_bulk_op(&self, playlist_id: i64) -> bool {
-        self.selected_id == Some(playlist_id)
+        !self.items_service_filtered
+            && self.selected_id == Some(playlist_id)
             && !self.sort_busy
             && !self.play_queue_busy.is_active()
             && self.syncing_id != Some(playlist_id)
     }
 
     pub fn can_move_item(&self, index: usize, dir: isize) -> bool {
-        if self.reorder_busy
+        if self.items_service_filtered
+            || self.reorder_busy
             || self.sort_busy
             || self.play_queue_busy.is_active()
             || (self.syncing_id.is_some() && self.syncing_id == self.selected_id)

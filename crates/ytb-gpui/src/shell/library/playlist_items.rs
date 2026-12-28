@@ -14,7 +14,9 @@ use crate::components::video_context_menu::{
 use crate::i18n::{t, t_fmt};
 use crate::logic::async_guard::InFlightPermit;
 use crate::logic::feed::DEFAULT_PREFETCH_VISIBLE_COUNT;
-use crate::logic::library::{find_playlist_name, normalize_library_search_query, LibraryTab};
+use crate::logic::library::{
+    find_playlist_name, normalize_library_search_query, LibraryServiceFilter, LibraryTab,
+};
 use crate::logic::playlist::{
     video_ref_from_playlist_entry, BulkPlaylistOp, PLAYLIST_ITEMS_PAGE_LIMIT,
 };
@@ -63,14 +65,25 @@ impl ShellView {
             self.library_refresh_search_now(cx);
         }
         if self.library.session.playlist.selected_id == Some(playlist_id) {
+            let svc = self.library.session.service_filter;
+            let service_param = svc.as_db_filter().map(str::to_string);
+            self.library.session.playlist.items_service_filtered = svc != LibraryServiceFilter::All;
+            self.library.session.playlist_loaded_service = Some(svc);
             let req = self.library.session.playlist.items_req.issue();
             let db = self.db.clone();
             let rt = self.rt_handle.clone();
             cx.spawn(async move |this, cx| {
                 let res = rt
-                    .spawn(
-                        async move { workflow::playlist::playlist_items(playlist_id, &db).await },
-                    )
+                    .spawn(async move {
+                        workflow::playlist::playlist_items_page_for_service(
+                            playlist_id,
+                            None,
+                            None,
+                            service_param,
+                            &db,
+                        )
+                        .await
+                    })
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     if let Ok(Ok(items)) = res {
@@ -96,6 +109,10 @@ impl ShellView {
         reset_scroll: bool,
         cx: &mut Context<Self>,
     ) {
+        let svc = self.library.session.service_filter;
+        let service_param = svc.as_db_filter().map(str::to_string);
+        self.library.session.playlist.items_service_filtered = svc != LibraryServiceFilter::All;
+        self.library.session.playlist_loaded_service = Some(svc);
         let req = self.library.session.playlist.select_playlist(playlist_id);
         if reset_scroll {
             self.library.reset_playlist_items_scroll();
@@ -109,10 +126,11 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::playlist::playlist_items_page(
+                    workflow::playlist::playlist_items_page_for_service(
                         playlist_id,
                         None,
                         Some(PLAYLIST_ITEMS_PAGE_LIMIT),
+                        service_param,
                         &db,
                     )
                     .await
@@ -164,6 +182,12 @@ impl ShellView {
         let Some((req, tail_pos)) = self.library.session.playlist.begin_load_more(pl_id) else {
             return;
         };
+        let service_param = self
+            .library
+            .session
+            .service_filter
+            .as_db_filter()
+            .map(str::to_string);
         cx.notify();
 
         let db = self.db.clone();
@@ -171,10 +195,11 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::playlist::playlist_items_page(
+                    workflow::playlist::playlist_items_page_for_service(
                         pl_id,
                         tail_pos,
                         Some(PLAYLIST_ITEMS_PAGE_LIMIT),
+                        service_param,
                         &db,
                     )
                     .await
@@ -271,6 +296,16 @@ impl ShellView {
         };
 
         // 未取得の末尾があれば先に全件取得してから playlist_reorder を呼ぶ（ensure_all_items_loaded）
+        if self.library.session.service_filter != LibraryServiceFilter::All {
+            // 並替中にサービス絞り込みへ切り替わった場合は部分集合での上書きを中止する（#703）
+            self.library.session.playlist.sort_pending_after_reorder = None;
+            self.library.session.playlist.reorder_busy = false;
+            self.library.session.playlist.reorder_again = false;
+            self.library.session.playlist.sort_busy = false;
+            cx.notify();
+            return;
+        }
+
         if let Some((all_req, tail_pos)) =
             self.library.session.playlist.begin_ensure_all_items(pl_id)
         {
@@ -437,12 +472,25 @@ impl ShellView {
     }
 
     fn refetch_full_playlist_items(&mut self, pl_id: i64, cx: &mut Context<Self>) {
+        let svc = self.library.session.service_filter;
+        let service_param = svc.as_db_filter().map(str::to_string);
+        self.library.session.playlist.items_service_filtered = svc != LibraryServiceFilter::All;
+        self.library.session.playlist_loaded_service = Some(svc);
         let req = self.library.session.playlist.items_req.issue();
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { workflow::playlist::playlist_items(pl_id, &db).await })
+                .spawn(async move {
+                    workflow::playlist::playlist_items_page_for_service(
+                        pl_id,
+                        None,
+                        None,
+                        service_param,
+                        &db,
+                    )
+                    .await
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Ok(Ok(items)) = res {
@@ -584,6 +632,63 @@ impl ShellView {
         };
         cx.notify();
 
+        // サービス絞り込み中は表示項目が部分集合のため、キュー再生時はフィルタ済み一覧を上書きせず
+        // DB から未フィルタ全件を取得して対象動画位置から再生を開始する（#703）。
+        if self.library.session.service_filter != LibraryServiceFilter::All {
+            let Some(target_vid) = self
+                .library
+                .session
+                .playlist
+                .items
+                .get(index)
+                .map(|i| i.video_id.clone())
+            else {
+                permit.release();
+                cx.notify();
+                return;
+            };
+            let db = self.db.clone();
+            let rt = self.rt_handle.clone();
+            cx.spawn(async move |this, cx| {
+                let res = rt
+                    .spawn(async move { workflow::playlist::playlist_items(pl_id, &db).await })
+                    .await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(Ok(full_items)) => {
+                        let start_idx = full_items
+                            .iter()
+                            .position(|i| i.video_id == target_vid)
+                            .unwrap_or(0);
+                        view.launch_playlist_queue_from_items(
+                            pl_id, full_items, start_idx, permit, cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        permit.release();
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        permit.release();
+                        let msg = e.to_string();
+                        view.push_toast(
+                            t_fmt(view.lang, "library.failed", &[("message", &msg)]),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
         if let Some((all_req, tail_pos)) =
             self.library.session.playlist.begin_ensure_all_items(pl_id)
         {
@@ -644,12 +749,23 @@ impl ShellView {
         permit: InFlightPermit<()>,
         cx: &mut Context<Self>,
     ) {
+        let items = self.library.session.playlist.items.clone();
+        self.launch_playlist_queue_from_items(pl_id, items, index, permit, cx);
+    }
+
+    fn launch_playlist_queue_from_items(
+        &mut self,
+        pl_id: i64,
+        items: Vec<PlaylistEntry>,
+        index: usize,
+        permit: InFlightPermit<()>,
+        cx: &mut Context<Self>,
+    ) {
         if self.library.session.playlist.selected_id != Some(pl_id) {
             permit.release();
             cx.notify();
             return;
         }
-        let items = self.library.session.playlist.items.clone();
         let Some(target) = items.get(index) else {
             permit.release();
             cx.notify();

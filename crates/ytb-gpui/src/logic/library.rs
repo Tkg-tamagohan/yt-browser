@@ -43,6 +43,15 @@ impl LibraryServiceFilter {
         }
     }
 
+    /// DB クエリ側サービス絞り込み引数へ変換する（#703 案 B）。
+    pub const fn as_db_filter(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::YouTube => Some("youtube"),
+            Self::Twitch => Some("twitch"),
+        }
+    }
+
     pub fn matches_video_id(self, video_id: &str) -> bool {
         let kind = ytb_core::model::service_kind_for_media_id(video_id);
         match self {

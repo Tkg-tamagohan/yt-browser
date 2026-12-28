@@ -222,11 +222,27 @@ pub async fn playlist_items_page(
     limit: Option<u32>,
     db: &Db,
 ) -> Result<Vec<PlaylistEntry>, WorkflowError> {
+    playlist_items_page_for_service(playlist_id, after_position, limit, None, db).await
+}
+
+/// サービス絞り込み付きのプレイリスト項目一覧取得（#703 案 B）。
+pub async fn playlist_items_page_for_service(
+    playlist_id: i64,
+    after_position: Option<i64>,
+    limit: Option<u32>,
+    service: Option<String>,
+    db: &Db,
+) -> Result<Vec<PlaylistEntry>, WorkflowError> {
     if playlist_id <= 0 {
         return Err(WorkflowError::invalid_input("playlist_id が不正です"));
     }
     run_db(db, move |db| {
-        Ok(db.playlist_items_page(playlist_id, after_position, limit)?)
+        Ok(db.playlist_items_page_for_service(
+            playlist_id,
+            after_position,
+            limit,
+            service.as_deref(),
+        )?)
     })
     .await
 }

@@ -147,13 +147,19 @@ impl ShellView {
         }
         match tab {
             LibraryTab::History => {
-                self.library.session.history_prefetch_guard.clear();
-                self.ensure_library_thumbnails_around(
-                    LibraryTab::History,
-                    0,
-                    DEFAULT_PREFETCH_VISIBLE_COUNT,
-                    cx,
-                );
+                if self.library.session.history_loaded_service
+                    != Some(self.library.session.service_filter)
+                {
+                    self.library_load_history_initial(cx);
+                } else {
+                    self.library.session.history_prefetch_guard.clear();
+                    self.ensure_library_thumbnails_around(
+                        LibraryTab::History,
+                        0,
+                        DEFAULT_PREFETCH_VISIBLE_COUNT,
+                        cx,
+                    );
+                }
             }
             LibraryTab::Favorites => {
                 self.library.session.favorites_prefetch_guard.clear();
@@ -187,13 +193,21 @@ impl ShellView {
                 self.library_load_stats(cx);
             }
             LibraryTab::Playlists => {
-                self.library.session.playlist.prefetch_guard.clear();
-                self.ensure_library_thumbnails_around(
-                    LibraryTab::Playlists,
-                    0,
-                    DEFAULT_PREFETCH_VISIBLE_COUNT,
-                    cx,
-                );
+                if self.library.session.playlist_loaded_service
+                    != Some(self.library.session.service_filter)
+                {
+                    if let Some(pl_id) = self.library.session.playlist.selected_id {
+                        self.library_load_playlist_items_initial(pl_id, true, cx);
+                    }
+                } else {
+                    self.library.session.playlist.prefetch_guard.clear();
+                    self.ensure_library_thumbnails_around(
+                        LibraryTab::Playlists,
+                        0,
+                        DEFAULT_PREFETCH_VISIBLE_COUNT,
+                        cx,
+                    );
+                }
             }
         }
         cx.notify();
@@ -1089,18 +1103,28 @@ impl ShellView {
                 }),
                 on_select_service: Rc::new(move |svc, _, cx| {
                     e_svc.update(cx, |this, cx| {
-                        if this.library.session.service_filter != svc {
-                            this.library.session.service_filter = svc;
-                            this.library.session.reset_prefetch_buckets();
+                        if this.library.session.set_service_filter(svc) {
                             this.prune_shortcut_selection();
                             this.close_video_context_menu(cx);
                             let active = this.library.session.active_tab;
-                            this.ensure_library_thumbnails_around(
-                                active,
-                                0,
-                                DEFAULT_PREFETCH_VISIBLE_COUNT,
-                                cx,
-                            );
+                            match active {
+                                LibraryTab::History => {
+                                    this.library_load_history_initial(cx);
+                                }
+                                LibraryTab::Playlists => {
+                                    if let Some(pl_id) = this.library.session.playlist.selected_id {
+                                        this.library_load_playlist_items_initial(pl_id, true, cx);
+                                    }
+                                }
+                                _ => {
+                                    this.ensure_library_thumbnails_around(
+                                        active,
+                                        0,
+                                        DEFAULT_PREFETCH_VISIBLE_COUNT,
+                                        cx,
+                                    );
+                                }
+                            }
                             cx.notify();
                         }
                     });

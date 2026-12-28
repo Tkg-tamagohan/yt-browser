@@ -869,6 +869,11 @@ impl ShellView {
                             .session
                             .playlist
                             .sync_reload_page_limit(added_count);
+                        let svc = view.library.session.service_filter;
+                        let service_param = svc.as_db_filter().map(str::to_string);
+                        view.library.session.playlist.items_service_filtered =
+                            svc != crate::logic::library::LibraryServiceFilter::All;
+                        view.library.session.playlist_loaded_service = Some(svc);
                         let req = view.library.session.playlist.items_req.issue();
                         view.library.session.playlist.sync_reloading = true;
                         let db_reload = view.db.clone();
@@ -876,8 +881,12 @@ impl ShellView {
                         cx.spawn(async move |this2, cx2| {
                             let reload_res = rt_reload
                                 .spawn(async move {
-                                    workflow::playlist::playlist_items_page(
-                                        pl_id, None, page_limit, &db_reload,
+                                    workflow::playlist::playlist_items_page_for_service(
+                                        pl_id,
+                                        None,
+                                        page_limit,
+                                        service_param,
+                                        &db_reload,
                                     )
                                     .await
                                 })

@@ -37,6 +37,8 @@ pub struct LibrarySessionState {
     pub history_loading_more: bool,
     pub history_query: String,
     pub history_req: RequestGeneration,
+    /// 直近に DB から読み込んだ履歴一覧のサービス絞り込み条件（`None` は未読込／失効済み、#703）。
+    pub history_loaded_service: Option<LibraryServiceFilter>,
     /// 履歴削除・Undo 復元の同一 `video_id` 相互排他用インフライト集合。
     pub history_in_flight: InFlightTracker<String>,
     /// 追加読み込み進行中に削除された `video_id`（遅延到着した次ページ応答への再混入防止）。
@@ -64,6 +66,8 @@ pub struct LibrarySessionState {
 
     // プレイリストタブ
     pub playlist: PlaylistTabState,
+    /// 直近に DB から読み込んだプレイリスト項目のサービス絞り込み条件（`None` は未読込／失効済み、#703）。
+    pub playlist_loaded_service: Option<LibraryServiceFilter>,
 
     // 視聴統計タブ
     pub stats: Option<HistoryStats>,
@@ -91,6 +95,7 @@ impl LibrarySessionState {
             history_loading_more: false,
             history_query: String::new(),
             history_req: RequestGeneration::new(),
+            history_loaded_service: None,
             history_in_flight: InFlightTracker::new(),
             history_removed_during_load: HashSet::new(),
             history_prefetch_guard: PrefetchGuard::default(),
@@ -108,6 +113,7 @@ impl LibrarySessionState {
             search_req: RequestGeneration::new(),
             search_prefetch_guard: PrefetchGuard::default(),
             playlist: PlaylistTabState::default(),
+            playlist_loaded_service: None,
             stats: None,
             stats_loading: false,
             stats_req: RequestGeneration::new(),
@@ -399,6 +405,31 @@ impl LibrarySessionState {
         self.watch_later_prefetch_guard.clear();
         self.search_prefetch_guard.clear();
         self.playlist.prefetch_guard.clear();
+    }
+
+    /// サービス絞り込みを切り替え、DB 側ページング対象（履歴・プレイリスト項目）の
+    /// 旧世代応答・カーソルを失効させて再読込を要求する（#703 案 B）。
+    pub fn set_service_filter(&mut self, svc: LibraryServiceFilter) -> bool {
+        if self.service_filter == svc {
+            return false;
+        }
+        self.service_filter = svc;
+        self.reset_prefetch_buckets();
+
+        self.history.clear();
+        self.history_cursor = None;
+        self.history_has_more = false;
+        self.history_loading = false;
+        self.history_loading_more = false;
+        self.history_removed_during_load.clear();
+        self.history_req.invalidate();
+        self.history_loaded_service = None;
+
+        self.playlist.items_service_filtered = svc != LibraryServiceFilter::All;
+        self.playlist.items_req.invalidate();
+        self.playlist.clear_selected_items();
+        self.playlist_loaded_service = None;
+        true
     }
 
     /// プレイリスト項目仮想リストの行数（「さらに読み込む」行を含む）。

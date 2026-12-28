@@ -30,9 +30,26 @@ pub async fn history_list(
     limit: Option<u32>,
     db: &Db,
 ) -> Result<HistoryPage, WorkflowError> {
+    history_list_for_service(cursor, query, None, limit, db).await
+}
+
+/// サービス絞り込み付きの `history_list`（#703 案 B）。
+/// `limit` 省略時は `HISTORY_LIST_LIMIT`（500）、上限 `LIBRARY_MAX_LIMIT`（1000）。
+pub async fn history_list_for_service(
+    cursor: Option<HistoryCursor>,
+    query: Option<String>,
+    service: Option<String>,
+    limit: Option<u32>,
+    db: &Db,
+) -> Result<HistoryPage, WorkflowError> {
     let limit = limit.unwrap_or(HISTORY_LIST_LIMIT).min(LIBRARY_MAX_LIMIT);
     run_db(db, move |db| {
-        Ok(db.history_list(cursor.as_ref(), query.as_deref(), limit)?)
+        Ok(db.history_list_for_service(
+            cursor.as_ref(),
+            query.as_deref(),
+            service.as_deref(),
+            limit,
+        )?)
     })
     .await
 }

@@ -538,3 +538,104 @@ fn lp_09_playlist_virtual_row_count() {
     s.playlist.pl_has_more = false;
     assert_eq!(s.playlist_virtual_row_count(), 1);
 }
+
+/// LP-10: `set_service_filter` が旧サービス世代・カーソル・項目を失効させ、
+/// プレイリスト絞り込み中は並替・一括操作を抑止し、解除後に復元することを確認する（#703）。
+#[test]
+fn lp_10_service_filter_invalidates_paging_and_guards_playlist_mutation() {
+    let mut s = LibrarySessionState::new();
+    let old_hist_req = s.begin_history_load();
+    s.history_loaded_service = Some(LibraryServiceFilter::All);
+    s.history_cursor = Some(HistoryCursor {
+        last_watched_at: "2026-01-01 00:00:00".to_string(),
+        rowid: 42,
+    });
+    s.history_has_more = true;
+    s.history_loading_more = true;
+
+    let pl_id = 7;
+    s.playlist.selected_id = Some(pl_id);
+    let old_pl_req = s.playlist.select_playlist(pl_id);
+    s.playlist_loaded_service = Some(LibraryServiceFilter::All);
+    s.playlist.apply_initial_items(
+        old_pl_req,
+        pl_id,
+        vec![
+            PlaylistEntry {
+                video_id: "vid00000001".to_string(),
+                title: "YT1".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                position: 0,
+                published_at: None,
+                import_epoch: Some(1),
+            },
+            PlaylistEntry {
+                video_id: "tw:vod:1001".to_string(),
+                title: "TW1".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                position: 1,
+                published_at: None,
+                import_epoch: Some(1),
+            },
+        ],
+    );
+    assert!(s.playlist.can_move_item(0, 1));
+    assert!(s.playlist.can_bulk_op(pl_id));
+
+    // 同一フィルタへの再選択は無変更
+    assert!(!s.set_service_filter(LibraryServiceFilter::All));
+    assert_eq!(s.playlist.items.len(), 2);
+
+    // Twitch へ切替: 旧世代・カーソル・項目を破棄し、並替・一括操作を抑止する
+    assert!(s.set_service_filter(LibraryServiceFilter::Twitch));
+    assert!(!s.history_req.is_current(old_hist_req));
+    assert!(s.history_loaded_service.is_none());
+    assert!(s.history_cursor.is_none());
+    assert!(!s.history_has_more);
+    assert!(!s.history_loading_more);
+    assert!(!s.playlist.items_req.is_current(old_pl_req));
+    assert!(s.playlist_loaded_service.is_none());
+    assert!(s.playlist.items.is_empty());
+    assert!(s.playlist.items_service_filtered);
+    assert!(!s.playlist.can_bulk_op(pl_id));
+
+    let next_pl_req = s.playlist.select_playlist(pl_id);
+    s.playlist.apply_initial_items(
+        next_pl_req,
+        pl_id,
+        vec![
+            PlaylistEntry {
+                video_id: "tw:vod:1001".to_string(),
+                title: "TW1".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                position: 1,
+                published_at: None,
+                import_epoch: Some(1),
+            },
+            PlaylistEntry {
+                video_id: "tw:live:foo".to_string(),
+                title: "TW2".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                position: 2,
+                published_at: None,
+                import_epoch: Some(1),
+            },
+        ],
+    );
+    assert!(!s.playlist.can_move_item(0, 1));
+    assert!(!s.playlist.can_bulk_op(pl_id));
+
+    // All へ往復しても loaded_service は None となり、再読込必要状態・編集許可状態へ戻る
+    assert!(s.set_service_filter(LibraryServiceFilter::All));
+    assert!(s.playlist_loaded_service.is_none());
+    assert!(!s.playlist.items_service_filtered);
+    assert!(s.playlist.can_bulk_op(pl_id));
+}
