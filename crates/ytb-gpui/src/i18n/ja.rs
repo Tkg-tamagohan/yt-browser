@@ -593,7 +593,7 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.hdr.hwdec", "HW デコード方式"),
     (
         "settings.hdr.hwdec.desc",
-        "no でハードウェアデコードを無効化（CPU 負荷増）。AMD 環境の複数窓でちらつく場合は d3d12va-copy または no を選択",
+        "no でハードウェアデコードを無効化（CPU 負荷増）。AMD 環境の複数窓でちらつく場合は no（ソフトウェアデコード）を選択",
     ),
     (
         "settings.hdr.demuxerMaxBytes",
