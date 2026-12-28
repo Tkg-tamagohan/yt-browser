@@ -465,8 +465,8 @@ impl ShellView {
         let Some(entry) = self.cards.get_mut(&instance_id) else {
             return;
         };
-        let supports_desc = ytb_core::model::MediaId::parse(&video_id)
-            .is_some_and(|m| m.capabilities().supports_video_desc_resolve);
+        let supports_desc =
+            crate::logic::player::resolve_media_panel_guards(&video_id).desc_resolve;
         entry.desc_req = entry.desc_req.saturating_add(1);
         let req = entry.desc_req;
         entry.desc_text = None;

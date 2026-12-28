@@ -46,6 +46,35 @@ pub fn player_card_display_changed(prev: &PlayerState, next: &PlayerState) -> bo
         || prev.is_live != next.is_live
 }
 
+/// プレイヤーカード周辺パネル（チャンネル・概要欄・関連動画・ライブチャット）のガード判定結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaPanelGuards {
+    pub channel_lookup: bool,
+    pub desc_resolve: bool,
+    pub related_resolve: bool,
+    pub live_chat: bool,
+}
+
+/// メディア ID から各パネル機能の起動可否ガードを純粋判定する。
+pub fn resolve_media_panel_guards(video_id: &str) -> MediaPanelGuards {
+    let media_id = ytb_core::model::MediaId::parse(video_id);
+    let caps = media_id.as_ref().map(|m| m.capabilities());
+    MediaPanelGuards {
+        // Twitch は workflow::channel::playing_channel 側で外部 YouTube 解決を抑止し、
+        // ローカル DB の既存 channel_title のみ返すため取得自体は起動する。
+        channel_lookup: media_id.is_some(),
+        desc_resolve: caps.is_some_and(|c| c.supports_video_desc_resolve),
+        related_resolve: caps.is_some_and(|c| c.supports_innertube_related),
+        live_chat: media_id.is_some_and(|m| m.supports_live_chat()),
+    }
+}
+
+/// ライブチャット関連ボタン（埋め込み開閉・ポップアウト）を非活性化すべきか判定する。
+/// 既に開いているパネル／ポップアップがある場合は閉じ操作・前面化を妨げないよう活性のまま保つ。
+pub fn is_chat_button_disabled(video_id: &str, is_open: bool) -> bool {
+    !ytb_core::model::supports_live_chat(video_id) && !is_open
+}
+
 /// Twitch ライブまたは配信中 Twitch VOD などブックマーク不可な再生状態かを返す。
 pub fn is_bookmark_blocked_for_player(video_id: &str, is_live: bool) -> bool {
     ytb_core::model::MediaId::parse(video_id).is_some_and(|id| {
@@ -487,5 +516,64 @@ mod tests {
         assert!(is_bookmark_blocked_for_player("tw:vod:123456789", true));
         assert!(!is_bookmark_blocked_for_player("tw:vod:123456789", false));
         assert!(!is_bookmark_blocked_for_player("jNQXAC9IVRw", true));
+    }
+
+    /// PLAYER-GUARD-01: YouTube / Twitch ライブ・VOD・クリップ / 不正 ID に対するパネルガード判定とチャットボタン非活性制御。
+    #[test]
+    fn player_guard_01_media_panel_guards_and_chat_button_disabled() {
+        assert_eq!(
+            resolve_media_panel_guards("dQw4w9WgXcQ"),
+            MediaPanelGuards {
+                channel_lookup: true,
+                desc_resolve: true,
+                related_resolve: true,
+                live_chat: true,
+            }
+        );
+        assert_eq!(
+            resolve_media_panel_guards("tw:live:shroud"),
+            MediaPanelGuards {
+                channel_lookup: true,
+                desc_resolve: false,
+                related_resolve: false,
+                live_chat: true,
+            }
+        );
+        assert_eq!(
+            resolve_media_panel_guards("tw:vod:123456789"),
+            MediaPanelGuards {
+                channel_lookup: true,
+                desc_resolve: false,
+                related_resolve: false,
+                live_chat: false,
+            }
+        );
+        assert_eq!(
+            resolve_media_panel_guards("tw:clip:FunSlug-1"),
+            MediaPanelGuards {
+                channel_lookup: true,
+                desc_resolve: false,
+                related_resolve: false,
+                live_chat: false,
+            }
+        );
+        assert_eq!(
+            resolve_media_panel_guards("invalid"),
+            MediaPanelGuards {
+                channel_lookup: false,
+                desc_resolve: false,
+                related_resolve: false,
+                live_chat: false,
+            }
+        );
+
+        assert!(!is_chat_button_disabled("dQw4w9WgXcQ", false));
+        assert!(!is_chat_button_disabled("tw:live:shroud", false));
+        assert!(is_chat_button_disabled("tw:vod:123456789", false));
+        assert!(is_chat_button_disabled("tw:clip:FunSlug-1", false));
+        assert!(is_chat_button_disabled("", false));
+        // 既に開いているパネル／ポップアップがある場合は閉じ操作・前面化のため非活性化しない
+        assert!(!is_chat_button_disabled("tw:vod:123456789", true));
+        assert!(!is_chat_button_disabled("tw:clip:FunSlug-1", true));
     }
 }
