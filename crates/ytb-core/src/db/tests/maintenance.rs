@@ -301,6 +301,17 @@ fn try_wal_checkpoint_passive_on_exit_runs_when_unlocked_and_skips_when_contende
     let under_reader = fdb
         .try_wal_checkpoint_passive_on_exit()
         .expect("外部リーダー保持時も PASSIVE はブロックせず完了すること");
-    assert!(under_reader.checkpointed_frames <= under_reader.log_frames);
+    assert!(
+        under_reader.log_frames > 0,
+        "WAL フレームが存在すること: {under_reader:?}"
+    );
+    assert!(
+        under_reader.checkpointed_frames >= 0,
+        "チェックポイント済みフレーム数が非負であること: {under_reader:?}"
+    );
+    assert!(
+        under_reader.checkpointed_frames <= under_reader.log_frames,
+        "チェックポイント済みフレーム数が総フレーム数を超えないこと: {under_reader:?}"
+    );
     drop(reader);
 }
