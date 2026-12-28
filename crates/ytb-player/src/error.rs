@@ -138,7 +138,39 @@ fn find_path_delim(lower: &str) -> Option<(usize, usize)> {
     }
 }
 
-fn earliest_twitch_hls_signed_keep_end(lower: &str) -> Option<usize> {
+fn earliest_delimited_match(
+    lower: &str,
+    prefixes: &[&str],
+    has_kind_segment: bool,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in prefixes {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(prefix) {
+            let pos = search_from + rel;
+            let delim_pos = pos + prefix.len();
+            if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
+                let after_first = delim_pos + sep_len;
+                let keep_end = if has_kind_segment {
+                    let Some((next_off, next_len)) = find_path_delim(&lower[after_first..]) else {
+                        break;
+                    };
+                    after_first + next_off + next_len
+                } else {
+                    after_first
+                };
+                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                    best = Some((pos, keep_end));
+                }
+                break;
+            }
+            search_from = delim_pos;
+        }
+    }
+    best
+}
+
+fn earliest_twitch_hls_signed_match(lower: &str) -> Option<(usize, usize)> {
     const SIGNED_PREFIXES: &[&str] = &[
         "/v1/playlist",
         "/v1%2fplaylist",
@@ -149,36 +181,33 @@ fn earliest_twitch_hls_signed_keep_end(lower: &str) -> Option<usize> {
         "%2fv1/segment",
         "%2fv1%2fsegment",
     ];
-    let mut best: Option<(usize, usize)> = None;
-    for signed_prefix in SIGNED_PREFIXES {
-        let mut search_from = 0;
-        while let Some(rel) = lower[search_from..].find(signed_prefix) {
-            let pos = search_from + rel;
-            let delim_pos = pos + signed_prefix.len();
-            if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
-                let keep_end = delim_pos + sep_len;
-                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
-                    best = Some((pos, keep_end));
-                }
-                break;
-            }
-            search_from = delim_pos;
-        }
+    earliest_delimited_match(lower, SIGNED_PREFIXES, false)
+}
+
+fn split_path_preserving_delims(path: &str) -> Vec<(&str, &str)> {
+    // ASCII 小文字化はバイト長と UTF-8 境界を保持するため添字をそのまま path へ適用できる。
+    let lower = path.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    while let Some((rel_off, sep_len)) = find_path_delim(&lower[cursor..]) {
+        let delim_start = cursor + rel_off;
+        let delim_end = delim_start + sep_len;
+        parts.push((&path[cursor..delim_start], &path[delim_start..delim_end]));
+        cursor = delim_end;
     }
-    best.map(|(_, keep_end)| keep_end)
+    parts.push((&path[cursor..], ""));
+    parts
 }
 
 fn redact_sensitive_path_segments(path: &str, sensitive_keys: &[&str]) -> String {
-    // 汎用 CDN 署名パス（/<key>/<value>）の値を伏せる。
-    let segments: Vec<&str> = path.split('/').collect();
+    // 汎用 CDN 署名パス（/<key>/<value> および %2F 区切り）の値を伏せ、元の区切り表記を保つ。
+    let parts = split_path_preserving_delims(path);
     let mut output = String::with_capacity(path.len());
     let mut index = 0;
-    while index < segments.len() {
-        if index > 0 {
-            output.push('/');
-        }
-        let seg = segments[index];
+    while index < parts.len() {
+        let (seg, delim) = parts[index];
         output.push_str(seg);
+        output.push_str(delim);
         if sensitive_keys.contains(&seg.to_ascii_lowercase().as_str()) {
             // フェイルクローズ連鎖マスク:
             // 直後の非空セグメントはキー名との衝突有無にかかわらず必ず <redacted> へ置換し、
@@ -186,23 +215,18 @@ fn redact_sensitive_path_segments(path: &str, sensitive_keys: &[&str]) -> String
             let mut key_idx = index;
             loop {
                 let mut next_idx = key_idx + 1;
-                while next_idx < segments.len() && segments[next_idx].is_empty() {
+                while next_idx < parts.len() && parts[next_idx].0.is_empty() {
+                    output.push_str(parts[next_idx].1);
                     next_idx += 1;
                 }
-                if next_idx >= segments.len() {
-                    for _ in (key_idx + 1)..segments.len() {
-                        output.push('/');
-                    }
-                    index = segments.len();
+                if next_idx >= parts.len() {
+                    index = parts.len();
                     break;
                 }
-                for _ in (key_idx + 1)..next_idx {
-                    output.push('/');
-                }
-                output.push('/');
                 output.push_str("<redacted>");
+                output.push_str(parts[next_idx].1);
                 let replaced_is_key =
-                    sensitive_keys.contains(&segments[next_idx].to_ascii_lowercase().as_str());
+                    sensitive_keys.contains(&parts[next_idx].0.to_ascii_lowercase().as_str());
                 index = next_idx + 1;
                 if !replaced_is_key {
                     break;
@@ -238,51 +262,34 @@ fn redact_url_path(rest: &str) -> String {
         "session",
         "cookie",
     ];
-    let Some(slash_idx) = rest.find('/') else {
+    // ASCII 小文字化はバイト長と UTF-8 境界を保持するため添字をそのまま rest へ適用できる。
+    let rest_lower = rest.to_ascii_lowercase();
+    let Some((slash_idx, _)) = find_path_delim(&rest_lower) else {
         return rest.to_string();
     };
     let authority = &rest[..slash_idx];
     let path = &rest[slash_idx..];
-    // ASCII 小文字化はバイト長と UTF-8 境界を保持するため添字をそのまま path へ適用できる。
-    let lower = path.to_ascii_lowercase();
+    let lower = &rest_lower[slash_idx..];
 
-    // YouTube HLS/DASH マニフェストは /api/manifest/<種別>/<key>/<val>... に署名を埋め込むため丸ごと伏せる。
-    const MANIFEST_PREFIX: &str = "/api/manifest";
-    let mut manifest_search_from = 0;
-    while let Some(rel) = lower[manifest_search_from..].find(MANIFEST_PREFIX) {
-        let pos = manifest_search_from + rel;
-        let delim_pos = pos + MANIFEST_PREFIX.len();
-        if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
-            let after_kind = delim_pos + sep_len;
-            if let Some((next_off, next_len)) = find_path_delim(&lower[after_kind..]) {
-                let keep_end = after_kind + next_off + next_len;
-                let safe_prefix =
-                    redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
-                return format!("{authority}{safe_prefix}<redacted>");
-            }
-            break;
-        }
-        manifest_search_from = delim_pos;
-    }
-
-    // /videoplayback/... のパス埋め込み形式（クエリ無し HLS 等）も全体を伏せる。
-    const PLAYBACK_PREFIX: &str = "/videoplayback";
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(PLAYBACK_PREFIX) {
-        let pos = search_from + rel;
-        let delim_pos = pos + PLAYBACK_PREFIX.len();
-        if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
-            let keep_end = delim_pos + sep_len;
-            let safe_prefix =
-                redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
-            return format!("{authority}{safe_prefix}<redacted>");
-        }
-        search_from = delim_pos;
-    }
-
-    // Twitch ライブ署名 HLS パス（/v1/playlist/<token>.m3u8・/v1/segment/<token>.ts 等）を
-    // 最前の出現位置で丸ごと伏せ、手前パスの汎用機微キーも同時にマスクする。
-    if let Some(keep_end) = earliest_twitch_hls_signed_keep_end(&lower) {
+    // YouTube HLS/DASH マニフェスト（/api/manifest/<種別>/...）、/videoplayback/...、
+    // Twitch ライブ署名 HLS（/v1/playlist/...・/v1/segment/...）の %2F 混在変種を含め、
+    // 最も手前に現れた署名パスで丸ごと伏せ、手前パスの汎用機微キーも同時にマスクする。
+    const MANIFEST_PREFIXES: &[&str] = &[
+        "/api/manifest",
+        "/api%2fmanifest",
+        "%2fapi/manifest",
+        "%2fapi%2fmanifest",
+    ];
+    const PLAYBACK_PREFIXES: &[&str] = &["/videoplayback", "%2fvideoplayback"];
+    let earliest = [
+        earliest_delimited_match(lower, MANIFEST_PREFIXES, true),
+        earliest_delimited_match(lower, PLAYBACK_PREFIXES, false),
+        earliest_twitch_hls_signed_match(lower),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(pos, _)| pos);
+    if let Some((_, keep_end)) = earliest {
         let safe_prefix = redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
         return format!("{authority}{safe_prefix}<redacted>");
     }
@@ -1100,6 +1107,166 @@ mod tests {
                 "https://example.com/videos/sample.mp4".to_string(),
                 "https://example.com/videos/sample.mp4".to_string(),
                 vec![],
+            ),
+        ];
+
+        for (raw, expected, secrets) in cases {
+            let redacted = redact_manifest_error_text(&raw);
+            for secret in secrets {
+                assert!(
+                    !redacted.contains(secret),
+                    "秘匿値が残存しています ({secret}): {redacted}"
+                );
+            }
+            assert_eq!(redacted, expected, "入力: {raw}");
+        }
+    }
+
+    #[test]
+    fn redact_order_and_enc_01_splits_encoded_delims_orders_families_and_handles_encoded_prefixes()
+    {
+        let pre_secret = ["FAKE_ENC_PRE_", "SECRET_112233"].concat();
+        let chain_secret = ["FAKE_ENC_CHAIN_", "SECRET_445566"].concat();
+        let first_tok = ["FAKE_FIRST_", "TOK_778899"].concat();
+        let second_sig = ["FAKE_SECOND_", "SIG_990011"].concat();
+        let proxy_sig = ["FAKE_PROXY_M_", "SIG_223344"].concat();
+        let playback_sig = ["FAKE_PROXY_P_", "SIG_556677"].concat();
+        let tail_secret = ["FAKE_ENC_TAIL_", "SECRET_889900"].concat();
+
+        let cases = [
+            // (a) %2F / %2f 大文字小文字非依存の分割と連鎖マスク（元の区切り表記保持）
+            (
+                format!(
+                    "https://cdn.example.com/token%2F{pre_secret}%2Fapi/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/token%2F<redacted>%2Fapi/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/AUTH%2ftoken%2F{chain_secret}/videoplayback/{second_sig}"
+                ),
+                "https://cdn.example.com/AUTH%2f<redacted>%2F<redacted>/videoplayback/<redacted>"
+                    .to_string(),
+                vec![chain_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F%2f{pre_secret}/index.m3u8"),
+                "https://cdn.example.com/token%2F%2f<redacted>/index.m3u8".to_string(),
+                vec![pre_secret.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/動画%2Ftoken%2F{pre_secret}%2Fkeep"),
+                "https://cdn.example.com/動画%2Ftoken%2F<redacted>%2Fkeep".to_string(),
+                vec![pre_secret.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2Ftoken%2F{pre_secret}"),
+                "https://cdn.example.com%2Ftoken%2F<redacted>".to_string(),
+                vec![pre_secret.as_str()],
+            ),
+            (
+                "https://cdn.example.com/token%2F".to_string(),
+                "https://cdn.example.com/token%2F".to_string(),
+                vec![],
+            ),
+            // (b) 3 系統（manifest / videoplayback / Twitch HLS）間の最前一致順序統一
+            (
+                format!(
+                    "https://cdn.example.com/v1/playlist/{first_tok}/api/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/v1/playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/v1/segment/{first_tok}/api/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/v1/segment/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/videoplayback/{first_tok}/api/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/videoplayback/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/v1/playlist/{first_tok}/videoplayback/{second_sig}"),
+                "https://cdn.example.com/v1/playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api/manifest/hls_playlist/{first_tok}/v1/playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/api/manifest/hls_playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api/manifest/hls_playlist/{first_tok}/videoplayback/{second_sig}"
+                ),
+                "https://cdn.example.com/api/manifest/hls_playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/videoplayback/{first_tok}/v1/playlist/{second_sig}"),
+                "https://cdn.example.com/videoplayback/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            // (c) /api%2Fmanifest・先頭 %2Fapi/manifest・%2Fvideoplayback・非区切り擬似接頭辞
+            (
+                format!("https://cdn.example.com/api%2Fmanifest/hls_playlist/{second_sig}"),
+                "https://cdn.example.com/api%2Fmanifest/hls_playlist/<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/api%2fmanifest%2fhls_playlist%2f{second_sig}"),
+                "https://cdn.example.com/api%2fmanifest%2fhls_playlist%2f<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2Fapi/manifest/hls_playlist/{second_sig}"),
+                "https://cdn.example.com%2Fapi/manifest/hls_playlist/<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2fapi%2fmanifest%2fhls_playlist%2f{second_sig}"),
+                "https://cdn.example.com%2fapi%2fmanifest%2fhls_playlist%2f<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://proxy.example.com/fetch/https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{proxy_sig}"
+                ),
+                "https://proxy.example.com/fetch/https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![proxy_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://proxy.example.com/fetch/https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%2F{playback_sig}"
+                ),
+                "https://proxy.example.com/fetch/https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%2F<redacted>"
+                    .to_string(),
+                vec![playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api%2Fmanifest2/api%2Fmanifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/api%2Fmanifest2/api%2Fmanifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F{tail_secret}%2Fapi%2Fmanifest/hls_playlist"),
+                "https://cdn.example.com/token%2F<redacted>%2Fapi%2Fmanifest/hls_playlist"
+                    .to_string(),
+                vec![tail_secret.as_str()],
             ),
         ];
 
