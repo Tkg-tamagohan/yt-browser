@@ -374,16 +374,25 @@ pub fn render_library_page(
                     .child(t(lang, "common.loading").to_string())
                     .into_any_element()
             } else {
-                let empty_key = if state.session.history_query.trim().is_empty() {
-                    "library.history.empty"
-                } else {
+                let has_search_query = !state.session.history_query.trim().is_empty();
+                let empty_key = if has_search_query {
                     "library.history.searchEmpty"
+                } else {
+                    "library.history.empty"
                 };
                 let mut empty_box = div().p_4().flex().flex_col().items_start().gap_2().child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.fg_muted)
-                        .child(t(lang, empty_key).to_string()),
+                    div().text_xs().text_color(theme.fg_muted).child(
+                        t(
+                            lang,
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                empty_key,
+                                state.session.history_has_more,
+                                has_search_query,
+                            ),
+                        )
+                        .to_string(),
+                    ),
                 );
                 // 既表示行を全件削除して空になっても `has_more` が真なら次ページを読み込める
                 if state.session.history_has_more {
@@ -439,7 +448,18 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "library.favorite.empty").to_string())
+                    .child(
+                        t(
+                            lang,
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                "library.favorite.empty",
+                                false,
+                                false,
+                            ),
+                        )
+                        .to_string(),
+                    )
                     .into_any_element()
             }
         },
@@ -480,7 +500,18 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "library.watchLater.empty").to_string())
+                    .child(
+                        t(
+                            lang,
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                "library.watchLater.empty",
+                                false,
+                                false,
+                            ),
+                        )
+                        .to_string(),
+                    )
                     .into_any_element()
             }
         },
@@ -517,7 +548,18 @@ pub fn render_library_page(
                     .p_4()
                     .text_xs()
                     .text_color(theme.fg_muted)
-                    .child(t(lang, "library.search.empty").to_string())
+                    .child(
+                        t(
+                            lang,
+                            library_empty_message_key(
+                                state.session.service_filter,
+                                "library.search.empty",
+                                false,
+                                true,
+                            ),
+                        )
+                        .to_string(),
+                    )
                     .into_any_element()
             };
 
@@ -552,6 +594,24 @@ pub fn render_library_page(
         .child(tab_bar)
         .child(tab_body)
         .into_any_element()
+}
+
+/// サービス絞り込み適用中の 0 件表示メッセージを専用キーへ切り替える。
+/// 検索クエリが有効な場合は不一致文言（`default_key`）を優先し、
+/// 未読込ページが残っている場合は「読み込んだ範囲にない」文言へ切り替える。
+pub(super) fn library_empty_message_key(
+    service_filter: LibraryServiceFilter,
+    default_key: &'static str,
+    has_more: bool,
+    has_search_query: bool,
+) -> &'static str {
+    if service_filter == LibraryServiceFilter::All || has_search_query {
+        default_key
+    } else if has_more {
+        "library.serviceFilter.emptyLoaded"
+    } else {
+        "library.serviceFilter.empty"
+    }
 }
 
 #[cfg(test)]
@@ -643,6 +703,74 @@ mod ux_tests {
         assert_eq!(
             library_collection_view_state(!s.watch_later.is_empty(), s.watch_later_loading),
             LibraryCollectionViewState::Empty
+        );
+    }
+
+    /// LB-EMPTY-02: サービス絞り込み中は 0 件メッセージを専用キーへ切り替え（未読込ページ残あり時はLoaded文言）、`All` および検索クエリ有効時はタブ既定キーを保つ。
+    #[test]
+    fn lb_empty_02_service_filter_empty_message_key() {
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::All,
+                "library.history.empty",
+                false,
+                false
+            ),
+            "library.history.empty"
+        );
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::All,
+                "library.history.empty",
+                true,
+                false
+            ),
+            "library.history.empty"
+        );
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::YouTube,
+                "library.history.empty",
+                false,
+                false
+            ),
+            "library.serviceFilter.empty"
+        );
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::Twitch,
+                "library.playlist.empty",
+                true,
+                false
+            ),
+            "library.serviceFilter.emptyLoaded"
+        );
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::YouTube,
+                "library.history.searchEmpty",
+                false,
+                true
+            ),
+            "library.history.searchEmpty"
+        );
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::Twitch,
+                "library.history.searchEmpty",
+                true,
+                true
+            ),
+            "library.history.searchEmpty"
+        );
+        assert_eq!(
+            library_empty_message_key(
+                LibraryServiceFilter::Twitch,
+                "library.search.empty",
+                false,
+                true
+            ),
+            "library.search.empty"
         );
     }
 }

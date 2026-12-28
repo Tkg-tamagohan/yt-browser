@@ -34,6 +34,9 @@ pub const SETTING_TWITCH_ACCESS_TOKEN: &str = "twitch.access_token";
 pub const SETTING_TWITCH_REFRESH_TOKEN: &str = "twitch.refresh_token";
 /// トークン有効期限（UTC epoch 秒文字列）設定キー（`LOCAL_PROTECTED_SETTINGS`）。
 pub const SETTING_TWITCH_TOKEN_EXPIRES_AT: &str = "twitch.token_expires_at";
+/// `refresh_token` 成功後の `validate_token` が一時障害で未完了であることを示す番兵値。
+/// 旧版からは「期限切れ」に見えるためダウングレード時は安全に再リフレッシュされる。
+pub const UNVALIDATED_TOKEN_EXPIRES_AT: i64 = -1;
 /// 接続済み Twitch ユーザー ID 設定キー（`LOCAL_PROTECTED_SETTINGS`）。
 pub const SETTING_TWITCH_USER_ID: &str = "twitch.user_id";
 /// 接続済み Twitch ログイン名設定キー（`LOCAL_PROTECTED_SETTINGS`）。
@@ -188,6 +191,19 @@ pub enum TwitchAuthError {
 }
 
 impl TwitchAuthError {
+    /// 一時的な通信障害・タイムアウト・408/429/5xx 応答など、再試行で回復し得るエラーか判定する。
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Http(_)
+                | Self::TimedOut
+                | Self::OAuthError {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+        )
+    }
+
     /// リフレッシュ不能（再認証が必要）な確定拒否エラーかどうかを判定する。
     pub fn is_invalid_grant(&self) -> bool {
         match self {

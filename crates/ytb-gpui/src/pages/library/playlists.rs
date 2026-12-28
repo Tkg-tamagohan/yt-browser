@@ -18,8 +18,9 @@ use crate::theme::Theme;
 
 use super::rows::{resolve_thumb_image, wrap_fixed_row, LibraryRowRenderCtx};
 use super::{
-    LibraryClickCb, LibraryPageState, LibraryPlaylistCallbacks, LibraryPlaylistRowCallbacks,
-    PlaylistQueueBadge, LIBRARY_PLAYLISTS_LEFT_PANE_WIDTH_PX, LIBRARY_PLAYLISTS_PANE_GAP_PX,
+    library_empty_message_key, LibraryClickCb, LibraryPageState, LibraryPlaylistCallbacks,
+    LibraryPlaylistRowCallbacks, PlaylistQueueBadge, LIBRARY_PLAYLISTS_LEFT_PANE_WIDTH_PX,
+    LIBRARY_PLAYLISTS_PANE_GAP_PX,
 };
 
 /// プレイリスト項目タブの 1 行を描画する（`LibraryPlaylists.svelte` 準拠）。
@@ -676,10 +677,18 @@ pub(super) fn render_library_playlists_body(
         );
     } else {
         let mut empty_box = div().p_4().flex().flex_col().items_start().gap_2().child(
-            div()
-                .text_xs()
-                .text_color(theme.fg_muted)
-                .child(t(lang, "library.playlist.empty").to_string()),
+            div().text_xs().text_color(theme.fg_muted).child(
+                t(
+                    lang,
+                    library_empty_message_key(
+                        state.session.service_filter,
+                        "library.playlist.empty",
+                        pl_state.pl_has_more,
+                        false,
+                    ),
+                )
+                .to_string(),
+            ),
         );
         // 既表示行を全件削除して空になっても `pl_has_more` が真なら次ページを読み込める
         if pl_state.pl_has_more {

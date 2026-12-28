@@ -443,6 +443,14 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     ("library.search.placeholder", "タイトル・チャンネル名"),
     ("library.search.empty", "一致する項目はありません"),
     (
+        "library.serviceFilter.empty",
+        "選択したサービスの項目はありません",
+    ),
+    (
+        "library.serviceFilter.emptyLoaded",
+        "読み込んだ範囲に選択したサービスの項目はありません",
+    ),
+    (
         "library.search.hint",
         "タイトルまたはチャンネル名を入力すると、履歴・お気に入り・プレイリスト・あとで見るを横断検索します",
     ),

@@ -720,3 +720,47 @@ fn fp_15_service_filter_reconciles_channel_and_import_reset() {
     assert!(filter_channel.is_none());
     assert!(dropdown.is_none());
 }
+
+/// FP-16: `tw:l:<login>` 選択中にメタ再取得で `tw:u:<id>` へ統合された場合、
+/// 同一 Twitch `handle`（大小文字非依存）の `tw:u:<id>` へ追随し、無該当なら選択解除する。
+#[test]
+fn fp_16_reconcile_filter_channel_follows_legacy_twitch_login_to_user_id() {
+    use super::state::reconcile_filter_channel_after_meta;
+
+    let mut legacy = sample_channel("tw:l:Shroud", None);
+    legacy.service = "twitch".to_string();
+    legacy.handle = Some("shroud".to_string());
+
+    let mut merged = sample_channel("tw:u:37402112", None);
+    merged.service = "twitch".to_string();
+    merged.handle = Some("shroud".to_string());
+    merged.title = "Shroud".to_string();
+
+    let mut yt_same_handle = sample_channel("UCyt00000000000000000002", None);
+    yt_same_handle.handle = Some("shroud".to_string());
+
+    let mut filter_channel = Some(legacy.clone());
+    reconcile_filter_channel_after_meta(
+        &mut filter_channel,
+        &[yt_same_handle.clone(), merged.clone()],
+    );
+    assert_eq!(
+        filter_channel.as_ref().map(|c| c.channel_id.as_str()),
+        Some("tw:u:37402112")
+    );
+
+    // 統合先 `tw:u:<id>` が存在せず YouTube に同 handle だけある場合は誤追随せず解除する
+    let mut filter_channel_missing = Some(legacy);
+    reconcile_filter_channel_after_meta(&mut filter_channel_missing, &[yt_same_handle]);
+    assert!(filter_channel_missing.is_none());
+
+    // 既存 ID が完全一致する場合はそのまま更新後レコードを保持する
+    let mut updated_merged = merged.clone();
+    updated_merged.title = "Shroud Updated".to_string();
+    let mut filter_channel_exact = Some(merged);
+    reconcile_filter_channel_after_meta(&mut filter_channel_exact, &[updated_merged]);
+    assert_eq!(
+        filter_channel_exact.as_ref().map(|c| c.title.as_str()),
+        Some("Shroud Updated")
+    );
+}

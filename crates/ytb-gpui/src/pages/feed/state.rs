@@ -628,13 +628,7 @@ impl FeedPageState {
             return false;
         }
         let old_filter_key = self.current_filter_key();
-        if let Some(fc) = &self.filter_channel {
-            if let Some(updated) = channels.iter().find(|c| c.channel_id == fc.channel_id) {
-                self.filter_channel = Some(updated.clone());
-            } else {
-                self.filter_channel = None;
-            }
-        }
+        reconcile_filter_channel_after_meta(&mut self.filter_channel, &channels);
         normalize_feed_category_filters(
             &mut self.filter_cat,
             &mut self.chan_cat_filter,
@@ -900,6 +894,35 @@ impl FeedPageState {
         self.rebuild_visible_channel_indices();
         self.snapshot_cache.reset_show_shorts_tracking();
         self.reset_for_m6_run();
+    }
+}
+
+/// メタ再取得後に選択中チャンネルを追随させる。
+/// 旧 `tw:l:<login>` が `tw:u:<id>` へ統合されて完全一致しない場合は、
+/// 同一 Twitch `handle` の `tw:u:<id>` 行へ切り替える。
+pub(super) fn reconcile_filter_channel_after_meta(
+    filter_channel: &mut Option<Channel>,
+    channels: &[Channel],
+) {
+    let Some(fc) = filter_channel.as_ref() else {
+        return;
+    };
+    if let Some(updated) = channels.iter().find(|c| c.channel_id == fc.channel_id) {
+        *filter_channel = Some(updated.clone());
+    } else if let Some(login) = fc.channel_id.strip_prefix("tw:l:") {
+        let login_lower = login.to_ascii_lowercase();
+        *filter_channel = channels
+            .iter()
+            .find(|c| {
+                c.channel_id.starts_with("tw:u:")
+                    && c.service == "twitch"
+                    && c.handle
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&login_lower))
+            })
+            .cloned();
+    } else {
+        *filter_channel = None;
     }
 }
 

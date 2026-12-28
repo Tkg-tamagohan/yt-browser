@@ -449,6 +449,14 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     ("library.search.placeholder", "Title or channel name"),
     ("library.search.empty", "No matching items"),
     (
+        "library.serviceFilter.empty",
+        "No items for the selected service",
+    ),
+    (
+        "library.serviceFilter.emptyLoaded",
+        "No items for the selected service in the loaded range",
+    ),
+    (
         "library.search.hint",
         "Type a title or channel name to search across history, favorites, playlists, and watch later.",
     ),

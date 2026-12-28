@@ -12,7 +12,7 @@ use crate::twitch::auth::{
     is_token_expiring, now_utc_epoch_sec, resolve_client_id, DeviceCodeResponse, TokenResponse,
     TokenValidation, TwitchAuthClient, TwitchAuthError, SETTING_TWITCH_ACCESS_TOKEN,
     SETTING_TWITCH_CLIENT_ID, SETTING_TWITCH_REFRESH_TOKEN, SETTING_TWITCH_TOKEN_EXPIRES_AT,
-    SETTING_TWITCH_USER_ID, SETTING_TWITCH_USER_LOGIN,
+    SETTING_TWITCH_USER_ID, SETTING_TWITCH_USER_LOGIN, UNVALIDATED_TOKEN_EXPIRES_AT,
 };
 
 use super::{mask_setting_event_value, run_db, WorkflowError};
@@ -77,7 +77,11 @@ pub fn twitch_auth_status_sync(db: &Db) -> Result<TwitchAuthStatus, WorkflowErro
 
     if matches!(access_state, SecretSettingState::Present(_)) {
         let expires_at = match expires_state {
-            SecretSettingState::Present(s) => s.trim().parse::<i64>().ok(),
+            SecretSettingState::Present(s) => s
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&exp| exp != UNVALIDATED_TOKEN_EXPIRES_AT),
             SecretSettingState::Unset | SecretSettingState::Unreadable => None,
         };
         let user_id = match user_id_state {
@@ -165,6 +169,30 @@ fn build_session_token_writes(
         (
             SETTING_TWITCH_USER_LOGIN,
             validated.login.trim().to_string(),
+        ),
+    ]
+}
+
+fn build_rotated_unvalidated_writes(
+    tokens: &TokenResponse,
+    fallback_refresh_token: Option<&str>,
+) -> SettingWriteBatch {
+    let refresh_val = tokens
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(fallback_refresh_token)
+        .unwrap_or("")
+        .to_string();
+    // validate_token 未完了の新トークンは次回無検証利用も不要な再リフレッシュ回転もさせず、
+    // まず validate_token を再試行させるため専用番兵値（UNVALIDATED_TOKEN_EXPIRES_AT）で退避する。
+    vec![
+        (SETTING_TWITCH_ACCESS_TOKEN, tokens.access_token.clone()),
+        (SETTING_TWITCH_REFRESH_TOKEN, refresh_val),
+        (
+            SETTING_TWITCH_TOKEN_EXPIRES_AT,
+            UNVALIDATED_TOKEN_EXPIRES_AT.to_string(),
         ),
     ]
 }
@@ -342,9 +370,11 @@ pub async fn twitch_validate_and_refresh(
     };
 
     let now = now_utc_epoch_sec();
-    let needs_refresh_by_time = snap
-        .expires_at
-        .is_some_and(|exp| is_token_expiring(exp, now));
+    let is_unvalidated = snap.expires_at == Some(UNVALIDATED_TOKEN_EXPIRES_AT);
+    let needs_refresh_by_time = !is_unvalidated
+        && snap
+            .expires_at
+            .is_some_and(|exp| is_token_expiring(exp, now));
 
     let mut force_refresh = needs_refresh_by_time || snap.access_token.is_none();
     if !force_refresh {
@@ -376,9 +406,10 @@ pub async fn twitch_validate_and_refresh(
                     let prev_login = snap.status.user_login.clone().unwrap_or_default();
                     let exp_at = snap.access_token.clone();
                     let exp_rt = snap.refresh_token.clone();
+                    let expected_cid_cas = expected_cid.trim().to_string();
                     let (writes, status) = run_db(db, move |db| {
                         let mut changed = Vec::new();
-                        if !next_exp.is_empty() {
+                        if !next_exp.is_empty() || is_unvalidated {
                             changed.push((SETTING_TWITCH_TOKEN_EXPIRES_AT, next_exp));
                         }
                         if next_uid != prev_uid {
@@ -393,13 +424,15 @@ pub async fn twitch_validate_and_refresh(
                         let entry_refs: Vec<(&str, &str)> =
                             changed.iter().map(|&(k, ref v)| (k, v.as_str())).collect();
                         let committed = db.settings_set_batch_if(&entry_refs, |get_state| {
-                            state_matches_opt(
-                                get_state(SETTING_TWITCH_ACCESS_TOKEN),
-                                exp_at.as_deref(),
-                            ) && state_matches_opt(
-                                get_state(SETTING_TWITCH_REFRESH_TOKEN),
-                                exp_rt.as_deref(),
-                            )
+                            let cur_cid =
+                                effective_client_id_from_state(get_state(SETTING_TWITCH_CLIENT_ID));
+                            let access_st = get_state(SETTING_TWITCH_ACCESS_TOKEN);
+                            let refresh_st = get_state(SETTING_TWITCH_REFRESH_TOKEN);
+                            !matches!(access_st, SecretSettingState::Unreadable)
+                                && !matches!(refresh_st, SecretSettingState::Unreadable)
+                                && cur_cid.as_deref() == Some(expected_cid_cas.as_str())
+                                && state_matches_opt(access_st, exp_at.as_deref())
+                                && state_matches_opt(refresh_st, exp_rt.as_deref())
                         })?;
                         let status = twitch_auth_status_sync(db)?;
                         Ok((if committed { changed } else { Vec::new() }, status))
@@ -443,7 +476,45 @@ pub async fn twitch_validate_and_refresh(
             }
             Err(e) => return Err(e.into()),
         };
-        let validated = client.validate_token(&new_tokens.access_token).await?;
+        let validated = match client.validate_token(&new_tokens.access_token).await {
+            Ok(v) => v,
+            Err(e) if e.is_invalid_grant() => {
+                let exp_at_cas = snap.access_token.clone().unwrap_or_default();
+                let exp_rt_cas = rt_owned.clone();
+                let (writes, status) = run_db(db, move |db| {
+                    clear_session_if_matches_sync(db, Some((&exp_at_cas, &exp_rt_cas)))
+                })
+                .await?;
+                emit_setting_changes(sink, writes);
+                return Ok(status);
+            }
+            Err(e) if e.is_transient() => {
+                let exp_at_cas = snap.access_token.clone();
+                let exp_rt_cas = snap.refresh_token.clone();
+                let expected_cid = cid.trim().to_string();
+                let writes = run_db(db, move |db| {
+                    let writes = build_rotated_unvalidated_writes(&new_tokens, Some(&rt_owned));
+                    let entry_refs: Vec<(&str, &str)> =
+                        writes.iter().map(|&(k, ref v)| (k, v.as_str())).collect();
+                    let committed = db.settings_set_batch_if(&entry_refs, |get_state| {
+                        let cur_cid =
+                            effective_client_id_from_state(get_state(SETTING_TWITCH_CLIENT_ID));
+                        let access_st = get_state(SETTING_TWITCH_ACCESS_TOKEN);
+                        let refresh_st = get_state(SETTING_TWITCH_REFRESH_TOKEN);
+                        !matches!(access_st, SecretSettingState::Unreadable)
+                            && !matches!(refresh_st, SecretSettingState::Unreadable)
+                            && cur_cid.as_deref() == Some(expected_cid.as_str())
+                            && state_matches_opt(access_st, exp_at_cas.as_deref())
+                            && state_matches_opt(refresh_st, exp_rt_cas.as_deref())
+                    })?;
+                    Ok(if committed { writes } else { Vec::new() })
+                })
+                .await?;
+                emit_setting_changes(sink, writes);
+                return Err(e.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
         if validated.client_id.trim() != cid.trim() {
             let exp_at_cas = snap.access_token.clone().unwrap_or_default();
             let exp_rt_cas = rt_owned.clone();
@@ -1968,5 +2039,153 @@ mod tests {
         ));
         assert!(db.channel_get("tw:u:333").unwrap().is_none());
         srv.abort();
+    }
+
+    /// TWFLOW-09: `twitch_validate_and_refresh` で `refresh_token` 成功後の
+    /// `validate_token` 一時障害（503）ではローテーション済み新トークンを `UNVALIDATED_TOKEN_EXPIRES_AT`（"-1"）で退避し、
+    /// 次回は `/oauth2/token` を再回転せず `validate_token` のみ再試行する。
+    /// `expires_in` 欠落応答でも番兵 "-1" を解除でき、再リフレッシュ後の `validate_token` 401（確定拒否）ではセッションを消去する。
+    #[tokio::test]
+    async fn twflow_09_refresh_transient_validate_error_preserves_rotated_token_and_401_clears() {
+        let cid = ["wf_cid_", "tw09"].concat();
+        let cid_j = cid.clone();
+        let old_at = ["wf_acc_", "old09"].concat();
+        let old_rt = ["wf_ref_", "old09"].concat();
+        let new_at = ["wf_acc_", "rot09"].concat();
+        let new_rt = ["wf_ref_", "rot09"].concat();
+        let new_at_j = new_at.clone();
+        let new_rt_j = new_rt.clone();
+        let tok_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tok_hits_bg = Arc::clone(&tok_hits);
+        let val_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base = spawn_mock_oauth(move |_idx, path| match path {
+            "/oauth2/token" => {
+                tok_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    200,
+                    serde_json::json!({
+                        "access_token": new_at_j,
+                        "refresh_token": new_rt_j,
+                        "expires_in": 3600,
+                        "scope": ["user:read:follows"],
+                        "token_type": "bearer"
+                    })
+                    .to_string(),
+                )
+            }
+            "/oauth2/validate" => {
+                let n = val_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n <= 1 {
+                    (503, r#"{"status":503,"message":"unavailable"}"#.to_string())
+                } else if n == 2 {
+                    (
+                        200,
+                        serde_json::json!({
+                            "client_id": cid_j,
+                            "login": "bob",
+                            "user_id": "901",
+                            "scopes": ["user:read:follows"]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        401,
+                        r#"{"status":401,"message":"invalid access token"}"#.to_string(),
+                    )
+                }
+            }
+            _ => (404, String::new()),
+        })
+        .await;
+
+        let db = Db::connect_in_memory().expect("db");
+        db.settings_set_batch(&[
+            (SETTING_TWITCH_CLIENT_ID, &cid),
+            (SETTING_TWITCH_ACCESS_TOKEN, &old_at),
+            (SETTING_TWITCH_REFRESH_TOKEN, &old_rt),
+            (SETTING_TWITCH_TOKEN_EXPIRES_AT, "1"),
+            (SETTING_TWITCH_USER_ID, "901"),
+            (SETTING_TWITCH_USER_LOGIN, "bob"),
+        ])
+        .unwrap();
+        let sink = CaptureSink::new();
+        let client = mock_client(&base);
+
+        // 1 回目: validate 503 -> エラー返却しつつローテーション済みトークンを "-1" で退避
+        let err = twitch_validate_and_refresh(&db, &client, sink.as_ref())
+            .await
+            .expect_err("503 must return error");
+        assert!(matches!(
+            err,
+            WorkflowError::TwitchAuth(TwitchAuthError::OAuthError { status: 503, .. })
+        ));
+        assert_eq!(tok_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_ACCESS_TOKEN)
+                .unwrap()
+                .as_deref(),
+            Some(new_at.as_str())
+        );
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_REFRESH_TOKEN)
+                .unwrap()
+                .as_deref(),
+            Some(new_rt.as_str())
+        );
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_TOKEN_EXPIRES_AT)
+                .unwrap()
+                .as_deref(),
+            Some("-1")
+        );
+        // 外部ステータスへ番兵値 "-1" を露出しないこと
+        assert_eq!(twitch_auth_status_sync(&db).unwrap().expires_at, None);
+        // 退避時のイベントにも平文トークンが漏れないこと
+        let serialized_events = format!("{:?}", sink.events());
+        assert!(!serialized_events.contains(&new_at));
+        assert!(!serialized_events.contains(&new_rt));
+
+        // 2 回目: validate が引き続き 503 でも /oauth2/token は再回転せずフェイルクローズ
+        let err_still_down = twitch_validate_and_refresh(&db, &client, sink.as_ref())
+            .await
+            .expect_err("repeated 503 must fail closed without re-refresh");
+        assert!(matches!(
+            err_still_down,
+            WorkflowError::TwitchAuth(TwitchAuthError::OAuthError { status: 503, .. })
+        ));
+        assert_eq!(tok_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3 回目: validate 200（expires_in 欠落）でも /oauth2/token を叩かずに番兵 "-1" を解除
+        let st_ok = twitch_validate_and_refresh(&db, &client, sink.as_ref())
+            .await
+            .expect("validate recovery succeeds");
+        assert_eq!(st_ok.state, TwitchConnectionState::Connected);
+        assert_eq!(tok_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_TOKEN_EXPIRES_AT)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+
+        // 4 回目: 期限切れ再リフレッシュ後の validate 401 -> 確定拒否のためローカルセッション消去（client_id は保持）
+        db.setting_set(SETTING_TWITCH_TOKEN_EXPIRES_AT, "1")
+            .unwrap();
+        let st = twitch_validate_and_refresh(&db, &client, sink.as_ref())
+            .await
+            .expect("401 clears session cleanly");
+        assert_eq!(st.state, TwitchConnectionState::Disconnected);
+        assert_eq!(tok_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_ACCESS_TOKEN)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            db.setting_get(SETTING_TWITCH_CLIENT_ID).unwrap().as_deref(),
+            Some(cid.as_str())
+        );
     }
 }

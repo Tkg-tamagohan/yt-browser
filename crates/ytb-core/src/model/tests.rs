@@ -448,3 +448,34 @@ fn twitch_id_length_limits_and_fallback_title_helpers() {
         "Me at the zoo"
     );
 }
+
+#[test]
+fn parse_twitch_channel_ref_accepts_about_and_videos_only_for_channel_ref() {
+    assert_eq!(
+        parse_twitch_channel_ref("https://www.twitch.tv/Shroud/about"),
+        Some(TwitchChannelRef::Login("shroud".to_string()))
+    );
+    assert_eq!(
+        parse_twitch_channel_ref("https://twitch.tv/shroud/videos/"),
+        Some(TwitchChannelRef::Login("shroud".to_string()))
+    );
+    assert_eq!(
+        parse_twitch_channel_ref("https://m.twitch.tv/shroud/about?referrer=x"),
+        Some(TwitchChannelRef::Login("shroud".to_string()))
+    );
+    assert_eq!(
+        parse_twitch_channel_ref("https://www.twitch.tv/shroud/about/extra"),
+        None
+    );
+    assert_eq!(
+        parse_twitch_channel_ref("https://www.twitch.tv/directory/about"),
+        None
+    );
+    assert_eq!(
+        parse_twitch_channel_ref("https://www.twitch.tv/videos/123456789"),
+        None
+    );
+    // 再生対象パーサ parse_twitch_url には /about・/videos を混入させない
+    assert!(parse_twitch_url("https://www.twitch.tv/shroud/about").is_none());
+    assert!(parse_twitch_url("https://www.twitch.tv/shroud/videos").is_none());
+}
