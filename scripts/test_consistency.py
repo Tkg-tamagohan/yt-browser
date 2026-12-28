@@ -1533,6 +1533,9 @@ fn db_bad_01_without_attr() {}
                             "and #[cfg(test)] modal.rs::test_only_modal_fn."
                         )
                     },
+                    extra_files={
+                        "crates/demo-crate/src/test_helpers.rs": "#[cfg(test)]\npub fn check_fn<T>() {}\n"
+                    },
                 )
                 res = cdc.check_dev_assets_and_invariants(root)
                 self.assertEqual(res.worst(), cdc.OK, res.items)
@@ -1680,6 +1683,49 @@ fn db_bad_01_without_attr() {}
                 self.assertIn("`inner_missing()`", joined)
                 self.assertIn("`dot_missing()`", joined)
                 self.assertNotIn("`ext_missing()`", joined)
+
+        with self.subTest(case="INV-UQ-07_turbofish_unqualified_warns_and_qualified_skips"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_turbo": make_q(
+                            "Check turbo_missing::<u64>(), self.self_turbo_missing::<Vec<u8>>(), "
+                            "nested_turbo::<crate::MissingType>(inner_turbo::<u32>()), "
+                            "other.ext_turbo::<u8>(), Type::qual_turbo::<u8>(), "
+                            "and mod_prefix::<u8>::path_tail().",
+                            path_globs=["crates/demo-crate/src/modal.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.ERROR, res.items)
+                warns = "\n".join(msg for sev, msg in res.items if sev == cdc.WARN)
+                self.assertIn("`turbo_missing()`", warns)
+                self.assertIn("`self_turbo_missing()`", warns)
+                self.assertIn("`nested_turbo()`", warns)
+                self.assertIn("`inner_turbo()`", warns)
+                self.assertNotIn("`ext_turbo()`", warns)
+                self.assertNotIn("`qual_turbo()`", warns)
+                self.assertNotIn("`mod_prefix()`", warns)
+                self.assertNotIn("`path_tail()`", warns)
+
+        with self.subTest(case="INV-UQ-08_chained_self_skipped_and_cfg_test_self_ok"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                write_rust_fixture(
+                    root,
+                    {
+                        "uq_self_edge": make_q(
+                            "Allow #[cfg(test)] self.test_only_helper() and "
+                            "ignore foo.self.chained_missing().",
+                            path_globs=["crates/demo-crate/src/lib.rs"],
+                        )
+                    },
+                )
+                res = cdc.check_dev_assets_and_invariants(root)
+                self.assertEqual(res.worst(), cdc.OK, res.items)
 
     def test_sc06_dev_assets_edge_positive_and_decode_error(self) -> None:
         def write_valid_fixture(root: Path) -> None:

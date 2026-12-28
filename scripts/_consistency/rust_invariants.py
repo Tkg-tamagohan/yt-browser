@@ -1533,9 +1533,18 @@ def check_invariant_rust_identifiers(
 
 
 _UNQUALIFIED_RUST_CALL_RE = re.compile(
-    r"(?<![A-Za-z0-9_:])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\("
+    r"(?<![A-Za-z0-9_:])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)"
 )
-_SELF_RECEIVER_RE = re.compile(r"(?<![A-Za-z0-9_])self\.$")
+
+
+def _is_bare_self_receiver(text: str, ident_start: int) -> bool:
+    """`ident_start` の直前が独立した `self.`（`foo.self.` や `my_self.` を除く）かを判定する。"""
+    if ident_start < 5 or text[ident_start - 5 : ident_start] != "self.":
+        return False
+    if ident_start == 5:
+        return True
+    ch = text[ident_start - 6]
+    return not (ch.isalnum() or ch in "_.")
 
 
 def _mask_qualified_rust_refs(text: str) -> str:
@@ -1585,17 +1594,31 @@ def _mask_qualified_rust_refs(text: str) -> str:
 
 
 def extract_unqualified_rust_calls(text: str) -> list[tuple[str, bool]]:
-    """非修飾の `snake_case()`（および `self.snake_case()`）呼び出し形を `(名前, cfg_test)` で抽出する。"""
+    """非修飾の `snake_case()`（ターボフィッシュ `::<...>()`・`self.snake_case()` 含む）を `(名前, cfg_test)` で抽出する。"""
     masked = _mask_qualified_rust_refs(text)
     calls: list[tuple[str, bool]] = []
     for m in _UNQUALIFIED_RUST_CALL_RE.finditer(masked):
+        end = m.end()
+        is_call = end < len(masked) and masked[end] == "("
+        if not is_call and text[end : end + 3] == "::<":
+            angle_end = _match_rust_angle_bracket(text, end + 2)
+            is_call = (
+                angle_end is not None
+                and "\n" not in text[end:angle_end]
+                and angle_end < len(text)
+                and text[angle_end] == "("
+            )
+        if not is_call:
+            continue
         start = m.start()
+        cfg_start = start
         # `a.as_any()` 等の任意レシーバ呼び出しは外部・トレイトメソッドの誤検知を避けるため除外し、
-        # `self.foo_bar()` のみ対象に含める。
+        # 単独の `self.foo_bar()` のみ対象に含める。
         if start > 0 and masked[start - 1] == ".":
-            if _SELF_RECEIVER_RE.search(masked[:start]) is None:
+            if not _is_bare_self_receiver(masked, start):
                 continue
-        calls.append((m.group(1), _is_cfg_test_qualified(text, start)))
+            cfg_start = start - 5
+        calls.append((m.group(1), _is_cfg_test_qualified(text, cfg_start)))
     return calls
 
 
