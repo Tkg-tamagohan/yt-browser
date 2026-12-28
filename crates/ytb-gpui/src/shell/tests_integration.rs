@@ -54,13 +54,14 @@ impl PopupWindowRegistry for NoopPopupRegistry {
 }
 
 struct TestShellHarness {
-    _tmp: tempfile::TempDir,
-    rt: tokio::runtime::Runtime,
-    db: Db,
-    players: Arc<PlayerManager>,
-    feed_poller: Arc<FeedPoller>,
-    live_wait: Arc<LiveWaitPoller>,
     view: Entity<ShellView>,
+    live_wait: Arc<LiveWaitPoller>,
+    feed_poller: Arc<FeedPoller>,
+    players: Arc<PlayerManager>,
+    db: Db,
+    rt: tokio::runtime::Runtime,
+    // 一時ディレクトリは全ハンドル・ランタイム停止後に削除されるよう末尾へ配置する。
+    _tmp: tempfile::TempDir,
 }
 
 impl TestShellHarness {
@@ -77,7 +78,7 @@ impl TestShellHarness {
             .build()
             .expect("tokio runtime");
         let rt_handle = rt.handle().clone();
-        let db = Db::connect(&tmp.path().join("test.db")).expect("db");
+        let db = Db::connect_in_memory().expect("db");
         let http = HttpClients::new().expect("http clients");
         let paths = AppPaths {
             data_dir: tmp.path().to_path_buf(),
@@ -212,19 +213,20 @@ impl TestShellHarness {
         let (view, vcx) =
             cx.add_window_view(|window, cx| ShellView::new(slot.take().unwrap(), window, cx));
         let harness = Self {
-            _tmp: tmp,
-            rt,
-            db,
-            players,
-            feed_poller,
-            live_wait,
             view,
+            live_wait,
+            feed_poller,
+            players,
+            db,
+            rt,
+            _tmp: tmp,
         };
         (harness, vcx)
     }
 
-    fn shutdown(self) {
+    fn shutdown(self, vcx: &mut VisualTestContext) {
         self.rt.block_on(self.players.close_all());
+        vcx.run_until_parked();
     }
 }
 
@@ -392,7 +394,7 @@ fn sv_tw_01_twitch_importing_follows_mutual_exclusion_and_release(cx: &mut TestA
         assert_eq!(view.settings.form.wheel_delta, "5");
     });
 
-    h.shutdown();
+    h.shutdown(vcx);
 }
 
 /// SV-TW-02: Twitch OAuth ログイン完了直後に `feed_poller.wake_twitch_now()` と
@@ -496,7 +498,7 @@ fn sv_tw_02_twitch_login_completion_wakes_feed_and_live_wait(cx: &mut TestAppCon
         "ログイン完了後はキャンセルチャネルが解放されること"
     );
 
-    h.shutdown();
+    h.shutdown(vcx);
 }
 
 /// SV-GUARD-01: `ShellView` のガード 5 箇所（`upsert_player_state` / `fetch_description_for_card` /
@@ -684,5 +686,5 @@ fn sv_guard_01_media_panel_guards_for_twitch_vod_clip_and_invalid_id(cx: &mut Te
         });
     }
 
-    h.shutdown();
+    h.shutdown(vcx);
 }
