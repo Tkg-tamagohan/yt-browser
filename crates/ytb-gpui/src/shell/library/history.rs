@@ -123,6 +123,7 @@ impl ShellView {
                     }
                     Ok(Err(e)) => {
                         if view.library.session.finish_history_err(req) {
+                            view.library.session.history_loaded_service = None;
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -133,6 +134,7 @@ impl ShellView {
                     }
                     Err(e) => {
                         if view.library.session.finish_history_err(req) {
+                            view.library.session.history_loaded_service = None;
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),

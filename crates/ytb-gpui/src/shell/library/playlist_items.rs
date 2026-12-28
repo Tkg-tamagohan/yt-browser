@@ -96,6 +96,8 @@ impl ShellView {
                             view.sync_playlist_items_after_reload(cx);
                             cx.notify();
                         }
+                    } else if view.library.session.playlist.items_req.is_current(req) {
+                        view.library.session.playlist_loaded_service = None;
                     }
                 });
             })
@@ -150,6 +152,7 @@ impl ShellView {
                 }
                 Ok(Err(e)) => {
                     if view.library.session.playlist.finish_items_err(req) {
+                        view.library.session.playlist_loaded_service = None;
                         let msg = e.to_string();
                         view.push_toast(
                             t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -161,6 +164,7 @@ impl ShellView {
                 }
                 Err(e) => {
                     if view.library.session.playlist.finish_items_err(req) {
+                        view.library.session.playlist_loaded_service = None;
                         let msg = e.to_string();
                         view.push_toast(
                             t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -465,6 +469,11 @@ impl ShellView {
             .sort_pending_after_reorder
             .take()
         {
+            if self.library.session.service_filter != LibraryServiceFilter::All {
+                self.library.session.playlist.sort_busy = false;
+                cx.notify();
+                return;
+            }
             self.execute_playlist_bulk_op(pending_pl, pending_op, cx);
         } else {
             cx.notify();
@@ -503,6 +512,8 @@ impl ShellView {
                         view.sync_playlist_items_after_reload(cx);
                         cx.notify();
                     }
+                } else if view.library.session.playlist.items_req.is_current(req) {
+                    view.library.session.playlist_loaded_service = None;
                 }
             });
         })
@@ -530,7 +541,8 @@ impl ShellView {
     }
 
     fn execute_playlist_bulk_op(&mut self, pl_id: i64, op: BulkPlaylistOp, cx: &mut Context<Self>) {
-        if self.library.session.playlist.selected_id != Some(pl_id)
+        if self.library.session.service_filter != LibraryServiceFilter::All
+            || self.library.session.playlist.selected_id != Some(pl_id)
             || self.library.session.playlist.syncing_id == Some(pl_id)
         {
             self.library.session.playlist.sort_busy = false;
@@ -655,10 +667,13 @@ impl ShellView {
                     .await;
                 let _ = this.update(cx, |view, cx| match res {
                     Ok(Ok(full_items)) => {
-                        let start_idx = full_items
-                            .iter()
-                            .position(|i| i.video_id == target_vid)
-                            .unwrap_or(0);
+                        let Some(start_idx) =
+                            full_items.iter().position(|i| i.video_id == target_vid)
+                        else {
+                            permit.release();
+                            cx.notify();
+                            return;
+                        };
                         view.launch_playlist_queue_from_items(
                             pl_id, full_items, start_idx, permit, cx,
                         );
@@ -1043,12 +1058,18 @@ impl ShellView {
                 permit.release();
                 match res {
                     Ok(Ok(restored)) => {
+                        let matches_filter = view
+                            .library
+                            .session
+                            .service_filter
+                            .matches_video_id(&restored.video_id);
                         let outcome = view.library.session.playlist.apply_restored_item_local(
                             playlist_id,
                             restored,
                             removed_pos,
                             lowered_tail_on_remove,
                             snapshot_before,
+                            matches_filter,
                         );
                         if outcome.needs_refresh_lists {
                             view.library_refresh_playlists(cx);

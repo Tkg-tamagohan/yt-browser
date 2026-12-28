@@ -926,6 +926,8 @@ impl ShellView {
                                             cx,
                                         );
                                     }
+                                } else if v.library.session.playlist.items_req.is_current(req) {
+                                    v.library.session.playlist_loaded_service = None;
                                 }
                                 cx.notify();
                             });
