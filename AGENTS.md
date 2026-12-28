@@ -22,8 +22,8 @@
 ## 秘密情報
 
 - 認証情報やトークンをコードや文書、コミット、ログに平文で書かない。
-- 本プロジェクトはアカウント連携や OAuth 認証を持たない。
-- ユーザーが任意設定する外部 API キー（`youtube.api_key` 等）はローカル保護設定キーに含めてエクスポート除外およびインポート時ローカル保持とし、SQLite 保管時は ENCRYPTED_LOCAL_SETTINGS 対象を Windows DPAPI で暗号化し、URL クエリへ載せず機微ヘッダ（`X-Goog-Api-Key`）のみで送信し、イベント送出と診断出力で伏せ字化する。
+- YouTube のアカウント連携や OAuth 認証は持たない。Twitch のみ、最小読み取り権限 `user:read:follows` 固定の任意 OAuth 2.0（Device Code Grant、Client Secret 不要）に対応する。
+- ユーザーが任意設定する外部 API キー（`youtube.api_key` 等）および Twitch 連携設定（`twitch.client_id`・トークン等）はローカル保護 12 キーに含めてエクスポート除外およびインポート時ローカル保持とする。SQLite 保管時は `ENCRYPTED_LOCAL_SETTINGS` 対象（4 キー）を Windows DPAPI で暗号化して `settings://changed` イベント送出時に伏せ字化し、URL クエリへ載せず機微ヘッダ（`X-Goog-Api-Key`・`Authorization`・`Client-Id`）または Twitch OAuth 2.0 の POST フォームボディで送信し、診断出力で伏せ字化する。
 
 ## 実装上の恒久ルール
 

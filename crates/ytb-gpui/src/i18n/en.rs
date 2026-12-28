@@ -608,7 +608,7 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.hdr.hwdec", "HW decode mode"),
     (
         "settings.hdr.hwdec.desc",
-        "Set to no to disable hardware decoding (increases CPU load). Try d3d12va-copy or no if multi-window playback flickers on AMD GPUs",
+        "Set to no to disable hardware decoding (increases CPU load). Set to no (software decoding) if multi-window playback flickers on AMD GPUs",
     ),
     (
         "settings.hdr.demuxerMaxBytes",
