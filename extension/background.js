@@ -25,7 +25,9 @@ import {
   classify,
   classifyKind,
   formatNativeErrorReason,
+  isAllowedInvokeAction,
   isTrustedExtensionSender,
+  normalizePlaylists,
   runWithTimeout,
   schemePrefix,
   shouldApplyActionState,
@@ -55,7 +57,11 @@ function sendNativeWithTimeout(message, callback) {
 // `extra.tabId` があれば失敗バッジをそのタブ単位で表示する
 function sendToApp(targetUrl, action, extra = {}) {
   const message = { url: targetUrl, action };
-  if (Number.isInteger(extra.playlistId)) {
+  if (
+    action === "playlist_add" &&
+    Number.isInteger(extra.playlistId) &&
+    extra.playlistId > 0
+  ) {
     message.playlist_id = extra.playlistId;
   }
   sendNativeWithTimeout(message, (response, err) => {
@@ -75,9 +81,17 @@ function sendToApp(targetUrl, action, extra = {}) {
 // 現タブを書き換えるとページが失われるので専用タブをアクティブで開き、
 // Chrome の確認ダイアログをその場で承認できるようにする。
 // 承認後に残るタブは少し待って閉じる（承認/拒否どちらでも閉じてよい）
-function openViaScheme(targetUrl, action, extra = {}) {
+export function openViaScheme(targetUrl, action, extra = {}) {
+  if (!isAllowedInvokeAction(action)) {
+    console.warn("yt-browser opener: 許可されていないアクションです", action);
+    return false;
+  }
   let scheme = schemePrefix(action) + encodeURIComponent(targetUrl);
-  if (Number.isInteger(extra.playlistId)) {
+  if (
+    action === "playlist_add" &&
+    Number.isInteger(extra.playlistId) &&
+    extra.playlistId > 0
+  ) {
     scheme += `&playlist_id=${extra.playlistId}`;
   }
   chrome.tabs.create({ url: scheme, active: true }, (tab) => {
@@ -89,6 +103,7 @@ function openViaScheme(targetUrl, action, extra = {}) {
       }, 5000);
     }
   });
+  return true;
 }
 
 // --- 失敗表示（バッジとツールチップ）。成功時は何も表示しない ---
@@ -274,9 +289,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendNativeWithTimeout({ action: "list_playlists" }, (response, err) => {
       if (!err && response && response.ok === true) {
         sendResponse({
-          playlists: Array.isArray(response.playlists)
-            ? response.playlists
-            : [],
+          playlists: normalizePlaylists(response.playlists),
         });
       } else {
         const reason = formatNativeErrorReason(err, response);
@@ -286,21 +299,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 非同期応答を使うので true を返してポートを開いたままにする
     return true;
   }
-  if (msg?.type === "invoke" && typeof msg.url === "string") {
-    const tabId = typeof msg.tabId === "number" ? msg.tabId : undefined;
-    if (msg.action === "open" && classify(msg.url)) {
-      sendToApp(msg.url, "open", { tabId });
-    } else if (msg.action === "queue" && classifyKind(msg.url) === "video") {
-      sendToApp(msg.url, "queue", { tabId });
-    } else if (
-      msg.action === "playlist_add" &&
-      classifyKind(msg.url) === "video" &&
-      Number.isInteger(msg.playlistId) &&
-      msg.playlistId > 0
-    ) {
-      sendToApp(msg.url, "playlist_add", { playlistId: msg.playlistId, tabId });
+  if (msg?.type === "invoke") {
+    if (typeof msg.url !== "string") {
+      sendResponse({ ok: false, error: "invalid_url" });
+      return;
     }
+    if (!isAllowedInvokeAction(msg.action)) {
+      sendResponse({ ok: false, error: "invalid_action" });
+      return;
+    }
+    const tabId =
+      Number.isInteger(msg.tabId) && msg.tabId >= 0 ? msg.tabId : undefined;
+    if (msg.action === "open") {
+      if (!classify(msg.url)) {
+        sendResponse({ ok: false, error: "unsupported_url" });
+        return;
+      }
+      sendToApp(msg.url, "open", { tabId });
+      sendResponse({ ok: true });
+      return;
+    }
+    if (classifyKind(msg.url) !== "video") {
+      sendResponse({ ok: false, error: "unsupported_url" });
+      return;
+    }
+    if (msg.action === "queue") {
+      sendToApp(msg.url, "queue", { tabId });
+      sendResponse({ ok: true });
+      return;
+    }
+    if (!Number.isInteger(msg.playlistId) || msg.playlistId <= 0) {
+      sendResponse({ ok: false, error: "invalid_playlist_id" });
+      return;
+    }
+    sendToApp(msg.url, "playlist_add", { playlistId: msg.playlistId, tabId });
     sendResponse({ ok: true });
+    return;
   }
 });
 
