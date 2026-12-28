@@ -456,7 +456,7 @@ impl ShellView {
         }
     }
 
-    pub(super) fn fetch_description_for_card(
+    pub(in crate::shell) fn fetch_description_for_card(
         &mut self,
         instance_id: u32,
         video_id: String,

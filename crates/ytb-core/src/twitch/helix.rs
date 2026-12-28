@@ -597,6 +597,24 @@ impl TwitchHelixClient {
         Ok(Self::new(client))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_test_base_url(
+        client: reqwest::Client,
+        base_url: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        let base = base_url.into();
+        let trimmed = base.trim_end_matches('/').to_string();
+        Self {
+            client,
+            base_url: trimmed,
+            timeout,
+            circuit_threshold: 3,
+            circuit_cooldown: Duration::from_secs(60),
+            state: Arc::new(Mutex::new(RateLimitState::default())),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_base_url_and_config(
         client: reqwest::Client,

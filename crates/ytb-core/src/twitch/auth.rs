@@ -394,7 +394,7 @@ pub(crate) struct TwitchEndpoints {
     pub(crate) token_url: String,
     pub(crate) validate_url: String,
     pub(crate) revoke_url: String,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) allow_test_verification_uri: bool,
 }
 
@@ -405,7 +405,7 @@ impl Default for TwitchEndpoints {
             token_url: TWITCH_OAUTH_TOKEN_URL.to_string(),
             validate_url: TWITCH_OAUTH_VALIDATE_URL.to_string(),
             revoke_url: TWITCH_OAUTH_REVOKE_URL.to_string(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             allow_test_verification_uri: false,
         }
     }
@@ -458,6 +458,29 @@ impl TwitchAuthClient {
         Ok(Self::new(client))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_test_endpoints(
+        client: reqwest::Client,
+        base_url: &str,
+        timeout: Duration,
+        min_poll_interval: Duration,
+    ) -> Self {
+        let base = base_url.trim_end_matches('/');
+        Self {
+            client,
+            timeout,
+            slow_down_increment: Duration::from_millis(10),
+            min_poll_interval,
+            endpoints: TwitchEndpoints {
+                device_url: format!("{base}/oauth2/device"),
+                token_url: format!("{base}/oauth2/token"),
+                validate_url: format!("{base}/oauth2/validate"),
+                revoke_url: format!("{base}/oauth2/revoke"),
+                allow_test_verification_uri: true,
+            },
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_endpoints(
         client: reqwest::Client,
@@ -508,11 +531,11 @@ impl TwitchAuthClient {
     }
 
     fn allow_test_uri(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.endpoints.allow_test_verification_uri
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             false
         }

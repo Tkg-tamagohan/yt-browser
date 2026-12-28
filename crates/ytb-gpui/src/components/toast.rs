@@ -207,6 +207,11 @@ impl ToastOverlayView {
         }
     }
 
+    #[cfg(test)]
+    pub fn items(&self) -> &[ToastItem] {
+        self.queue.items()
+    }
+
     pub fn push_with_action(
         &mut self,
         message: impl Into<SharedString>,

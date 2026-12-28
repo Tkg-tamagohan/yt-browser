@@ -204,6 +204,8 @@ pub struct LiveWaitPoller {
     test_wake_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     test_poll_count: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    test_wake_now_count: std::sync::atomic::AtomicUsize,
 }
 
 impl LiveWaitPoller {
@@ -233,6 +235,8 @@ impl LiveWaitPoller {
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            test_wake_now_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -252,6 +256,7 @@ impl LiveWaitPoller {
             test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+            test_wake_now_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -275,6 +280,7 @@ impl LiveWaitPoller {
             test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+            test_wake_now_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -307,7 +313,16 @@ impl LiveWaitPoller {
     /// 新規登録などでスケジュールを即時回したいときに呼ぶ。
     /// 次回予定は変えない（登録直後の項目はスケジュール未登録＝即時対象）。
     pub fn wake_now(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.test_wake_now_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.wake.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_wake_now_count(&self) -> usize {
+        self.test_wake_now_count
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// メインループ。イベント駆動で期限の来た項目を順次ポーリングする（Phase 2A / Issue #239）。

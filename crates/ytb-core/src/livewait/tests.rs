@@ -696,6 +696,7 @@ fn new_test_poller_with_events(
         test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
         test_wake_count: std::sync::atomic::AtomicUsize::new(0),
         test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+        test_wake_now_count: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -1043,6 +1044,7 @@ async fn lw_play_01_twitch_login_rename_uses_new_play_id_and_original_wait_id() 
         test_fail_wait_remove: std::sync::atomic::AtomicBool::new(false),
         test_wake_count: std::sync::atomic::AtomicUsize::new(0),
         test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+        test_wake_now_count: std::sync::atomic::AtomicUsize::new(0),
     });
     poller.set_twitch_session(session);
 

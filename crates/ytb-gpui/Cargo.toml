@@ -78,6 +78,7 @@ windows-sys = { version = "0.61", features = [
 embed-resource = "3"
 
 [dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 ytb-core = { path = "../ytb-core", features = ["test-support"] }

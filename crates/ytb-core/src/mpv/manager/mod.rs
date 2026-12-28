@@ -271,7 +271,7 @@ impl PlayerManager {
     }
 
     /// テスト用: 指定 `MpvPlayer` を管理表へ登録し、`players_changed` を通知する。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn insert_test_player(&self, player: Arc<MpvPlayer>) {
         let id = player.instance_id();
         let emitter = tokio::spawn(std::future::pending::<()>());
@@ -279,9 +279,16 @@ impl PlayerManager {
         self.players_changed.notify_waiters();
     }
 
+    /// テスト用: ダミー `MpvPlayer` を生成して管理表へ登録する（#702 `ShellView` 結合テスト用）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn insert_dummy_test_player(&self, instance_id: u32, video_id: &str) {
+        let player = MpvPlayer::new_for_replay_test(instance_id, video_id, 0.0, false).await;
+        self.insert_test_player(player);
+    }
+
     /// テスト用: 指定インスタンスを管理表から外し、`players_changed` を通知する。
-    #[cfg(test)]
-    pub(crate) fn remove_test_player(&self, instance_id: u32) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn remove_test_player(&self, instance_id: u32) {
         let removed = lock(&self.players).remove(&instance_id);
         if let Some(entry) = removed {
             entry.emitter.abort();

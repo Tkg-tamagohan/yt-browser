@@ -1,0 +1,605 @@
+//! `gpui/test-support` を使った `ShellView` レベルの結合テスト（#702）。
+//!
+//! - `SV-TW-01`: `twitch_importing_follows` 相互排他ガードと完了時解除（#687 項目 6）
+//! - `SV-TW-02`: OAuth ログイン完了直後の `feed_poller.wake_twitch_now()` / `live_wait.wake_now()` 起床（#687 項目 6）
+//! - `SV-GUARD-01`: `ShellView` ガード 5 箇所（`upsert_player_state` / `fetch_description_for_card` /
+//!   `toggle_related_panel` / `toggle_chat_panel` / `open_chat_popup`）の Twitch VOD / クリップ /
+//!   不正 ID に対する抑止と `chat.unsupportedService` 通知（#680 項目 4a）
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, Notify};
+use ytb_core::chat::ChatPoller;
+use ytb_core::db::Db;
+use ytb_core::deep_link::PendingOpenUrls;
+use ytb_core::feed::{FeedPoller, MetaWakeHook};
+use ytb_core::filter::NgMatcher;
+use ytb_core::innertube::InnerTube;
+use ytb_core::livewait::LiveWaitPoller;
+use ytb_core::metaresolve::MetaResolver;
+use ytb_core::model::{PlayStatus, PlayerState, TwitchConnectionState};
+use ytb_core::mpv::PlayerManager;
+use ytb_core::ports::{
+    AppEvent, EventSink, MonitorProvider, NoopEventSink, NoopMonitorProvider, NoopNotifier,
+    NoopPopupWindow, NotifierPort, PopupWindowPort,
+};
+use ytb_core::twitch::auth::{
+    TwitchAuthClient, SETTING_TWITCH_ACCESS_TOKEN, SETTING_TWITCH_CLIENT_ID,
+    SETTING_TWITCH_REFRESH_TOKEN, SETTING_TWITCH_TOKEN_EXPIRES_AT, SETTING_TWITCH_USER_ID,
+    SETTING_TWITCH_USER_LOGIN,
+};
+use ytb_core::twitch::helix::TwitchHelixClient;
+use ytb_core::twitch_session::TwitchHelixSession;
+use ytb_core::util::http::HttpClients;
+use ytb_core::yt::YtDlpResolver;
+use ytb_core::ytapi::YtApi;
+
+use crate::i18n::{t, Language};
+use crate::image_cache::{ImageCache, ImageCacheConfig};
+use crate::pages::settings::TwitchLoginPhase;
+use crate::platform::paths::AppPaths;
+use crate::theme::{Density, ThemeMode, UiFontFamily};
+
+use super::{EventSubscribeFn, PopupWindowRegistry, ShellInit, ShellView};
+
+struct NoopPopupRegistry;
+
+impl PopupWindowRegistry for NoopPopupRegistry {
+    fn register_popup(&self, _video_id: &str, _close_fn: Box<dyn Fn() + Send + Sync>) {}
+    fn unregister_popup(&self, _video_id: &str) {}
+}
+
+struct TestShellHarness {
+    _tmp: tempfile::TempDir,
+    rt: tokio::runtime::Runtime,
+    db: Db,
+    players: Arc<PlayerManager>,
+    feed_poller: Arc<FeedPoller>,
+    live_wait: Arc<LiveWaitPoller>,
+    view: Entity<ShellView>,
+}
+
+impl TestShellHarness {
+    fn build(
+        cx: &mut TestAppContext,
+        oauth_base_url: Option<String>,
+        helix_base_url: Option<String>,
+    ) -> (Self, &mut VisualTestContext) {
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let rt_handle = rt.handle().clone();
+        let db = Db::connect(&tmp.path().join("test.db")).expect("db");
+        let http = HttpClients::new().expect("http clients");
+        let paths = AppPaths {
+            data_dir: tmp.path().to_path_buf(),
+            log_dir: tmp.path().join("logs"),
+            config_dir: None,
+            socket_dir: tmp.path().join("sock"),
+            thumb_cache_dir: tmp.path().join("thumbs"),
+            managed_bin_dir: tmp.path().join("bin"),
+            isolated_perf: false,
+            custom_data_dir: true,
+        };
+        let (ev_tx, ev_rx) = broadcast::channel::<Arc<AppEvent>>(64);
+        let subscribe_events: EventSubscribeFn = {
+            let tx = ev_tx.clone();
+            Arc::new(move || tx.subscribe())
+        };
+        let event_sink: Arc<dyn EventSink> = Arc::new(NoopEventSink);
+        let notifier: Arc<dyn NotifierPort> = Arc::new(NoopNotifier);
+        let popup_window: Arc<dyn PopupWindowPort> = Arc::new(NoopPopupWindow);
+        let popup_registry: Arc<dyn PopupWindowRegistry> = Arc::new(NoopPopupRegistry);
+        let monitor_provider: Arc<dyn MonitorProvider> = Arc::new(NoopMonitorProvider);
+        let innertube = Arc::new(InnerTube::with_client(http.standard.clone()));
+        let ytapi = Arc::new(YtApi::with_client(None, http.standard.clone()));
+        let ytdlp_resolver = YtDlpResolver::new(None);
+        let players = {
+            let _enter = rt_handle.enter();
+            Arc::new(PlayerManager::new(
+                Arc::clone(&event_sink),
+                Arc::clone(&monitor_provider),
+                db.clone(),
+                paths.socket_dir.clone(),
+                ytdlp_resolver.clone(),
+                None,
+                None,
+                http.standard.clone(),
+                Arc::new(|_, _, _, _| {}),
+                Arc::new(|_| {}),
+            ))
+        };
+        let ng = Arc::new(NgMatcher::new(db.clone(), Arc::clone(&event_sink)));
+        let chat_poller = Arc::new(ChatPoller::new(
+            Arc::clone(&event_sink),
+            db.clone(),
+            Arc::clone(&players),
+            popup_window,
+            Arc::clone(&innertube),
+            Arc::clone(&ng),
+        ));
+        let meta_resolver = MetaResolver::new(
+            db.clone(),
+            Arc::clone(&event_sink),
+            Arc::clone(&ytapi),
+            Arc::clone(&innertube),
+            http.no_redirect.clone(),
+        );
+        let meta_wake_hook: MetaWakeHook = {
+            let r = Arc::clone(&meta_resolver);
+            Arc::new(move || r.wake_now())
+        };
+        let twitch_auth = match oauth_base_url {
+            Some(base) => TwitchAuthClient::with_test_endpoints(
+                http.no_redirect.clone(),
+                &base,
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+            ),
+            None => TwitchAuthClient::new(http.no_redirect.clone()),
+        };
+        let twitch_helix = match helix_base_url {
+            Some(base) => TwitchHelixClient::with_test_base_url(
+                http.no_redirect.clone(),
+                base,
+                Duration::from_secs(5),
+            ),
+            None => TwitchHelixClient::new(http.no_redirect.clone()),
+        };
+        let twitch_session = TwitchHelixSession::new(
+            db.clone(),
+            twitch_auth.clone(),
+            twitch_helix,
+            Arc::clone(&event_sink),
+        );
+        let feed_poller = FeedPoller::new(
+            db.clone(),
+            Arc::clone(&event_sink),
+            Arc::clone(&notifier),
+            meta_wake_hook,
+            http.clone(),
+        );
+        feed_poller.set_twitch_session(Arc::clone(&twitch_session));
+        let live_wait = LiveWaitPoller::new(
+            db.clone(),
+            Arc::clone(&event_sink),
+            Arc::clone(&players),
+            Arc::clone(&ytapi),
+            Arc::clone(&innertube),
+        );
+        live_wait.set_twitch_session(Arc::clone(&twitch_session));
+        let image_cache = ImageCache::new(http.standard.clone(), ImageCacheConfig::default());
+
+        let init = ShellInit {
+            db: db.clone(),
+            paths,
+            rt_handle,
+            http_clients: http,
+            players: Arc::clone(&players),
+            chat_poller,
+            popup_registry,
+            subscribe_events,
+            ytdlp_resolver,
+            ytapi,
+            twitch_auth,
+            twitch_session,
+            innertube,
+            ng,
+            feed_poller: Arc::clone(&feed_poller),
+            meta_resolver,
+            live_wait: Arc::clone(&live_wait),
+            event_sink,
+            event_rx: ev_rx,
+            pending_urls: Arc::new(PendingOpenUrls::new()),
+            notifier,
+            monitor_provider,
+            image_cache,
+            initial_theme: ThemeMode::Dark,
+            initial_density: Density::Comfortable,
+            initial_ui_font: UiFontFamily::System,
+            initial_lang: Language::Ja,
+            ui_frame_perf: None,
+        };
+        let mut slot = Some(init);
+        let (view, vcx) =
+            cx.add_window_view(|window, cx| ShellView::new(slot.take().unwrap(), window, cx));
+        let harness = Self {
+            _tmp: tmp,
+            rt,
+            db,
+            players,
+            feed_poller,
+            live_wait,
+            view,
+        };
+        (harness, vcx)
+    }
+
+    fn shutdown(self) {
+        self.rt.block_on(self.players.close_all());
+    }
+}
+
+fn wait_until(
+    cx: &mut VisualTestContext,
+    timeout: Duration,
+    mut predicate: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        cx.run_until_parked();
+        if predicate(cx) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ShellView state transition"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+async fn write_json_response(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+/// SV-TW-01: `twitch_importing_follows` 中に保存・リセット・カテゴリ並替・VACUUM・二重取込が抑止され、
+/// 取込完了後にフラグが解除されて通常操作へ復帰することを確認する（#687 項目 6 / #702）。
+#[gpui::test]
+fn sv_tw_01_twitch_importing_follows_mutual_exclusion_and_release(cx: &mut TestAppContext) {
+    let rt_srv = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let req_started = Arc::new(Notify::new());
+    let release_resp = Arc::new(Notify::new());
+    let addr = rt_srv.block_on({
+        let req_started = Arc::clone(&req_started);
+        let release_resp = Arc::clone(&release_resp);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    req_started.notify_one();
+                    release_resp.notified().await;
+                    let body = r#"{"data":[{"broadcaster_id":"37402112","broadcaster_login":"shroud","broadcaster_name":"Shroud"}],"pagination":{}}"#;
+                    write_json_response(&mut stream, "200 OK", body).await;
+                }
+            });
+            addr
+        }
+    });
+
+    let helix_base = format!("http://{addr}/helix");
+    let (h, vcx) = TestShellHarness::build(cx, None, Some(helix_base));
+
+    // 実行時にテスト用トークン値を組み立てて暗号化保存する（静的リテラル禁止）
+    let fake_access = ["mock", "_tw_", "access_", "0123456789"].concat();
+    let fake_refresh = ["mock", "_tw_", "refresh_", "9876543210"].concat();
+    let future_exp = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600)
+        .to_string();
+    h.db.setting_set(SETTING_TWITCH_CLIENT_ID, "test-client-id")
+        .unwrap();
+    h.db.setting_set(SETTING_TWITCH_ACCESS_TOKEN, &fake_access)
+        .unwrap();
+    h.db.setting_set(SETTING_TWITCH_REFRESH_TOKEN, &fake_refresh)
+        .unwrap();
+    h.db.setting_set(SETTING_TWITCH_TOKEN_EXPIRES_AT, &future_exp)
+        .unwrap();
+    h.db.setting_set(SETTING_TWITCH_USER_ID, "99999").unwrap();
+    h.db.setting_set(SETTING_TWITCH_USER_LOGIN, "viewer")
+        .unwrap();
+    let cat1 = h.db.category_create("Cat1").unwrap();
+    let cat2 = h.db.category_create("Cat2").unwrap();
+
+    h.view.update(vcx, |view, cx| {
+        view.settings.initialized = true;
+        view.settings.loading = false;
+        view.settings.saving = false;
+        view.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+        view.settings.twitch_auth_status = Some(ytb_core::model::TwitchAuthStatus {
+            state: TwitchConnectionState::Connected,
+            user_id: Some("99999".to_string()),
+            user_login: Some("viewer".to_string()),
+            expires_at: Some(future_exp.parse().unwrap()),
+            client_id_configured: true,
+            unreadable_keys: Vec::new(),
+        });
+        view.settings.mgmt.categories = vec![cat1.clone(), cat2.clone()];
+        view.settings.form.wheel_delta = "7".to_string();
+        view.settings.saved_snapshot.wheel_delta = "5".to_string();
+        view.settings_twitch_import_follows(cx);
+        assert!(
+            view.settings.twitch_importing_follows,
+            "取込開始直後にフラグが true になること"
+        );
+    });
+
+    // gpui テストエグゼキュータは単一スレッドのため、spawn 済みタスクを 1 度進めて HTTP 到達を確定させる
+    vcx.run_until_parked();
+    // Helix モックが応答を保持している間に各種相互排他ガードを検証する
+    rt_srv
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), req_started.notified()).await
+        })
+        .expect("Helix /channels/followed へ到達すること");
+
+    h.view.update(vcx, |view, cx| {
+        // settings_save 抑止
+        view.settings_save(None, cx);
+        assert!(!view.settings.saving);
+        assert_eq!(view.settings.saved_snapshot.wheel_delta, "5");
+        // settings_reset_changes 抑止（未保存値を保持）
+        view.settings_reset_changes(cx);
+        assert_eq!(view.settings.form.wheel_delta, "7");
+        // settings_move_category 抑止
+        view.settings_move_category(0, 1, cx);
+        assert_eq!(view.settings.mgmt.categories[0].id, cat1.id);
+        // settings_ops_vacuum 抑止
+        view.settings_ops_vacuum(cx);
+        assert!(!view.settings.mgmt.ops_busy.is_active());
+        // 二重取込抑止
+        view.settings_twitch_import_follows(cx);
+        assert!(view.settings.twitch_importing_follows);
+    });
+
+    // 応答を解放して取込完了とフラグ解除を待つ
+    release_resp.notify_one();
+    wait_until(vcx, Duration::from_secs(5), |cx| {
+        h.view
+            .read_with(cx, |view, _| !view.settings.twitch_importing_follows)
+    });
+
+    // DB にフォローチャンネルが取り込まれ、通常操作（リセット）が再び通ること
+    let channels = h.db.channel_list().unwrap();
+    assert!(
+        channels.iter().any(|c| c.channel_id == "tw:u:37402112"),
+        "フォロー取込結果が DB へ保存されること: {channels:?}"
+    );
+    h.view.update(vcx, |view, cx| {
+        view.settings_reset_changes(cx);
+        assert_eq!(view.settings.form.wheel_delta, "5");
+    });
+
+    h.shutdown();
+}
+
+/// SV-TW-02: Twitch OAuth ログイン完了直後に `feed_poller.wake_twitch_now()` と
+/// `live_wait.wake_now()` の双方が呼ばれることを確認する（#687 項目 6 / #702）。
+#[gpui::test]
+fn sv_tw_02_twitch_login_completion_wakes_feed_and_live_wait(cx: &mut TestAppContext) {
+    let rt_srv = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let addr = rt_srv.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_str = format!("http://{addr}");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_inner = base_str.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/oauth2/device") {
+                        let body = format!(
+                            r#"{{"device_code":"dev_12345","user_code":"ABCD-EFGH","verification_uri":"{base_inner}/activate","expires_in":600,"interval":1}}"#
+                        );
+                        write_json_response(&mut stream, "200 OK", &body).await;
+                    } else if first_line.contains("/oauth2/token") {
+                        let access = ["mock", "_oauth_", "tok_", "abcdef123456"].concat();
+                        let refresh = ["mock", "_oauth_", "ref_", "654321fedcba"].concat();
+                        let body = format!(
+                            r#"{{"access_token":"{access}","refresh_token":"{refresh}","expires_in":14400,"scope":["user:read:follows"],"token_type":"bearer"}}"#
+                        );
+                        write_json_response(&mut stream, "200 OK", &body).await;
+                    } else if first_line.contains("/oauth2/validate") {
+                        let body = r#"{"client_id":"test-client-id","login":"mockuser","scopes":["user:read:follows"],"user_id":"424242","expires_in":14400}"#;
+                        write_json_response(&mut stream, "200 OK", body).await;
+                    } else {
+                        write_json_response(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#)
+                            .await;
+                    }
+                });
+            }
+        });
+        addr
+    });
+
+    let oauth_base = format!("http://{addr}");
+    let (h, vcx) = TestShellHarness::build(cx, Some(oauth_base), None);
+    h.db.setting_set(SETTING_TWITCH_CLIENT_ID, "test-client-id")
+        .unwrap();
+
+    let feed_before = h.feed_poller.test_wake_twitch_count();
+    let live_before = h.live_wait.test_wake_now_count();
+
+    h.view.update(vcx, |view, cx| {
+        view.settings.initialized = true;
+        view.settings.loading = false;
+        view.settings.saving = false;
+        view.settings.twitch_login_phase = TwitchLoginPhase::Idle;
+        view.settings.form.twitch_client_id = "test-client-id".to_string();
+        view.settings.saved_snapshot.twitch_client_id = "test-client-id".to_string();
+        view.settings_twitch_start_login(cx);
+    });
+
+    wait_until(vcx, Duration::from_secs(5), |cx| {
+        h.view.read_with(cx, |view, _| {
+            view.settings
+                .twitch_auth_status
+                .as_ref()
+                .is_some_and(|s| s.state == TwitchConnectionState::Connected)
+        })
+    });
+
+    assert!(
+        h.feed_poller.test_wake_twitch_count() > feed_before,
+        "ログイン完了直後に feed_poller.wake_twitch_now() が呼ばれること"
+    );
+    assert!(
+        h.live_wait.test_wake_now_count() > live_before,
+        "ログイン完了直後に live_wait.wake_now() が呼ばれること"
+    );
+    let login = h.view.read_with(vcx, |view, _| {
+        view.settings
+            .twitch_auth_status
+            .as_ref()
+            .and_then(|s| s.user_login.clone())
+    });
+    assert_eq!(login.as_deref(), Some("mockuser"));
+
+    h.shutdown();
+}
+
+/// SV-GUARD-01: `ShellView` のガード 5 箇所（`upsert_player_state` / `fetch_description_for_card` /
+/// `toggle_related_panel` / `toggle_chat_panel` / `open_chat_popup`）が Twitch VOD / クリップ /
+/// 不正 ID で外部解決・チャット起動を抑止し、`chat.unsupportedService` 等へ到達することを確認する（#680 項目 4a / #702）。
+#[gpui::test]
+fn sv_guard_01_media_panel_guards_for_twitch_vod_clip_and_invalid_id(cx: &mut TestAppContext) {
+    let (h, vcx) = TestShellHarness::build(cx, None, None);
+    let unsupported_msg = t(Language::Ja, "chat.unsupportedService").to_string();
+
+    for (idx, vid) in ["tw:vod:123456789", "tw:clip:FunSlug-1", "bad!!id"]
+        .into_iter()
+        .enumerate()
+    {
+        let inst = 100 + idx as u32;
+        h.rt.block_on(h.players.insert_dummy_test_player(inst, vid));
+
+        h.view.update(vcx, |view, cx| {
+            // 1. upsert_player_state: channel_lookup / desc_resolve を開始しない
+            let state = PlayerState {
+                instance_id: inst,
+                video_id: vid.to_string(),
+                pause: false,
+                position: 0.0,
+                duration: 60.0,
+                fps: 30.0,
+                state: PlayStatus::Playing,
+                volume: 100.0,
+                mute: false,
+                speed: 1.0,
+                media_title: String::new(),
+                format: String::new(),
+                audio_device: "auto".to_string(),
+                sub_tracks: Vec::new().into(),
+                sid: "no".to_string(),
+                is_live: false,
+            };
+            let _ = view.upsert_player_state(state, cx);
+            let entry = view.cards.get(&inst).expect("card created");
+            if vid == "bad!!id" {
+                assert_eq!(
+                    entry.channel_req, 0,
+                    "{vid}: 不正 ID では channel_lookup を起こさない"
+                );
+            } else {
+                // Twitch はローカル DB 参照のみの playing_channel 起動を許容し（channel_lookup = true）、
+                // 外部 YouTube 解決（desc_resolve / related_resolve / live_chat）を抑止する仕様。
+                assert_eq!(
+                    entry.channel_req, 1,
+                    "{vid}: ローカル channel_lookup のみ起動する"
+                );
+            }
+            assert!(!entry.desc_loading, "{vid}: desc_resolve を開始しない");
+            assert_eq!(entry.desc_req, 0, "{vid}: desc_req を進めない");
+
+            // 2. fetch_description_for_card: desc_loading=false のまま即復帰
+            view.fetch_description_for_card(inst, vid.to_string(), cx);
+            let entry = view.cards.get(&inst).unwrap();
+            assert!(!entry.desc_loading, "{vid}: fetch_description は抑止される");
+            assert!(entry.desc_text.is_none());
+            assert_eq!(entry.desc_video_id, vid);
+
+            // 3. toggle_related_panel: 関連動画取得を起こさず空で完了
+            view.toggle_related_panel(inst, cx);
+            let entry = view.cards.get(&inst).unwrap();
+            assert!(!entry.related.loading, "{vid}: related 取得は抑止される");
+            assert!(entry.related.items.is_empty());
+
+            // 4. toggle_chat_panel: チャットパネルを開かず非対応通知を新規追加する
+            let prev_chat_toast_id = view.toast_overlay.read(cx).items().last().map(|it| it.id);
+            view.toggle_chat_panel(inst, vid.to_string(), cx);
+            assert!(
+                !view.chat_panels.contains_key(&inst),
+                "{vid}: 埋め込みチャットは開かない"
+            );
+            let last_chat_toast = view
+                .toast_overlay
+                .read(cx)
+                .items()
+                .last()
+                .expect("toggle_chat_panel でトーストが出ること");
+            assert_ne!(
+                Some(last_chat_toast.id),
+                prev_chat_toast_id,
+                "{vid}: toggle_chat_panel で新規トーストが積まれること"
+            );
+            assert!(
+                last_chat_toast.message.as_ref().contains(&unsupported_msg),
+                "{vid}: 最新トーストが chat.unsupportedService を含むこと"
+            );
+
+            // 5. open_chat_popup: チャットポップアップ起動を抑止し新規通知を出す
+            let prev_popup_toast_id = view.toast_overlay.read(cx).items().last().map(|it| it.id);
+            view.open_chat_popup(inst, vid.to_string(), cx);
+            assert!(
+                !view.chat_popup_opening.contains(vid),
+                "{vid}: chat_popup_opening へ入らない"
+            );
+            let last_popup_toast = view
+                .toast_overlay
+                .read(cx)
+                .items()
+                .last()
+                .expect("open_chat_popup でトーストが出ること");
+            assert_ne!(
+                Some(last_popup_toast.id),
+                prev_popup_toast_id,
+                "{vid}: open_chat_popup で新規トーストが積まれること"
+            );
+            if vid != "bad!!id" {
+                assert!(
+                    last_popup_toast.message.as_ref().contains(&unsupported_msg),
+                    "{vid}: open_chat_popup の最新トーストが chat.unsupportedService を含むこと"
+                );
+            } else {
+                assert!(
+                    !last_popup_toast.message.as_ref().contains(&unsupported_msg),
+                    "不正 ID の open_chat_popup は parse_video_id エラートーストを出すこと"
+                );
+            }
+        });
+    }
+
+    h.shutdown();
+}
