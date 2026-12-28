@@ -165,14 +165,6 @@ fn redact_manifest_url_rest(raw_path_part: &str) -> String {
         return pm;
     }
 
-    let col_prefix = redact_url_path(&raw_path_part[..colon_offset]);
-    if col_prefix.ends_with("<redacted>") {
-        return if let Some(pm_at) = pm_auth.find('@') {
-            format!("{col_prefix}{}", &pm[pm_at..])
-        } else {
-            pm
-        };
-    }
     let tail_start = if let Some(pm_at) = pm_auth.find('@') {
         // redact_url_userinfo は '>' で authority を終端するため、'<'redacted'>' と '@' の間もここで伏せる。
         pm_at
@@ -181,6 +173,10 @@ fn redact_manifest_url_rest(raw_path_part: &str) -> String {
             .rfind("<redacted>")
             .map_or(pm_auth_end, |idx| idx + "<redacted>".len())
     };
+    let col_prefix = redact_url_path(&raw_path_part[..colon_offset]);
+    if col_prefix.ends_with("<redacted>") {
+        return format!("{col_prefix}{}", &pm[tail_start..]);
+    }
     format!("{col_prefix}:<redacted>{}", &pm[tail_start..])
 }
 
@@ -1495,6 +1491,18 @@ mod tests {
                 ),
                 "https://x%2Ftoken%2F<redacted>@cdn.example.com/keep".to_string(),
                 vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                // col_prefix が <redacted> 終端かつ '@' が消費済みでも中間パスワード断片を残さない（ラウンド 3 修正）
+                format!(
+                    "https://x%2Ftoken%2Fa:{user_pw_prefix}%2F{user_pw_mid}%2Ftoken%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://x%2Ftoken%2F<redacted>/keep".to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_mid.as_str(),
+                    user_pw_tail.as_str(),
+                ],
             ),
             (
                 format!(
