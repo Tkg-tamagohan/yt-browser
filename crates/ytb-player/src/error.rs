@@ -119,18 +119,8 @@ pub(crate) fn redact_manifest_error_text(text: &str) -> String {
             Some(q) => (&rest[..q], true),
             None => (rest, false),
         };
-        // パス境界の %2F 分割で userinfo 内の '@' を破壊しないよう、url_end 確定後に
-        // 先に userinfo パスワードを伏せてからパス伏せ字化へ渡す（<redacted> の '>' による途中切断を防ぐ）。
-        let authority_end = raw_path_part
-            .find(['/', '#'])
-            .unwrap_or(raw_path_part.len());
-        let mut userinfo_masked_rest = String::with_capacity(raw_path_part.len());
-        push_redacted_authority_userinfo(
-            &raw_path_part[..authority_end],
-            &mut userinfo_masked_rest,
-        );
-        userinfo_masked_rest.push_str(&raw_path_part[authority_end..]);
-        masked_urls.push_str(&redact_url_path(&userinfo_masked_rest));
+        // %2F と ':' が '@' に先行する曖昧形でも署名接頭辞消去による露出を防ぐ 2 段階フェイルクローズ
+        masked_urls.push_str(&redact_manifest_url_rest(raw_path_part));
         if has_query {
             masked_urls.push_str("?<redacted>");
         }
@@ -138,6 +128,60 @@ pub(crate) fn redact_manifest_error_text(text: &str) -> String {
     }
     // ヘッダ終端判定（\r / \n）を保ったまま機微情報マスクを終えてから単一行化する。
     normalize_single_line(&redact_ytdl_sensitive_text(&masked_urls))
+}
+
+fn redact_manifest_url_rest(raw_path_part: &str) -> String {
+    let authority_end = raw_path_part
+        .find(['/', '#'])
+        .unwrap_or(raw_path_part.len());
+    let auth_slice = &raw_path_part[..authority_end];
+    let Some(at_offset) = auth_slice.find('@') else {
+        return redact_url_path(raw_path_part);
+    };
+    let Some(colon_offset) = auth_slice[..at_offset].find(':') else {
+        return redact_url_path(raw_path_part);
+    };
+    if !auth_slice[..at_offset].to_ascii_lowercase().contains("%2f") {
+        // 通常 userinfo（@ 手前に %2F なし）は先にパスワードを伏せてからパス伏せ字化へ渡す。
+        let mut userinfo_masked_rest = String::with_capacity(raw_path_part.len());
+        push_redacted_authority_userinfo(auth_slice, &mut userinfo_masked_rest);
+        userinfo_masked_rest.push_str(&raw_path_part[authority_end..]);
+        return redact_url_path(&userinfo_masked_rest);
+    }
+
+    // %2F と ':' が '@' に先行する曖昧形（%2F 入り userinfo パスワード、または
+    // host:port / IPv6 %2F セグメント + 署名値内 '@'）は、先に未置換の文字列へ
+    // redact_url_path を適用して署名接頭辞消去による露出を防ぎ、
+    // '@' が消費された・または <redacted> が '@' に先行した場合は col 以降をフェイルクローズ結合する。
+    let pm = redact_url_path(raw_path_part);
+    let pm_auth_end = pm.find(['/', '#']).unwrap_or(pm.len());
+    let pm_auth = &pm[..pm_auth_end];
+    let at_before_redacted = match (pm_auth.find('@'), pm_auth.find('>')) {
+        (Some(pm_at), Some(pm_gt)) => pm_at < pm_gt,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if at_before_redacted {
+        return pm;
+    }
+
+    let col_prefix = redact_url_path(&raw_path_part[..colon_offset]);
+    if col_prefix.ends_with("<redacted>") {
+        return if let Some(pm_at) = pm_auth.find('@') {
+            format!("{col_prefix}{}", &pm[pm_at..])
+        } else {
+            pm
+        };
+    }
+    let tail_start = if let Some(pm_at) = pm_auth.find('@') {
+        // redact_url_userinfo は '>' で authority を終端するため、'<'redacted'>' と '@' の間もここで伏せる。
+        pm_at
+    } else {
+        pm_auth
+            .rfind("<redacted>")
+            .map_or(pm_auth_end, |idx| idx + "<redacted>".len())
+    };
+    format!("{col_prefix}:<redacted>{}", &pm[tail_start..])
 }
 
 fn find_path_delim(lower: &str) -> Option<(usize, usize)> {
@@ -1148,7 +1192,11 @@ mod tests {
         let tail_secret = ["FAKE_ENC_TAIL_", "SECRET_889900"].concat();
         let user_pass = ["FAKE_USER_", "PASS_123456"].concat();
         let user_pw_prefix = ["FAKE_PW_", "PREFIX_111"].concat();
+        let user_pw_mid = ["FAKE_PW_", "MID_333"].concat();
         let user_pw_tail = ["FAKE_PW_", "TAIL_222"].concat();
+        let at_sig_part1 = ["FAKE_AT_", "PART1_444"].concat();
+        let at_sig_part2 = ["FAKE_AT_", "PART2_555"].concat();
+        let at_sig_part3 = ["FAKE_AT_", "PART3_666"].concat();
 
         let cases = [
             // (a) %2F / %2f 大文字小文字非依存の分割と連鎖マスク（元の区切り表記保持）
@@ -1351,27 +1399,102 @@ mod tests {
                 format!(
                     "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com/keep"
                 ),
-                "https://user:<redacted>@cdn.example.com/keep".to_string(),
+                "https://user:<redacted>/keep".to_string(),
                 vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
             ),
             (
                 format!(
                     "https://user:{user_pw_prefix}%2Fapi%2Fmanifest%2Fhls_playlist%2F{user_pw_tail}@cdn.example.com/keep"
                 ),
-                "https://user:<redacted>@cdn.example.com/keep".to_string(),
+                "https://user:<redacted>".to_string(),
                 vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
             ),
             (
                 format!(
                     "https://user:{user_pw_prefix}%2Fapi%2Fmanifest%2Fhls_playlist%2F{user_pw_tail}@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}"
                 ),
-                "https://user:<redacted>@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>"
-                    .to_string(),
+                "https://user:<redacted>".to_string(),
                 vec![
                     user_pw_prefix.as_str(),
                     user_pw_tail.as_str(),
                     second_sig.as_str(),
                 ],
+            ),
+            // ポート番号 / IPv6 %2F セグメントの ':' と署名値内 '@' の組み合わせ（ラウンド 2 退行防止）
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{at_sig_part1}@{at_sig_part2}/{at_sig_part3}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![
+                    at_sig_part1.as_str(),
+                    at_sig_part2.as_str(),
+                    at_sig_part3.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fv1%2Fplaylist%2F{at_sig_part1}@{at_sig_part2}.m3u8"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fvideoplayback%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Ftoken%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fip%2F2001:db8::1%2Fapi%2Fmanifest%2Fhls_playlist%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com%2Fip%2F2001:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_mid}%2Fmid%2Ftoken%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>/keep".to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_mid.as_str(),
+                    user_pw_tail.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_mid}%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>@cdn.example.com/keep".to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_mid.as_str(),
+                    user_pw_tail.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://x%2Ftoken%2Fa:{user_pw_prefix}%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://x%2Ftoken%2F<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
             ),
             (
                 format!(
@@ -1419,14 +1542,14 @@ mod tests {
                 format!(
                     "<https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com>"
                 ),
-                "<https://user:<redacted>@cdn.example.com>".to_string(),
+                "<https://user:<redacted>>".to_string(),
                 vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
             ),
             (
                 format!(
                     "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com#frag"
                 ),
-                "https://user:<redacted>@cdn.example.com#frag".to_string(),
+                "https://user:<redacted>".to_string(),
                 vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
             ),
         ];
