@@ -2809,14 +2809,14 @@ fn demux_lock_03_local_positions_reset_on_seek_jump_and_reconnect() {
         &state,
         DemuxControl::Seek {
             target_seconds: 0.0,
-            generation: 1,
             cache_leading_frames: false,
             ack: seek_tx,
         },
         &mut eof,
         &mut local_positions,
     ));
-    assert!(seek_rx.recv().expect("seek ack").is_ok());
+    assert_eq!(seek_rx.recv().expect("seek ack"), Ok(1));
+    assert_eq!(state.generation.load(Ordering::Acquire), 1);
     assert!(!eof);
     assert_eq!(local_positions, (None, None));
     assert_eq!(
@@ -3323,7 +3323,6 @@ fn pm05_seek_interrupted_after_reopen_skips_eof_and_stale_error_event() {
         &state,
         DemuxControl::Seek {
             target_seconds: 2.5,
-            generation: 1,
             cache_leading_frames: false,
             ack: ack_tx,
         },
@@ -3342,6 +3341,11 @@ fn pm05_seek_interrupted_after_reopen_skips_eof_and_stale_error_event() {
     );
     assert!(!succeeded);
     assert!(ack_result.is_err());
+    assert_eq!(
+        state.generation.load(Ordering::Acquire),
+        0,
+        "reopen 後の中断では generation を進めないこと"
+    );
     assert!(!eof, "reopen 後の中断では eof=true にしないこと");
     assert!(
         video_stream.is_empty(),
@@ -3392,7 +3396,32 @@ fn demux_control_channel_enforces_bound_rolls_back_and_stops_without_deadlock() 
     assert_eq!(
         demuxer.generation().load(Ordering::Acquire),
         0,
-        "rejected seek must roll back generation"
+        "rejected seek must not advance generation"
+    );
+
+    // PLAYER-03: 拒否 seek 連打中に別スレッドから generation を連続監視しても一時遷移を観測しないこと
+    let stop_watch = Arc::new(AtomicBool::new(false));
+    let observed_nonzero = Arc::new(AtomicBool::new(false));
+    let watch_gen = demuxer.generation();
+    let watch_stop = Arc::clone(&stop_watch);
+    let watch_hit = Arc::clone(&observed_nonzero);
+    let watcher = thread::spawn(move || {
+        while !watch_stop.load(Ordering::Acquire) {
+            if watch_gen.load(Ordering::Acquire) != 0 {
+                watch_hit.store(true, Ordering::Release);
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    });
+    for _ in 0..200 {
+        let _ = demuxer.seek_with_cache_mode(1.0, false);
+    }
+    stop_watch.store(true, Ordering::Release);
+    watcher.join().expect("generation watcher thread");
+    assert!(
+        !observed_nonzero.load(Ordering::Acquire),
+        "rejected seek must never expose a transient generation bump"
     );
 
     let jtl_err = demuxer
@@ -3445,7 +3474,7 @@ fn demux_control_channel_enforces_bound_rolls_back_and_stops_without_deadlock() 
     assert_eq!(
         closed_demuxer.generation().load(Ordering::Acquire),
         0,
-        "disconnected seek must roll back generation"
+        "disconnected seek must not advance generation"
     );
 }
 
@@ -3470,7 +3499,6 @@ fn demux_stop_with_full_control_queue_skips_queued_seeks_and_drains_cleanly() {
         control_tx
             .try_send(DemuxControl::Seek {
                 target_seconds: 1.0 + i as f64 * 0.01,
-                generation: (i + 1) as u64,
                 cache_leading_frames: false,
                 ack: ack_tx,
             })

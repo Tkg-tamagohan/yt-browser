@@ -379,24 +379,14 @@ impl SharedPacketDemuxer {
         if self.cancel.load(Ordering::Acquire) {
             return Err(YtbError::InvalidInput("demuxer は停止済みです".to_string()));
         }
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
-        if let Err(err) = self.enqueue_control(DemuxControl::Seek {
+        // 共有 generation は投入拒否時・シーク失敗時の世代不一致窓や巻き戻し競合を避けるため、
+        // JumpToLive と同様に demux ワーカースレッドの適用確定時にのみ採番する。
+        self.enqueue_control(DemuxControl::Seek {
             target_seconds,
-            generation,
             cache_leading_frames,
             ack: ack_tx,
-        }) {
-            // 満杯や切断で拒否された seek が generation を進めて
-            // 処理中ストリーム世代を陳腐化させないよう巻き戻す。
-            let _ = self.generation.compare_exchange(
-                generation,
-                generation - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            return Err(err);
-        }
+        })?;
         self.memory.wake();
         for stream in &self.streams {
             stream.wake();
@@ -404,7 +394,7 @@ impl SharedPacketDemuxer {
         let result = ack_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| YtbError::InvalidInput("demuxer seek がタイムアウトしました".into()))?;
-        result.map_err(YtbError::InvalidInput)?;
+        let generation = result.map_err(YtbError::InvalidInput)?;
         Ok(generation)
     }
 
