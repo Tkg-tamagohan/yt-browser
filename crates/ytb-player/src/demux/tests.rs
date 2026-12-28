@@ -3348,3 +3348,144 @@ fn pm05_seek_interrupted_after_reopen_skips_eof_and_stale_error_event() {
         "reopen 後の中断では旧 DemuxEvent::Error を送出しないこと"
     );
 }
+
+fn build_bounded_control_test_demuxer(
+    control_tx: mpsc::SyncSender<DemuxControl>,
+    join: Option<thread::JoinHandle<()>>,
+) -> SharedPacketDemuxer {
+    SharedPacketDemuxer {
+        control_tx,
+        cancel: Arc::new(AtomicBool::new(false)),
+        interrupt: Arc::new(AtomicBool::new(false)),
+        pending_controls: Arc::new(AtomicUsize::new(0)),
+        generation: Arc::new(AtomicU64::new(0)),
+        origin_seconds: 0.0,
+        live_pts_anchor: None,
+        memory: Arc::new(SharedPacketMemory::new(1024)),
+        video_queue: None,
+        audio_queue: None,
+        streams: Vec::new(),
+        join: Mutex::new(join),
+    }
+}
+
+#[test]
+fn demux_control_channel_enforces_bound_rolls_back_and_stops_without_deadlock() {
+    // 1) 容量上限到達時のバックプレッシャー・pending_controls/interrupt ロールバック検証
+    let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    let demuxer = build_bounded_control_test_demuxer(control_tx.clone(), None);
+    for _ in 0..DEMUX_CONTROL_CHANNEL_CAPACITY {
+        control_tx
+            .try_send(DemuxControl::Stop)
+            .expect("fill bounded control channel");
+    }
+
+    let seek_err = demuxer
+        .seek_with_cache_mode(1.0, false)
+        .expect_err("full queue must fail fast on seek");
+    assert!(
+        seek_err.to_string().contains("満杯"),
+        "unexpected seek error: {seek_err}"
+    );
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!demuxer.interrupt.load(Ordering::SeqCst));
+
+    let jtl_err = demuxer
+        .jump_to_live_with_timeout(1, 0.0, Duration::from_secs(1))
+        .expect_err("full queue must fail fast on jump_to_live");
+    assert!(
+        jtl_err.to_string().contains("満杯"),
+        "unexpected jump_to_live error: {jtl_err}"
+    );
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!demuxer.interrupt.load(Ordering::SeqCst));
+
+    let prep_err = match demuxer.prepare_live_jump_with_timeout(2, 0.0, Duration::from_secs(1)) {
+        Ok(_) => panic!("full queue must fail fast on prepare_live_jump"),
+        Err(err) => err,
+    };
+    assert!(
+        prep_err.to_string().contains("満杯"),
+        "unexpected prepare_live_jump error: {prep_err}"
+    );
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!demuxer.interrupt.load(Ordering::SeqCst));
+
+    // 2) キュー満杯状態でも request_stop() がデッドロックせず cancel/interrupt を確定すること
+    demuxer.request_stop();
+    assert!(demuxer.cancel.load(Ordering::Acquire));
+    assert!(demuxer.interrupt.load(Ordering::Acquire));
+
+    // 3) receiver 切断時のエラー応答とロールバック検証
+    drop(control_rx);
+    let (closed_tx, closed_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    drop(closed_rx);
+    let closed_demuxer = build_bounded_control_test_demuxer(closed_tx, None);
+    let closed_err = closed_demuxer
+        .seek_with_cache_mode(2.0, false)
+        .expect_err("disconnected queue must fail");
+    assert!(
+        closed_err.to_string().contains("閉じています"),
+        "unexpected closed error: {closed_err}"
+    );
+    assert_eq!(closed_demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!closed_demuxer.interrupt.load(Ordering::SeqCst));
+}
+
+#[test]
+fn demux_stop_with_full_control_queue_skips_queued_seeks_and_drains_cleanly() {
+    let clip = TempTestFile::new("mp4");
+    generate_av_clip(clip.path());
+    let input = MediaInput::local(clip.path());
+    let ictx = open_media_input_with_interrupts(
+        &input,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("open local test clip");
+    let (state, _video_stream) = build_i512_reconnect_test_state(input);
+    let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+
+    let mut ack_rxs = Vec::with_capacity(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    for i in 0..DEMUX_CONTROL_CHANNEL_CAPACITY {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        state.pending_controls.fetch_add(1, Ordering::SeqCst);
+        control_tx
+            .try_send(DemuxControl::Seek {
+                target_seconds: 1.0 + i as f64 * 0.01,
+                generation: (i + 1) as u64,
+                cache_leading_frames: false,
+                ack: ack_tx,
+            })
+            .expect("fill control queue with seeks");
+        ack_rxs.push(ack_rx);
+    }
+
+    let demuxer = SharedPacketDemuxer {
+        control_tx,
+        cancel: Arc::clone(&state.cancel),
+        interrupt: Arc::clone(&state.interrupt),
+        pending_controls: Arc::clone(&state.pending_controls),
+        generation: Arc::clone(&state.generation),
+        origin_seconds: state.origin_seconds,
+        live_pts_anchor: None,
+        memory: Arc::new(SharedPacketMemory::new(1024)),
+        video_queue: None,
+        audio_queue: None,
+        streams: Vec::new(),
+        join: Mutex::new(None),
+    };
+
+    // キュー満杯の状態で request_stop() を先に呼んでもブロックせず、worker も未処理 Seek を実行せず即終了する
+    demuxer.request_stop();
+    let handle = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
+    *crate::sync::lock_or_recover(&demuxer.join) = Some(handle);
+    demuxer.stop();
+
+    for (idx, ack_rx) in ack_rxs.into_iter().enumerate() {
+        assert!(
+            matches!(ack_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "stopped demuxer must drop queued Seek #{idx} without processing it"
+        );
+    }
+}

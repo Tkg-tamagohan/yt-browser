@@ -44,6 +44,7 @@ use reconnect::{attempt_reconnect_episode, ReconnectEpisodeOutcome, ReconnectTra
 
 pub const DEFAULT_DEMUXER_MAX_BYTES: usize = 48 * 1024 * 1024;
 pub const AUDIO_SUB_CAPACITY_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const DEMUX_CONTROL_CHANNEL_CAPACITY: usize = 32;
 const OVERFLOW_EXTRA_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const AV_TIME_BASE_SECONDS: f64 = 1_000_000.0;
 pub(super) const RECONNECT_BACKOFF_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -108,7 +109,7 @@ pub(super) struct DemuxThreadState {
 
 /// 単一 Input 接続を維持し、映像・音声 packet queue へ振り分ける常駐 demuxer。
 pub struct SharedPacketDemuxer {
-    control_tx: mpsc::Sender<DemuxControl>,
+    control_tx: mpsc::SyncSender<DemuxControl>,
     cancel: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
     pending_controls: Arc<AtomicUsize>,
@@ -263,7 +264,7 @@ impl SharedPacketDemuxer {
         if let Some((_, queue)) = &audio_queue {
             streams.push(Arc::clone(queue));
         }
-        let (control_tx, control_rx) = mpsc::channel();
+        let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
         let pending_controls = Arc::new(AtomicUsize::new(0));
         let generation = Arc::new(AtomicU64::new(0));
         let state = DemuxThreadState {
@@ -337,6 +338,32 @@ impl SharedPacketDemuxer {
         self.seek_with_cache_mode(target_seconds, false)
     }
 
+    fn enqueue_control(&self, control: DemuxControl) -> Result<(), YtbError> {
+        // worker が制御を先に処理し終えてから interrupt が立つと、
+        // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
+        self.pending_controls.fetch_add(1, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
+        match self.control_tx.try_send(control) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.interrupt.store(false, Ordering::Release);
+                }
+                Err(YtbError::InvalidInput(
+                    "demuxer 制御チャネルが満杯です".into(),
+                ))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.interrupt.store(false, Ordering::Release);
+                }
+                Err(YtbError::InvalidInput(
+                    "demuxer 制御チャネルが閉じています".into(),
+                ))
+            }
+        }
+    }
+
     pub fn seek_with_cache_mode(
         &self,
         target_seconds: f64,
@@ -347,24 +374,12 @@ impl SharedPacketDemuxer {
         }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
-        // worker が制御を先に処理し終えてから interrupt が立つと、
-        // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
-        self.pending_controls.fetch_add(1, Ordering::SeqCst);
-        self.interrupt.store(true, Ordering::SeqCst);
-        if let Err(error) = self.control_tx.send(DemuxControl::Seek {
+        self.enqueue_control(DemuxControl::Seek {
             target_seconds,
             generation,
             cache_leading_frames,
             ack: ack_tx,
-        }) {
-            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
-                self.interrupt.store(false, Ordering::Release);
-            }
-            let _ = error;
-            return Err(YtbError::InvalidInput(
-                "demuxer 制御チャネルが閉じています".into(),
-            ));
-        }
+        })?;
         self.memory.wake();
         for stream in &self.streams {
             stream.wake();
@@ -393,25 +408,13 @@ impl SharedPacketDemuxer {
         }
         let aborted = Arc::new(AtomicBool::new(false));
         let (ack_tx, ack_rx) = mpsc::channel();
-        // worker が制御を先に処理し終えてから interrupt が立つと、
-        // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
-        self.pending_controls.fetch_add(1, Ordering::SeqCst);
-        self.interrupt.store(true, Ordering::SeqCst);
-        if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
+        self.enqueue_control(DemuxControl::JumpToLive {
             jump_id,
             target_master_seconds,
             aborted: Arc::clone(&aborted),
             ack: ack_tx,
             two_phase: None,
-        }) {
-            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
-                self.interrupt.store(false, Ordering::Release);
-            }
-            let _ = error;
-            return Err(YtbError::InvalidInput(
-                "demuxer 制御チャネルが閉じています".into(),
-            ));
-        }
+        })?;
         self.memory.wake();
         for stream in &self.streams {
             stream.wake();
@@ -458,9 +461,7 @@ impl SharedPacketDemuxer {
         let (ack_tx, ack_rx) = mpsc::channel();
         let (commit_tx, commit_rx) = mpsc::channel();
         let (commit_ack_tx, commit_ack_rx) = mpsc::channel();
-        self.pending_controls.fetch_add(1, Ordering::SeqCst);
-        self.interrupt.store(true, Ordering::SeqCst);
-        if let Err(error) = self.control_tx.send(DemuxControl::JumpToLive {
+        self.enqueue_control(DemuxControl::JumpToLive {
             jump_id,
             target_master_seconds,
             aborted: Arc::clone(&aborted),
@@ -469,15 +470,7 @@ impl SharedPacketDemuxer {
                 commit_rx,
                 commit_ack: commit_ack_tx,
             }),
-        }) {
-            if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
-                self.interrupt.store(false, Ordering::Release);
-            }
-            let _ = error;
-            return Err(YtbError::InvalidInput(
-                "demuxer 制御チャネルが閉じています".into(),
-            ));
-        }
+        })?;
         self.memory.wake();
         for stream in &self.streams {
             stream.wake();
@@ -511,7 +504,9 @@ impl SharedPacketDemuxer {
     pub fn request_stop(&self) {
         self.cancel.store(true, Ordering::Release);
         self.interrupt.store(true, Ordering::Release);
-        let _ = self.control_tx.send(DemuxControl::Stop);
+        // 有界制御チャネルが満杯でも停止経路でブロックしないよう try_send とする。
+        // cancel=true は上で確定済みのため、worker は既存キューを処理せず即終了する。
+        let _ = self.control_tx.try_send(DemuxControl::Stop);
         self.memory.wake();
         for stream in &self.streams {
             stream.close();
@@ -529,13 +524,7 @@ impl SharedPacketDemuxer {
 
 impl Drop for SharedPacketDemuxer {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        self.interrupt.store(true, Ordering::Release);
-        let _ = self.control_tx.send(DemuxControl::Stop);
-        self.memory.wake();
-        for stream in &self.streams {
-            stream.close();
-        }
+        self.request_stop();
         if let Some(join) = crate::sync::lock_or_recover(&self.join).take() {
             let _ = join.join();
         }
@@ -557,6 +546,9 @@ fn run_demux_thread(
         if eof {
             match control_rx.recv() {
                 Ok(control) => {
+                    if state.cancel.load(Ordering::Acquire) {
+                        return;
+                    }
                     if process_control(&mut ictx, &state, control, &mut eof, &mut local_positions)
                         || eof
                     {
@@ -569,6 +561,9 @@ fn run_demux_thread(
         }
         let mut received_any_control = false;
         while let Ok(control) = control_rx.try_recv() {
+            if state.cancel.load(Ordering::Acquire) {
+                return;
+            }
             received_any_control = true;
             if process_control(&mut ictx, &state, control, &mut eof, &mut local_positions) || eof {
                 reconnect.reset_all();
@@ -585,6 +580,9 @@ fn run_demux_thread(
             if !received_any_control {
                 match control_rx.recv_timeout(RECONNECT_BACKOFF_POLL_INTERVAL) {
                     Ok(control) => {
+                        if state.cancel.load(Ordering::Acquire) {
+                            return;
+                        }
                         if process_control(
                             &mut ictx,
                             &state,
