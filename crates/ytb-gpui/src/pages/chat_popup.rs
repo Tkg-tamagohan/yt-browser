@@ -537,6 +537,15 @@ impl ChatPopupView {
             AppEvent::ChatReset(rst) => {
                 if rst.video_id == self.video_id {
                     self.flush_task = None;
+                    // 再アンカー後の新着バッチで flush_task が pause_following_tail() を誤発火しないよう解除する。
+                    self.scrollbar.update(cx, |s, cx| {
+                        s.reset_interaction(cx);
+                    });
+                    self.autoscroll.update(cx, |a, cx| {
+                        if a.is_active_for(ScrollTargetKey::ChatPopup) && a.cancel() {
+                            cx.notify();
+                        }
+                    });
                     reset_chat_buffer(&mut self.buffer);
                     reset_chat_list_state(&self.list_state);
                     cx.notify();

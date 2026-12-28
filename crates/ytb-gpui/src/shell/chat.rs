@@ -912,20 +912,23 @@ impl ShellView {
     }
 
     pub(super) fn handle_chat_reset(&mut self, reset: ChatReset, cx: &mut Context<Self>) {
-        let targets: Vec<Entity<EmbeddedChatView>> = self
+        let targets: Vec<(u32, Entity<VerticalScrollbarView>, Entity<EmbeddedChatView>)> = self
             .chat_panels
-            .values_mut()
-            .filter_map(|panel| {
+            .iter_mut()
+            .filter_map(|(&inst, panel)| {
                 // 遷移窓中の旧カード video_id 宛てリセットで新動画パネルを消去しないよう panel.video_id 一致のみ対象にする
                 if panel.video_id == reset.video_id {
                     panel.flush_task = None;
-                    Some(panel.view.clone())
+                    Some((inst, panel.scrollbar.clone(), panel.view.clone()))
                 } else {
                     None
                 }
             })
             .collect();
-        for view in targets {
+        for (inst, scrollbar, view) in targets {
+            // リセット後の再アンカー新着バッチで flush_task が pause_following_tail() を
+            // 誤発火させないよう、ListState 初期化前にドラッグ・オートスクロールを必ず解除する。
+            self.cancel_embedded_chat_scroll_interaction(inst, Some(&scrollbar), cx);
             view.update(cx, |v, cx| {
                 reset_chat_buffer(&mut v.buffer);
                 reset_chat_list_state(&v.list_state);

@@ -19,7 +19,7 @@ use crate::i18n::{t, Language};
 use crate::logic::chat::{ChatBufferDelta, ChatItem};
 use crate::theme::Theme;
 
-/// 埋め込みパネル時のチャット一覧最大高さ（論理 px）。
+/// 埋め込みパネル時のチャット一覧高さ（論理 px；空時は最大高、非空時は固定高）。
 pub const CHAT_EMBEDDED_MAX_HEIGHT_PX: f32 = 320.0;
 
 /// 可変高チャット仮想リストのオーバードロー量（論理 px）。
@@ -53,7 +53,7 @@ pub struct ChatListOptions {
     pub show_author: bool,
     /// スパチャ金額・メンバーシップバッジを表示するか（`show_author` が `true` のときのみ有効）。
     pub show_badges: bool,
-    /// `true` なら flex コンテナの残り高いっぱい（ポップアップ窓）、`false` なら最大 320px（埋め込みパネル）。
+    /// `true` なら flex コンテナの残り高いっぱい（ポップアップ窓）、`false` なら空時最大・非空時固定 320px（埋め込みパネル）。
     pub fill_height: bool,
     /// 本文基準フォントサイズ（px）。埋め込みパネルは 14px、ポップアップ窓は `chat.popup_font_size` 連動。
     pub font_size_px: f32,
