@@ -115,16 +115,69 @@ pub(crate) fn redact_manifest_error_text(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}' | '>'))
             .map_or(text.len(), |off| scheme_end + off);
         let rest = &text[scheme_end..url_end];
-        if let Some(q) = rest.find('?') {
-            masked_urls.push_str(&redact_url_path(&rest[..q]));
+        let (raw_path_part, has_query) = match rest.find('?') {
+            Some(q) => (&rest[..q], true),
+            None => (rest, false),
+        };
+        // %2F と ':' が '@' に先行する曖昧形でも署名接頭辞消去による露出を防ぐ 2 段階フェイルクローズ
+        masked_urls.push_str(&redact_manifest_url_rest(raw_path_part));
+        if has_query {
             masked_urls.push_str("?<redacted>");
-        } else {
-            masked_urls.push_str(&redact_url_path(rest));
         }
         cursor = url_end;
     }
     // ヘッダ終端判定（\r / \n）を保ったまま機微情報マスクを終えてから単一行化する。
     normalize_single_line(&redact_ytdl_sensitive_text(&masked_urls))
+}
+
+fn redact_manifest_url_rest(raw_path_part: &str) -> String {
+    let authority_end = raw_path_part
+        .find(['/', '#'])
+        .unwrap_or(raw_path_part.len());
+    let auth_slice = &raw_path_part[..authority_end];
+    let Some(at_offset) = auth_slice.find('@') else {
+        return redact_url_path(raw_path_part);
+    };
+    let Some(colon_offset) = auth_slice[..at_offset].find(':') else {
+        return redact_url_path(raw_path_part);
+    };
+    if !auth_slice[..at_offset].to_ascii_lowercase().contains("%2f") {
+        // 通常 userinfo（@ 手前に %2F なし）は先にパスワードを伏せてからパス伏せ字化へ渡す。
+        let mut userinfo_masked_rest = String::with_capacity(raw_path_part.len());
+        push_redacted_authority_userinfo(auth_slice, &mut userinfo_masked_rest);
+        userinfo_masked_rest.push_str(&raw_path_part[authority_end..]);
+        return redact_url_path(&userinfo_masked_rest);
+    }
+
+    // %2F と ':' が '@' に先行する曖昧形（%2F 入り userinfo パスワード、または
+    // host:port / IPv6 %2F セグメント + 署名値内 '@'）は、先に未置換の文字列へ
+    // redact_url_path を適用して署名接頭辞消去による露出を防ぎ、
+    // '@' が消費された・または <redacted> が '@' に先行した場合は col 以降をフェイルクローズ結合する。
+    let pm = redact_url_path(raw_path_part);
+    let pm_auth_end = pm.find(['/', '#']).unwrap_or(pm.len());
+    let pm_auth = &pm[..pm_auth_end];
+    let at_before_redacted = match (pm_auth.find('@'), pm_auth.find('>')) {
+        (Some(pm_at), Some(pm_gt)) => pm_at < pm_gt,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if at_before_redacted {
+        return pm;
+    }
+
+    let tail_start = if let Some(pm_at) = pm_auth.find('@') {
+        // redact_url_userinfo は '>' で authority を終端するため、'<'redacted'>' と '@' の間もここで伏せる。
+        pm_at
+    } else {
+        pm_auth
+            .rfind("<redacted>")
+            .map_or(pm_auth_end, |idx| idx + "<redacted>".len())
+    };
+    let col_prefix = redact_url_path(&raw_path_part[..colon_offset]);
+    if col_prefix.ends_with("<redacted>") {
+        return format!("{col_prefix}{}", &pm[tail_start..]);
+    }
+    format!("{col_prefix}:<redacted>{}", &pm[tail_start..])
 }
 
 fn find_path_delim(lower: &str) -> Option<(usize, usize)> {
@@ -138,7 +191,39 @@ fn find_path_delim(lower: &str) -> Option<(usize, usize)> {
     }
 }
 
-fn earliest_twitch_hls_signed_keep_end(lower: &str) -> Option<usize> {
+fn earliest_delimited_match(
+    lower: &str,
+    prefixes: &[&str],
+    has_kind_segment: bool,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in prefixes {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(prefix) {
+            let pos = search_from + rel;
+            let delim_pos = pos + prefix.len();
+            if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
+                let after_first = delim_pos + sep_len;
+                let keep_end = if has_kind_segment {
+                    let Some((next_off, next_len)) = find_path_delim(&lower[after_first..]) else {
+                        break;
+                    };
+                    after_first + next_off + next_len
+                } else {
+                    after_first
+                };
+                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                    best = Some((pos, keep_end));
+                }
+                break;
+            }
+            search_from = delim_pos;
+        }
+    }
+    best
+}
+
+fn earliest_twitch_hls_signed_match(lower: &str) -> Option<(usize, usize)> {
     const SIGNED_PREFIXES: &[&str] = &[
         "/v1/playlist",
         "/v1%2fplaylist",
@@ -149,36 +234,33 @@ fn earliest_twitch_hls_signed_keep_end(lower: &str) -> Option<usize> {
         "%2fv1/segment",
         "%2fv1%2fsegment",
     ];
-    let mut best: Option<(usize, usize)> = None;
-    for signed_prefix in SIGNED_PREFIXES {
-        let mut search_from = 0;
-        while let Some(rel) = lower[search_from..].find(signed_prefix) {
-            let pos = search_from + rel;
-            let delim_pos = pos + signed_prefix.len();
-            if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
-                let keep_end = delim_pos + sep_len;
-                if best.is_none_or(|(best_pos, _)| pos < best_pos) {
-                    best = Some((pos, keep_end));
-                }
-                break;
-            }
-            search_from = delim_pos;
-        }
+    earliest_delimited_match(lower, SIGNED_PREFIXES, false)
+}
+
+fn split_path_preserving_delims(path: &str) -> Vec<(&str, &str)> {
+    // ASCII 小文字化はバイト長と UTF-8 境界を保持するため添字をそのまま path へ適用できる。
+    let lower = path.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    while let Some((rel_off, sep_len)) = find_path_delim(&lower[cursor..]) {
+        let delim_start = cursor + rel_off;
+        let delim_end = delim_start + sep_len;
+        parts.push((&path[cursor..delim_start], &path[delim_start..delim_end]));
+        cursor = delim_end;
     }
-    best.map(|(_, keep_end)| keep_end)
+    parts.push((&path[cursor..], ""));
+    parts
 }
 
 fn redact_sensitive_path_segments(path: &str, sensitive_keys: &[&str]) -> String {
-    // 汎用 CDN 署名パス（/<key>/<value>）の値を伏せる。
-    let segments: Vec<&str> = path.split('/').collect();
+    // 汎用 CDN 署名パス（/<key>/<value> および %2F 区切り）の値を伏せ、元の区切り表記を保つ。
+    let parts = split_path_preserving_delims(path);
     let mut output = String::with_capacity(path.len());
     let mut index = 0;
-    while index < segments.len() {
-        if index > 0 {
-            output.push('/');
-        }
-        let seg = segments[index];
+    while index < parts.len() {
+        let (seg, delim) = parts[index];
         output.push_str(seg);
+        output.push_str(delim);
         if sensitive_keys.contains(&seg.to_ascii_lowercase().as_str()) {
             // フェイルクローズ連鎖マスク:
             // 直後の非空セグメントはキー名との衝突有無にかかわらず必ず <redacted> へ置換し、
@@ -186,23 +268,18 @@ fn redact_sensitive_path_segments(path: &str, sensitive_keys: &[&str]) -> String
             let mut key_idx = index;
             loop {
                 let mut next_idx = key_idx + 1;
-                while next_idx < segments.len() && segments[next_idx].is_empty() {
+                while next_idx < parts.len() && parts[next_idx].0.is_empty() {
+                    output.push_str(parts[next_idx].1);
                     next_idx += 1;
                 }
-                if next_idx >= segments.len() {
-                    for _ in (key_idx + 1)..segments.len() {
-                        output.push('/');
-                    }
-                    index = segments.len();
+                if next_idx >= parts.len() {
+                    index = parts.len();
                     break;
                 }
-                for _ in (key_idx + 1)..next_idx {
-                    output.push('/');
-                }
-                output.push('/');
                 output.push_str("<redacted>");
+                output.push_str(parts[next_idx].1);
                 let replaced_is_key =
-                    sensitive_keys.contains(&segments[next_idx].to_ascii_lowercase().as_str());
+                    sensitive_keys.contains(&parts[next_idx].0.to_ascii_lowercase().as_str());
                 index = next_idx + 1;
                 if !replaced_is_key {
                     break;
@@ -238,51 +315,34 @@ fn redact_url_path(rest: &str) -> String {
         "session",
         "cookie",
     ];
-    let Some(slash_idx) = rest.find('/') else {
+    // ASCII 小文字化はバイト長と UTF-8 境界を保持するため添字をそのまま rest へ適用できる。
+    let rest_lower = rest.to_ascii_lowercase();
+    let Some((slash_idx, _)) = find_path_delim(&rest_lower) else {
         return rest.to_string();
     };
     let authority = &rest[..slash_idx];
     let path = &rest[slash_idx..];
-    // ASCII 小文字化はバイト長と UTF-8 境界を保持するため添字をそのまま path へ適用できる。
-    let lower = path.to_ascii_lowercase();
+    let lower = &rest_lower[slash_idx..];
 
-    // YouTube HLS/DASH マニフェストは /api/manifest/<種別>/<key>/<val>... に署名を埋め込むため丸ごと伏せる。
-    const MANIFEST_PREFIX: &str = "/api/manifest";
-    let mut manifest_search_from = 0;
-    while let Some(rel) = lower[manifest_search_from..].find(MANIFEST_PREFIX) {
-        let pos = manifest_search_from + rel;
-        let delim_pos = pos + MANIFEST_PREFIX.len();
-        if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
-            let after_kind = delim_pos + sep_len;
-            if let Some((next_off, next_len)) = find_path_delim(&lower[after_kind..]) {
-                let keep_end = after_kind + next_off + next_len;
-                let safe_prefix =
-                    redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
-                return format!("{authority}{safe_prefix}<redacted>");
-            }
-            break;
-        }
-        manifest_search_from = delim_pos;
-    }
-
-    // /videoplayback/... のパス埋め込み形式（クエリ無し HLS 等）も全体を伏せる。
-    const PLAYBACK_PREFIX: &str = "/videoplayback";
-    let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(PLAYBACK_PREFIX) {
-        let pos = search_from + rel;
-        let delim_pos = pos + PLAYBACK_PREFIX.len();
-        if let Some((0, sep_len)) = find_path_delim(&lower[delim_pos..]) {
-            let keep_end = delim_pos + sep_len;
-            let safe_prefix =
-                redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
-            return format!("{authority}{safe_prefix}<redacted>");
-        }
-        search_from = delim_pos;
-    }
-
-    // Twitch ライブ署名 HLS パス（/v1/playlist/<token>.m3u8・/v1/segment/<token>.ts 等）を
-    // 最前の出現位置で丸ごと伏せ、手前パスの汎用機微キーも同時にマスクする。
-    if let Some(keep_end) = earliest_twitch_hls_signed_keep_end(&lower) {
+    // YouTube HLS/DASH マニフェスト（/api/manifest/<種別>/...）、/videoplayback/...、
+    // Twitch ライブ署名 HLS（/v1/playlist/...・/v1/segment/...）の %2F 混在変種を含め、
+    // 最も手前に現れた署名パスで丸ごと伏せ、手前パスの汎用機微キーも同時にマスクする。
+    const MANIFEST_PREFIXES: &[&str] = &[
+        "/api/manifest",
+        "/api%2fmanifest",
+        "%2fapi/manifest",
+        "%2fapi%2fmanifest",
+    ];
+    const PLAYBACK_PREFIXES: &[&str] = &["/videoplayback", "%2fvideoplayback"];
+    let earliest = [
+        earliest_delimited_match(lower, MANIFEST_PREFIXES, true),
+        earliest_delimited_match(lower, PLAYBACK_PREFIXES, false),
+        earliest_twitch_hls_signed_match(lower),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(pos, _)| pos);
+    if let Some((_, keep_end)) = earliest {
         let safe_prefix = redact_sensitive_path_segments(&path[..keep_end], SENSITIVE_PATH_KEYS);
         return format!("{authority}{safe_prefix}<redacted>");
     }
@@ -356,6 +416,18 @@ fn normalize_single_line(text: &str) -> String {
     output.trim().to_string()
 }
 
+fn push_redacted_authority_userinfo(authority: &str, output: &mut String) {
+    if let Some(at_offset) = authority.find('@') {
+        if let Some(colon_offset) = authority[..at_offset].find(':') {
+            output.push_str(&authority[..=colon_offset]);
+            output.push_str("<redacted>");
+            output.push_str(&authority[at_offset..]);
+            return;
+        }
+    }
+    output.push_str(authority);
+}
+
 fn redact_url_userinfo(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -371,21 +443,10 @@ fn redact_url_userinfo(text: &str) -> String {
             .find(|character: char| {
                 character == '/'
                     || character.is_whitespace()
-                    || matches!(character, '\'' | '"' | ')' | ']' | '}')
+                    || matches!(character, '\'' | '"' | ')' | ']' | '}' | '?' | '#' | '>')
             })
             .map_or(text.len(), |offset| authority_start + offset);
-        let authority = &text[authority_start..authority_end];
-        if let Some(at_offset) = authority.find('@') {
-            if let Some(colon_offset) = authority[..at_offset].find(':') {
-                output.push_str(&authority[..=colon_offset]);
-                output.push_str("<redacted>");
-                output.push_str(&authority[at_offset..]);
-            } else {
-                output.push_str(authority);
-            }
-        } else {
-            output.push_str(authority);
-        }
+        push_redacted_authority_userinfo(&text[authority_start..authority_end], &mut output);
         cursor = authority_end;
     }
     output
@@ -1113,5 +1174,413 @@ mod tests {
             }
             assert_eq!(redacted, expected, "入力: {raw}");
         }
+    }
+
+    #[test]
+    fn redact_order_and_enc_01_splits_encoded_delims_orders_families_and_handles_encoded_prefixes()
+    {
+        let pre_secret = ["FAKE_ENC_PRE_", "SECRET_112233"].concat();
+        let chain_secret = ["FAKE_ENC_CHAIN_", "SECRET_445566"].concat();
+        let first_tok = ["FAKE_FIRST_", "TOK_778899"].concat();
+        let second_sig = ["FAKE_SECOND_", "SIG_990011"].concat();
+        let proxy_sig = ["FAKE_PROXY_M_", "SIG_223344"].concat();
+        let playback_sig = ["FAKE_PROXY_P_", "SIG_556677"].concat();
+        let tail_secret = ["FAKE_ENC_TAIL_", "SECRET_889900"].concat();
+        let user_pass = ["FAKE_USER_", "PASS_123456"].concat();
+        let user_pw_prefix = ["FAKE_PW_", "PREFIX_111"].concat();
+        let user_pw_mid = ["FAKE_PW_", "MID_333"].concat();
+        let user_pw_tail = ["FAKE_PW_", "TAIL_222"].concat();
+        let at_sig_part1 = ["FAKE_AT_", "PART1_444"].concat();
+        let at_sig_part2 = ["FAKE_AT_", "PART2_555"].concat();
+        let at_sig_part3 = ["FAKE_AT_", "PART3_666"].concat();
+
+        let cases = [
+            // (a) %2F / %2f 大文字小文字非依存の分割と連鎖マスク（元の区切り表記保持）
+            (
+                format!(
+                    "https://cdn.example.com/token%2F{pre_secret}%2Fapi/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/token%2F<redacted>%2Fapi/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![pre_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/AUTH%2ftoken%2F{chain_secret}/videoplayback/{second_sig}"
+                ),
+                "https://cdn.example.com/AUTH%2f<redacted>%2F<redacted>/videoplayback/<redacted>"
+                    .to_string(),
+                vec![chain_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F%2f{pre_secret}/index.m3u8"),
+                "https://cdn.example.com/token%2F%2f<redacted>/index.m3u8".to_string(),
+                vec![pre_secret.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/動画%2Ftoken%2F{pre_secret}%2Fkeep"),
+                "https://cdn.example.com/動画%2Ftoken%2F<redacted>%2Fkeep".to_string(),
+                vec![pre_secret.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2Ftoken%2F{pre_secret}"),
+                "https://cdn.example.com%2Ftoken%2F<redacted>".to_string(),
+                vec![pre_secret.as_str()],
+            ),
+            (
+                "https://cdn.example.com/token%2F".to_string(),
+                "https://cdn.example.com/token%2F".to_string(),
+                vec![],
+            ),
+            // (b) 3 系統（manifest / videoplayback / Twitch HLS）間の最前一致順序統一
+            (
+                format!(
+                    "https://cdn.example.com/v1/playlist/{first_tok}/api/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/v1/playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/v1/segment/{first_tok}/api/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/v1/segment/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/videoplayback/{first_tok}/api/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/videoplayback/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/v1/playlist/{first_tok}/videoplayback/{second_sig}"),
+                "https://cdn.example.com/v1/playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api/manifest/hls_playlist/{first_tok}/v1/playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/api/manifest/hls_playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api/manifest/hls_playlist/{first_tok}/videoplayback/{second_sig}"
+                ),
+                "https://cdn.example.com/api/manifest/hls_playlist/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/videoplayback/{first_tok}/v1/playlist/{second_sig}"),
+                "https://cdn.example.com/videoplayback/<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            // (c) /api%2Fmanifest・先頭 %2Fapi/manifest・%2Fvideoplayback・非区切り擬似接頭辞
+            (
+                format!("https://cdn.example.com/api%2Fmanifest/hls_playlist/{second_sig}"),
+                "https://cdn.example.com/api%2Fmanifest/hls_playlist/<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/api%2fmanifest%2fhls_playlist%2f{second_sig}"),
+                "https://cdn.example.com/api%2fmanifest%2fhls_playlist%2f<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2Fapi/manifest/hls_playlist/{second_sig}"),
+                "https://cdn.example.com%2Fapi/manifest/hls_playlist/<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2fapi%2fmanifest%2fhls_playlist%2f{second_sig}"),
+                "https://cdn.example.com%2fapi%2fmanifest%2fhls_playlist%2f<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://proxy.example.com/fetch/https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{proxy_sig}"
+                ),
+                "https://proxy.example.com/fetch/https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![proxy_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://proxy.example.com/fetch/https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%2F{playback_sig}"
+                ),
+                "https://proxy.example.com/fetch/https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%2F<redacted>"
+                    .to_string(),
+                vec![playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api%2Fmanifest2/api%2Fmanifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/api%2Fmanifest2/api%2Fmanifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F{tail_secret}%2Fapi%2Fmanifest/hls_playlist"),
+                "https://cdn.example.com/token%2F<redacted>%2Fapi%2Fmanifest/hls_playlist"
+                    .to_string(),
+                vec![tail_secret.as_str()],
+            ),
+            // 追加境界: userinfo+port+%2F・混在大小文字連鎖の keep_end 境界・%2Fvideoplayback・%2Fv1%2Fplaylist・フェイルクローズ重複接頭辞
+            (
+                format!(
+                    "https://user:{user_pass}@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://user:<redacted>@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![user_pass.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token%2Fauth%2fapi/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/token%2F<redacted>%2f<redacted>/manifest/hls_playlist/<redacted>"
+                    .to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/token%2Fauth%2F{chain_secret}%2Fapi%2fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://cdn.example.com/token%2F<redacted>%2F<redacted>%2Fapi%2fmanifest%2Fhls_playlist%2F<redacted>"
+                    .to_string(),
+                vec![chain_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com%2Fvideoplayback%2F{playback_sig}"),
+                "https://cdn.example.com%2Fvideoplayback%2F<redacted>".to_string(),
+                vec![playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fvideoplayback2%2Fvideoplayback%2F{playback_sig}"
+                ),
+                "https://cdn.example.com%2Fvideoplayback2%2Fvideoplayback%2F<redacted>".to_string(),
+                vec![playback_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fv1%2Fplaylist%2F{first_tok}%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://cdn.example.com%2Fv1%2Fplaylist%2F<redacted>".to_string(),
+                vec![first_tok.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F{pre_secret}/v1/playlist/{second_sig}"),
+                "https://cdn.example.com/token%2F<redacted>/v1/playlist/<redacted>".to_string(),
+                vec![pre_secret.as_str(), second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com/api/manifest%2Fapi/manifest/hls_playlist/{second_sig}"
+                ),
+                "https://cdn.example.com/api/manifest%2Fapi/<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://cdn.example.com/token%2F{pre_secret}"),
+                "https://cdn.example.com/token%2F<redacted>".to_string(),
+                vec![pre_secret.as_str()],
+            ),
+            // userinfo 内 %2F の先行マスクと、%2F 署名パス内 '@' の非スキップ回帰（PR #713 レビュー指摘）
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>/keep".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Fapi%2Fmanifest%2Fhls_playlist%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Fapi%2Fmanifest%2Fhls_playlist%2F{user_pw_tail}@cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}"
+                ),
+                "https://user:<redacted>".to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_tail.as_str(),
+                    second_sig.as_str(),
+                ],
+            ),
+            // ポート番号 / IPv6 %2F セグメントの ':' と署名値内 '@' の組み合わせ（ラウンド 2 退行防止）
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fapi%2Fmanifest%2Fhls_playlist%2F{at_sig_part1}@{at_sig_part2}/{at_sig_part3}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![
+                    at_sig_part1.as_str(),
+                    at_sig_part2.as_str(),
+                    at_sig_part3.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fv1%2Fplaylist%2F{at_sig_part1}@{at_sig_part2}.m3u8"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Fvideoplayback%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com:443%2Ftoken%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fip%2F2001:db8::1%2Fapi%2Fmanifest%2Fhls_playlist%2F{at_sig_part1}@{at_sig_part2}"
+                ),
+                "https://cdn.example.com%2Fip%2F2001:<redacted>".to_string(),
+                vec![at_sig_part1.as_str(), at_sig_part2.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_mid}%2Fmid%2Ftoken%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>/keep".to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_mid.as_str(),
+                    user_pw_tail.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_mid}%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://user:<redacted>@cdn.example.com/keep".to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_mid.as_str(),
+                    user_pw_tail.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://x%2Ftoken%2Fa:{user_pw_prefix}%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://x%2Ftoken%2F<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                // col_prefix が <redacted> 終端かつ '@' が消費済みでも中間パスワード断片を残さない（ラウンド 3 修正）
+                format!(
+                    "https://x%2Ftoken%2Fa:{user_pw_prefix}%2F{user_pw_mid}%2Ftoken%2F{user_pw_tail}@cdn.example.com/keep"
+                ),
+                "https://x%2Ftoken%2F<redacted>/keep".to_string(),
+                vec![
+                    user_pw_prefix.as_str(),
+                    user_pw_mid.as_str(),
+                    user_pw_tail.as_str(),
+                ],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}@123"
+                ),
+                "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!(
+                    "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}:foo@123"
+                ),
+                "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>".to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                // 入力中のリテラル '>' は url_end 終端だが、直前の署名値は漏れなく伏せられる
+                format!(
+                    "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F{second_sig}:<redacted>@123"
+                ),
+                "https://cdn.example.com%2Fapi%2Fmanifest%2Fhls_playlist%2F<redacted>>@123"
+                    .to_string(),
+                vec![second_sig.as_str()],
+            ),
+            (
+                format!("https://CORP%2Fuser:{user_pass}@cdn.example.com/keep"),
+                "https://CORP%2Fuser:<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pass.as_str()],
+            ),
+            (
+                // "token" は authority 側に入るためパスワードを伏せつつホスト名を保持する
+                format!("https://token%2Fuser:{user_pass}@cdn.example.com/keep"),
+                "https://token%2Fuser:<redacted>@cdn.example.com/keep".to_string(),
+                vec![user_pass.as_str()],
+            ),
+            (
+                // ユーザー名内 %2F の後続セグメントが機微キーに一致する場合でも秘匿値は残らない（フェイルクローズ）
+                format!(
+                    "https://user%2Ftoken%2F{user_pw_tail}:{user_pass}@cdn.example.com/keep"
+                ),
+                "https://user%2Ftoken%2F<redacted>/keep".to_string(),
+                vec![user_pw_tail.as_str(), user_pass.as_str()],
+            ),
+            (
+                format!(
+                    "<https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com>"
+                ),
+                "<https://user:<redacted>>".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+            (
+                format!(
+                    "https://user:{user_pw_prefix}%2Ftoken%2F{user_pw_tail}@cdn.example.com#frag"
+                ),
+                "https://user:<redacted>".to_string(),
+                vec![user_pw_prefix.as_str(), user_pw_tail.as_str()],
+            ),
+        ];
+
+        for (raw, expected, secrets) in cases {
+            let redacted = redact_manifest_error_text(&raw);
+            for secret in secrets {
+                assert!(
+                    !redacted.contains(secret),
+                    "秘匿値が残存しています ({secret}): {redacted}"
+                );
+            }
+            assert_eq!(redacted, expected, "入力: {raw}");
+        }
+
+        // redact_url_userinfo の '?' 終端でクエリ内別 URL の userinfo を誤結合しないことを確認
+        let nested =
+            format!("https://cdn.example.com?url=https://user:{user_pass}@other.example.com");
+        let nested_redacted = redact_ytdl_sensitive_text(&nested);
+        assert!(!nested_redacted.contains(&user_pass));
+        assert_eq!(
+            nested_redacted,
+            "https://cdn.example.com?url=https://user:<redacted>@other.example.com"
+        );
     }
 }
