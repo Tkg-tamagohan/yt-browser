@@ -3389,6 +3389,11 @@ fn demux_control_channel_enforces_bound_rolls_back_and_stops_without_deadlock() 
     );
     assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
     assert!(!demuxer.interrupt.load(Ordering::SeqCst));
+    assert_eq!(
+        demuxer.generation().load(Ordering::Acquire),
+        0,
+        "rejected seek must roll back generation"
+    );
 
     let jtl_err = demuxer
         .jump_to_live_with_timeout(1, 0.0, Duration::from_secs(1))
@@ -3411,12 +3416,19 @@ fn demux_control_channel_enforces_bound_rolls_back_and_stops_without_deadlock() 
     assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
     assert!(!demuxer.interrupt.load(Ordering::SeqCst));
 
-    // 2) キュー満杯状態でも request_stop() がデッドロックせず cancel/interrupt を確定すること
+    // 2) キュー満杯状態でも request_stop() がデッドロックせず cancel/interrupt を確定し、
+    // 停止後の enqueue_control 失敗ロールバックが interrupt を消さないこと
     demuxer.request_stop();
     assert!(demuxer.cancel.load(Ordering::Acquire));
     assert!(demuxer.interrupt.load(Ordering::Acquire));
+    assert!(demuxer.enqueue_control(DemuxControl::Stop).is_err());
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(
+        demuxer.interrupt.load(Ordering::SeqCst),
+        "failed enqueue rollback must preserve stop interrupt when cancel is true"
+    );
 
-    // 3) receiver 切断時のエラー応答とロールバック検証
+    // 3) receiver 切断時のエラー応答とロールバック（generation 含む）検証
     drop(control_rx);
     let (closed_tx, closed_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
     drop(closed_rx);
@@ -3430,6 +3442,11 @@ fn demux_control_channel_enforces_bound_rolls_back_and_stops_without_deadlock() 
     );
     assert_eq!(closed_demuxer.pending_controls.load(Ordering::SeqCst), 0);
     assert!(!closed_demuxer.interrupt.load(Ordering::SeqCst));
+    assert_eq!(
+        closed_demuxer.generation().load(Ordering::Acquire),
+        0,
+        "disconnected seek must roll back generation"
+    );
 }
 
 #[test]
@@ -3482,6 +3499,11 @@ fn demux_stop_with_full_control_queue_skips_queued_seeks_and_drains_cleanly() {
     *crate::sync::lock_or_recover(&demuxer.join) = Some(handle);
     demuxer.stop();
 
+    assert_eq!(
+        demuxer.pending_controls.load(Ordering::SeqCst),
+        DEMUX_CONTROL_CHANNEL_CAPACITY,
+        "stopped demuxer must not enter process_control for queued seeks"
+    );
     for (idx, ack_rx) in ack_rxs.into_iter().enumerate() {
         assert!(
             matches!(ack_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),

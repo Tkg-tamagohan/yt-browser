@@ -338,6 +338,17 @@ impl SharedPacketDemuxer {
         self.seek_with_cache_mode(target_seconds, false)
     }
 
+    fn rollback_failed_enqueue(&self) {
+        self.pending_controls.fetch_sub(1, Ordering::SeqCst);
+        if !self.cancel.load(Ordering::SeqCst) {
+            let _ = clear_interrupt_if_no_pending(&self.interrupt, &self.pending_controls);
+            // 解除途中で request_stop() が cancel/interrupt を立てた場合も停止割り込みを消さない。
+            if self.cancel.load(Ordering::SeqCst) {
+                self.interrupt.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn enqueue_control(&self, control: DemuxControl) -> Result<(), YtbError> {
         // worker が制御を先に処理し終えてから interrupt が立つと、
         // 解除不能なスリープループに残る。pending_controls 加算と interrupt 通知は必ず制御投入より先に行う。
@@ -346,17 +357,13 @@ impl SharedPacketDemuxer {
         match self.control_tx.try_send(control) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => {
-                if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    self.interrupt.store(false, Ordering::Release);
-                }
+                self.rollback_failed_enqueue();
                 Err(YtbError::InvalidInput(
                     "demuxer 制御チャネルが満杯です".into(),
                 ))
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
-                if self.pending_controls.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    self.interrupt.store(false, Ordering::Release);
-                }
+                self.rollback_failed_enqueue();
                 Err(YtbError::InvalidInput(
                     "demuxer 制御チャネルが閉じています".into(),
                 ))
@@ -374,12 +381,22 @@ impl SharedPacketDemuxer {
         }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.enqueue_control(DemuxControl::Seek {
+        if let Err(err) = self.enqueue_control(DemuxControl::Seek {
             target_seconds,
             generation,
             cache_leading_frames,
             ack: ack_tx,
-        })?;
+        }) {
+            // 満杯や切断で拒否された seek が generation を進めて
+            // 処理中ストリーム世代を陳腐化させないよう巻き戻す。
+            let _ = self.generation.compare_exchange(
+                generation,
+                generation - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Err(err);
+        }
         self.memory.wake();
         for stream in &self.streams {
             stream.wake();
@@ -502,8 +519,8 @@ impl SharedPacketDemuxer {
     /// ブロッキング `join()` を行わずに停止フラグと起床だけを送出する。
     /// 連続切替時の `previous_teardown` オーバーラップで旧接続を即座に中断するために使う。
     pub fn request_stop(&self) {
-        self.cancel.store(true, Ordering::Release);
-        self.interrupt.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::SeqCst);
+        self.interrupt.store(true, Ordering::SeqCst);
         // 有界制御チャネルが満杯でも停止経路でブロックしないよう try_send とする。
         // cancel=true は上で確定済みのため、worker は既存キューを処理せず即終了する。
         let _ = self.control_tx.try_send(DemuxControl::Stop);
