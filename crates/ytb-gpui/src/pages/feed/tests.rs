@@ -6,10 +6,12 @@ use crate::components::video_row::{ActionsPlacement, ThumbSize};
 use crate::theme::Density;
 
 use super::layout::{
-    feed_channel_row_is_stacked, feed_effective_width, feed_is_narrow_layout,
-    feed_list_effective_width, feed_row_width_band, feed_virtual_row_height,
-    normalize_feed_category_filters, should_close_feed_dropdown, FeedDropdownKind,
-    FeedDropdownState, FeedRowWidthBand, FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX,
+    feed_channel_row_height, feed_channel_row_is_stacked, feed_channels_narrow_list_height,
+    feed_effective_width, feed_is_narrow_layout, feed_list_effective_width, feed_row_width_band,
+    feed_virtual_row_height, normalize_feed_category_filters, should_close_feed_dropdown,
+    FeedDropdownKind, FeedDropdownState, FeedRowWidthBand, FEED_CHANNELS_NARROW_MAX_HEIGHT_PX,
+    FEED_CHANNEL_ROW_HEIGHT_PX, FEED_CHANNEL_ROW_STACKED_HEIGHT_PX,
+    FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX,
 };
 use super::rows::feed_block_disabled;
 use super::state::{
@@ -183,6 +185,38 @@ fn fp_04_width_bands_and_virtual_row_heights() {
     assert!(feed_channel_row_is_stacked(759.9, true));
     assert!(!feed_channel_row_is_stacked(760.0, true));
     assert!(!feed_channel_row_is_stacked(1280.0, true));
+
+    // 購読チャンネル仮想リストの固定行高と狭幅時の表示高さ上限
+    assert_eq!(
+        feed_channel_row_height(419.9, false),
+        FEED_CHANNEL_ROW_STACKED_HEIGHT_PX
+    );
+    assert_eq!(
+        feed_channel_row_height(420.0, false),
+        FEED_CHANNEL_ROW_HEIGHT_PX
+    );
+    assert_eq!(
+        feed_channel_row_height(759.9, true),
+        FEED_CHANNEL_ROW_STACKED_HEIGHT_PX
+    );
+    assert_eq!(
+        feed_channel_row_height(760.0, true),
+        FEED_CHANNEL_ROW_HEIGHT_PX
+    );
+    assert_eq!(
+        feed_channels_narrow_list_height(0, FEED_CHANNEL_ROW_HEIGHT_PX),
+        0.0
+    );
+    assert_eq!(feed_channels_narrow_list_height(2, 46.0), 92.0);
+    assert_eq!(
+        feed_channels_narrow_list_height(10, 46.0),
+        FEED_CHANNELS_NARROW_MAX_HEIGHT_PX
+    );
+    assert_eq!(feed_channels_narrow_list_height(5, f32::NAN), 0.0);
+    assert_eq!(
+        feed_channels_narrow_list_height(usize::MAX, 46.0),
+        FEED_CHANNELS_NARROW_MAX_HEIGHT_PX
+    );
 
     // リスト領域実効幅（狭幅 1 カラム時は全幅、2 カラム時は左列 340 + ギャップ 12 = 352px 減算）
     assert_eq!(feed_list_effective_width(759.0, false), 759.0);

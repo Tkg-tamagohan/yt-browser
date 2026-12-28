@@ -4,8 +4,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    div, point, px, AnyElement, App, Bounds, Context, IntoElement, Pixels, Render, ScrollHandle,
-    UniformListScrollHandle, Window,
+    div, point, px, AnyElement, App, Bounds, Context, IntoElement, ListState, Pixels, Render,
+    ScrollHandle, UniformListScrollHandle, Window,
 };
 
 use crate::logic::scrollbar::ScrollMetrics;
@@ -19,12 +19,13 @@ pub struct MockScrollData {
     pub(super) available: bool,
 }
 
-/// `ScrollHandle`（通常スクロールコンテナ）と `UniformListScrollHandle`（仮想リスト）を
-/// 統一的に読み書きする短命アダプタ。
+/// `ScrollHandle`（通常スクロールコンテナ）・`UniformListScrollHandle`（固定高仮想リスト）・
+/// `ListState`（可変高仮想リスト）を統一的に読み書きする短命アダプタ。
 #[derive(Clone)]
 pub enum ScrollbarSource {
     Scroll(ScrollHandle),
     Uniform(UniformListScrollHandle),
+    List(ListState),
     #[cfg(test)]
     Mock(Rc<std::cell::RefCell<MockScrollData>>),
 }
@@ -77,6 +78,17 @@ impl ScrollbarSource {
                 )?;
                 Some((bounds, metrics))
             }
+            Self::List(state) => {
+                let bounds = state.viewport_bounds();
+                let offset = state.scroll_px_offset_for_scrollbar();
+                let max_offset = state.max_offset_for_scrollbar();
+                let metrics = ScrollMetrics::from_gpui(
+                    f32::from(bounds.size.height),
+                    f32::from(offset.y),
+                    f32::from(max_offset.y),
+                )?;
+                Some((bounds, metrics))
+            }
             #[cfg(test)]
             Self::Mock(cell) => {
                 let d = cell.borrow();
@@ -119,10 +131,27 @@ impl ScrollbarSource {
                 let cur_x = base_handle.offset().x;
                 base_handle.set_offset(point(cur_x, px(-clamped)));
             }
+            Self::List(state) => {
+                state.set_offset_from_scrollbar(point(px(0.0), px(-clamped)));
+            }
             #[cfg(test)]
             Self::Mock(cell) => {
                 cell.borrow_mut().scroll_top = clamped;
             }
+        }
+    }
+
+    /// スクロールバードラッグ開始を通知する（`ListState` の高さ凍結用）。
+    pub(super) fn scrollbar_drag_started(&self) {
+        if let Self::List(state) = self {
+            state.scrollbar_drag_started();
+        }
+    }
+
+    /// スクロールバードラッグ終了を通知する（`ListState` の高さ凍結解除用）。
+    pub(super) fn scrollbar_drag_ended(&self) {
+        if let Self::List(state) = self {
+            state.scrollbar_drag_ended();
         }
     }
 }

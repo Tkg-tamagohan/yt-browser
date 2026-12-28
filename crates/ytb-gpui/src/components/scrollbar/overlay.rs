@@ -61,6 +61,9 @@ impl VerticalScrollbarView {
     /// ドラッグ中であれば解除して自身を `cx.notify()` し、`true` を返す。
     pub fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
         if self.state.cancel_drag() {
+            if let Some(binding) = &self.binding {
+                binding.source.scrollbar_drag_ended();
+            }
             cx.notify();
             true
         } else {
@@ -70,7 +73,13 @@ impl VerticalScrollbarView {
 
     /// アンマウント時等にドラッグ・ホバー状態を解除して自身を `cx.notify()` する。
     pub fn reset_interaction(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_dragging = self.state.is_dragging();
         if self.state.reset_interaction() {
+            if was_dragging {
+                if let Some(binding) = &self.binding {
+                    binding.source.scrollbar_drag_ended();
+                }
+            }
             cx.notify();
             true
         } else {
@@ -312,6 +321,7 @@ pub fn vertical_scrollbar_overlay(
 
             if geom.contains_y(local_y) {
                 let grab_offset_y = local_y - geom.thumb_top;
+                source_down.scrollbar_drag_started();
                 state_down.update(cx, |s, cx| {
                     s.state.begin_drag(grab_offset_y);
                     cx.notify();
@@ -320,6 +330,7 @@ pub fn vertical_scrollbar_overlay(
                 scroll_top_from_track_click(local_y, geom, metrics.max_scroll_y)
             {
                 source_down.set_scroll_top(new_scroll_top);
+                source_down.scrollbar_drag_started();
                 state_down.update(cx, |s, cx| {
                     s.state.begin_drag(grab_offset_y);
                     cx.notify();

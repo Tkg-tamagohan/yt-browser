@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FontWeight, IntoElement,
-    Render, ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, point, prelude::*, px, size, App, Bounds, Context, Entity, FollowMode, FontWeight,
+    IntoElement, ListState, Render, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowOptions,
 };
 use tokio::sync::oneshot;
 use ytb_core::chat::popup::parse_popup_geometry;
@@ -26,20 +27,22 @@ use ytb_core::mpv::parse_default_on_bool;
 use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::chat_list::{render_chat_list, ChatListOptions};
+use crate::components::chat_list::{
+    create_chat_list_state, reconcile_chat_list_state, render_chat_item, render_chat_list,
+    reset_chat_list_state, sync_chat_list_state, ChatListOptions, ChatListStyleSig,
+};
 use crate::components::scrollbar::{
-    AutoScrollBind, ScrollTargetKey, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
+    AutoScrollBind, ScrollTargetKey, ScrollablePane, VerticalScrollbarView,
 };
 use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt, Language};
 use crate::logic::chat::{
-    compact_chat_buffer, enqueue_chat_events, plan_chat_panel_cleanup, plan_chat_panel_reconcile,
-    push_buffered_chat_events, reset_chat_buffer, resolve_popup_window_placement,
-    should_accept_open_panel, ChatBufferState, ChatPanelCleanupPlan, PopupDisplayPrefs,
-    CHAT_BATCH_WINDOW_MS, CHAT_CAP,
+    compact_chat_buffer_with_delta, enqueue_chat_events, plan_chat_panel_cleanup,
+    plan_chat_panel_reconcile, push_buffered_chat_events, reset_chat_buffer,
+    resolve_popup_window_placement, should_accept_open_panel, ChatBufferState,
+    ChatPanelCleanupPlan, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
-use crate::logic::scrollbar::should_auto_scroll_chat_to_bottom;
 use crate::pages::chat_popup::{ChatPopupInit, ChatPopupView};
 use crate::theme::Theme;
 
@@ -56,7 +59,8 @@ pub(super) struct EmbeddedChatView {
     video_id: String,
     status: Option<String>,
     buffer: ChatBufferState,
-    scroll_handle: ScrollHandle,
+    list_state: ListState,
+    list_style_sig: Option<ChatListStyleSig>,
     scrollbar: Entity<VerticalScrollbarView>,
     pane: Entity<ScrollablePane>,
     theme: Theme,
@@ -84,7 +88,8 @@ impl EmbeddedChatView {
             video_id,
             status: None,
             buffer: ChatBufferState::new(),
-            scroll_handle: ScrollHandle::new(),
+            list_state: create_chat_list_state(),
+            list_style_sig: None,
             scrollbar,
             pane: cx.new(|_| ScrollablePane::new()),
             theme,
@@ -163,22 +168,42 @@ impl Render for EmbeddedChatView {
             panel_div =
                 panel_div.child(div().text_xs().text_color(theme.warn).child(status.clone()));
         }
+        let item_count = self.buffer.items.len();
+        let opts = ChatListOptions {
+            id: SharedString::from(format!("p-{instance_id}-chat-list")),
+            show_author: true,
+            show_badges: true,
+            fill_height: false,
+            font_size_px: 14.0,
+            tz_offset_minutes: self.tz_offset_minutes,
+        };
+        reconcile_chat_list_state(
+            &self.list_state,
+            item_count,
+            &mut self.list_style_sig,
+            &opts,
+            lang,
+        );
+        let row_opts = opts.clone();
+        let view_weak = cx.entity().downgrade();
         panel_div = panel_div.child(render_chat_list(
-            &self.buffer.items,
-            &self.scroll_handle,
+            item_count,
+            &self.list_state,
             self.scrollbar.clone(),
             self.pane.clone(),
             self.autoscroll.clone(),
-            ChatListOptions {
-                id: SharedString::from(format!("p-{instance_id}-chat-list")),
-                show_author: true,
-                show_badges: true,
-                fill_height: false,
-                font_size_px: 14.0,
-                tz_offset_minutes: self.tz_offset_minutes,
-            },
+            opts,
             theme,
             lang,
+            move |ix, _win, cx| {
+                let Some(entity) = view_weak.upgrade() else {
+                    return div().into_any_element();
+                };
+                let Some(item) = entity.read(cx).buffer.items.get(ix).cloned() else {
+                    return div().into_any_element();
+                };
+                render_chat_item(&item, &row_opts, theme, lang)
+            },
             cx,
         ));
 
@@ -366,9 +391,10 @@ impl ShellView {
         let tz = self.tz_offset_minutes;
         view.update(cx, |v, cx| {
             v.sync_prefs(theme, lang, tz);
-            compact_chat_buffer(&mut v.buffer, CHAT_CAP);
+            let delta = compact_chat_buffer_with_delta(&mut v.buffer, CHAT_CAP);
+            sync_chat_list_state(&v.list_state, &delta);
             v.status = None;
-            v.scroll_handle.scroll_to_bottom();
+            v.list_state.set_follow_mode(FollowMode::Tail);
             cx.notify();
         });
         cx.notify();
@@ -831,10 +857,10 @@ impl ShellView {
                             .read(cx)
                             .is_active_for(ScrollTargetKey::EmbeddedChat(inst));
                     chat_view.update(cx, |v, cx| {
-                        compact_chat_buffer(&mut v.buffer, CHAT_CAP);
-                        let metrics = ScrollbarSource::Scroll(v.scroll_handle.clone()).metrics();
-                        if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
-                            v.scroll_handle.scroll_to_bottom();
+                        let delta = compact_chat_buffer_with_delta(&mut v.buffer, CHAT_CAP);
+                        sync_chat_list_state(&v.list_state, &delta);
+                        if is_user_scrolling {
+                            v.list_state.pause_following_tail();
                         }
                         cx.notify();
                     });
@@ -902,6 +928,7 @@ impl ShellView {
         for view in targets {
             view.update(cx, |v, cx| {
                 reset_chat_buffer(&mut v.buffer);
+                reset_chat_list_state(&v.list_state);
                 cx.notify();
             });
         }
@@ -944,9 +971,10 @@ impl ShellView {
         let tz = self.tz_offset_minutes;
         view.update(cx, |v, cx| {
             v.sync_prefs(theme, lang, tz);
-            compact_chat_buffer(&mut v.buffer, CHAT_CAP);
+            let delta = compact_chat_buffer_with_delta(&mut v.buffer, CHAT_CAP);
+            sync_chat_list_state(&v.list_state, &delta);
             v.status = None;
-            v.scroll_handle.scroll_to_bottom();
+            v.list_state.set_follow_mode(FollowMode::Tail);
             cx.notify();
         });
         cx.notify();

@@ -47,9 +47,41 @@ pub fn feed_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
 /// チャンネル名に十分な幅（約 `100px` 以上）を確保するため、実効幅 `420px` 未満で 2 段構成へ切り替える。
 pub const FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX: f32 = 420.0;
 
+/// 購読チャンネル行（1 段構成）の固定行高（px）。
+/// `py_1p5` (12px) + `border_t_1` (1px) + `button` 高 (32px) + 余裕 (1px)。
+pub const FEED_CHANNEL_ROW_HEIGHT_PX: f32 = 46.0;
+
+/// 購読チャンネル行（2 段構成）の固定行高（px）。
+/// `py_1p5` (12px) + `border_t_1` (1px) + タイトル行 (~18px) + `gap_1` (4px) + `button` 高 (32px) + 余裕 (3px)。
+pub const FEED_CHANNEL_ROW_STACKED_HEIGHT_PX: f32 = 70.0;
+
+/// 狭幅縦積みレイアウト時の購読チャンネル一覧最大高さ（px）。
+pub const FEED_CHANNELS_NARROW_MAX_HEIGHT_PX: f32 = 240.0;
+
 /// 購読チャンネル行を 2 段積みで描画すべきか判定する。
 pub fn feed_channel_row_is_stacked(viewport_width: f32, queue_open: bool) -> bool {
     feed_effective_width(viewport_width, queue_open) < FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX
+}
+
+/// 購読チャンネル仮想リストの固定行高（px）を返す。
+pub fn feed_channel_row_height(viewport_width: f32, queue_open: bool) -> f32 {
+    if feed_channel_row_is_stacked(viewport_width, queue_open) {
+        FEED_CHANNEL_ROW_STACKED_HEIGHT_PX
+    } else {
+        FEED_CHANNEL_ROW_HEIGHT_PX
+    }
+}
+
+/// 狭幅レイアウト時の購読チャンネル仮想リスト表示高さ（px）を返す。
+pub fn feed_channels_narrow_list_height(count: usize, row_height: f32) -> f32 {
+    if count == 0 || !row_height.is_finite() || row_height <= 0.0 {
+        return 0.0;
+    }
+    let total = (count as f32) * row_height;
+    if !total.is_finite() {
+        return FEED_CHANNELS_NARROW_MAX_HEIGHT_PX;
+    }
+    total.min(FEED_CHANNELS_NARROW_MAX_HEIGHT_PX)
 }
 
 /// `/feed` 動画リスト領域（2 カラム時は右リストペイン、狭幅 1 カラム時は全幅）の実効幅（px）を返す。

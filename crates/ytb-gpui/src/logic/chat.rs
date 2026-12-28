@@ -249,23 +249,45 @@ pub fn enqueue_chat_events(buf: &mut ChatBufferState, evs: &[ChatEvent]) -> bool
     dirty
 }
 
-/// 保留中イベントと tombstone を既表示配列へ一括反映する。
+/// `compact_chat_buffer_with_delta` が返す差分情報（`ListState` 増分同期用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatBufferDelta {
+    /// 反映前の行数。
+    pub prev_len: usize,
+    /// 既存行で `deleted = false -> true` へ変化したインデックス（剪定前基準）。
+    pub deleted_indices: Vec<usize>,
+    /// 末尾に追加された行数。
+    pub appended: usize,
+    /// `cap` 超過で先頭から切り落とした行数。
+    pub evicted_front: usize,
+    /// 反映後の行数。
+    pub new_len: usize,
+}
+
+/// 保留中イベントと tombstone を既表示配列へ一括反映し、差分を返す。
 ///
 /// - 同一ウィンドウ内の追加と削除は到着順を問わず `deleted: true` を反映する。
 /// - `cap` 超過時は先頭を切り落とし、`known_ids` と `deleted_ids` を同時に回収する。
 /// - `deleted_ids.len() > cap * 2` の場合は既表示外の不要 tombstone を掃除する。
-pub fn compact_chat_buffer(buf: &mut ChatBufferState, cap: usize) -> &[ChatItem] {
+pub fn compact_chat_buffer_with_delta(buf: &mut ChatBufferState, cap: usize) -> ChatBufferDelta {
+    let prev_len = buf.items.inner.len();
     if buf.pending_events.is_empty() && !buf.has_pending_deletes {
-        return &buf.items;
+        return ChatBufferDelta {
+            prev_len,
+            new_len: prev_len,
+            ..ChatBufferDelta::default()
+        };
     }
 
+    let mut deleted_indices = Vec::new();
     if buf.has_pending_deletes && !buf.items.is_empty() {
-        for item in &mut buf.items {
+        for (idx, item) in buf.items.iter_mut().enumerate() {
             if !item.deleted
                 && !item.event.item_id.is_empty()
                 && buf.deleted_ids.contains(&item.event.item_id)
             {
                 item.deleted = true;
+                deleted_indices.push(idx);
             }
         }
     }
@@ -284,14 +306,18 @@ pub fn compact_chat_buffer(buf: &mut ChatBufferState, cap: usize) -> &[ChatItem]
         buf.items.inner.reserve(additional);
     }
 
+    let mut appended = 0usize;
     for e in buf.pending_events.drain(..) {
         let deleted = !e.item_id.is_empty() && buf.deleted_ids.contains(&e.item_id);
         buf.items.inner.push_back(ChatItem::from_event(e, deleted));
+        appended += 1;
     }
     buf.has_pending_deletes = false;
 
+    let mut evicted_front = 0usize;
     while buf.items.inner.len() > cap {
         if let Some(evicted) = buf.items.inner.pop_front() {
+            evicted_front += 1;
             if !evicted.event.item_id.is_empty() {
                 buf.known_ids.remove(&evicted.event.item_id);
                 buf.deleted_ids.remove(&evicted.event.item_id);
@@ -304,6 +330,22 @@ pub fn compact_chat_buffer(buf: &mut ChatBufferState, cap: usize) -> &[ChatItem]
     }
 
     buf.items.inner.make_contiguous();
+    ChatBufferDelta {
+        prev_len,
+        deleted_indices,
+        appended,
+        evicted_front,
+        new_len: buf.items.inner.len(),
+    }
+}
+
+/// 保留中イベントと tombstone を既表示配列へ一括反映する。
+///
+/// - 同一ウィンドウ内の追加と削除は到着順を問わず `deleted: true` を反映する。
+/// - `cap` 超過時は先頭を切り落とし、`known_ids` と `deleted_ids` を同時に回収する。
+/// - `deleted_ids.len() > cap * 2` の場合は既表示外の不要 tombstone を掃除する。
+pub fn compact_chat_buffer(buf: &mut ChatBufferState, cap: usize) -> &[ChatItem] {
+    let _ = compact_chat_buffer_with_delta(buf, cap);
     buf.items.as_slice()
 }
 
