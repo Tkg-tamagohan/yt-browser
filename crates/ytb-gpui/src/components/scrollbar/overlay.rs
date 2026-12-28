@@ -374,7 +374,10 @@ pub fn vertical_scrollbar_overlay(
             if geom.contains_y(local_y) {
                 let grab_offset_y = local_y - geom.thumb_top;
                 state_down.update(cx, |s, cx| {
-                    if start_scrollbar_drag(&mut s.state, &source_down, grab_offset_y) {
+                    let was_dragging = s.state.is_dragging();
+                    if start_scrollbar_drag(&mut s.state, &source_down, grab_offset_y)
+                        || was_dragging
+                    {
                         cx.notify();
                     }
                 });
@@ -383,7 +386,10 @@ pub fn vertical_scrollbar_overlay(
             {
                 source_down.set_scroll_top(new_scroll_top);
                 state_down.update(cx, |s, cx| {
-                    if start_scrollbar_drag(&mut s.state, &source_down, grab_offset_y) {
+                    let was_dragging = s.state.is_dragging();
+                    if start_scrollbar_drag(&mut s.state, &source_down, grab_offset_y)
+                        || was_dragging
+                    {
                         cx.notify();
                     }
                 });
