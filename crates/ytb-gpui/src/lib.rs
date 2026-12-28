@@ -61,6 +61,20 @@ fn resolve_tokio_worker_threads(available_parallelism: Option<usize>) -> usize {
     available_parallelism.unwrap_or(2).clamp(2, 4)
 }
 
+/// 日次ローテーションログの保持ファイル数上限（GPUI-02）。
+const MAX_LOG_FILES: usize = 14;
+
+/// 日次ローリングログアペンダーを生成する。
+fn build_rolling_log_appender(
+    dir: &std::path::Path,
+) -> Result<RollingFileAppender, tracing_appender::rolling::InitError> {
+    RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("yt-browser.log")
+        .max_log_files(MAX_LOG_FILES)
+        .build(dir)
+}
+
 /// 条件付き stderr と日次ローリングファイルへ tracing を初期化する。
 fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
     let file = log_dir.and_then(|dir| {
@@ -68,11 +82,7 @@ fn init_tracing(log_dir: Option<PathBuf>) -> Option<WorkerGuard> {
             eprintln!("ログディレクトリを作成できません: {e}。stderr のみに出力します");
             return None;
         }
-        match RollingFileAppender::builder()
-            .rotation(Rotation::DAILY)
-            .filename_prefix("yt-browser.log")
-            .build(&dir)
-        {
+        match build_rolling_log_appender(&dir) {
             Ok(appender) => {
                 let (writer, guard) = tracing_appender::non_blocking(appender);
                 Some((writer, guard))
@@ -1314,5 +1324,44 @@ mod tests {
             false
         ));
         assert!(should_enable_stderr_layer_with(false, false, None, true));
+    }
+
+    /// GPUI-02: 日次ローテーションログアペンダーが `MAX_LOG_FILES` を超える旧ログを剪定し、
+    /// 無関係なファイルは保持すること。
+    #[test]
+    fn gpui_02_rolling_log_appender_accepts_max_log_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        const { assert!(MAX_LOG_FILES > 0 && MAX_LOG_FILES <= 14) };
+        let old_count = MAX_LOG_FILES + 4;
+        for day in 1..=old_count {
+            let p = dir.path().join(format!("yt-browser.log.2026-11-{day:02}"));
+            std::fs::write(&p, format!("old log {day}\n")).expect("seed old log");
+        }
+        let unrelated = dir.path().join("keep-me.log");
+        std::fs::write(&unrelated, "keep\n").expect("seed unrelated");
+
+        let appender = build_rolling_log_appender(dir.path()).expect("rolling appender");
+        drop(appender);
+
+        let matching: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("yt-browser.log.")
+            })
+            .collect();
+        assert!(
+            matching.len() <= MAX_LOG_FILES,
+            "old log files must be pruned to <= MAX_LOG_FILES={MAX_LOG_FILES}, got {}",
+            matching.len()
+        );
+        assert!(
+            matching.len() < old_count,
+            "expected pruning of seeded {old_count} log files, got {}",
+            matching.len()
+        );
+        assert!(unrelated.exists(), "unrelated log file must not be deleted");
     }
 }

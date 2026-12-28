@@ -61,6 +61,9 @@ impl VerticalScrollbarView {
     /// ドラッグ中であれば解除して自身を `cx.notify()` し、`true` を返す。
     pub fn cancel_drag(&mut self, cx: &mut Context<Self>) -> bool {
         if self.state.cancel_drag() {
+            if let Some(binding) = &self.binding {
+                binding.source.scrollbar_drag_ended();
+            }
             cx.notify();
             true
         } else {
@@ -70,7 +73,13 @@ impl VerticalScrollbarView {
 
     /// アンマウント時等にドラッグ・ホバー状態を解除して自身を `cx.notify()` する。
     pub fn reset_interaction(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_dragging = self.state.is_dragging();
         if self.state.reset_interaction() {
+            if was_dragging {
+                if let Some(binding) = &self.binding {
+                    binding.source.scrollbar_drag_ended();
+                }
+            }
             cx.notify();
             true
         } else {
@@ -127,6 +136,21 @@ fn notify_scroll_targets(
     scrollbar.update(cx, |_, cx| cx.notify());
 }
 
+/// 非スクロール／極小領域化時にドラッグ・ホバーを解除し、`ListState` の高さ凍結も解放する。
+pub(super) fn reset_scrollbar_on_unavailable(
+    state: &mut ScrollbarState,
+    source: &ScrollbarSource,
+    dragging: bool,
+    hovered: bool,
+) {
+    if dragging {
+        source.scrollbar_drag_ended();
+    }
+    if dragging || hovered {
+        state.reset_interaction();
+    }
+}
+
 /// ホバー展開型の垂直スクロールバーオーバーレイ要素を構築する。
 ///
 /// 親コンテナは `.relative()` とし、必ず「先にスクロール本体、後に本オーバーレイ」の順で配置する。
@@ -176,8 +200,14 @@ pub fn vertical_scrollbar_overlay(
             let Some(geom) = geom_opt else {
                 // リサイズ・DPI 変更・コンテンツ減少等で非スクロール／極小領域になったらドラッグとホバーを安全解除する
                 if dragging_grab.is_some() || hovered {
+                    let dragging = dragging_grab.is_some();
                     state_paint.update(cx, |s, _| {
-                        s.state.reset_interaction();
+                        reset_scrollbar_on_unavailable(
+                            &mut s.state,
+                            &source_paint,
+                            dragging,
+                            hovered,
+                        );
                     });
                 }
                 return;
@@ -312,6 +342,7 @@ pub fn vertical_scrollbar_overlay(
 
             if geom.contains_y(local_y) {
                 let grab_offset_y = local_y - geom.thumb_top;
+                source_down.scrollbar_drag_started();
                 state_down.update(cx, |s, cx| {
                     s.state.begin_drag(grab_offset_y);
                     cx.notify();
@@ -320,6 +351,7 @@ pub fn vertical_scrollbar_overlay(
                 scroll_top_from_track_click(local_y, geom, metrics.max_scroll_y)
             {
                 source_down.set_scroll_top(new_scroll_top);
+                source_down.scrollbar_drag_started();
                 state_down.update(cx, |s, cx| {
                     s.state.begin_drag(grab_offset_y);
                     cx.notify();

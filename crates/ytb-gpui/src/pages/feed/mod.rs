@@ -17,7 +17,6 @@ use std::rc::Rc;
 use gpui::{div, prelude::*, AnyElement, App, IntoElement, Window};
 use ytb_core::model::{Channel, FeedItem, VideoRef};
 
-use crate::components::scrollbar::AutoScrollBind;
 use crate::components::video_row::ThumbnailTracker;
 use crate::i18n::Language;
 use crate::image_cache::ImageCache;
@@ -25,17 +24,19 @@ use crate::logic::feed::{FeedKindFilter, FeedServiceFilter};
 use crate::theme::{DensityMetrics, Theme};
 
 pub use layout::{
-    feed_channel_row_is_stacked, feed_effective_width, feed_is_narrow_layout,
-    feed_list_effective_width, feed_row_width_band, feed_virtual_row_height,
-    normalize_feed_category_filters, should_close_feed_dropdown, FeedDropdownKind,
-    FeedDropdownState, FeedReloadApplyResult, FeedRowWidthBand,
-    FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX, FEED_GRID_GAP_PX, FEED_LEFT_COL_WIDTH_PX,
-    FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE, FEED_QUEUE_PANEL_WIDTH_PX,
-    FEED_THUMB_PREFETCH_WINDOW,
+    feed_channel_row_height, feed_channel_row_is_stacked, feed_channels_narrow_list_height,
+    feed_effective_width, feed_is_narrow_layout, feed_list_effective_width, feed_row_width_band,
+    feed_virtual_row_height, normalize_feed_category_filters, should_close_feed_dropdown,
+    FeedDropdownKind, FeedDropdownState, FeedReloadApplyResult, FeedRowWidthBand,
+    FEED_CHANNELS_NARROW_MAX_HEIGHT_PX, FEED_CHANNEL_ROW_HEIGHT_PX,
+    FEED_CHANNEL_ROW_STACKED_HEIGHT_PX, FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX, FEED_GRID_GAP_PX,
+    FEED_LEFT_COL_WIDTH_PX, FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE,
+    FEED_QUEUE_PANEL_WIDTH_PX, FEED_THUMB_PREFETCH_WINDOW,
 };
 pub use panels::render_feed_dropdown_overlay;
 pub use rows::{
-    now_epoch_ms, render_feed_channel_header_row, render_feed_load_more_row, render_feed_row,
+    now_epoch_ms, render_feed_channel_header_row, render_feed_channel_row,
+    render_feed_load_more_row, render_feed_row,
 };
 pub use state::{FeedChannelDisplay, FeedPageState, FeedRowDisplay};
 
@@ -84,7 +85,6 @@ pub struct FeedPageCallbacks {
     pub on_backfill: FeedClickCb,
     pub on_clear_channel_feed: FeedClickCb,
     pub on_load_more: FeedClickCb,
-    pub channels_autoscroll: Option<AutoScrollBind>,
 }
 
 pub type FeedCatSelectCb = Rc<dyn Fn(Option<i64>, &mut Window, &mut App) + 'static>;
@@ -128,23 +128,19 @@ pub fn render_feed_page(
     viewport_width: f32,
     viewport_height: f32,
     queue_open: bool,
+    channels_list_el: Option<AnyElement>,
     flat_list_el: Option<AnyElement>,
-    mut callbacks: FeedPageCallbacks,
-    cx: &mut App,
+    callbacks: FeedPageCallbacks,
 ) -> impl IntoElement {
     let narrow = feed_is_narrow_layout(viewport_width, queue_open);
-    let channels_autoscroll = callbacks.channels_autoscroll.take();
 
     let left_col = panels::render_feed_left_col(
         ctx,
         sub_input_non_empty,
         new_cat_non_empty,
-        viewport_width,
-        queue_open,
         narrow,
+        channels_list_el,
         &callbacks,
-        channels_autoscroll,
-        cx,
     );
     let right_panel = panels::render_feed_right_panel(
         ctx,

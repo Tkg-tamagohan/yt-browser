@@ -22,8 +22,8 @@ use crate::logic::feed::{broadcast_display_of, BroadcastBadge, BroadcastTimeKind
 use crate::theme::Theme;
 
 use super::layout::FeedDropdownKind;
-use super::state::FeedRowDisplay;
-use super::{FeedClickCb, FeedDropdownToggleCb, FeedRowCallbacks, FeedRowRenderCtx};
+use super::state::{FeedPageState, FeedRowDisplay};
+use super::{FeedChannelCb, FeedClickCb, FeedDropdownToggleCb, FeedRowCallbacks, FeedRowRenderCtx};
 
 /// 指定チャンネルのブロック処理が飛行中か（`feed-block` チップを無効化すべきか）を判定する。
 pub(super) fn feed_block_disabled(block_in_flight: &HashSet<String>, channel_id: &str) -> bool {
@@ -453,4 +453,124 @@ pub fn render_feed_load_more_row(
             move |_, win, cx| on_load_more(win, cx),
         ))
         .into_any_element()
+}
+
+/// 購読チャンネル仮想リストの 1 行分（固定行高）を描画する。
+#[allow(clippy::too_many_arguments)]
+pub fn render_feed_channel_row(
+    state: &FeedPageState,
+    ch_idx: usize,
+    row_height: f32,
+    ch_row_stacked: bool,
+    open_dd: Option<&FeedDropdownKind>,
+    theme: Theme,
+    lang: Language,
+    on_toggle_dropdown: FeedDropdownToggleCb,
+    on_select_channel_feed: FeedChannelCb,
+    on_unsubscribe: FeedChannelCb,
+) -> AnyElement {
+    let Some(ch_disp) = state.channel_displays.get(ch_idx) else {
+        return div().w_full().h(px(row_height)).into_any_element();
+    };
+    let ch = ch_disp.channel.as_ref();
+    let ch_uid = ch_disp.row_uid;
+    let is_active = state
+        .filter_channel
+        .as_ref()
+        .is_some_and(|fc| fc.channel_id == ch.channel_id);
+    let ch_cat_label = category_label(ch.category_id, false, &state.categories, lang);
+    let unsub_disabled = state.unsubscribe_in_flight.contains(&ch.channel_id);
+
+    let ch_for_sel = Rc::clone(&ch_disp.channel);
+    let ch_for_unsub = Rc::clone(&ch_disp.channel);
+    let ch_dd_open = open_dd == Some(&ch_disp.dd_kind);
+
+    let mut title_btn = div()
+        .id(("feed-ch-title", ch_uid))
+        .min_w_0()
+        .truncate()
+        .text_xs()
+        .cursor_pointer()
+        .text_color(if is_active {
+            theme.accent_bright
+        } else {
+            theme.fg
+        })
+        .hover(move |s| s.text_color(theme.accent_bright))
+        .on_click(move |_, win, cx| on_select_channel_feed((*ch_for_sel).clone(), win, cx))
+        .child(ch_disp.title.clone());
+    if ch_row_stacked {
+        title_btn = title_btn.w_full();
+    } else {
+        title_btn = title_btn.flex_1();
+    }
+    if is_active {
+        title_btn = title_btn.font_weight(FontWeight::SEMIBOLD);
+    }
+
+    let cat_trigger = feed_dropdown_trigger(
+        ("feed-ch-cat", ch_uid),
+        ch_cat_label,
+        ch_dd_open,
+        Some(96.0),
+        theme,
+        ch_disp.dd_kind.clone(),
+        on_toggle_dropdown,
+    );
+    let unsub_btn = button(
+        ("feed-ch-unsub", ch_uid),
+        SharedString::new_static(t(lang, "feed.unsubscribe")),
+        ButtonVariant::Danger,
+        unsub_disabled,
+        theme,
+        move |_, win, cx| on_unsubscribe((*ch_for_unsub).clone(), win, cx),
+    )
+    .flex_shrink_0();
+
+    // 右端スクロールバーの 10px ヒット帯と購読解除ボタンの物理干渉を避け、固定行高内へ収める
+    let row = if ch_row_stacked {
+        div()
+            .id(("feed-ch-row", ch_uid))
+            .w_full()
+            .h(px(row_height))
+            .pr(px(10.0))
+            .overflow_hidden()
+            .min_w_0()
+            .py_1p5()
+            .border_t_1()
+            .border_color(theme.border_row)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_1()
+            .child(title_btn)
+            .child(
+                div()
+                    .flex()
+                    .flex_nowrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(cat_trigger)
+                    .child(unsub_btn),
+            )
+    } else {
+        div()
+            .id(("feed-ch-row", ch_uid))
+            .w_full()
+            .h(px(row_height))
+            .pr(px(10.0))
+            .overflow_hidden()
+            .min_w_0()
+            .py_1p5()
+            .border_t_1()
+            .border_color(theme.border_row)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(title_btn)
+            .child(cat_trigger)
+            .child(unsub_btn)
+    };
+    row.into_any_element()
 }

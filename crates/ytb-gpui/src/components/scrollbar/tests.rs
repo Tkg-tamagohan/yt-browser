@@ -527,3 +527,20 @@ fn as_sm_10_start_blocked_by_overlay_does_not_mutate_session_id() {
         Some(initial_next_id)
     );
 }
+
+/// SB-LIST-01: 非スクロール化時の `reset_scrollbar_on_unavailable` が `ListState` の
+/// スクロールバードラッグ高さ凍結（`is_scrollbar_dragging`）を確実に解除する。
+#[test]
+fn sb_list_01_reset_on_unavailable_ends_list_drag() {
+    let list_state = gpui::ListState::new(10, gpui::ListAlignment::Top, px(200.0));
+    let source = ScrollbarSource::List(list_state.clone());
+    let mut sb_state = ScrollbarState::new();
+    sb_state.begin_drag(4.0);
+    source.scrollbar_drag_started();
+    assert!(sb_state.is_dragging());
+    assert!(list_state.is_scrollbar_dragging());
+
+    super::overlay::reset_scrollbar_on_unavailable(&mut sb_state, &source, true, false);
+    assert!(!sb_state.is_dragging());
+    assert!(!list_state.is_scrollbar_dragging());
+}

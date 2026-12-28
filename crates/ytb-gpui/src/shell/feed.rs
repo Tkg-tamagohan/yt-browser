@@ -4,11 +4,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{prelude::*, Context, IntoElement, Window};
+use gpui::{prelude::*, px, Context, IntoElement, Window};
 use ytb_core::model::{Channel, FeedItem};
 use ytb_core::workflow;
 
-use crate::components::scrollbar::{wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource};
+use crate::components::scrollbar::{
+    wrap_scroll_fit, wrap_scroll_flex1, wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource,
+};
 use crate::components::toast::ToastKind;
 use crate::components::video_context_menu::{
     should_close_context_menu_on_feed_channel_removal, should_close_context_menu_on_feed_read,
@@ -21,9 +23,11 @@ use crate::logic::feed::{
     FeedDisplayRow, DEFAULT_PREFETCH_VISIBLE_COUNT,
 };
 use crate::pages::feed::{
-    feed_list_effective_width, feed_row_width_band, feed_virtual_row_height, now_epoch_ms,
-    render_feed_channel_header_row, render_feed_load_more_row, render_feed_page, render_feed_row,
-    should_close_feed_dropdown, FeedClickCb, FeedDropdownKind, FeedPageCallbacks,
+    feed_channel_row_height, feed_channel_row_is_stacked, feed_channels_narrow_list_height,
+    feed_is_narrow_layout, feed_list_effective_width, feed_row_width_band, feed_virtual_row_height,
+    now_epoch_ms, render_feed_channel_header_row, render_feed_channel_row,
+    render_feed_load_more_row, render_feed_page, render_feed_row, should_close_feed_dropdown,
+    FeedChannelCb, FeedClickCb, FeedDropdownKind, FeedDropdownToggleCb, FeedPageCallbacks,
     FeedReloadApplyResult, FeedRowCallbacks, FeedRowRenderCtx, FEED_PREFETCH_BUCKET_SIZE,
     FEED_THUMB_PREFETCH_WINDOW,
 };
@@ -1272,6 +1276,92 @@ impl ShellView {
         let e_bf = cx.entity().clone();
         let e_clr = cx.entity().clone();
 
+        let on_toggle_dropdown: FeedDropdownToggleCb =
+            Rc::new(move |kind: FeedDropdownKind, x, y, win, cx| {
+                e_dd.update(cx, |this, cx| {
+                    this.blur_any_focused_text_input(win, cx);
+                    this.close_video_context_menu(cx);
+                    this.close_play_dropdown(cx);
+                    this.feed.toggle_dropdown(kind, x, y);
+                    cx.notify();
+                });
+            });
+        let on_select_channel_feed: FeedChannelCb = Rc::new(move |ch, _, cx| {
+            e_sel_ch.update(cx, |this, cx| this.feed_select_channel(ch, cx));
+        });
+        let on_unsubscribe: FeedChannelCb = Rc::new(move |ch, _, cx| {
+            e_unsub.update(cx, |this, cx| this.feed_unsubscribe(ch, cx));
+        });
+
+        let ch_count = self.feed.visible_channel_indices().len();
+        let channels_list_el = if ch_count > 0 {
+            let ch_scroll_handle = self.feed.channels_scroll_handle.clone();
+            let ch_row_height = feed_channel_row_height(viewport_width, queue_open);
+            let ch_row_stacked = feed_channel_row_is_stacked(viewport_width, queue_open);
+            let ch_narrow = feed_is_narrow_layout(viewport_width, queue_open);
+            let ch_dd_cb = Rc::clone(&on_toggle_dropdown);
+            let ch_sel_cb = Rc::clone(&on_select_channel_feed);
+            let ch_unsub_cb = Rc::clone(&on_unsubscribe);
+            let ch_vlist = virtual_list(
+                "feed-channels-scroll",
+                ch_count,
+                ch_row_height,
+                &ch_scroll_handle,
+                cx,
+                move |this, range, _window, _cx| {
+                    let open_dd = this.feed.dropdown.as_ref().map(|d| &d.kind);
+                    let mut out = Vec::with_capacity(range.len());
+                    for vis_idx in range {
+                        let Some(&ch_idx) = this.feed.visible_channel_indices().get(vis_idx) else {
+                            continue;
+                        };
+                        out.push(render_feed_channel_row(
+                            &this.feed,
+                            ch_idx,
+                            ch_row_height,
+                            ch_row_stacked,
+                            open_dd,
+                            this.theme,
+                            this.lang,
+                            Rc::clone(&ch_dd_cb),
+                            Rc::clone(&ch_sel_cb),
+                            Rc::clone(&ch_unsub_cb),
+                        ));
+                    }
+                    out
+                },
+            );
+            let ch_source = ScrollbarSource::Uniform(ch_scroll_handle);
+            let ch_autoscroll = Some(self.autoscroll_bind(ScrollTargetKey::FeedChannels, cx));
+            let wrapped = if ch_narrow {
+                let h = feed_channels_narrow_list_height(ch_count, ch_row_height);
+                wrap_scroll_fit(
+                    ch_vlist.w_full().h(px(h)),
+                    "feed-channels-scrollbar",
+                    ch_source,
+                    self.feed.channels_scrollbar.clone(),
+                    self.feed.channels_pane.clone(),
+                    self.theme,
+                    ch_autoscroll,
+                    cx,
+                )
+            } else {
+                wrap_scroll_flex1(
+                    ch_vlist.size_full(),
+                    "feed-channels-scrollbar",
+                    ch_source,
+                    self.feed.channels_scrollbar.clone(),
+                    self.feed.channels_pane.clone(),
+                    self.theme,
+                    ch_autoscroll,
+                    cx,
+                )
+            };
+            Some(wrapped.into_any_element())
+        } else {
+            None
+        };
+
         render_feed_page(
             &render_ctx,
             sub_non_empty,
@@ -1279,6 +1369,7 @@ impl ShellView {
             viewport_width,
             viewport_height,
             queue_open,
+            channels_list_el,
             flat_list_el,
             FeedPageCallbacks {
                 on_subscribe: Rc::new(move |_, cx| {
@@ -1287,21 +1378,9 @@ impl ShellView {
                 on_create_category: Rc::new(move |_, cx| {
                     e_cat.update(cx, |this, cx| this.feed_create_category(cx));
                 }),
-                on_toggle_dropdown: Rc::new(move |kind: FeedDropdownKind, x, y, win, cx| {
-                    e_dd.update(cx, |this, cx| {
-                        this.blur_any_focused_text_input(win, cx);
-                        this.close_video_context_menu(cx);
-                        this.close_play_dropdown(cx);
-                        this.feed.toggle_dropdown(kind, x, y);
-                        cx.notify();
-                    });
-                }),
-                on_select_channel_feed: Rc::new(move |ch, _, cx| {
-                    e_sel_ch.update(cx, |this, cx| this.feed_select_channel(ch, cx));
-                }),
-                on_unsubscribe: Rc::new(move |ch, _, cx| {
-                    e_unsub.update(cx, |this, cx| this.feed_unsubscribe(ch, cx));
-                }),
+                on_toggle_dropdown,
+                on_select_channel_feed,
+                on_unsubscribe,
                 on_toggle_unread_only: Rc::new(move |_, cx| {
                     e_unread.update(cx, |this, cx| {
                         this.feed.unread_only = !this.feed.unread_only;
@@ -1339,9 +1418,7 @@ impl ShellView {
                     e_clr.update(cx, |this, cx| this.feed_clear_channel(cx));
                 }),
                 on_load_more,
-                channels_autoscroll: Some(self.autoscroll_bind(ScrollTargetKey::FeedChannels, cx)),
             },
-            cx,
         )
     }
 

@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, Bounds, Context, Entity, FontWeight, IntoElement, Pixels, Render,
-    ScrollHandle, SharedString, Subscription, Task, Window,
+    div, prelude::*, Bounds, Context, Entity, FontWeight, IntoElement, ListState, Pixels, Render,
+    SharedString, Subscription, Task, Window,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::{broadcast, oneshot};
@@ -30,17 +30,19 @@ use ytb_core::ports::{emit_event, AppEvent, EventSink};
 use ytb_core::workflow;
 
 use crate::components::button::{button, ButtonVariant};
-use crate::components::chat_list::{render_chat_list, ChatListOptions};
+use crate::components::chat_list::{
+    create_chat_list_state, reconcile_chat_list_state, render_chat_item, render_chat_list,
+    reset_chat_list_state, sync_chat_list_state, ChatListOptions, ChatListStyleSig,
+};
 use crate::components::scrollbar::{
     autoscroll_capture_layer, autoscroll_overlay, AutoScrollBind, AutoScrollController,
-    ScrollTargetKey, ScrollablePane, ScrollbarSource, VerticalScrollbarView,
+    ScrollTargetKey, ScrollablePane, VerticalScrollbarView,
 };
 use crate::i18n::{t, Language, SETTING_UI_LANGUAGE};
 use crate::logic::chat::{
-    compact_chat_buffer, enqueue_chat_events, reset_chat_buffer, ChatBufferState,
+    compact_chat_buffer_with_delta, enqueue_chat_events, reset_chat_buffer, ChatBufferState,
     OrderedSettingWriter, PopupDisplayPrefs, CHAT_BATCH_WINDOW_MS, CHAT_CAP,
 };
-use crate::logic::scrollbar::should_auto_scroll_chat_to_bottom;
 use crate::platform;
 use crate::theme::{Theme, ThemeMode, UiFontFamily, SETTING_UI_FONT_FAMILY, SETTING_UI_THEME};
 
@@ -93,7 +95,8 @@ pub struct ChatPopupView {
     error: Option<String>,
 
     buffer: ChatBufferState,
-    scroll_handle: ScrollHandle,
+    list_state: ListState,
+    list_style_sig: Option<ChatListStyleSig>,
     scrollbar: Entity<VerticalScrollbarView>,
     pane: Entity<ScrollablePane>,
     autoscroll: Entity<AutoScrollController>,
@@ -264,7 +267,8 @@ impl ChatPopupView {
             status: None,
             error: None,
             buffer: ChatBufferState::new(),
-            scroll_handle: ScrollHandle::new(),
+            list_state: create_chat_list_state(),
+            list_style_sig: None,
             scrollbar,
             pane,
             autoscroll,
@@ -509,16 +513,15 @@ impl ChatPopupView {
                             .await;
                         let _ = this.update(cx, |view, cx| {
                             view.flush_task = None;
-                            compact_chat_buffer(&mut view.buffer, CHAT_CAP);
-                            let metrics =
-                                ScrollbarSource::Scroll(view.scroll_handle.clone()).metrics();
+                            let delta = compact_chat_buffer_with_delta(&mut view.buffer, CHAT_CAP);
+                            sync_chat_list_state(&view.list_state, &delta);
                             let is_user_scrolling = view.scrollbar.read(cx).is_dragging()
                                 || view
                                     .autoscroll
                                     .read(cx)
                                     .is_active_for(ScrollTargetKey::ChatPopup);
-                            if should_auto_scroll_chat_to_bottom(metrics, is_user_scrolling) {
-                                view.scroll_handle.scroll_to_bottom();
+                            if is_user_scrolling {
+                                view.list_state.pause_following_tail();
                             }
                             cx.notify();
                         });
@@ -534,7 +537,17 @@ impl ChatPopupView {
             AppEvent::ChatReset(rst) => {
                 if rst.video_id == self.video_id {
                     self.flush_task = None;
+                    // 再アンカー後の新着バッチで flush_task が pause_following_tail() を誤発火しないよう解除する。
+                    self.scrollbar.update(cx, |s, cx| {
+                        s.reset_interaction(cx);
+                    });
+                    self.autoscroll.update(cx, |a, cx| {
+                        if a.is_active_for(ScrollTargetKey::ChatPopup) && a.cancel() {
+                            cx.notify();
+                        }
+                    });
                     reset_chat_buffer(&mut self.buffer);
+                    reset_chat_list_state(&self.list_state);
                     cx.notify();
                 }
             }
@@ -827,22 +840,42 @@ impl Render for ChatPopupView {
             pane: None,
             scrollbar: None,
         };
+        let item_count = self.buffer.items.len();
+        let opts = ChatListOptions {
+            id: SharedString::from(format!("chat-popup-list-{}", self.video_id)),
+            show_author: self.prefs.show_author,
+            show_badges: false,
+            fill_height: true,
+            font_size_px: self.prefs.font_size,
+            tz_offset_minutes: self.tz_offset_minutes,
+        };
+        reconcile_chat_list_state(
+            &self.list_state,
+            item_count,
+            &mut self.list_style_sig,
+            &opts,
+            lang,
+        );
+        let row_opts = opts.clone();
+        let view_weak = cx.entity().downgrade();
         root.child(render_chat_list(
-            &self.buffer.items,
-            &self.scroll_handle,
+            item_count,
+            &self.list_state,
             self.scrollbar.clone(),
             self.pane.clone(),
             Some(autoscroll_bind),
-            ChatListOptions {
-                id: SharedString::from(format!("chat-popup-list-{}", self.video_id)),
-                show_author: self.prefs.show_author,
-                show_badges: false,
-                fill_height: true,
-                font_size_px: self.prefs.font_size,
-                tz_offset_minutes: self.tz_offset_minutes,
-            },
+            opts,
             theme,
             lang,
+            move |ix, _win, cx| {
+                let Some(entity) = view_weak.upgrade() else {
+                    return div().into_any_element();
+                };
+                let Some(item) = entity.read(cx).buffer.items.get(ix) else {
+                    return div().into_any_element();
+                };
+                render_chat_item(item, &row_opts, theme, lang)
+            },
             cx,
         ))
         .child(autoscroll_overlay(self.autoscroll.clone(), theme))

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use gpui::{App, AppContext, Entity, ScrollHandle, SharedString, UniformListScrollHandle};
+use gpui::{App, AppContext, Entity, SharedString, UniformListScrollHandle};
 use ytb_core::model::{Category, Channel, FeedCursor, FeedFilter, FeedItem, VideoRef};
 
 use crate::components::scrollbar::{ScrollablePane, VerticalScrollbarView};
@@ -339,8 +339,8 @@ pub struct FeedPageState {
     pub list_scrollbar: Entity<VerticalScrollbarView>,
     /// 仮想リスト用スクロールペイン。
     pub list_pane: Entity<ScrollablePane>,
-    /// 購読チャンネル一覧用スクロールハンドル。
-    pub channels_scroll_handle: ScrollHandle,
+    /// 購読チャンネル一覧用仮想リストスクロールハンドル。
+    pub channels_scroll_handle: UniformListScrollHandle,
     /// 購読チャンネル一覧用スクロールバー状態。
     pub channels_scrollbar: Entity<VerticalScrollbarView>,
     /// 購読チャンネル一覧用スクロールペイン。
@@ -404,7 +404,7 @@ impl FeedPageState {
             list_scroll_handle: UniformListScrollHandle::new(),
             list_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
             list_pane: cx.new(|_| ScrollablePane::new()),
-            channels_scroll_handle: ScrollHandle::new(),
+            channels_scroll_handle: UniformListScrollHandle::new(),
             channels_scrollbar: cx.new(|_| VerticalScrollbarView::new()),
             channels_pane: cx.new(|_| ScrollablePane::new()),
             prefetch_guard: PrefetchGuard::default(),

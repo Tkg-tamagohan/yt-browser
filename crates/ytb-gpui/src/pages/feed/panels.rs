@@ -2,13 +2,10 @@
 
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, AnyElement, App, Div, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, Div, FontWeight, SharedString};
 
 use crate::components::button::{button, ButtonVariant};
 use crate::components::dropdown::{render_dropdown_overlay, DropdownOption};
-use crate::components::scrollbar::{
-    wrap_scroll_fit, wrap_scroll_flex1, AutoScrollBind, ScrollbarSource,
-};
 use crate::components::toggle::toggle;
 use crate::components::tooltip::text_tooltip;
 use crate::i18n::{t, t_fmt, Language};
@@ -29,12 +26,9 @@ pub(super) fn render_feed_left_col(
     ctx: &FeedRowRenderCtx<'_>,
     sub_input_non_empty: bool,
     new_cat_non_empty: bool,
-    viewport_width: f32,
-    queue_open: bool,
     narrow: bool,
+    channels_list_el: Option<AnyElement>,
     callbacks: &FeedPageCallbacks,
-    channels_autoscroll: Option<AutoScrollBind>,
-    cx: &mut App,
 ) -> Div {
     let state = ctx.state;
     let theme = ctx.theme;
@@ -168,145 +162,8 @@ pub(super) fn render_feed_left_col(
                     .text_color(theme.fg_muted)
                     .child(SharedString::new_static(t(lang, "feed.channels.empty"))),
             );
-        } else {
-            let mut ch_list = div()
-                .id("feed-channels-scroll")
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(&state.channels_scroll_handle)
-                // 右端スクロールバーの 10px ヒット帯と購読解除ボタンの物理干渉を避ける
-                .pr(px(10.0));
-            if narrow {
-                ch_list = ch_list.max_h(px(240.0));
-            } else {
-                ch_list = ch_list.flex_1().min_h_0();
-            }
-
-            let ch_row_stacked = feed_channel_row_is_stacked(viewport_width, queue_open);
-            for &ch_idx in visible_channel_indices {
-                let Some(ch_disp) = state.channel_displays.get(ch_idx) else {
-                    continue;
-                };
-                let ch = ch_disp.channel.as_ref();
-                let ch_uid = ch_disp.row_uid;
-                let is_active = state
-                    .filter_channel
-                    .as_ref()
-                    .is_some_and(|fc| fc.channel_id == ch.channel_id);
-                let ch_cat_label = category_label(ch.category_id, false, &state.categories, lang);
-                let unsub_disabled = state.unsubscribe_in_flight.contains(&ch.channel_id);
-
-                let on_sel_ch = Rc::clone(&callbacks.on_select_channel_feed);
-                let ch_for_sel = Rc::clone(&ch_disp.channel);
-                let on_unsub = Rc::clone(&callbacks.on_unsubscribe);
-                let ch_for_unsub = Rc::clone(&ch_disp.channel);
-                let ch_dd_open = open_dd == Some(&ch_disp.dd_kind);
-
-                let mut title_btn = div()
-                    .id(("feed-ch-title", ch_uid))
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .cursor_pointer()
-                    .text_color(if is_active {
-                        theme.accent_bright
-                    } else {
-                        theme.fg
-                    })
-                    .hover(move |s| s.text_color(theme.accent_bright))
-                    .on_click(move |_, win, cx| on_sel_ch((*ch_for_sel).clone(), win, cx))
-                    .child(ch_disp.title.clone());
-                if ch_row_stacked {
-                    title_btn = title_btn.w_full();
-                } else {
-                    title_btn = title_btn.flex_1();
-                }
-                if is_active {
-                    title_btn = title_btn.font_weight(FontWeight::SEMIBOLD);
-                }
-
-                let cat_trigger = feed_dropdown_trigger(
-                    ("feed-ch-cat", ch_uid),
-                    ch_cat_label,
-                    ch_dd_open,
-                    Some(96.0),
-                    theme,
-                    ch_disp.dd_kind.clone(),
-                    Rc::clone(&callbacks.on_toggle_dropdown),
-                );
-                let unsub_btn = button(
-                    ("feed-ch-unsub", ch_uid),
-                    SharedString::new_static(t(lang, "feed.unsubscribe")),
-                    ButtonVariant::Danger,
-                    unsub_disabled,
-                    theme,
-                    move |_, win, cx| on_unsub((*ch_for_unsub).clone(), win, cx),
-                )
-                .flex_shrink_0();
-
-                let row = if ch_row_stacked {
-                    div()
-                        .id(("feed-ch-row", ch_uid))
-                        .min_w_0()
-                        .py_1p5()
-                        .border_t_1()
-                        .border_color(theme.border_row)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(title_btn)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .child(cat_trigger)
-                                .child(unsub_btn),
-                        )
-                } else {
-                    div()
-                        .id(("feed-ch-row", ch_uid))
-                        .min_w_0()
-                        .py_1p5()
-                        .border_t_1()
-                        .border_color(theme.border_row)
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(title_btn)
-                        .child(cat_trigger)
-                        .child(unsub_btn)
-                };
-                ch_list = ch_list.child(row);
-            }
-            let ch_source = ScrollbarSource::Scroll(state.channels_scroll_handle.clone());
-            let ch_wrapped = if narrow {
-                wrap_scroll_fit(
-                    ch_list,
-                    "feed-channels-scrollbar",
-                    ch_source,
-                    state.channels_scrollbar.clone(),
-                    state.channels_pane.clone(),
-                    theme,
-                    channels_autoscroll,
-                    cx,
-                )
-            } else {
-                wrap_scroll_flex1(
-                    ch_list,
-                    "feed-channels-scrollbar",
-                    ch_source,
-                    state.channels_scrollbar.clone(),
-                    state.channels_pane.clone(),
-                    theme,
-                    channels_autoscroll,
-                    cx,
-                )
-            };
-            ch_panel = ch_panel.child(ch_wrapped);
+        } else if let Some(list_el) = channels_list_el {
+            ch_panel = ch_panel.child(list_el);
         }
 
         left_col = left_col.child(ch_panel);
