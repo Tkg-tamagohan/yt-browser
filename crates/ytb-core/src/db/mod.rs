@@ -51,6 +51,7 @@ pub struct StartupMeta {
 
 pub use channels::{PollTarget, TwitchPollTarget};
 pub use library::PlaylistImportItem;
+pub use maintenance::{WalCheckpointMode, WalCheckpointResult};
 pub use settings::SecretSettingState;
 // IngestOutcome と BroadcastRefreshTarget は戻り値型としてのみ使われ外部から名前参照されないが、
 // 公開面（crate::db::IngestOutcome 等）を維持するため re-export する。

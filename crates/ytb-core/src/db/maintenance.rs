@@ -6,6 +6,26 @@
 use super::*;
 use crate::model::DbSize;
 
+/// `PRAGMA wal_checkpoint` の実行モード（CORE-01）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCheckpointMode {
+    /// 読み取り・書き込みを阻害せずチェックポイント可能なフレームのみ反映する。
+    Passive,
+    /// `with_exclusive_conn` で `read_conn` を一時解放し、チェックポイント後に `-wal` を切り詰める。
+    Truncate,
+}
+
+/// `PRAGMA wal_checkpoint` の実行結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointResult {
+    /// 他接続のスナップショット等により完了が阻害されたか（SQLite の `busy != 0`）。
+    pub busy: bool,
+    /// WAL 内の総フレーム数（非 WAL / インメモリ接続では `-1`）。
+    pub log_frames: i64,
+    /// チェックポイント済みフレーム数（非 WAL / インメモリ接続では `-1`）。
+    pub checkpointed_frames: i64,
+}
+
 impl Db {
     /// DB 関連ファイルの合計サイズ（バイト）。
     /// `PRAGMA database_list` の `main` データベースファイルと、WAL モードの
@@ -53,6 +73,32 @@ impl Db {
             conn.execute_batch("VACUUM")?;
             Ok(())
         })
+    }
+
+    /// 軽量に `-wal` ファイルを回収する `PRAGMA wal_checkpoint` ヘルパ（CORE-01）。
+    /// `db_vacuum`（フル再構築）と異なり本体ファイルは再構築しない。
+    ///
+    /// - `Passive`: 書き込み接続 `conn` 上で実行し、読み取り専用接続 `read_conn` を閉じない。
+    /// - `Truncate`: `with_exclusive_conn` で `conn` → `read_conn` の固定順序でロックして
+    ///   `read_conn` を一時クローズしてから実行し、自プロセス内スナップショットによる切り詰め阻害を防ぐ。
+    pub fn wal_checkpoint(&self, mode: WalCheckpointMode) -> Result<WalCheckpointResult, DbError> {
+        fn run(conn: &Connection, pragma_mode: &str) -> Result<WalCheckpointResult, DbError> {
+            let sql = format!("PRAGMA wal_checkpoint({pragma_mode})");
+            let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+                conn.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(WalCheckpointResult {
+                busy: busy != 0,
+                log_frames,
+                checkpointed_frames,
+            })
+        }
+        match mode {
+            WalCheckpointMode::Passive => {
+                let conn = self.lock()?;
+                run(&conn, "PASSIVE")
+            }
+            WalCheckpointMode::Truncate => self.with_exclusive_conn(|conn| run(conn, "TRUNCATE")),
+        }
     }
 
     /// 孤児行の整理（FR-66）。戻り値は削除した行数。

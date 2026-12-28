@@ -168,3 +168,80 @@ fn db_size_and_vacuum() {
     assert!(fdb.db_size().unwrap().bytes > 0);
     assert!(fdb.schema_version().unwrap() > 0);
 }
+
+/// DB-LD-48: 軽量 `PRAGMA wal_checkpoint(PASSIVE)` / `TRUNCATE` ヘルパ（CORE-01）。
+/// インメモリ接続ではエラーにならず `(-1, -1)` を返し、ファイル接続では
+/// `PASSIVE` が `read_conn` を維持してチェックポイントでき、`TRUNCATE` で `-wal` が
+/// 0 バイトへ切り詰められ、外部読み取りトランザクション保持時は `busy = true` を返す。
+#[test]
+fn wal_checkpoint_passive_truncate_and_busy() {
+    // インメモリ DB では非 WAL としてエラーなく (-1, -1) を返す
+    let mem = Db::connect_in_memory().unwrap();
+    for mode in [WalCheckpointMode::Passive, WalCheckpointMode::Truncate] {
+        let res = mem.wal_checkpoint(mode).unwrap();
+        assert!(!res.busy);
+        assert_eq!(res.log_frames, -1);
+        assert_eq!(res.checkpointed_frames, -1);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal_ckpt.db");
+    let wal_path = dir.path().join("wal_ckpt.db-wal");
+    let fdb = Db::connect(&path).unwrap();
+
+    // 書き込みを積んで -wal を発生させる（SQLite 自動チェックポイント前の範囲）
+    for i in 0..80 {
+        fdb.setting_set(&format!("ckpt.key.{i}"), &"v".repeat(512))
+            .unwrap();
+    }
+    let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(wal_before > 0, "WAL ファイルが生成されていること");
+
+    // PASSIVE は read_conn を維持したままチェックポイントできる
+    let passive = fdb.wal_checkpoint(WalCheckpointMode::Passive).unwrap();
+    assert!(!passive.busy);
+    assert!(passive.log_frames > 0);
+    assert_eq!(passive.checkpointed_frames, passive.log_frames);
+    assert!(
+        fdb.read_conn.lock().unwrap().is_some(),
+        "PASSIVE 実行後も read_conn は保持されること"
+    );
+
+    // 外部読み取りトランザクションがスナップショットを保持すると TRUNCATE は busy=true を返す
+    let reader =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _count: i64 = reader
+        .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+        .unwrap();
+    // スナップショット取得後に新規書き込みを追加し、切り詰めを阻害させる
+    fdb.setting_set("ckpt.after_reader", &"w".repeat(1024))
+        .unwrap();
+    let busy_res = fdb.wal_checkpoint(WalCheckpointMode::Truncate).unwrap();
+    assert!(
+        busy_res.busy,
+        "外部読み取りトランザクション保持時は busy=true となること: {busy_res:?}"
+    );
+    drop(reader);
+
+    // 外部リーダー解放後の TRUNCATE で -wal が 0 バイトへ切り詰められ、read_conn も再オープンされる
+    let trunc = fdb.wal_checkpoint(WalCheckpointMode::Truncate).unwrap();
+    assert!(
+        !trunc.busy,
+        "リーダー解放後の TRUNCATE は成功すること: {trunc:?}"
+    );
+    let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_after, 0,
+        "TRUNCATE 後に -wal が 0 バイトへ切り詰められること"
+    );
+    assert!(
+        fdb.read_conn.lock().unwrap().is_some(),
+        "TRUNCATE 完了後に read_conn が再オープンされること"
+    );
+    assert_eq!(
+        fdb.setting_get("ckpt.after_reader").unwrap().as_deref(),
+        Some("w".repeat(1024).as_str())
+    );
+}

@@ -2809,14 +2809,14 @@ fn demux_lock_03_local_positions_reset_on_seek_jump_and_reconnect() {
         &state,
         DemuxControl::Seek {
             target_seconds: 0.0,
-            generation: 1,
             cache_leading_frames: false,
             ack: seek_tx,
         },
         &mut eof,
         &mut local_positions,
     ));
-    assert!(seek_rx.recv().expect("seek ack").is_ok());
+    assert_eq!(seek_rx.recv().expect("seek ack"), Ok(1));
+    assert_eq!(state.generation.load(Ordering::Acquire), 1);
     assert!(!eof);
     assert_eq!(local_positions, (None, None));
     assert_eq!(
@@ -3323,7 +3323,6 @@ fn pm05_seek_interrupted_after_reopen_skips_eof_and_stale_error_event() {
         &state,
         DemuxControl::Seek {
             target_seconds: 2.5,
-            generation: 1,
             cache_leading_frames: false,
             ack: ack_tx,
         },
@@ -3342,9 +3341,201 @@ fn pm05_seek_interrupted_after_reopen_skips_eof_and_stale_error_event() {
     );
     assert!(!succeeded);
     assert!(ack_result.is_err());
+    assert_eq!(
+        state.generation.load(Ordering::Acquire),
+        0,
+        "reopen 後の中断では generation を進めないこと"
+    );
     assert!(!eof, "reopen 後の中断では eof=true にしないこと");
     assert!(
         video_stream.is_empty(),
         "reopen 後の中断では旧 DemuxEvent::Error を送出しないこと"
     );
+}
+
+fn build_bounded_control_test_demuxer(
+    control_tx: mpsc::SyncSender<DemuxControl>,
+    join: Option<thread::JoinHandle<()>>,
+) -> SharedPacketDemuxer {
+    SharedPacketDemuxer {
+        control_tx,
+        cancel: Arc::new(AtomicBool::new(false)),
+        interrupt: Arc::new(AtomicBool::new(false)),
+        pending_controls: Arc::new(AtomicUsize::new(0)),
+        generation: Arc::new(AtomicU64::new(0)),
+        origin_seconds: 0.0,
+        live_pts_anchor: None,
+        memory: Arc::new(SharedPacketMemory::new(1024)),
+        video_queue: None,
+        audio_queue: None,
+        streams: Vec::new(),
+        join: Mutex::new(join),
+    }
+}
+
+#[test]
+fn demux_control_channel_enforces_bound_rolls_back_and_stops_without_deadlock() {
+    // 1) 容量上限到達時のバックプレッシャー・pending_controls/interrupt ロールバック検証
+    let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    let demuxer = build_bounded_control_test_demuxer(control_tx.clone(), None);
+    for _ in 0..DEMUX_CONTROL_CHANNEL_CAPACITY {
+        control_tx
+            .try_send(DemuxControl::Stop)
+            .expect("fill bounded control channel");
+    }
+
+    let seek_err = demuxer
+        .seek_with_cache_mode(1.0, false)
+        .expect_err("full queue must fail fast on seek");
+    assert!(
+        seek_err.to_string().contains("満杯"),
+        "unexpected seek error: {seek_err}"
+    );
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!demuxer.interrupt.load(Ordering::SeqCst));
+    assert_eq!(
+        demuxer.generation().load(Ordering::Acquire),
+        0,
+        "rejected seek must not advance generation"
+    );
+
+    // PLAYER-03: 拒否 seek 連打中に別スレッドから generation を連続監視しても一時遷移を観測しないこと
+    let stop_watch = Arc::new(AtomicBool::new(false));
+    let observed_nonzero = Arc::new(AtomicBool::new(false));
+    let watch_gen = demuxer.generation();
+    let watch_stop = Arc::clone(&stop_watch);
+    let watch_hit = Arc::clone(&observed_nonzero);
+    let watcher = thread::spawn(move || {
+        while !watch_stop.load(Ordering::Acquire) {
+            if watch_gen.load(Ordering::Acquire) != 0 {
+                watch_hit.store(true, Ordering::Release);
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    });
+    for _ in 0..200 {
+        let _ = demuxer.seek_with_cache_mode(1.0, false);
+    }
+    stop_watch.store(true, Ordering::Release);
+    watcher.join().expect("generation watcher thread");
+    assert!(
+        !observed_nonzero.load(Ordering::Acquire),
+        "rejected seek must never expose a transient generation bump"
+    );
+
+    let jtl_err = demuxer
+        .jump_to_live_with_timeout(1, 0.0, Duration::from_secs(1))
+        .expect_err("full queue must fail fast on jump_to_live");
+    assert!(
+        jtl_err.to_string().contains("満杯"),
+        "unexpected jump_to_live error: {jtl_err}"
+    );
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!demuxer.interrupt.load(Ordering::SeqCst));
+
+    let prep_err = match demuxer.prepare_live_jump_with_timeout(2, 0.0, Duration::from_secs(1)) {
+        Ok(_) => panic!("full queue must fail fast on prepare_live_jump"),
+        Err(err) => err,
+    };
+    assert!(
+        prep_err.to_string().contains("満杯"),
+        "unexpected prepare_live_jump error: {prep_err}"
+    );
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!demuxer.interrupt.load(Ordering::SeqCst));
+
+    // 2) キュー満杯状態でも request_stop() がデッドロックせず cancel/interrupt を確定し、
+    // 停止後の enqueue_control 失敗ロールバックが interrupt を消さないこと
+    demuxer.request_stop();
+    assert!(demuxer.cancel.load(Ordering::Acquire));
+    assert!(demuxer.interrupt.load(Ordering::Acquire));
+    assert!(demuxer.enqueue_control(DemuxControl::Stop).is_err());
+    assert_eq!(demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(
+        demuxer.interrupt.load(Ordering::SeqCst),
+        "failed enqueue rollback must preserve stop interrupt when cancel is true"
+    );
+
+    // 3) receiver 切断時のエラー応答とロールバック（generation 含む）検証
+    drop(control_rx);
+    let (closed_tx, closed_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    drop(closed_rx);
+    let closed_demuxer = build_bounded_control_test_demuxer(closed_tx, None);
+    let closed_err = closed_demuxer
+        .seek_with_cache_mode(2.0, false)
+        .expect_err("disconnected queue must fail");
+    assert!(
+        closed_err.to_string().contains("閉じています"),
+        "unexpected closed error: {closed_err}"
+    );
+    assert_eq!(closed_demuxer.pending_controls.load(Ordering::SeqCst), 0);
+    assert!(!closed_demuxer.interrupt.load(Ordering::SeqCst));
+    assert_eq!(
+        closed_demuxer.generation().load(Ordering::Acquire),
+        0,
+        "disconnected seek must not advance generation"
+    );
+}
+
+#[test]
+fn demux_stop_with_full_control_queue_skips_queued_seeks_and_drains_cleanly() {
+    let clip = TempTestFile::new("mp4");
+    generate_av_clip(clip.path());
+    let input = MediaInput::local(clip.path());
+    let ictx = open_media_input_with_interrupts(
+        &input,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("open local test clip");
+    let (state, _video_stream) = build_i512_reconnect_test_state(input);
+    let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+
+    let mut ack_rxs = Vec::with_capacity(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    for i in 0..DEMUX_CONTROL_CHANNEL_CAPACITY {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        state.pending_controls.fetch_add(1, Ordering::SeqCst);
+        control_tx
+            .try_send(DemuxControl::Seek {
+                target_seconds: 1.0 + i as f64 * 0.01,
+                cache_leading_frames: false,
+                ack: ack_tx,
+            })
+            .expect("fill control queue with seeks");
+        ack_rxs.push(ack_rx);
+    }
+
+    let demuxer = SharedPacketDemuxer {
+        control_tx,
+        cancel: Arc::clone(&state.cancel),
+        interrupt: Arc::clone(&state.interrupt),
+        pending_controls: Arc::clone(&state.pending_controls),
+        generation: Arc::clone(&state.generation),
+        origin_seconds: state.origin_seconds,
+        live_pts_anchor: None,
+        memory: Arc::new(SharedPacketMemory::new(1024)),
+        video_queue: None,
+        audio_queue: None,
+        streams: Vec::new(),
+        join: Mutex::new(None),
+    };
+
+    // キュー満杯の状態で request_stop() を先に呼んでもブロックせず、worker も未処理 Seek を実行せず即終了する
+    demuxer.request_stop();
+    let handle = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
+    *crate::sync::lock_or_recover(&demuxer.join) = Some(handle);
+    demuxer.stop();
+
+    assert_eq!(
+        demuxer.pending_controls.load(Ordering::SeqCst),
+        DEMUX_CONTROL_CHANNEL_CAPACITY,
+        "stopped demuxer must not enter process_control for queued seeks"
+    );
+    for (idx, ack_rx) in ack_rxs.into_iter().enumerate() {
+        assert!(
+            matches!(ack_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "stopped demuxer must drop queued Seek #{idx} without processing it"
+        );
+    }
 }

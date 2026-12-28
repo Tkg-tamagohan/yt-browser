@@ -87,9 +87,8 @@ pub(super) struct LiveJumpTwoPhase {
 pub(super) enum DemuxControl {
     Seek {
         target_seconds: f64,
-        generation: u64,
         cache_leading_frames: bool,
-        ack: mpsc::Sender<Result<(), String>>,
+        ack: mpsc::Sender<Result<u64, String>>,
     },
     JumpToLive {
         jump_id: u64,
@@ -290,7 +289,6 @@ pub(super) fn process_control(
     match control {
         DemuxControl::Seek {
             target_seconds,
-            generation,
             cache_leading_frames,
             ack,
         } => {
@@ -337,12 +335,17 @@ pub(super) fn process_control(
                 }
             }
             let succeeded = result.is_ok();
-            if succeeded {
+            let ack_result = if succeeded {
                 *eof = false;
                 reset_positions_for_seek(state, local_positions, target_seconds);
+                // 共有 generation は投入前ではなくシーク適用確定時にのみ採番し、
+                // 拒否・失敗時の一時的な世代不一致窓と巻き戻し競合を防ぐ。
+                let generation = state.generation.fetch_add(1, Ordering::AcqRel) + 1;
                 clear_and_broadcast_seek(state, target_seconds, generation, cache_leading_frames);
-            } else if !interrupted_after_reopen {
-                if let Err(error) = &result {
+                Ok(generation)
+            } else {
+                let err_msg = result.err().unwrap_or_else(|| "seek に失敗".to_string());
+                if !interrupted_after_reopen {
                     // Seek 失敗時は DemuxEvent::Error を確定送出するため eof=true へ遷移させ、
                     // 直前のバックオフ中断で残った needs_reopen による旧位置再接続と二重エラーを防ぐ。
                     *eof = true;
@@ -350,11 +353,12 @@ pub(super) fn process_control(
                         .into_iter()
                         .flatten()
                     {
-                        queue.push_control(DemuxEvent::Error(error.clone()));
+                        queue.push_control(DemuxEvent::Error(err_msg.clone()));
                     }
                 }
-            }
-            let _ = ack.send(result);
+                Err(err_msg)
+            };
+            let _ = ack.send(ack_result);
             succeeded
         }
         DemuxControl::JumpToLive {
