@@ -171,7 +171,7 @@
   キーが有効なときはキーワード検索（検索専用枠 100 回/日の `search.list` と `videos.list` の併用、条件付き説明文 NG 評価）、メタ遅延解決（放送状態再確認と合算し最大 50 件を 1 バッチで照会）、ライブ待機巡回、概要欄、動画メタ補完、チャンネル解決、@handle チャンネル購読、標準プレイリストの取り込みと差分同期で公式 API を優先し、未設定や無効キーやクォータ上限時は従来の `InnerTube` と `yt-dlp` へ自動でフォールバックする。
   API キーはローカル保護 12 キー、`ENCRYPTED_LOCAL_SETTINGS` 4 キー（Windows DPAPI 暗号化保管）、および診断マスク対象（`dpapi:v1:` 値を含む）として秘匿する。
 - **診断情報出力と通知履歴**：ログやマスク済み設定を zip 形式でエクスポートでき、通知履歴を設定画面で一覧と消去できる。
-- **Twitch 任意 OAuth 2.0 連携（Device Code Grant）**：設定画面の「外部サービス連携（Twitch）」節から最小読み取りスコープ `user:read:follows` 固定で任意接続できる（Client Secret 不要、既定の公開 Client ID は `twitch.client_id` で上書き可）。
+- **Twitch 任意 OAuth 2.0 連携（Device Code Grant）**：設定画面の「外部サービス連携（Twitch）」節から最小読み取りスコープ `user:read:follows` 固定で任意接続できる（Client Secret 不要。公式ビルドの既定公開 Client ID は `twitch.client_id` で上書きでき、`YTB_TWITCH_CLIENT_ID` 未設定ビルドでは自前の公開 Client ID の入力と保存が必要）。
   トークンは Windows では SQLite 保管時に DPAPI で暗号化し、HTTP 401 時は単発の自動リフレッシュを行う。
   復号不能な認証情報は値を温存したまま未設定扱いとして破棄導線を表示し、サインアウト時はローカルのトークン情報を削除して `twitch.client_id` を保持する。
   接続中は購読、配信検知、アーカイブ VOD 取得、ライブ待機、フォロー中チャンネル一括取り込みで公式 Helix API を利用する。

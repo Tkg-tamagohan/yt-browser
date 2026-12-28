@@ -254,7 +254,7 @@ cargo build --release --locked -p ytb-gpui --bin yt-browser    # リリースビ
   導入中は「キャンセル」で中止でき、設定パスや同梱バイナリで上書き中は自動導入が無効になります。
   「再確認」で検出結果を取り直せます。
 - 外部サービス連携（Twitch）：任意の OAuth 2.0 Device Code Grant（Client Secret 不要、最小読み取りスコープ `user:read:follows` 固定）で Twitch アカウントと接続できます。
-  - 「Twitch でログイン」を押すとユーザーコードが表示され、ブラウザの認証ページで承認すると接続が完了します。既定の公開 Client ID は「Client ID（任意上書き）」（`twitch.client_id`）で上書きできます。
+  - 「Twitch でログイン」を押すとユーザーコードが表示され、ブラウザの認証ページで承認すると接続が完了します。公式ビルドの既定公開 Client ID は「Client ID（任意上書き）」（`twitch.client_id`）で上書きできます（`YTB_TWITCH_CLIENT_ID` 未設定の自作ビルドでは、自身の Twitch アプリの公開 Client ID を入力して保存してからログインしてください）。
   - 接続中は公式 Helix API を使って Twitch チャンネル購読、配信中検知、アーカイブ VOD 取得、ライブ待機、「フォロー中チャンネルを取り込み」ボタンによる一括購読登録を行えます。
   - トークンは Windows では SQLite 保管時に DPAPI で暗号化され、データエクスポートから除外されます。復号できなくなった認証情報は値を温存したまま未設定扱いとなり、破棄ボタンで解消できます。
   - 「サインアウト」はローカルのトークン情報を削除しますが、`twitch.client_id` は保持します。
