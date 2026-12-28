@@ -45,8 +45,10 @@ const HISTORY_LIST_SQL_CURSOR_QUERY: &str = "SELECT video_id, title, channel_id,
      ORDER BY last_watched_at DESC, rowid DESC
      LIMIT ?4";
 
-// #703 案 B: DB クエリ側サービス絞り込み用の静的 SQL（`idx_history_recent` 逆方向走査を維持し
-// `USE TEMP B-TREE` を発生させない）。
+// #703 案 B: DB クエリ側サービス絞り込み用の静的 SQL。
+// `yt_*` は `idx_history_recent` 逆方向走査を維持し `USE TEMP B-TREE` を発生させない。
+// `tw_*` は主キー接頭辞レンジ検索（`sqlite_autoindex_watch_history_1`）と
+// `USE TEMP B-TREE FOR ORDER BY`（または `idx_history_recent`）となり、索引なし全表走査を回避する。
 const HISTORY_LIST_SQL_YT_NO_CURSOR_NO_QUERY: &str =
     "SELECT video_id, title, channel_id, channel_title,
             position_sec, duration_sec, last_watched_at, completed, rowid
