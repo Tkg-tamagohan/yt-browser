@@ -20,6 +20,14 @@ use crate::logic::playlist::PlaylistTabState;
 use crate::logic::video_actions::VideoActionState;
 use crate::theme::Theme;
 
+/// プレイリスト並替・一括操作コミット完了後に旧世代判定で結果を破棄した際の再同期方針（#703）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostMutationSyncAction {
+    None,
+    ReloadCurrentService,
+    InvalidateLoadedService,
+}
+
 /// `/library` 画面の純粋状態機械（要求世代・ページング・検索・統計・行アクション状態、単体テスト対象）。
 #[derive(Debug)]
 pub struct LibrarySessionState {
@@ -430,6 +438,32 @@ impl LibrarySessionState {
         self.playlist.clear_selected_items();
         self.playlist_loaded_service = None;
         true
+    }
+
+    /// プレイリスト並替・一括操作コミット完了時に、`items_req` が途中で進んでいた場合
+    /// （例: 進行中のサービス切替でコミット前 WAL スナップショットを読み出した場合）の
+    /// 再同期アクションを決定する（#703）。
+    pub fn resolve_post_playlist_mutation_sync(
+        &self,
+        pl_id: i64,
+        req_before: GenerationToken,
+    ) -> PostMutationSyncAction {
+        if self.playlist.selected_id != Some(pl_id)
+            || self.playlist.items_req.is_current(req_before)
+        {
+            PostMutationSyncAction::None
+        } else if self.active_tab == LibraryTab::Playlists {
+            PostMutationSyncAction::ReloadCurrentService
+        } else {
+            PostMutationSyncAction::InvalidateLoadedService
+        }
+    }
+
+    /// 別タブ滞在中などで旧世代の並替・一括操作がコミット完了した際に選択中一覧を失効させる。
+    pub fn invalidate_playlist_items_loaded_state(&mut self) {
+        self.playlist.items_req.invalidate();
+        self.playlist.clear_selected_items();
+        self.playlist_loaded_service = None;
     }
 
     /// プレイリスト項目仮想リストの行数（「さらに読み込む」行を含む）。

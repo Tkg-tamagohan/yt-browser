@@ -560,7 +560,9 @@ impl PlaylistTabState {
     }
 
     pub fn apply_local_item_move(&mut self, from: usize, to: usize) -> bool {
-        if self.sort_busy
+        if self.items_service_filtered
+            || self.reorder_busy
+            || self.sort_busy
             || (self.syncing_id.is_some() && self.syncing_id == self.selected_id)
             || from == to
             || from >= self.items.len()

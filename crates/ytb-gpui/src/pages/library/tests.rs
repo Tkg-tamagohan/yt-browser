@@ -639,3 +639,83 @@ fn lp_10_service_filter_invalidates_paging_and_guards_playlist_mutation() {
     assert!(!s.playlist.items_service_filtered);
     assert!(s.playlist.can_bulk_op(pl_id));
 }
+
+/// LP-11: 並替・一括操作進行中にサービス切替等で `items_req` が進んだ場合、
+/// 表示中タブでは現行サービスでの再読込、別タブ滞在中では失効（`playlist_loaded_service = None`）、
+/// 別プレイリスト選択時・同世代では無操作となること、および `apply_local_item_move` が
+/// `items_service_filtered` / `reorder_busy` を防御することを確認する（#703）。
+#[test]
+fn lp_11_post_mutation_sync_action_and_local_move_guards() {
+    let mut s = LibrarySessionState::new();
+    let pl_id = 11;
+    s.active_tab = LibraryTab::Playlists;
+    s.playlist.selected_id = Some(pl_id);
+    let req_before = s.playlist.select_playlist(pl_id);
+    s.playlist_loaded_service = Some(LibraryServiceFilter::All);
+    s.playlist.apply_initial_items(
+        req_before,
+        pl_id,
+        vec![
+            PlaylistEntry {
+                video_id: "vid00000001".to_string(),
+                title: "YT1".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                position: 0,
+                published_at: None,
+                import_epoch: Some(1),
+            },
+            PlaylistEntry {
+                video_id: "tw:vod:1001".to_string(),
+                title: "TW1".to_string(),
+                channel_id: None,
+                channel_title: None,
+                thumbnail_url: None,
+                position: 1,
+                published_at: None,
+                import_epoch: Some(1),
+            },
+        ],
+    );
+
+    // 同世代では再同期不要
+    assert_eq!(
+        s.resolve_post_playlist_mutation_sync(pl_id, req_before),
+        PostMutationSyncAction::None
+    );
+
+    // reorder_busy 中は apply_local_item_move も抑止
+    s.playlist.reorder_busy = true;
+    assert!(!s.playlist.apply_local_item_move(0, 1));
+    s.playlist.reorder_busy = false;
+
+    // 並替中にサービス切替 -> Playlists タブ表示中は現行サービスで再読込が必要
+    assert!(s.set_service_filter(LibraryServiceFilter::Twitch));
+    assert!(!s.playlist.apply_local_item_move(0, 1));
+    let filter_req = s.playlist.select_playlist(pl_id);
+    s.playlist_loaded_service = Some(LibraryServiceFilter::Twitch);
+    assert_eq!(
+        s.resolve_post_playlist_mutation_sync(pl_id, req_before),
+        PostMutationSyncAction::ReloadCurrentService
+    );
+
+    // 別タブへ移っていた場合は loaded_service を失効させて一覧をクリアする
+    s.active_tab = LibraryTab::History;
+    assert_eq!(
+        s.resolve_post_playlist_mutation_sync(pl_id, req_before),
+        PostMutationSyncAction::InvalidateLoadedService
+    );
+    s.invalidate_playlist_items_loaded_state();
+    assert!(s.playlist_loaded_service.is_none());
+    assert!(s.playlist.items.is_empty());
+    assert!(!s.playlist.items_req.is_current(filter_req));
+
+    // 別プレイリストへ切り替わっていた場合は無操作
+    s.active_tab = LibraryTab::Playlists;
+    s.playlist.selected_id = Some(99);
+    assert_eq!(
+        s.resolve_post_playlist_mutation_sync(pl_id, req_before),
+        PostMutationSyncAction::None
+    );
+}

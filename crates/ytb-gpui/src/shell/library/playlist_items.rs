@@ -301,11 +301,13 @@ impl ShellView {
 
         // 未取得の末尾があれば先に全件取得してから playlist_reorder を呼ぶ（ensure_all_items_loaded）
         if self.library.session.service_filter != LibraryServiceFilter::All {
-            // 並替中にサービス絞り込みへ切り替わった場合は部分集合での上書きを中止する（#703）
+            // 並替中にサービス絞り込みへ切り替わった場合は部分集合での上書きを中止し、
+            // 直前コミット済みの順序・カーソルを現行サービス条件で再同期する（#703）。
             self.library.session.playlist.sort_pending_after_reorder = None;
             self.library.session.playlist.reorder_busy = false;
             self.library.session.playlist.reorder_again = false;
             self.library.session.playlist.sort_busy = false;
+            self.reconcile_playlist_items_after_stale_mutation(pl_id, cx);
             cx.notify();
             return;
         }
@@ -390,6 +392,7 @@ impl ShellView {
     }
 
     fn spawn_library_persist_item_order_save(&mut self, pl_id: i64, cx: &mut Context<Self>) {
+        let req_before = self.library.session.playlist.items_req.current();
         let video_ids: Vec<String> = self
             .library
             .session
@@ -411,7 +414,14 @@ impl ShellView {
                     if view.library.session.playlist.reorder_again {
                         view.spawn_library_persist_item_order_iter(cx);
                     } else {
-                        view.finish_playlist_item_reorder(cx);
+                        let sync_action = view
+                            .library
+                            .session
+                            .resolve_post_playlist_mutation_sync(pl_id, req_before);
+                        let started_bulk = view.finish_playlist_item_reorder(cx);
+                        if !started_bulk {
+                            view.apply_post_mutation_sync_action(pl_id, sync_action, cx);
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -459,7 +469,7 @@ impl ShellView {
         .detach();
     }
 
-    fn finish_playlist_item_reorder(&mut self, cx: &mut Context<Self>) {
+    fn finish_playlist_item_reorder(&mut self, cx: &mut Context<Self>) -> bool {
         self.library.session.playlist.reorder_busy = false;
         self.library.session.playlist.reorder_again = false;
         if let Some((pending_pl, pending_op)) = self
@@ -472,12 +482,49 @@ impl ShellView {
             if self.library.session.service_filter != LibraryServiceFilter::All {
                 self.library.session.playlist.sort_busy = false;
                 cx.notify();
-                return;
+                return false;
             }
             self.execute_playlist_bulk_op(pending_pl, pending_op, cx);
+            true
         } else {
             cx.notify();
+            false
         }
+    }
+
+    fn apply_post_mutation_sync_action(
+        &mut self,
+        pl_id: i64,
+        action: crate::pages::library::PostMutationSyncAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            crate::pages::library::PostMutationSyncAction::None => {}
+            crate::pages::library::PostMutationSyncAction::ReloadCurrentService => {
+                self.library_load_playlist_items_initial(pl_id, false, cx);
+            }
+            crate::pages::library::PostMutationSyncAction::InvalidateLoadedService => {
+                self.library
+                    .session
+                    .invalidate_playlist_items_loaded_state();
+            }
+        }
+    }
+
+    fn reconcile_playlist_items_after_stale_mutation(
+        &mut self,
+        pl_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library.session.playlist.selected_id != Some(pl_id) {
+            return;
+        }
+        let action = if self.library.session.active_tab == LibraryTab::Playlists {
+            crate::pages::library::PostMutationSyncAction::ReloadCurrentService
+        } else {
+            crate::pages::library::PostMutationSyncAction::InvalidateLoadedService
+        };
+        self.apply_post_mutation_sync_action(pl_id, action, cx);
     }
 
     fn refetch_full_playlist_items(&mut self, pl_id: i64, cx: &mut Context<Self>) {
@@ -582,6 +629,15 @@ impl ShellView {
                         {
                             view.sync_playlist_items_after_reload(cx);
                             view.push_toast(t(view.lang, done_key), ToastKind::Success, cx);
+                        } else {
+                            let sync_action = view
+                                .library
+                                .session
+                                .resolve_post_playlist_mutation_sync(pl_id, req);
+                            if sync_action != crate::pages::library::PostMutationSyncAction::None {
+                                view.apply_post_mutation_sync_action(pl_id, sync_action, cx);
+                                view.push_toast(t(view.lang, done_key), ToastKind::Success, cx);
+                            }
                         }
                     }
                     Ok(Err(e)) => {
