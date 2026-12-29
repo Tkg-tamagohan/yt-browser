@@ -577,9 +577,42 @@ pub(super) struct D3d12ZeroCopyState {
 }
 
 #[cfg(windows)]
+pub(super) fn extract_d3d12_sync_fence(
+    frame: &Video,
+) -> (
+    Option<windows::Win32::Graphics::Direct3D12::ID3D12Fence>,
+    Option<u64>,
+) {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+
+    // SAFETY: `frame` は有効な `AVFrame`。`AV_PIX_FMT_D3D12` かつ `data[0]` 非 null 時のみ
+    // `AVD3D12VAFrame` として参照し、フェンスポインタが非 null の場合のみ借用複製する。
+    unsafe {
+        let ptr = frame.as_ptr();
+        if ptr.is_null()
+            || (*ptr).format != ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D12 as std::ffi::c_int
+        {
+            return (None, None);
+        }
+        let raw_d3d12_frame = (*ptr).data[0] as *const ffmpeg::ffi::AVD3D12VAFrame;
+        if raw_d3d12_frame.is_null() {
+            return (None, None);
+        }
+        let d3d12_frame = &*raw_d3d12_frame;
+        let raw_fence = d3d12_frame.sync_ctx.fence as *mut std::ffi::c_void;
+        let fence_value = d3d12_frame.sync_ctx.fence_value;
+        let fence = (!raw_fence.is_null())
+            .then(|| ID3D12Fence::from_raw_borrowed(&raw_fence).cloned())
+            .flatten();
+        (fence, (fence_value > 0).then_some(fence_value))
+    }
+}
+
+#[cfg(windows)]
 impl Drop for D3d12ZeroCopyState {
     fn drop(&mut self) {
-        let Some((newest_copy_val, _)) = self.in_flight_sources.back() else {
+        let Some((newest_copy_val, newest_frame)) = self.in_flight_sources.back() else {
             return;
         };
         let completed = !self.shared.is_invalidated()
@@ -587,7 +620,12 @@ impl Drop for D3d12ZeroCopyState {
             && self.ring.device_removed_reason().is_ok()
             && self
                 .ring
-                .wait_copy_value(*newest_copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS)
+                .wait_copy_value_with_diag_lazy(
+                    "hwdec::drop",
+                    *newest_copy_val,
+                    D3D12_FENCE_WAIT_TIMEOUT_MS,
+                    || extract_d3d12_sync_fence(&newest_frame.0),
+                )
                 .is_ok();
         if completed {
             self.in_flight_sources.clear();
@@ -669,12 +707,16 @@ impl D3d12ZeroCopyState {
             self.in_flight_sources.pop_front();
         }
         while self.in_flight_sources.len() >= MAX_IN_FLIGHT_D3D12_SOURCES {
-            let Some((oldest_val, _)) = self.in_flight_sources.front() else {
+            let Some((oldest_val, oldest_frame)) = self.in_flight_sources.front() else {
                 break;
             };
             let target = *oldest_val;
-            self.ring
-                .wait_copy_value(target, D3D12_FENCE_WAIT_TIMEOUT_MS)?;
+            self.ring.wait_copy_value_with_diag_lazy(
+                "hwdec::retire_completed_sources",
+                target,
+                D3D12_FENCE_WAIT_TIMEOUT_MS,
+                || extract_d3d12_sync_fence(&oldest_frame.0),
+            )?;
             self.in_flight_sources.pop_front();
         }
         Ok(())

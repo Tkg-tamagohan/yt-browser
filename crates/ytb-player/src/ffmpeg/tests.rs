@@ -3284,6 +3284,13 @@ fn d3d12va_zero_copy_retire_on_flush_and_drop_marks_aborted() {
         aborted.load(Ordering::Acquire),
         "未完了ソースが残る Drop の待機スキップ時に aborted=true を記録すること"
     );
+
+    let (empty_fence, empty_val) =
+        super::hwdec::extract_d3d12_sync_fence(&ffmpeg::frame::Video::empty());
+    assert!(
+        empty_fence.is_none() && empty_val.is_none(),
+        "非 D3D12 / 空フレームでは sync_fence を参照しないこと"
+    );
 }
 
 #[cfg(windows)]
