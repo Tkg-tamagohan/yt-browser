@@ -264,7 +264,7 @@ impl MpvPlayer {
                 crate::mpv::effective_po_token_for_video(&video_id, params.po_token.as_deref());
             crate::mpv::prefetch::PrefetchKey {
                 video_id,
-                ytdl_format: format.to_string(),
+                ytdl_format: format.trim().to_string(),
                 po_token,
                 ytdlp_program: params.ytdlp_program,
                 js_runtime_deno: params.js_runtime_deno,
@@ -272,6 +272,7 @@ impl MpvPlayer {
         });
         self.arm_load_with_prefetch_key(&url, options.clone(), quality_key);
         if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.clear_pending_loadfile_key();
             self.terminal.cancel_prepared_replace(armed_replace);
             self.end_loading();
             return Err(MpvError::Ipc(e));

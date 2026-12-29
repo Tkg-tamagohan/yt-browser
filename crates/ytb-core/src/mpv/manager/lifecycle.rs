@@ -19,6 +19,23 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
 
+/// 起動時の `(explicit_format, effective_launch_format)` を解決する。
+/// `ytdl_format: None` のときも `quality.format` の DB 値を起動引数へ反映し、
+/// `ytb-player` 起動時条件と `resolve_effective_params(None)` のキー食い違いを防ぐ。
+pub(super) fn resolve_initial_ytdl_format(
+    ytdl_format: Option<&str>,
+    db_global_fmt: Option<String>,
+) -> (Option<String>, String) {
+    let db_default_fmt = crate::yt::resolve_launch_format(None, db_global_fmt);
+    let effective_default_fmt = db_default_fmt.as_deref().unwrap_or(DEFAULT_YTDL_FORMAT);
+    let normalized = ytdl_format.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_format = normalized
+        .filter(|s| effective_default_fmt != *s)
+        .map(str::to_string);
+    let effective_launch_format = normalized.unwrap_or(effective_default_fmt).to_string();
+    (explicit_format, effective_launch_format)
+}
+
 impl PlayerManager {
     /// `play_video` の実体。再生ワーカー起動→監視タスク起動→履歴行の確保まで行う。
     /// `start_sec` はレジューム位置（0 で先頭）。
@@ -116,19 +133,14 @@ impl PlayerManager {
             .setting_get(crate::yt::SETTING_QUALITY_FORMAT)
             .ok()
             .flatten();
-        let db_default_fmt = crate::yt::resolve_launch_format(None, db_global_fmt);
-        let explicit_format = ytdl_format
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|s| db_default_fmt.as_deref().unwrap_or(DEFAULT_YTDL_FORMAT) != *s)
-            .map(str::to_string);
+        let (explicit_format, effective_launch_format) =
+            resolve_initial_ytdl_format(ytdl_format.as_deref(), db_global_fmt);
         let opts = SpawnOptions {
             backend,
             worker_program,
             video_id: video_id.to_string(),
             start_sec,
-            ytdl_format: ytdl_format.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string()),
+            ytdl_format: effective_launch_format,
             ytdlp_path,
             // PO Token（FR-86、仕様決定 DK）。ここでは生値を保持し、
             // 起動引数構築・適用状態記録・先読み時にサービス能力で抑止する

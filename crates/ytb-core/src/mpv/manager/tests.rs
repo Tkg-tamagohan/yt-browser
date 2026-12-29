@@ -697,3 +697,32 @@ fn persist_snapshot_treats_twitch_live_and_live_vod_as_position_zero_uncompleted
         "Live Title"
     );
 }
+
+#[test]
+fn wave2a_resolve_initial_ytdl_format_aligns_with_global_setting() {
+    use super::lifecycle::resolve_initial_ytdl_format;
+    use crate::mpv::DEFAULT_YTDL_FORMAT;
+
+    let (explicit, launch) =
+        resolve_initial_ytdl_format(None, Some("bv*[height<=720]+ba/b".to_string()));
+    assert_eq!(explicit, None);
+    assert_eq!(launch, "bv*[height<=720]+ba/b");
+
+    let (explicit, launch) = resolve_initial_ytdl_format(None, None);
+    assert_eq!(explicit, None);
+    assert_eq!(launch, DEFAULT_YTDL_FORMAT);
+
+    let (explicit, launch) = resolve_initial_ytdl_format(
+        Some(" bv*[height<=480]+ba/b "),
+        Some("bv*[height<=720]+ba/b".to_string()),
+    );
+    assert_eq!(explicit.as_deref(), Some("bv*[height<=480]+ba/b"));
+    assert_eq!(launch, "bv*[height<=480]+ba/b");
+
+    let (explicit, launch) = resolve_initial_ytdl_format(
+        Some("bv*[height<=720]+ba/b"),
+        Some("bv*[height<=720]+ba/b".to_string()),
+    );
+    assert_eq!(explicit, None);
+    assert_eq!(launch, "bv*[height<=720]+ba/b");
+}

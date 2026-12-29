@@ -1807,3 +1807,182 @@ async fn wave2a_hover_prefetch_debounce_concurrency_cache_cooldown_and_guards() 
     tokio::time::sleep(Duration::from_millis(70)).await;
     assert_eq!(rl_calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn wave2a_hover_prefetch_leave_during_blocking_cancel_stale_429_and_reset_backoff() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::connect(&tmp.path().join("hover-edge.db")).unwrap();
+    db.setting_set(crate::mpv::SETTING_PLAYER_BACKEND, "ytb-player")
+        .unwrap();
+    db.setting_set(SETTING_QUALITY_FORMAT, "best").unwrap();
+    let resolver = YtDlpResolver::new(None);
+    let cache = Arc::new(ManifestCache::default());
+    let rt = tokio::runtime::Handle::current();
+
+    // 1. spawn_blocking 実行中の on_hover_leave で yt-dlp 起動を抑止すること
+    let leave_calls = Arc::new(AtomicUsize::new(0));
+    let leave_calls_cb = Arc::clone(&leave_calls);
+    let hook_leave: PrefetchResolverHook = Arc::new(move |_key, _| {
+        leave_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(make_vod_entry(Duration::from_secs(300), true)) })
+    });
+    let ctrl_leave = hover::HoverPrefetchController::new_for_test(
+        db.clone(),
+        resolver.clone(),
+        Arc::clone(&cache),
+        hook_leave,
+        Duration::from_millis(15),
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
+    let ctrl_leave_hook = Arc::clone(&ctrl_leave);
+    ctrl_leave.set_before_resolve_target_for_test(Arc::new(move |vid| {
+        ctrl_leave_hook.on_hover_leave(vid);
+    }));
+    ctrl_leave.on_hover_enter("vidLeaveBlk", &rt);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(leave_calls.load(Ordering::SeqCst), 0);
+    assert!(!ctrl_leave.has_pending_debounce_for_test());
+
+    // 2. active_resolve 中の同一動画再ホバー抑止と、別動画 cancel_for_play による即時中断
+    let active_started = Arc::new(tokio::sync::Notify::new());
+    let active_started_cb = Arc::clone(&active_started);
+    let active_calls = Arc::new(AtomicUsize::new(0));
+    let active_calls_cb = Arc::clone(&active_calls);
+    let hook_cancel: PrefetchResolverHook = Arc::new(move |_key, _| {
+        let active_started = Arc::clone(&active_started_cb);
+        active_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            active_started.notify_one();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(make_vod_entry(Duration::from_secs(300), true))
+        })
+    });
+    let ctrl_cancel = hover::HoverPrefetchController::new_for_test(
+        db.clone(),
+        resolver.clone(),
+        Arc::clone(&cache),
+        hook_cancel,
+        Duration::from_millis(15),
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
+    ctrl_cancel.on_hover_enter("vidPlayAct1", &rt);
+    tokio::time::timeout(Duration::from_secs(2), active_started.notified())
+        .await
+        .expect("active started");
+    ctrl_cancel.on_hover_enter("vidPlayAct1", &rt);
+    assert!(!ctrl_cancel.has_pending_debounce_for_test());
+    assert!(ctrl_cancel.has_active_resolve_for_test());
+    ctrl_cancel.cancel_for_play("vidOther002");
+    assert!(!ctrl_cancel.has_active_resolve_for_test());
+    assert_eq!(active_calls.load(Ordering::SeqCst), 1);
+
+    // 3. 旧世代タスクからの HTTP 429 もグローバルクールダウンに入り新世代タスクを中断する
+    let started_a = Arc::new(tokio::sync::Notify::new());
+    let release_a_429 = Arc::new(tokio::sync::Notify::new());
+    let started_a_cb = Arc::clone(&started_a);
+    let release_a_cb = Arc::clone(&release_a_429);
+    let calls_429 = Arc::new(AtomicUsize::new(0));
+    let calls_429_cb = Arc::clone(&calls_429);
+    let hook_stale_429: PrefetchResolverHook = Arc::new(move |_key, _| {
+        let started_a = Arc::clone(&started_a_cb);
+        let release_a = Arc::clone(&release_a_cb);
+        calls_429_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            started_a.notify_one();
+            release_a.notified().await;
+            Err(PrefetchError::RateLimited)
+        })
+    });
+    let ctrl_stale = hover::HoverPrefetchController::new_for_test(
+        db.clone(),
+        resolver.clone(),
+        Arc::clone(&cache),
+        hook_stale_429,
+        Duration::from_millis(15),
+        Duration::from_millis(250),
+        Duration::from_millis(200),
+    );
+    ctrl_stale.on_hover_enter("vidStale42A", &rt);
+    tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A started");
+    // A の完了直前に別タスク B が active_resolve を上書きし、resolve_gen が進んだ競合を模擬
+    let b_aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b_aborted_cb = Arc::clone(&b_aborted);
+    let b_started = Arc::new(tokio::sync::Notify::new());
+    let b_started_cb = Arc::clone(&b_started);
+    let b_handle = rt.spawn(async move {
+        struct AbortFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for AbortFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _flag = AbortFlag(b_aborted_cb);
+        b_started_cb.notify_one();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), b_started.notified())
+        .await
+        .expect("B started");
+    ctrl_stale.replace_active_resolve_for_test(
+        PrefetchKey {
+            video_id: "vidStale42B".to_string(),
+            ytdl_format: "best".to_string(),
+            po_token: None,
+            ytdlp_program: "yt-dlp".to_string(),
+            js_runtime_deno: None,
+        },
+        b_handle.abort_handle(),
+    );
+    release_a_429.notify_one();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(ctrl_stale.is_in_cooldown_for_test());
+    assert!(
+        b_aborted.load(Ordering::SeqCst),
+        "旧世代 429 受信時に新世代 active_resolve も中断されること"
+    );
+    assert!(!ctrl_stale.has_active_resolve_for_test());
+    ctrl_stale.on_hover_enter("vidStale42C", &rt);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls_429.load(Ordering::SeqCst), 1);
+
+    // 4. reset_on_settings_change() で失敗バックオフが即解除されること
+    let fail_calls = Arc::new(AtomicUsize::new(0));
+    let fail_calls_cb = Arc::clone(&fail_calls);
+    let hook_fail: PrefetchResolverHook = Arc::new(move |_key, _| {
+        let n = fail_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                Err(PrefetchError::Exit(1))
+            } else {
+                Ok(make_vod_entry(Duration::from_secs(300), true))
+            }
+        })
+    });
+    let ctrl_reset = hover::HoverPrefetchController::new_for_test(
+        db.clone(),
+        resolver,
+        Arc::clone(&cache),
+        hook_fail,
+        Duration::from_millis(15),
+        Duration::from_millis(200),
+        Duration::from_secs(60),
+    );
+    ctrl_reset.on_hover_enter("vidResetBf1", &rt);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+    // バックオフ中は再実行しない
+    ctrl_reset.on_hover_enter("vidResetBf1", &rt);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+    // 設定変更リセット後は即再実行できる
+    ctrl_reset.reset_on_settings_change();
+    ctrl_reset.on_hover_enter("vidResetBf1", &rt);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(fail_calls.load(Ordering::SeqCst), 2);
+}

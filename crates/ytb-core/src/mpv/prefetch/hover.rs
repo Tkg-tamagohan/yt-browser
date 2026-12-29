@@ -127,6 +127,9 @@ fn resolve_hover_target_sync(
     })
 }
 
+#[cfg(test)]
+type BeforeResolveTargetHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// ホバー起点の投機的マニフェスト先読みを調停するコントローラ。
 pub(crate) struct HoverPrefetchController {
     db: Db,
@@ -137,6 +140,8 @@ pub(crate) struct HoverPrefetchController {
     rate_limit_cooldown: Duration,
     failure_backoff: Duration,
     state: Mutex<HoverPrefetchState>,
+    #[cfg(test)]
+    before_resolve_target: Mutex<Option<BeforeResolveTargetHook>>,
 }
 
 impl HoverPrefetchController {
@@ -154,6 +159,8 @@ impl HoverPrefetchController {
             rate_limit_cooldown: HOVER_PREFETCH_RATE_LIMIT_COOLDOWN,
             failure_backoff: HOVER_PREFETCH_FAILURE_BACKOFF,
             state: Mutex::new(HoverPrefetchState::new()),
+            #[cfg(test)]
+            before_resolve_target: Mutex::new(None),
         })
     }
 
@@ -176,7 +183,16 @@ impl HoverPrefetchController {
             rate_limit_cooldown,
             failure_backoff,
             state: Mutex::new(HoverPrefetchState::new()),
+            before_resolve_target: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_resolve_target_for_test(&self, hook: BeforeResolveTargetHook) {
+        *self
+            .before_resolve_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     /// 動画行へのホバー進入を通知する。UI スレッドからは DB / PATH 解決を行わず、
@@ -195,6 +211,9 @@ impl HoverPrefetchController {
             return;
         }
         if matches!(&st.pending_debounce, Some(p) if p.video_id == vid) {
+            return;
+        }
+        if matches!(&st.active_resolve, Some(a) if a.key.video_id == vid) {
             return;
         }
         st.debounce_gen = st.debounce_gen.wrapping_add(1);
@@ -216,11 +235,14 @@ impl HoverPrefetchController {
                 if st.debounce_gen != my_debounce_gen {
                     return;
                 }
-                if let Some(mut pending) = st.pending_debounce.take() {
+                // `spawn_blocking` 中も `on_hover_leave(vid)` と重複 enter 抑止が効くよう
+                // `abort_guard` だけ解除して `pending_debounce` の動画 ID は完了まで保持する。
+                if let Some(pending) = st.pending_debounce.as_mut() {
                     pending.abort_guard.disarm();
                 }
                 let now = Instant::now();
                 if st.is_in_cooldown(now) || st.is_in_failure_backoff(&vid_owned, now) {
+                    st.pending_debounce = None;
                     return;
                 }
                 (
@@ -230,21 +252,32 @@ impl HoverPrefetchController {
                 )
             };
 
+            #[cfg(test)]
+            let before_hook = ctrl
+                .before_resolve_target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let target = rt_clone
                 .spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(hook) = before_hook {
+                        hook(&vid_for_blocking);
+                    }
                     resolve_hover_target_sync(&db, &resolver, &vid_for_blocking)
                 })
                 .await
                 .ok()
                 .flatten();
-            let Some(target) = target else {
-                return;
-            };
 
             let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.debounce_gen != my_debounce_gen {
                 return;
             }
+            st.pending_debounce = None;
+            let Some(target) = target else {
+                return;
+            };
             let now = Instant::now();
             if st.is_in_cooldown(now) || st.is_in_failure_backoff(&target.key.video_id, now) {
                 return;
@@ -273,6 +306,28 @@ impl HoverPrefetchController {
                 let Some(ctrl) = weak_resolve.upgrade() else {
                     return;
                 };
+                // HTTP 429 はサーバー／IP 全体のレート制限であり、旧世代タスクから返った場合でも
+                // 握り潰さずにグローバルクールダウンへ入り、予約中・進行中タスクを即時中断する。
+                if matches!(result, Err(PrefetchError::RateLimited)) {
+                    let now_done = Instant::now();
+                    tracing::warn!(
+                        video_id = %key_for_task.video_id,
+                        cooldown_secs = ctrl.rate_limit_cooldown.as_secs(),
+                        "ホバー投機的先読みで HTTP 429 を検知したためクールダウンを開始します"
+                    );
+                    let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.cooldown_until = now_done.checked_add(ctrl.rate_limit_cooldown);
+                    st.debounce_gen = st.debounce_gen.wrapping_add(1);
+                    st.pending_debounce = None;
+                    if st.resolve_gen == my_resolve_gen {
+                        if let Some(mut active) = st.active_resolve.take() {
+                            active.abort_guard.disarm();
+                        }
+                    }
+                    st.resolve_gen = st.resolve_gen.wrapping_add(1);
+                    st.active_resolve = None;
+                    return;
+                }
                 let is_current = {
                     let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.resolve_gen != my_resolve_gen {
@@ -305,17 +360,7 @@ impl HoverPrefetchController {
                             );
                         }
                     }
-                    Err(PrefetchError::RateLimited) => {
-                        tracing::warn!(
-                            video_id = %key_for_task.video_id,
-                            cooldown_secs = ctrl.rate_limit_cooldown.as_secs(),
-                            "ホバー投機的先読みで HTTP 429 を検知したためクールダウンを開始します"
-                        );
-                        let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.cooldown_until = now_done.checked_add(ctrl.rate_limit_cooldown);
-                        st.debounce_gen = st.debounce_gen.wrapping_add(1);
-                        st.pending_debounce = None;
-                    }
+                    Err(PrefetchError::RateLimited) => unreachable!(),
                     Err(PrefetchError::Cancelled) => {}
                     Err(err) => {
                         tracing::debug!(
@@ -355,18 +400,24 @@ impl HoverPrefetchController {
         }
     }
 
-    /// 再生開始直前に呼ばれ、対象動画のデバウンス・進行中先読みがあれば重複起動を避けるため中断する。
-    pub(crate) fn cancel_for_play(&self, video_id: &str) {
-        let vid = video_id.trim();
+    /// 再生開始直前に呼ばれ、本命 `loadfile` と帯域・CPU・429 バケットを競合させないよう
+    /// 未発火デバウンス・進行中先読みをすべて即時中断する（共有 `ManifestCache` は温存）。
+    pub(crate) fn cancel_for_play(&self, _video_id: &str) {
+        self.cancel_all();
+    }
+
+    /// 設定変更時に未発火デバウンス・進行中先読みを中断し、旧条件の失敗バックオフも解除する。
+    pub(crate) fn reset_on_settings_change(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(&st.pending_debounce, Some(p) if p.video_id == vid) {
+        if st.pending_debounce.is_some() {
             st.debounce_gen = st.debounce_gen.wrapping_add(1);
             st.pending_debounce = None;
         }
-        if matches!(&st.active_resolve, Some(a) if a.key.video_id == vid) {
+        if st.active_resolve.is_some() {
             st.resolve_gen = st.resolve_gen.wrapping_add(1);
             st.active_resolve = None;
         }
+        st.failed_videos.clear();
     }
 
     /// 設定変更やアプリ終了時に未発火デバウンス・進行中先読みをすべて即時中断する。
@@ -386,5 +437,42 @@ impl HoverPrefetchController {
     pub(crate) fn is_in_cooldown_for_test(&self) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.is_in_cooldown(Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_debounce_for_test(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_debounce
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_resolve_for_test(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_resolve
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_active_resolve_for_test(
+        &self,
+        key: PrefetchKey,
+        handle: tokio::task::AbortHandle,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A が result 取得済みでロック待ちの間に B が割り込んだ競合を再現するため、
+        // 旧 abort_guard は disarm してタスク完了を許しつつ世代だけ進める。
+        if let Some(mut old) = st.active_resolve.take() {
+            old.abort_guard.disarm();
+        }
+        st.resolve_gen = st.resolve_gen.wrapping_add(1);
+        st.active_resolve = Some(ActiveResolve {
+            key,
+            abort_guard: PrefetchAbortGuard::new(handle),
+        });
     }
 }

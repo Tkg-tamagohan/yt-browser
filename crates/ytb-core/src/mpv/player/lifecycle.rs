@@ -333,15 +333,23 @@ impl MpvPlayer {
                     None => Err(MpvError::Ipc(IpcError::Closed)),
                 };
             }
-            fallback_prefetch_key = Some(target_key);
+            fallback_prefetch_key = Some(PrefetchKey {
+                video_id: target_key.video_id,
+                ytdl_format: lock(&self.applied_ytdl_format).clone(),
+                po_token: lock(&self.applied_po_token).clone(),
+                ytdlp_program: target_key.ytdlp_program,
+                js_runtime_deno: target_key.js_runtime_deno,
+            });
         }
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
         // 変わったため loadfile_replace が新旧両形式に対応する。
         // options の値は文字列のみ受ける mpv（0.34 系など）があるため文字列で渡す。
         self.arm_load_with_prefetch_key(&url, options.clone(), fallback_prefetch_key);
-        loadfile_replace(&*self.ipc.read().await, &url, options)
-            .await
-            .map_err(MpvError::Ipc)
+        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.clear_pending_loadfile_key();
+            return Err(MpvError::Ipc(e));
+        }
+        Ok(())
     }
 
     /// 生存確認用の軽いコマンド（ウォッチドッグの ping、仕様決定 BE）。

@@ -4911,3 +4911,137 @@ async fn wave2a_record_resolved_manifest_event_matches_key_and_warms_shared_cach
     player1.abort_pump().await;
     srv1.abort();
 }
+
+#[tokio::test]
+async fn wave2a_load_error_evicts_pending_video_cache_and_clears_pending_key() {
+    use std::time::Duration;
+
+    let shared_cache = Arc::new(super::super::manifest_cache::ManifestCache::default());
+    let (ipc, ev_rx, _received, push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        None,
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let now = std::time::Instant::now();
+    let k_fail = make_vod_cache_key("VID_FAIL001", "best");
+    let k_keep = make_vod_cache_key("VID_KEEP002", "best");
+    shared_cache.insert_at(
+        k_fail.clone(),
+        make_vod_cache_entry("VID_FAIL001", Duration::from_secs(300)),
+        now,
+    );
+    shared_cache.insert_at(
+        k_keep.clone(),
+        make_vod_cache_entry("VID_KEEP002", Duration::from_secs(300)),
+        now,
+    );
+    // 旧動画 VID_KEEP002 が state に残っている切替直後のエラーでも、
+    // pending_loadfile_key の新動画 VID_FAIL001 だけ Evict され VID_KEEP002 は温存されること。
+    player.mutate_state(|st| {
+        st.video_id = "VID_KEEP002".to_string();
+        ((), true)
+    });
+    let mut ended_rx = player.subscribe_ended();
+    player.arm_load_with_prefetch_key(
+        "https://www.youtube.com/watch?v=VID_FAIL001",
+        json!({}),
+        Some(k_fail.clone()),
+    );
+    push_tx
+        .send(
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "ERROR: [youtube] VID_FAIL001: Video unavailable\n"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    push_tx
+        .send(
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "youtube-dl failed\n"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    push_tx
+        .send(json!({ "event": "end-file", "reason": "error" }).to_string())
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), ended_rx.recv())
+        .await
+        .expect("ended timeout")
+        .expect("ended recv");
+    assert_eq!(ended.reason, "error");
+    assert!(
+        shared_cache
+            .get_at(&k_fail, std::time::Instant::now())
+            .is_none(),
+        "失敗した動画のキャッシュが Evict されること"
+    );
+    assert!(
+        shared_cache
+            .get_at(&k_keep, std::time::Instant::now())
+            .is_some(),
+        "無関係な旧動画のキャッシュは誤 Evict されないこと"
+    );
+    assert!(player
+        .pending_loadfile_video_id(player.load_gen.load(std::sync::atomic::Ordering::SeqCst))
+        .is_none());
+
+    player.abort_pump().await;
+    srv.abort();
+
+    // dispatch_ytb_player_batch_load で loadfile が MpvError で失敗した際も pending_loadfile_key をクリアする
+    let (ipc2, ev_rx2, _received2, _push_tx2, srv2) =
+        spawn_mock_ipc_worker(MockManifestBehavior::FailLoadfileMpvError).await;
+    let player2 = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc2,
+        ev_rx2,
+        None,
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let key2 = make_vod_cache_key("VID_FAIL003", "best");
+    player2.arm_load_with_prefetch_key(
+        "https://www.youtube.com/watch?v=VID_FAIL003",
+        json!({}),
+        Some(key2),
+    );
+    let batch = super::manifest_load::build_ytb_player_load_batch(
+        Vec::new(),
+        crate::mpv::ipc::IpcBatchCommand::Json(vec![
+            json!("loadfile"),
+            json!("https://www.youtube.com/watch?v=VID_FAIL003"),
+            json!("replace"),
+            json!(-1),
+            json!({}),
+        ]),
+        false,
+    );
+    let res = player2
+        .dispatch_ytb_player_batch_load(batch, false, false, "VID_FAIL003", "best", None)
+        .await;
+    assert!(res.is_err());
+    assert!(player2
+        .pending_loadfile_video_id(player2.load_gen.load(std::sync::atomic::Ordering::SeqCst))
+        .is_none());
+
+    player2.abort_pump().await;
+    srv2.abort();
+}

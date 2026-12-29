@@ -122,7 +122,7 @@ impl PlayerManager {
     /// 画質・PO Token・yt-dlp パス・タイムアウト等の設定変更を稼働中インスタンスの
     /// 先読み状態機械へ通知し、条件が変わったキャッシュを即時破棄して再評価する。
     pub fn refresh_prefetch_all(&self) {
-        self.hover_prefetch.cancel_all();
+        self.hover_prefetch.reset_on_settings_change();
         let players: Vec<Arc<MpvPlayer>> = lock(&self.players)
             .values()
             .map(|e| e.player.clone())

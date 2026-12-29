@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// `ytb-player` 向け 1 バッチロードのコマンド列と各エントリの位置索引。
-struct YtbPlayerLoadBatch {
+pub(super) struct YtbPlayerLoadBatch {
     commands: Vec<IpcBatchCommand>,
     sync_len: usize,
     load_idx: usize,
@@ -31,7 +31,7 @@ struct YtbPlayerLoadBatch {
 
 /// 動画切替時の `ytb-player` 向け 1 バッチ（差分 ytdl 同期 → ロード → pause 解除 →
 /// フルスクリーン再保証 → A-B リピート解除）を組み立てる。
-fn build_ytb_player_load_batch(
+pub(super) fn build_ytb_player_load_batch(
     sync_cmds: Vec<Vec<serde_json::Value>>,
     load_cmd: IpcBatchCommand,
     reassert_fs: bool,
@@ -256,8 +256,9 @@ impl MpvPlayer {
             if self.backend == PlayerBackend::YtbPlayer {
                 let fallback_key = PrefetchKey {
                     video_id,
-                    ytdl_format: params.ytdl_format,
-                    po_token: effective_po,
+                    // `sync_cmds` 失敗時も実際にワーカーへ適用済みの条件と一致させて誤登録を防ぐ。
+                    ytdl_format: lock(&self.applied_ytdl_format).clone(),
+                    po_token: lock(&self.applied_po_token).clone(),
                     ytdlp_program: params.ytdlp_program,
                     js_runtime_deno: params.js_runtime_deno,
                 };
@@ -268,6 +269,7 @@ impl MpvPlayer {
             enable_ytdl_verbose_once(&self.ytdl_verbose_enabled, &ipc).await;
         }
         if let Err(e) = loadfile_replace(&ipc, &url, options).await {
+            self.clear_pending_loadfile_key();
             self.terminal.cancel_prepared_replace(false);
             self.end_loading();
             tracing::warn!(
@@ -415,7 +417,7 @@ impl MpvPlayer {
 
     /// 同梱 `ytb-player` 向け 1 バッチロード（`load-manifest` 拡張 IPC または `loadfile`）を実行する。
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_ytb_player_batch_load(
+    pub(super) async fn dispatch_ytb_player_batch_load(
         &self,
         batch: YtbPlayerLoadBatch,
         is_manifest_load: bool,
@@ -434,16 +436,19 @@ impl MpvPlayer {
             Ok(results) => results,
             Err(e) => {
                 self.clear_load_requested_at();
+                self.clear_pending_loadfile_key();
                 self.terminal.cancel_prepared_replace(armed_replace);
                 self.end_loading();
                 return Err(MpvError::Ipc(e));
             }
         };
-        if batch.sync_len > 0
-            && results.len() >= batch.sync_len
-            && results[..batch.sync_len].iter().all(Result::is_ok)
-        {
-            self.record_worker_ytdl_applied(effective_format, effective_po_token);
+        if batch.sync_len > 0 && results.len() >= batch.sync_len {
+            if results[..batch.sync_len].iter().all(Result::is_ok) {
+                self.record_worker_ytdl_applied(effective_format, effective_po_token);
+            } else if !is_manifest_load {
+                // 同期コマンド失敗時はワーカー側の実条件と pending キーが食い違うため還流を中止する。
+                self.clear_pending_loadfile_key();
+            }
         }
         if let Some(Err(e)) = results.get(batch.load_idx) {
             if is_manifest_load && matches!(e, IpcError::Mpv(_)) {
@@ -463,6 +468,7 @@ impl MpvPlayer {
                 return Ok(());
             } else {
                 self.clear_load_requested_at();
+                self.clear_pending_loadfile_key();
                 self.terminal.cancel_prepared_replace(armed_replace);
                 self.end_loading();
                 return Err(MpvError::Ipc(clone_ipc_error(e)));

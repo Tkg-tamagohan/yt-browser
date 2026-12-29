@@ -297,6 +297,9 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
                 return;
             }
             RetryAttempt::Scheduled(retry_gen) => {
+                if let Some(failed_vid) = player.pending_loadfile_video_id(expected_gen) {
+                    player.prefetch.evict_cached_video(&failed_vid);
+                }
                 // 自動再送は LOAD_RETRY_DELAY を含むため初回/切替 TTFF 計測対象から外す
                 player.clear_load_requested_at();
                 let p = player.clone();
@@ -313,6 +316,9 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
 
     if player.load_gen.load(Ordering::SeqCst) != expected_gen {
         return;
+    }
+    if let Some(failed_vid) = player.pending_loadfile_video_id(expected_gen) {
+        player.prefetch.evict_cached_video(&failed_vid);
     }
     player.clear_load_requested_at();
     player.clear_pending_loadfile_key();

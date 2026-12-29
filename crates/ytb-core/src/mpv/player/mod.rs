@@ -484,6 +484,13 @@ impl MpvPlayer {
         *lock(&self.pending_loadfile_key) = None;
     }
 
+    pub(super) fn pending_loadfile_video_id(&self, expected_gen: u64) -> Option<String> {
+        lock(&self.pending_loadfile_key)
+            .as_ref()
+            .filter(|(armed_gen, _, _)| *armed_gen == expected_gen)
+            .map(|(_, _, key)| key.video_id.clone())
+    }
+
     pub(super) fn is_prefetched_manifest_load(&self, expected_load_gen: u64) -> bool {
         self.load_gen.load(Ordering::SeqCst) == expected_load_gen
             && lock(&self.load_retry).is_prefetched_manifest()

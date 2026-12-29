@@ -563,10 +563,10 @@ impl ShellView {
     }
 
     /// 動画行ホバー時に投機的 VOD マニフェスト先読みを予約／キャンセルする。
-    /// モーダル表示中は背面行のホバーによる通信を抑止する。
+    /// モーダル・ドロップダウン・動画コンテキストメニュー表示中は背面行のホバーによる通信を抑止する。
     pub(super) fn handle_video_row_hover(&self, video_id: &str, hovered: bool) {
         if hovered {
-            if self.is_modal_blocking() {
+            if self.has_blocking_overlay_open() {
                 return;
             }
             self.players.hover_prefetch_enter(video_id, &self.rt_handle);
