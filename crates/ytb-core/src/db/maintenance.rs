@@ -78,26 +78,44 @@ impl Db {
     /// 軽量に `-wal` ファイルを回収する `PRAGMA wal_checkpoint` ヘルパ（CORE-01）。
     /// `db_vacuum`（フル再構築）と異なり本体ファイルは再構築しない。
     ///
-    /// - `Passive`: 書き込み接続 `conn` 上で実行し、読み取り専用接続 `read_conn` を閉じない。
+    /// - `Passive`: 読み取り・書き込みを阻害せずチェックポイント可能なフレームのみ反映する。
     /// - `Truncate`: `with_exclusive_conn` で `conn` → `read_conn` の固定順序でロックして
     ///   `read_conn` を一時クローズしてから実行し、自プロセス内スナップショットによる切り詰め阻害を防ぐ。
     pub fn wal_checkpoint(&self, mode: WalCheckpointMode) -> Result<WalCheckpointResult, DbError> {
-        fn run(conn: &Connection, pragma_mode: &str) -> Result<WalCheckpointResult, DbError> {
-            let sql = format!("PRAGMA wal_checkpoint({pragma_mode})");
-            let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
-                conn.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-            Ok(WalCheckpointResult {
-                busy: busy != 0,
-                log_frames,
-                checkpointed_frames,
-            })
-        }
         match mode {
             WalCheckpointMode::Passive => {
                 let conn = self.lock()?;
-                run(&conn, "PASSIVE")
+                run_wal_checkpoint(&conn, "PASSIVE")
             }
-            WalCheckpointMode::Truncate => self.with_exclusive_conn(|conn| run(conn, "TRUNCATE")),
+            WalCheckpointMode::Truncate => {
+                self.with_exclusive_conn(|conn| run_wal_checkpoint(conn, "TRUNCATE"))
+            }
+        }
+    }
+
+    /// アプリ終了時の軽量 WAL チェックポイント（`PASSIVE` モード、CORE-01 / #710）。
+    /// `try_lock()` で即時ロック取得できた場合のみ実行し、ロック競合時は終了をブロックせず
+    /// スキップして `None` を返す。`read_conn` を閉じず本体ファイルも再構築しない。
+    pub fn try_wal_checkpoint_passive_on_exit(&self) -> Option<WalCheckpointResult> {
+        let Ok(conn) = self.conn.try_lock() else {
+            tracing::debug!("DB ロック競合のため終了時 PRAGMA wal_checkpoint(PASSIVE) をスキップ");
+            return None;
+        };
+        match run_wal_checkpoint(&conn, "PASSIVE") {
+            Ok(res) => {
+                if res.busy {
+                    tracing::debug!(
+                        log_frames = res.log_frames,
+                        checkpointed_frames = res.checkpointed_frames,
+                        "終了時 PRAGMA wal_checkpoint(PASSIVE) は他接続保持のため一部未完了"
+                    );
+                }
+                Some(res)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "終了時 PRAGMA wal_checkpoint(PASSIVE) の実行に失敗");
+                None
+            }
         }
     }
 
@@ -150,4 +168,18 @@ impl Db {
         tx.commit()?;
         Ok((videos + items) as u64)
     }
+}
+
+fn run_wal_checkpoint(
+    conn: &Connection,
+    pragma_mode: &str,
+) -> Result<WalCheckpointResult, DbError> {
+    let sql = format!("PRAGMA wal_checkpoint({pragma_mode})");
+    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+        conn.query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(WalCheckpointResult {
+        busy: busy != 0,
+        log_frames,
+        checkpointed_frames,
+    })
 }

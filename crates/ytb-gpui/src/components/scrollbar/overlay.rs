@@ -28,7 +28,7 @@ struct ScrollbarBinding {
 
 /// ホバー展開・ドラッグ状態の視覚再描画を自己完結させる独立 `Render` スクロールバー Entity。
 pub struct VerticalScrollbarView {
-    state: ScrollbarState,
+    pub(super) state: ScrollbarState,
     binding: Option<ScrollbarBinding>,
 }
 
@@ -96,8 +96,20 @@ impl VerticalScrollbarView {
         on_before_interact: Option<ScrollbarPreInteractCb>,
         pane: Option<WeakEntity<ScrollablePane>>,
     ) {
+        let next_id = id.into();
+        if self.state.is_dragging() {
+            if let Some(prev) = &self.binding {
+                if !prev
+                    .source
+                    .should_keep_drag_across_binding(&prev.id, &next_id, &source)
+                {
+                    prev.source.scrollbar_drag_ended();
+                    self.state.cancel_drag();
+                }
+            }
+        }
         self.binding = Some(ScrollbarBinding {
-            id: id.into(),
+            id: next_id,
             source,
             theme,
             is_blocked,
@@ -134,6 +146,25 @@ fn notify_scroll_targets(
         p.update(cx, |_, cx| cx.notify());
     }
     scrollbar.update(cx, |_, cx| cx.notify());
+}
+
+/// `begin_drag` の非有限値ガード成功後にのみ `source.scrollbar_drag_started()` を呼ぶ（#710）。
+/// 既にドラッグ中で非有限値が渡された場合は旧ドラッグの `ListState` 高さ凍結も解放する。
+pub(super) fn start_scrollbar_drag(
+    state: &mut ScrollbarState,
+    source: &ScrollbarSource,
+    grab_offset_y: f32,
+) -> bool {
+    let was_dragging = state.is_dragging();
+    if state.begin_drag(grab_offset_y) {
+        source.scrollbar_drag_started();
+        true
+    } else {
+        if was_dragging {
+            source.scrollbar_drag_ended();
+        }
+        false
+    }
 }
 
 /// 非スクロール／極小領域化時にドラッグ・ホバーを解除し、`ListState` の高さ凍結も解放する。
@@ -342,19 +373,25 @@ pub fn vertical_scrollbar_overlay(
 
             if geom.contains_y(local_y) {
                 let grab_offset_y = local_y - geom.thumb_top;
-                source_down.scrollbar_drag_started();
                 state_down.update(cx, |s, cx| {
-                    s.state.begin_drag(grab_offset_y);
-                    cx.notify();
+                    let was_dragging = s.state.is_dragging();
+                    if start_scrollbar_drag(&mut s.state, &source_down, grab_offset_y)
+                        || was_dragging
+                    {
+                        cx.notify();
+                    }
                 });
             } else if let Some((new_scroll_top, grab_offset_y)) =
                 scroll_top_from_track_click(local_y, geom, metrics.max_scroll_y)
             {
                 source_down.set_scroll_top(new_scroll_top);
-                source_down.scrollbar_drag_started();
                 state_down.update(cx, |s, cx| {
-                    s.state.begin_drag(grab_offset_y);
-                    cx.notify();
+                    let was_dragging = s.state.is_dragging();
+                    if start_scrollbar_drag(&mut s.state, &source_down, grab_offset_y)
+                        || was_dragging
+                    {
+                        cx.notify();
+                    }
                 });
                 if let Some(p) = pane_down.as_ref().and_then(WeakEntity::upgrade) {
                     p.update(cx, |_, cx| cx.notify());

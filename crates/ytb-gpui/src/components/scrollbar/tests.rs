@@ -544,3 +544,100 @@ fn sb_list_01_reset_on_unavailable_ends_list_drag() {
     assert!(!sb_state.is_dragging());
     assert!(!list_state.is_scrollbar_dragging());
 }
+
+/// SB-LIST-02: `sync_binding` でドラッグ中に別 `ListState`・別 `ElementId`・別バリアントへ
+/// 切り替わった際、旧 `ListState` の高さ凍結とドラッグ状態が確実に解放されること（#710）。
+/// 同一 `id` かつ同一 `ListState` の再バインドではドラッグが継続すること。
+#[test]
+fn sb_list_02_sync_binding_releases_previous_list_drag_on_source_switch() {
+    let theme = crate::theme::Theme::dark();
+    let list_a = gpui::ListState::new(10, gpui::ListAlignment::Top, px(200.0));
+    let list_b = gpui::ListState::new(10, gpui::ListAlignment::Top, px(200.0));
+    let src_a = ScrollbarSource::List(list_a.clone());
+    let src_b = ScrollbarSource::List(list_b.clone());
+    let (mock, _) = mock_source(200.0, 600.0, 0.0);
+
+    let mut view = VerticalScrollbarView::new();
+    view.sync_binding("chat-sb", src_a.clone(), theme, None, None, None);
+    assert!(super::overlay::start_scrollbar_drag(
+        &mut view.state,
+        &src_a,
+        6.0
+    ));
+    assert!(view.is_dragging());
+    assert!(list_a.is_scrollbar_dragging());
+
+    // 同一 id + 同一 ListState の再バインドではドラッグ継続
+    view.sync_binding("chat-sb", src_a.clone(), theme, None, None, None);
+    assert!(view.is_dragging());
+    assert!(list_a.is_scrollbar_dragging());
+
+    // 同一 id でも未ドラッグの新規 ListState へ切り替わると旧 ListState を解放する
+    view.sync_binding("chat-sb", src_b.clone(), theme, None, None, None);
+    assert!(!view.is_dragging());
+    assert!(!list_a.is_scrollbar_dragging());
+    assert!(!list_b.is_scrollbar_dragging());
+
+    // 別 id の ListState へ切り替わると（新側が別ドラッグ中でも）旧 ListState を解放する
+    view.sync_binding("chat-sb", src_a.clone(), theme, None, None, None);
+    assert!(super::overlay::start_scrollbar_drag(
+        &mut view.state,
+        &src_a,
+        6.0
+    ));
+    list_b.scrollbar_drag_started();
+    view.sync_binding("other-sb", src_b, theme, None, None, None);
+    assert!(!view.is_dragging());
+    assert!(!list_a.is_scrollbar_dragging());
+    assert!(
+        list_b.is_scrollbar_dragging(),
+        "切り替え先 ListState のドラッグ状態には触れないこと"
+    );
+    list_b.scrollbar_drag_ended();
+
+    // 同一 id でも別バリアント（Mock）へ切り替わると旧 ListState を解放する
+    view.sync_binding("chat-sb", src_a.clone(), theme, None, None, None);
+    assert!(super::overlay::start_scrollbar_drag(
+        &mut view.state,
+        &src_a,
+        6.0
+    ));
+    view.sync_binding("chat-sb", mock, theme, None, None, None);
+    assert!(!view.is_dragging());
+    assert!(!list_a.is_scrollbar_dragging());
+}
+
+/// SB-LIST-03: `start_scrollbar_drag` は非有限 `grab_offset_y` で `begin_drag` が失敗した場合に
+/// `ListState::scrollbar_drag_started()` を呼ばず、既にドラッグ中なら凍結も解放すること（#710）。
+#[test]
+fn sb_list_03_start_scrollbar_drag_guards_non_finite_offset() {
+    let list_state = gpui::ListState::new(10, gpui::ListAlignment::Top, px(200.0));
+    let source = ScrollbarSource::List(list_state.clone());
+    let mut sb_state = ScrollbarState::new();
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(!super::overlay::start_scrollbar_drag(
+            &mut sb_state,
+            &source,
+            bad
+        ));
+        assert!(!sb_state.is_dragging());
+        assert!(!list_state.is_scrollbar_dragging());
+    }
+
+    assert!(super::overlay::start_scrollbar_drag(
+        &mut sb_state,
+        &source,
+        8.0
+    ));
+    assert!(sb_state.is_dragging());
+    assert!(list_state.is_scrollbar_dragging());
+
+    assert!(!super::overlay::start_scrollbar_drag(
+        &mut sb_state,
+        &source,
+        f32::NAN
+    ));
+    assert!(!sb_state.is_dragging());
+    assert!(!list_state.is_scrollbar_dragging());
+}

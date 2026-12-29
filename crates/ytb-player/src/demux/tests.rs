@@ -2246,6 +2246,7 @@ fn build_i512_reconnect_test_state(
         reconnect_signal: None,
         after_reopen_for_reconnect_hook: None,
         after_reopen_for_seek_hook: None,
+        control_wait_hook: None,
     };
     (state, video_stream)
 }
@@ -2756,6 +2757,7 @@ fn demux_lock_03_local_positions_reset_on_seek_jump_and_reconnect() {
         reconnect_signal: None,
         after_reopen_for_reconnect_hook: None,
         after_reopen_for_seek_hook: None,
+        control_wait_hook: None,
     };
 
     // note_packet_position は state.stream_positions を触らず local_positions のみ更新する
@@ -3538,4 +3540,257 @@ fn demux_stop_with_full_control_queue_skips_queued_seeks_and_drains_cleanly() {
             "stopped demuxer must drop queued Seek #{idx} without processing it"
         );
     }
+}
+
+/// DMX-CANCEL-01: `run_demux_thread` の `eof` 待機復帰後 `cancel` 分岐を決定論的に通過し、
+/// 受信済み制御要求を `process_control` へ渡さず即終了することを確認する（#710）。
+#[test]
+fn dmx_cancel_01_after_eof_recv_skips_process_control() {
+    let clip = TempTestFile::new("mp4");
+    generate_av_clip(clip.path());
+    let input = MediaInput::local(clip.path());
+    let ictx = open_media_input_with_interrupts(
+        &input,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("open local test clip");
+    let (mut state, video_stream) = build_i512_reconnect_test_state(input);
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let hits_hook = Arc::clone(&hits);
+    state.control_wait_hook = Some(Arc::new(move |st, point| {
+        if point == ControlWaitPoint::EofRecv {
+            crate::sync::lock_or_recover(&hits_hook).push(point);
+            st.cancel.store(true, Ordering::SeqCst);
+        }
+    }));
+    let pending_controls = Arc::clone(&state.pending_controls);
+    let generation = Arc::clone(&state.generation);
+    let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    let handle = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
+
+    // EOF 到達を確定させてから制御要求を送る（フックが EofRecv 到達直後に cancel を立てる）
+    drain_until_eof(&video_stream);
+    let (ack_tx, ack_rx) = mpsc::channel();
+    pending_controls.fetch_add(1, Ordering::SeqCst);
+    control_tx
+        .send(DemuxControl::Seek {
+            target_seconds: 0.1,
+            cache_leading_frames: false,
+            ack: ack_tx,
+        })
+        .expect("send seek after eof");
+    handle.join().expect("demux thread exit");
+
+    assert_eq!(
+        *crate::sync::lock_or_recover(&hits),
+        vec![ControlWaitPoint::EofRecv]
+    );
+    assert_eq!(pending_controls.load(Ordering::SeqCst), 1);
+    assert_eq!(generation.load(Ordering::Acquire), 0);
+    assert!(matches!(
+        ack_rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+
+/// DMX-CANCEL-02: `run_demux_thread` の `try_recv()` ドレインループ内 `cancel` 分岐を
+/// 決定論的に通過し、残余の制御要求を `process_control` へ渡さず即終了することを確認する（#710）。
+#[test]
+fn dmx_cancel_02_during_try_recv_drain_skips_process_control() {
+    let clip = TempTestFile::new("mp4");
+    generate_av_clip(clip.path());
+    let input = MediaInput::local(clip.path());
+    let ictx = open_media_input_with_interrupts(
+        &input,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("open local test clip");
+    let (mut state, _video_stream) = build_i512_reconnect_test_state(input);
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let hits_hook = Arc::clone(&hits);
+    state.control_wait_hook = Some(Arc::new(move |st, point| {
+        if point == ControlWaitPoint::TryRecvDrain {
+            crate::sync::lock_or_recover(&hits_hook).push(point);
+            st.cancel.store(true, Ordering::SeqCst);
+        }
+    }));
+    let pending_controls = Arc::clone(&state.pending_controls);
+    let generation = Arc::clone(&state.generation);
+    let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    let mut ack_rxs = Vec::new();
+    for target in [0.1, 0.15] {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        pending_controls.fetch_add(1, Ordering::SeqCst);
+        control_tx
+            .try_send(DemuxControl::Seek {
+                target_seconds: target,
+                cache_leading_frames: false,
+                ack: ack_tx,
+            })
+            .expect("enqueue seek");
+        ack_rxs.push(ack_rx);
+    }
+
+    let handle = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
+    handle.join().expect("demux thread exit");
+
+    assert_eq!(
+        *crate::sync::lock_or_recover(&hits),
+        vec![ControlWaitPoint::TryRecvDrain]
+    );
+    assert_eq!(pending_controls.load(Ordering::SeqCst), 2);
+    assert_eq!(generation.load(Ordering::Acquire), 0);
+    for (idx, ack_rx) in ack_rxs.into_iter().enumerate() {
+        assert!(
+            matches!(ack_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "queued Seek #{idx} must not enter process_control after TryRecvDrain cancel"
+        );
+    }
+}
+
+/// DMX-CANCEL-03: `run_demux_thread` の再接続待機 `recv_timeout()` 復帰後 `cancel` 分岐を
+/// 決定論的に通過し、受信済み制御要求を `process_control` へ渡さず即終了することを確認する（#710）。
+#[test]
+fn dmx_cancel_03_after_reconnect_recv_timeout_skips_process_control() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let clip = TempTestFile::new("flv");
+    let status = Command::new(ffmpeg_executable())
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=64x64:r=10:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=3.0",
+            "-c:v",
+            "flv1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(clip.path())
+        .status()
+        .expect("ffmpeg を実行できること");
+    assert!(status.success(), "テスト用 flv クリップ生成に失敗");
+    let payload = std::fs::read(clip.path()).expect("read clip");
+    let cut_at = (payload.len() / 3).max(4096).min(payload.len() - 1);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let hits_srv = Arc::new(AtomicUsize::new(0));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let hits_bg = Arc::clone(&hits_srv);
+    let stop_bg = Arc::clone(&stop_srv);
+    let payload_bg = payload.clone();
+    let server = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.read(&mut buf);
+            let hit = hits_bg.fetch_add(1, Ordering::AcqRel);
+            let body = if hit == 0 {
+                &payload_bg[..cut_at]
+            } else {
+                &payload_bg[..]
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: none\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_bg.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+
+    let mut lavf = BTreeMap::new();
+    lavf.insert("reconnect".to_string(), "0".to_string());
+    lavf.insert("reconnect_on_network_error".to_string(), "0".to_string());
+    lavf.insert("seekable".to_string(), "0".to_string());
+    let input = MediaInput::remote(format!("http://{addr}/stream.flv"), BTreeMap::new(), lavf);
+    let ictx = open_media_input_with_interrupts(
+        &input,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("open truncated remote flv");
+
+    let (mut state, _video_stream) = build_i512_reconnect_test_state(input);
+    state.duration_seconds = 3.0;
+    state.after_reopen_for_reconnect_hook = Some(Arc::new(|st| {
+        // reopen 成功直後に中断を成立させて needs_reopen=true 経路へ戻す
+        st.pending_controls.store(1, Ordering::SeqCst);
+        st.interrupt.store(true, Ordering::SeqCst);
+    }));
+
+    let (control_tx, control_rx) = mpsc::sync_channel(DEMUX_CONTROL_CHANNEL_CAPACITY);
+    let ack_rx_slot = Arc::new(Mutex::new(None));
+    let ack_rx_hook = Arc::clone(&ack_rx_slot);
+    let sent_seek = Arc::new(AtomicBool::new(false));
+    let sent_seek_hook = Arc::clone(&sent_seek);
+    let wait_hits = Arc::new(Mutex::new(Vec::new()));
+    let wait_hits_hook = Arc::clone(&wait_hits);
+    let control_tx_hook = control_tx.clone();
+    state.control_wait_hook = Some(Arc::new(move |st, point| match point {
+        ControlWaitPoint::BeforeReconnectRecvTimeout => {
+            crate::sync::lock_or_recover(&wait_hits_hook).push(point);
+            if !sent_seek_hook.swap(true, Ordering::AcqRel) {
+                let (ack_tx, ack_rx) = mpsc::channel();
+                *crate::sync::lock_or_recover(&ack_rx_hook) = Some(ack_rx);
+                control_tx_hook
+                    .try_send(DemuxControl::Seek {
+                        target_seconds: 1.0,
+                        cache_leading_frames: false,
+                        ack: ack_tx,
+                    })
+                    .expect("send seek immediately before recv_timeout");
+            }
+        }
+        ControlWaitPoint::ReconnectRecvTimeout => {
+            crate::sync::lock_or_recover(&wait_hits_hook).push(point);
+            st.cancel.store(true, Ordering::SeqCst);
+        }
+        ControlWaitPoint::EofRecv | ControlWaitPoint::TryRecvDrain => {}
+    }));
+
+    let pending_controls = Arc::clone(&state.pending_controls);
+    let generation = Arc::clone(&state.generation);
+    let handle = thread::spawn(move || run_demux_thread(ictx, state, control_rx));
+    handle.join().expect("demux thread exit");
+    drop(control_tx);
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = server.join();
+
+    assert_eq!(
+        *crate::sync::lock_or_recover(&wait_hits),
+        vec![
+            ControlWaitPoint::BeforeReconnectRecvTimeout,
+            ControlWaitPoint::ReconnectRecvTimeout,
+        ]
+    );
+    assert_eq!(pending_controls.load(Ordering::SeqCst), 1);
+    assert_eq!(generation.load(Ordering::Acquire), 0);
+    let ack_rx = crate::sync::lock_or_recover(&ack_rx_slot)
+        .take()
+        .expect("seek ack receiver must exist");
+    assert!(matches!(
+        ack_rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
 }
