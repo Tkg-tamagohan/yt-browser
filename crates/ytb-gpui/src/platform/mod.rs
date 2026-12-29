@@ -7,12 +7,124 @@ pub mod paths;
 pub mod single_instance;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{App, ClipboardItem, PathPromptOptions};
 
 /// NSIS インストーラ起動引数（サイレント `/S` + Tauri NSIS 互換 `/UPDATE` + 自動再起動 `/R`）。
 pub const NSIS_UPDATE_ARGS: &[&str] = &["/S", "/UPDATE", "/R"];
+
+/// 外部起動（専用短命 OS スレッド）の同時実行上限。
+const MAX_CONCURRENT_SHELL_OPENS: usize = 4;
+
+/// 外部起動スレッドの実行中件数カウンタ。
+fn shell_open_active_count() -> &'static Arc<AtomicUsize> {
+    static ACTIVE: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Arc::new(AtomicUsize::new(0)))
+}
+
+/// 同時実行カウンタを RAII で解放するガード（正常終了・パニックいずれでも確実に減算）。
+struct ShellOpenSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ShellOpenSlotGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max_concurrent: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= max_concurrent {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ShellOpenSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn spawn_shell_open_with<F>(
+    counter: &Arc<AtomicUsize>,
+    max_concurrent: usize,
+    task: F,
+) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    let guard = ShellOpenSlotGuard::try_acquire(counter, max_concurrent)
+        .ok_or_else(|| format!("外部起動の同時実行上限（{max_concurrent}）に達しています"))?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // `open` クレート（`shellexecute-on-windows`）のディレクトリ起動は `CoInitialize` のみ呼び
+    // `CoUninitialize` を呼ばないため、再利用スレッドプールではなく専用短命 OS スレッドで実行し、
+    // スレッド終了時に OS へ COM 状態を回収させる。
+    std::thread::Builder::new()
+        .name("ytb-shell-open".to_string())
+        .spawn(move || {
+            // 宣言の逆順で drop されるため、tx を先・guard を後に置くことで、
+            // 正常終了時もパニック巻き戻し時もスロット解放がチャネル通知より先に完了する。
+            let tx = tx;
+            let guard = guard;
+            let res = task();
+            drop(guard);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("外部起動スレッドを起動できません: {e}"))?;
+    Ok(rx)
+}
+
+async fn await_shell_open(
+    spawn_result: Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String>,
+) -> Result<(), String> {
+    match spawn_result {
+        Ok(rx) => rx
+            .await
+            .unwrap_or_else(|_| Err("外部起動スレッドが異常終了しました".to_string())),
+        Err(err) => Err(err),
+    }
+}
+
+/// 外部起動処理を専用短命 OS スレッドで実行する内部ヘルパ（テスト差し替え用）。
+fn run_shell_open_off_thread_with<F>(
+    counter: &Arc<AtomicUsize>,
+    max_concurrent: usize,
+    task: F,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    await_shell_open(spawn_shell_open_with(counter, max_concurrent, task))
+}
+
+fn open_url_async_with<F>(
+    url: &str,
+    counter: &Arc<AtomicUsize>,
+    max_concurrent: usize,
+    launcher: F,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static
+where
+    F: FnOnce(String) -> Result<(), String> + Send + 'static,
+{
+    let validated = validate_open_url(url).map(str::to_owned);
+    let spawn_result = validated
+        .and_then(|valid| spawn_shell_open_with(counter, max_concurrent, move || launcher(valid)));
+    await_shell_open(spawn_result)
+}
 
 /// 終了クリーンアップ（単一インスタンス Mutex 解放後）に起動する予約種別（再起動と更新の相互排他）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,15 +154,46 @@ pub fn validate_open_url(url: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// 外部 URL を既定ブラウザ等で開く（`tauri-plugin-opener` 代替）。
-pub fn open_url(url: &str) -> Result<(), String> {
-    let validated = validate_open_url(url)?;
-    open::that_detached(validated).map_err(|e| format!("URL を開けません: {e}"))
+/// 外部 URL を既定ブラウザ等で非同期に開く（`tauri-plugin-opener` 代替）。
+///
+/// 入力検証はスレッド起動前に同期実行し、不正 URL では OS スレッドを起動しない。
+pub fn open_url_async(
+    url: &str,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+    open_url_async_with(
+        url,
+        shell_open_active_count(),
+        MAX_CONCURRENT_SHELL_OPENS,
+        |validated| open::that_detached(validated).map_err(|e| format!("URL を開けません: {e}")),
+    )
 }
 
-/// ファイルまたはフォルダをエクスプローラーで開く（`tauri-plugin-opener` 代替）。
-pub fn reveal_path(path: &Path) -> Result<(), String> {
-    open::that_detached(path).map_err(|e| format!("パスを開けません: {e}"))
+/// ファイルまたはフォルダをエクスプローラーで非同期に開く（`tauri-plugin-opener` 代替）。
+pub fn reveal_path_async(
+    path: &Path,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+    let target = path.to_path_buf();
+    run_shell_open_off_thread_with(
+        shell_open_active_count(),
+        MAX_CONCURRENT_SHELL_OPENS,
+        move || open::that_detached(&target).map_err(|e| format!("パスを開けません: {e}")),
+    )
+}
+
+/// ディレクトリを必要に応じて作成したうえでエクスプローラーで非同期に開く。
+pub fn create_and_reveal_dir_async(
+    dir: &Path,
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+    let target = dir.to_path_buf();
+    run_shell_open_off_thread_with(
+        shell_open_active_count(),
+        MAX_CONCURRENT_SHELL_OPENS,
+        move || {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("ディレクトリを作成できません: {e}"))?;
+            open::that_detached(&target).map_err(|e| format!("パスを開けません: {e}"))
+        },
+    )
 }
 
 /// クリップボードへ文字列を書き込む（`tauri-plugin-clipboard-manager` 代替）。
@@ -836,5 +979,139 @@ mod tests {
         assert!(schedule_pending_installer(&slot, current).is_err());
         assert!(!spawn_pending_installer_with(&slot, |_, _| Ok(())).unwrap());
         assert!(spawn_pending_restart_with(&slot, |_| Ok(())).unwrap());
+    }
+
+    /// PM-06: 外部起動タスクは呼び出し元とは別の専用 OS スレッド（`ytb-shell-open`）で実行され、
+    /// ランチャー失敗時のエラー文字列を非同期戻り値へ伝播する。
+    #[tokio::test]
+    async fn pm_06_shell_open_runs_on_dedicated_thread_and_propagates_error() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let caller_tid = std::thread::current().id();
+        let observed_tid = Arc::new(Mutex::new(None));
+        let observed_name = Arc::new(Mutex::new(None));
+        let tid_slot = Arc::clone(&observed_tid);
+        let name_slot = Arc::clone(&observed_name);
+
+        let res = run_shell_open_off_thread_with(&counter, 4, move || {
+            *tid_slot.lock().unwrap() = Some(std::thread::current().id());
+            *name_slot.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+            Ok(())
+        })
+        .await;
+        assert_eq!(res, Ok(()));
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        let worker_tid = observed_tid.lock().unwrap().expect("worker thread id");
+        assert_ne!(worker_tid, caller_tid);
+        assert_eq!(
+            observed_name.lock().unwrap().as_deref(),
+            Some("ytb-shell-open")
+        );
+
+        let err =
+            run_shell_open_off_thread_with(
+                &counter,
+                4,
+                || Err("injected open failure".to_string()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "injected open failure");
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    /// PM-07: 同時実行上限超過時は即座に拒否し、正常終了・パニックいずれの後も RAII ガードで枠を解放する。
+    #[tokio::test]
+    async fn pm_07_shell_open_enforces_concurrency_limit_and_releases_on_normal_and_panic() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let limit = 2;
+        let (release_tx1, release_rx1) = std::sync::mpsc::channel::<()>();
+        let (release_tx2, release_rx2) = std::sync::mpsc::channel::<()>();
+        let started = Arc::new(std::sync::Barrier::new(3));
+
+        let s1 = Arc::clone(&started);
+        let f1 = run_shell_open_off_thread_with(&counter, limit, move || {
+            s1.wait();
+            let _ = release_rx1.recv();
+            Ok(())
+        });
+
+        let s2 = Arc::clone(&started);
+        let f2 = run_shell_open_off_thread_with(&counter, limit, move || {
+            s2.wait();
+            let _ = release_rx2.recv();
+            panic!("injected worker panic");
+        });
+
+        // 2 本が上限を占有し切った状態で 3 本目を拒否する
+        started.wait();
+        assert_eq!(counter.load(Ordering::Acquire), limit);
+        let rejected = run_shell_open_off_thread_with(&counter, limit, || Ok(()))
+            .await
+            .unwrap_err();
+        assert!(rejected.contains("同時実行上限"), "{rejected}");
+        assert_eq!(counter.load(Ordering::Acquire), limit);
+
+        // 正常終了とパニック終了の双方を解放・待機し、即座にスロットが 0 に戻ることを確認
+        let _ = release_tx1.send(());
+        let _ = release_tx2.send(());
+        assert_eq!(f1.await, Ok(()));
+        let panic_err = f2.await.unwrap_err();
+        assert!(panic_err.contains("異常終了"), "{panic_err}");
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        // 解放後は再実行が成功する
+        assert_eq!(
+            run_shell_open_off_thread_with(&counter, limit, || Ok(())).await,
+            Ok(())
+        );
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    /// PM-08: 不正 URL はスレッド起動前・同時実行枠確保前に同期検証で拒否する。
+    #[tokio::test]
+    async fn pm_08_open_url_async_rejects_invalid_url_before_spawning() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicUsize::new(0));
+        for rejected in [
+            "",
+            "file:///C:/Windows/System32/cmd.exe",
+            r"\\attacker\share\payload.exe",
+            "javascript:alert(1)",
+        ] {
+            let called_flag = Arc::clone(&called);
+            // max_concurrent = 0 でも検証エラーが返ることで、枠確保・スレッド起動前に弾かれたことを証明する
+            let err = open_url_async_with(rejected, &counter, 0, move |_| {
+                called_flag.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("空") || err.contains("許可されていない"),
+                "unexpected error for {rejected:?}: {err}"
+            );
+            assert_eq!(counter.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(called.load(Ordering::Acquire), 0);
+
+        // 有効 URL はトリム済み文字列を別スレッドのランチャーへ渡す
+        let received = Arc::new(Mutex::new(None));
+        let received_slot = Arc::clone(&received);
+        let ok = open_url_async_with(
+            " https://example.com/path ",
+            &counter,
+            1,
+            move |validated| {
+                *received_slot.lock().unwrap() = Some(validated);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(ok, Ok(()));
+        assert_eq!(
+            received.lock().unwrap().as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }

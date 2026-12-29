@@ -31,6 +31,16 @@ const READ_TAIL_INITIAL_CAP: u64 = 1024 * 1024;
 
 /// アプリログのファイル名プレフィックス（lib.rs の init_tracing と同一値）。
 const APP_LOG_PREFIX: &str = "yt-browser.log";
+/// パニックログのファイル名（lib.rs の install_panic_hook と同一値）。
+const PANIC_LOG_FILE_NAME: &str = "yt-browser-panic.log";
+/// パニックログのローテーション世代ファイル名（lib.rs の install_panic_hook と同一値）。
+const PANIC_LOG_ROTATED_FILE_NAME: &str = "yt-browser-panic.log.1";
+
+fn is_collected_log_name(name: &str) -> bool {
+    name.starts_with(APP_LOG_PREFIX)
+        || name == PANIC_LOG_FILE_NAME
+        || name == PANIC_LOG_ROTATED_FILE_NAME
+}
 
 #[derive(Debug, Error)]
 pub enum DiagError {
@@ -572,7 +582,7 @@ async fn environment_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<Stri
     Ok(serde_json::to_string_pretty(&env)?)
 }
 
-/// `log_dir` 内のアプリログを新しい順に最大 `LOG_KEEP` 件集める。
+/// `log_dir` 内のアプリログおよびパニックログを新しい順に最大 `LOG_KEEP` 件集める。
 /// 戻り値は `(ファイル名, 内容)` の並び。内容は末尾側 `LOG_MAX_BYTES` に
 /// 収め、切り詰めた場合は先頭に省略マーカー行を付ける。
 /// ディレクトリが無い・読めない場合は空を返す（ログ無しの zip も正常）。
@@ -588,7 +598,7 @@ fn collect_logs(log_dir: Option<&Path>) -> Vec<(String, Vec<u8>)> {
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
-            if !name.starts_with(APP_LOG_PREFIX) {
+            if !is_collected_log_name(&name) {
                 return None;
             }
             let mtime = e.metadata().and_then(|m| m.modified()).ok()?;
@@ -1344,5 +1354,38 @@ mod tests {
             assert_eq!(sv[k], "***", "{k} must be masked");
         }
         assert_eq!(sv["ui.theme"], "dark");
+    }
+
+    /// DB-DG-13: `collect_logs` が `yt-browser-panic.log` / `.1` を収集し、無関係ファイルは除外する。
+    #[test]
+    fn collect_logs_includes_panic_logs_and_excludes_unrelated() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, name) in [
+            "yt-browser.log.2026-12-28",
+            "yt-browser-panic.log.1",
+            "yt-browser-panic.log",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("entry{i}")).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(200 + i as u64))
+                .unwrap();
+        }
+        std::fs::write(dir.path().join("yt-browser-panic.log.tmp"), "skip").unwrap();
+        std::fs::write(dir.path().join("mpv-1-1-1.log"), "mpv").unwrap();
+
+        let logs = collect_logs(Some(dir.path()));
+        let names: Vec<&str> = logs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "yt-browser-panic.log",
+                "yt-browser-panic.log.1",
+                "yt-browser.log.2026-12-28",
+            ]
+        );
     }
 }

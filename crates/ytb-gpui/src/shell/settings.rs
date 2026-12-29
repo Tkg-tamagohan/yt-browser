@@ -1234,17 +1234,24 @@ impl ShellView {
             verification_uri, ..
         } = &self.settings.twitch_login_phase
         {
-            if let Err(err) = platform::open_url(verification_uri) {
-                self.push_toast(
-                    t_fmt(
-                        self.lang,
-                        "settings.twitch.openFailed",
-                        &[("message", &err)],
-                    ),
-                    ToastKind::Danger,
-                    cx,
-                );
-            }
+            let fut = platform::open_url_async(verification_uri);
+            cx.spawn(async move |this, cx| {
+                if let Err(err) = fut.await {
+                    tracing::warn!(error = %err, "Twitch 認証ページを開けませんでした");
+                    let _ = this.update(cx, |this, cx| {
+                        this.push_toast(
+                            t_fmt(
+                                this.lang,
+                                "settings.twitch.openFailed",
+                                &[("message", &err)],
+                            ),
+                            ToastKind::Danger,
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
         }
     }
 

@@ -189,35 +189,37 @@ impl ShellView {
                 self.refresh_deps_status(cx);
             }
             ToastAction::OpenLogs => {
-                if let Err(e) = std::fs::create_dir_all(&self.paths.log_dir) {
-                    tracing::warn!(error = %e, "ログフォルダの作成に失敗しました");
-                    let msg = e.to_string();
-                    self.push_toast(
-                        t_fmt(self.lang, "toast.openFolderFailed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
-                } else if let Err(e) = platform::reveal_path(&self.paths.log_dir) {
-                    tracing::warn!(error = %e, "ログフォルダを開けませんでした");
-                    let msg = e.to_string();
-                    self.push_toast(
-                        t_fmt(self.lang, "toast.openFolderFailed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
-                }
+                let fut = platform::create_and_reveal_dir_async(&self.paths.log_dir);
+                cx.spawn(async move |this, cx| {
+                    if let Err(e) = fut.await {
+                        tracing::warn!(error = %e, "ログフォルダを開けませんでした");
+                        let _ = this.update(cx, |this, cx| {
+                            this.push_toast(
+                                t_fmt(this.lang, "toast.openFolderFailed", &[("message", &e)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
             }
             ToastAction::OpenFolder(path) => {
                 let target = path.parent().unwrap_or(&path);
-                if let Err(e) = platform::reveal_path(target) {
-                    tracing::warn!(error = %e, "フォルダを開けませんでした");
-                    let msg = e.to_string();
-                    self.push_toast(
-                        t_fmt(self.lang, "toast.openFolderFailed", &[("message", &msg)]),
-                        ToastKind::Danger,
-                        cx,
-                    );
-                }
+                let fut = platform::reveal_path_async(target);
+                cx.spawn(async move |this, cx| {
+                    if let Err(e) = fut.await {
+                        tracing::warn!(error = %e, "フォルダを開けませんでした");
+                        let _ = this.update(cx, |this, cx| {
+                            this.push_toast(
+                                t_fmt(this.lang, "toast.openFolderFailed", &[("message", &e)]),
+                                ToastKind::Danger,
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
             }
             ToastAction::RestoreFavorite(entry) => {
                 self.restore_favorite(entry, cx);

@@ -63,6 +63,317 @@ fn resolve_tokio_worker_threads(available_parallelism: Option<usize>) -> usize {
 
 /// 日次ローテーションログの保持ファイル数上限（GPUI-02）。
 const MAX_LOG_FILES: usize = 14;
+/// パニックログのファイル名（`ytb-core::diag` の収集対象と同一値）。
+const PANIC_LOG_FILE_NAME: &str = "yt-browser-panic.log";
+/// サイズ上限ローテーション後の世代ファイル名（`ytb-core::diag` の収集対象と同一値）。
+const PANIC_LOG_ROTATED_FILE_NAME: &str = "yt-browser-panic.log.1";
+/// パニックログ 1 ファイルのサイズ上限（1 MiB）。
+const PANIC_LOG_MAX_BYTES: u64 = 1024 * 1024;
+/// パニックメッセージ 1 件の最大バイト数（巨大ペイロードによるログ肥大防止）。
+const MAX_PANIC_MSG_BYTES: usize = 4096;
+
+/// パニックログのローテーション競合を避ける非ブロッキングフラグ。
+static PANIC_LOG_ROTATING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct AtomicFlagResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for AtomicFlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `SystemTime` を UTC ISO-8601（`YYYY-MM-DDTHH:MM:SS.mmmZ`）へ整形する（ロック不要・外部クレート不要）。
+fn format_utc_timestamp(now: std::time::SystemTime) -> String {
+    let dur = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn matches_ascii_prefix_ci(bytes: &[u8], pos: usize, pattern: &[u8]) -> bool {
+    bytes
+        .get(pos..pos.saturating_add(pattern.len()))
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(pattern))
+}
+
+fn redact_panic_secrets(input: &str) -> String {
+    const HEADER_KEYS: &[&[u8]] = &[b"authorization", b"cookie", b"x-goog-api-key", b"x-api-key"];
+    const VALUE_KEYS: &[&[u8]] = &[
+        b"access_token",
+        b"refresh_token",
+        b"client_secret",
+        b"client-id",
+        b"api_key",
+        b"apikey",
+        b"po_token",
+        b"token",
+        b"secret",
+        b"password",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
+        let at_word_start = prev.is_none_or(|b| !is_ascii_ident_byte(b));
+
+        if at_word_start && matches_ascii_prefix_ci(bytes, i, b"bearer ") {
+            if let Some(prefix) = input.get(i..i + 7) {
+                out.push_str(prefix);
+            }
+            i += 7;
+            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+                if let Some(ws) = input.get(i..i + 1) {
+                    out.push_str(ws);
+                }
+                i += 1;
+            }
+            let val_start = i;
+            while let Some(&b) = bytes.get(i) {
+                if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']')
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i > val_start {
+                out.push_str("***");
+            }
+            continue;
+        }
+
+        if at_word_start && matches_ascii_prefix_ci(bytes, i, b"oauth:") {
+            if let Some(prefix) = input.get(i..i + 6) {
+                out.push_str(prefix);
+            }
+            i += 6;
+            let val_start = i;
+            while let Some(&b) = bytes.get(i) {
+                if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']')
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i > val_start {
+                out.push_str("***");
+            }
+            continue;
+        }
+
+        let mut matched_header = false;
+        if at_word_start {
+            for &key in HEADER_KEYS {
+                if matches_ascii_prefix_ci(bytes, i, key) {
+                    let after_key = i + key.len();
+                    if bytes.get(after_key) == Some(&b':') {
+                        let mut j = after_key + 1;
+                        while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                            j += 1;
+                        }
+                        if let Some(prefix) = input.get(i..j) {
+                            out.push_str(prefix);
+                        }
+                        i = j;
+                        let val_start = i;
+                        while let Some(&b) = bytes.get(i) {
+                            if matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']') {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if i > val_start {
+                            out.push_str("***");
+                        }
+                        matched_header = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_header {
+            continue;
+        }
+
+        if at_word_start {
+            let is_query_key =
+                matches!(prev, Some(b'?' | b'&')) && matches_ascii_prefix_ci(bytes, i, b"key=");
+            let matched_key = if is_query_key {
+                Some(&b"key"[..])
+            } else {
+                VALUE_KEYS.iter().copied().find(|key| {
+                    matches_ascii_prefix_ci(bytes, i, key)
+                        && matches!(bytes.get(i + key.len()), Some(b'=' | b':'))
+                })
+            };
+            if let Some(key) = matched_key {
+                let mut j = i + key.len() + 1;
+                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                    j += 1;
+                }
+                let quote = if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+                    let q = bytes.get(j).copied();
+                    j += 1;
+                    q
+                } else {
+                    None
+                };
+                if let Some(prefix) = input.get(i..j) {
+                    out.push_str(prefix);
+                }
+                i = j;
+                let val_start = i;
+                while let Some(&b) = bytes.get(i) {
+                    if let Some(q) = quote {
+                        if b == q {
+                            break;
+                        }
+                    } else if b.is_ascii_whitespace()
+                        || matches!(b, b'&' | b'"' | b'\'' | b',' | b';' | b'}' | b']')
+                    {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i > val_start {
+                    out.push_str("***");
+                }
+                continue;
+            }
+        }
+
+        if let Some(ch) = input.get(i..).and_then(|rest| rest.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// パニックメッセージから改行を除去してサイズ上限で打ち切り、代表的な秘匿値を伏せ字化する。
+fn sanitize_panic_message(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len().min(MAX_PANIC_MSG_BYTES + 16));
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let ch = if ch == '\r' || ch == '\n' { ' ' } else { ch };
+        if normalized.len().saturating_add(ch.len_utf8()) > MAX_PANIC_MSG_BYTES {
+            truncated = true;
+            break;
+        }
+        normalized.push(ch);
+    }
+    let mut out = redact_panic_secrets(&normalized);
+    if truncated {
+        out.push_str("...(truncated)");
+    }
+    out
+}
+
+/// パニック情報を 1 行のクラッシュログ文字列へ整形する。
+fn format_panic_log_line(
+    now: std::time::SystemTime,
+    thread_name: &str,
+    location: Option<&std::panic::Location<'_>>,
+    message: &str,
+) -> String {
+    let ts = format_utc_timestamp(now);
+    let loc = location
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let sanitized = sanitize_panic_message(message);
+    format!("{ts} PANIC thread={thread_name} location={loc} message={sanitized}\n")
+}
+
+/// `PanicHookInfo` からクラッシュログ 1 行を生成する。
+fn format_panic_log_entry(
+    info: &std::panic::PanicHookInfo<'_>,
+    now: std::time::SystemTime,
+) -> String {
+    let thread = std::thread::current();
+    let thread_name = thread.name().unwrap_or("<unnamed>");
+    let message = info
+        .payload()
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>");
+    format_panic_log_line(now, thread_name, info.location(), message)
+}
+
+/// ロックフリーかつ二重パニック防止（全 I/O エラー無視）でパニックログへ同期書き出しする。
+fn write_panic_log_with_limit(
+    log_dir: &Path,
+    entry: &str,
+    max_bytes: u64,
+    rotating: &std::sync::atomic::AtomicBool,
+) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    let _ = std::fs::create_dir_all(log_dir);
+    let log_path = log_dir.join(PANIC_LOG_FILE_NAME);
+    let rotated_path = log_dir.join(PANIC_LOG_ROTATED_FILE_NAME);
+
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 0
+            && meta.len().saturating_add(entry.len() as u64) > max_bytes
+            && rotating
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _reset = AtomicFlagResetGuard(rotating);
+            let _ = std::fs::rename(&log_path, &rotated_path);
+        }
+    }
+
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = file.write_all(entry.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+/// `panic = "abort"` 下でもパニック位置・メッセージを `log_dir` へ同期記録するフックを登録する。
+fn install_panic_hook(log_dir: PathBuf) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let entry = format_panic_log_entry(info, std::time::SystemTime::now());
+        write_panic_log_with_limit(&log_dir, &entry, PANIC_LOG_MAX_BYTES, &PANIC_LOG_ROTATING);
+        prev_hook(info);
+    }));
+}
 
 /// 日次ローリングログアペンダーを生成する。
 fn build_rolling_log_appender(
@@ -209,6 +520,7 @@ pub fn run() {
         return;
     }
 
+    install_panic_hook(paths.log_dir.clone());
     let _log_guard = init_tracing(Some(paths.log_dir.clone()));
     util::perf::log_startup_phase("setup_start", setup_start_ms, None);
     util::perf::log_startup_phase("tracing_ready", util::perf::elapsed_ms(), None);
@@ -1402,5 +1714,97 @@ mod tests {
 
         let normal = build_main_window_options(bounds, "yt-browser", false);
         assert_eq!(normal.inactive_frame_interval, default_interval);
+    }
+
+    /// PANIC-01: パニックログ整形が時刻・スレッド名・発生位置・メッセージを含み、改行と秘匿値を除去する。
+    #[test]
+    fn panic_01_format_and_sanitize_panic_log_line() {
+        let ts = std::time::UNIX_EPOCH + Duration::from_millis(123);
+        assert_eq!(format_utc_timestamp(ts), "1970-01-01T00:00:00.123Z");
+        let leap =
+            std::time::UNIX_EPOCH + Duration::from_secs(1_709_210_096) + Duration::from_millis(789);
+        assert_eq!(format_utc_timestamp(leap), "2024-02-29T12:34:56.789Z");
+
+        let bearer_val = format!("{}{}", "tok_", "panic_bearer_val");
+        let query_key_val = format!("{}{}", "AIza_", "panic_query_key");
+        let client_secret_val = format!("{}{}", "sec_", "panic_client_val");
+        let oauth_val = format!("{}{}", "irc_", "panic_oauth_val");
+        let quoted_secret_val = format!("{}{}", "qsec_", "with space");
+        let raw_msg = format!(
+            "boom line1\nline2 Authorization: Bearer {bearer_val}, https://example.com/?key={query_key_val}&ok=1 client_secret={client_secret_val} oauth:{oauth_val} secret=\"{quoted_secret_val}\""
+        );
+        let line = format_panic_log_line(ts, "main", None, &raw_msg);
+        assert!(line
+            .starts_with("1970-01-01T00:00:00.123Z PANIC thread=main location=<unknown> message="));
+        assert!(line.ends_with('\n'));
+        assert!(!line.trim_end_matches('\n').contains('\n'));
+        for leaked in [
+            bearer_val.as_str(),
+            query_key_val.as_str(),
+            client_secret_val.as_str(),
+            oauth_val.as_str(),
+            quoted_secret_val.as_str(),
+        ] {
+            assert!(!line.contains(leaked), "leaked {leaked}: {line}");
+        }
+        assert!(line.contains("ok=1"), "{line}");
+        assert!(line.contains("***"), "{line}");
+
+        // 多バイト UTF-8 の境界で安全に切り詰められる
+        let long_jp = "あ".repeat(MAX_PANIC_MSG_BYTES);
+        let truncated = sanitize_panic_message(&long_jp);
+        assert!(truncated.ends_with("...(truncated)"));
+        assert!(truncated.len() <= MAX_PANIC_MSG_BYTES + "...(truncated)".len());
+    }
+
+    /// PANIC-02: パニックログ書き出しが正常追記・サイズ上限超過時のローテーションを行う。
+    #[test]
+    fn panic_02_write_panic_log_appends_and_rotates_on_size_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rotating = std::sync::atomic::AtomicBool::new(false);
+        let first = "1970-01-01T00:00:00.000Z PANIC first entry\n";
+        let second = "1970-01-01T00:00:01.000Z PANIC second entry\n";
+        let third = "1970-01-01T00:00:02.000Z PANIC third entry\n";
+        let fourth = "1970-01-01T00:00:03.000Z PANIC fourth entry\n";
+
+        let limit = (first.len() + second.len() - 1) as u64;
+        write_panic_log_with_limit(dir.path(), first, limit, &rotating);
+        let active = dir.path().join(PANIC_LOG_FILE_NAME);
+        let rotated = dir.path().join(PANIC_LOG_ROTATED_FILE_NAME);
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), first);
+        assert!(!rotated.exists());
+
+        // 2 回目で上限超過するため 1 回目を `.1` へローテーションする
+        write_panic_log_with_limit(dir.path(), second, limit, &rotating);
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), second);
+
+        // 3 回目で再度ローテーションされ、`.1` は最新旧世代（second）へ置き換わる
+        write_panic_log_with_limit(dir.path(), third, limit, &rotating);
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), second);
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), third);
+        assert!(!rotating.load(std::sync::atomic::Ordering::Acquire));
+
+        // 他スレッドがローテーション中（flag == true）ならブロックせず既存ファイルへ追記する
+        rotating.store(true, std::sync::atomic::Ordering::Release);
+        write_panic_log_with_limit(dir.path(), fourth, limit, &rotating);
+        assert_eq!(
+            std::fs::read_to_string(&active).unwrap(),
+            format!("{third}{fourth}")
+        );
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), second);
+        assert!(rotating.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    /// PANIC-03: 書込不能パス（通常ファイルを log_dir として渡す）でもパニックしない。
+    #[test]
+    fn panic_03_write_panic_log_ignores_unwritable_path_without_panicking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").expect("create blocker file");
+        let rotating = std::sync::atomic::AtomicBool::new(false);
+
+        write_panic_log_with_limit(&blocker, "PANIC test\n", 128, &rotating);
+        assert!(!rotating.load(std::sync::atomic::Ordering::Acquire));
     }
 }
