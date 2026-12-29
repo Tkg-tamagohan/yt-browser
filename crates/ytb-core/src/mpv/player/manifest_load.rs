@@ -7,7 +7,9 @@ use super::state::{
 use super::{LoadMeasureKind, MpvPlayer, LOAD_RETRY_DELAY};
 use crate::model::PlayStatus;
 use crate::mpv::ipc::IpcBatchCommand;
-use crate::mpv::prefetch::{build_load_manifest_command_raw, PrefetchKey};
+use crate::mpv::prefetch::{
+    build_load_manifest_command_raw, parse_manifest_resolved_event, PrefetchKey,
+};
 use crate::mpv::spawn::{enable_ytdl_verbose_once, loadfile_replace};
 use crate::mpv::{IpcError, MpvError, PlayerBackend};
 use crate::util::lock;
@@ -148,9 +150,53 @@ impl MpvPlayer {
         self.current_file_loaded.store(false, Ordering::Release);
     }
 
+    /// `ytb-player` の通常 `loadfile` から届いた `manifest-resolved` IPC イベントを照合し、
+    /// 現行 `load_gen`・`source_url`・`ytdl_format` が完全一致した VOD マニフェストのみを
+    /// 共有 `ManifestCache` へ還流登録する。
+    pub(super) fn record_resolved_manifest_event(&self, data: &serde_json::Value) -> bool {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return false;
+        }
+        let has_pending = lock(&self.pending_loadfile_key).is_some();
+        if !has_pending {
+            return false;
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Ok((source_url, format_expr, prefetched)) =
+            parse_manifest_resolved_event(data, now_unix, Instant::now())
+        else {
+            return false;
+        };
+        let current_gen = self.load_gen.load(Ordering::SeqCst);
+        let matched_key = {
+            let mut pending = lock(&self.pending_loadfile_key);
+            let matches = matches!(
+                pending.as_ref(),
+                Some((armed_gen, armed_url, armed_key))
+                    if *armed_gen == current_gen
+                        && *armed_url == source_url
+                        && armed_key.ytdl_format == format_expr
+            );
+            if matches {
+                pending.take().map(|(_, _, key)| key)
+            } else {
+                None
+            }
+        };
+        let Some(key) = matched_key else {
+            return false;
+        };
+        self.prefetch
+            .insert_cached_manifest(key, Arc::new(prefetched))
+    }
+
     /// 切断・再起動・終了時に進行中の先読みタスクとキャッシュを即時破棄する。
     pub(super) fn cancel_all_prefetch(&self) {
         self.current_file_loaded.store(false, Ordering::Release);
+        self.clear_pending_loadfile_key();
         self.prefetch.cancel_all();
     }
 
@@ -192,10 +238,9 @@ impl MpvPlayer {
         if immediate_manifest_fallback {
             let explicit = lock(&self.explicit_format).clone();
             let params = self.prefetch.resolve_effective_params(explicit.as_deref());
-            let effective_po = crate::mpv::effective_po_token_for_video(
-                &self.video_id(),
-                params.po_token.as_deref(),
-            );
+            let video_id = self.video_id();
+            let effective_po =
+                crate::mpv::effective_po_token_for_video(&video_id, params.po_token.as_deref());
             let sync_cmds =
                 self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
             if !sync_cmds.is_empty() {
@@ -207,6 +252,17 @@ impl MpvPlayer {
                         );
                     }
                 }
+            }
+            if self.backend == PlayerBackend::YtbPlayer {
+                let fallback_key = PrefetchKey {
+                    video_id,
+                    ytdl_format: params.ytdl_format,
+                    po_token: effective_po,
+                    ytdlp_program: params.ytdlp_program,
+                    js_runtime_deno: params.js_runtime_deno,
+                };
+                *lock(&self.pending_loadfile_key) =
+                    Some((expected_load_gen, url.clone(), fallback_key));
             }
         } else {
             enable_ytdl_verbose_once(&self.ytdl_verbose_enabled, &ipc).await;
@@ -600,7 +656,14 @@ impl MpvPlayer {
                     )
                     .await?;
                 } else {
-                    self.arm_load(&url, options.clone());
+                    let loadfile_key = PrefetchKey {
+                        video_id: video_id.to_string(),
+                        ytdl_format: params.ytdl_format.clone(),
+                        po_token: effective_po.clone(),
+                        ytdlp_program: params.ytdlp_program.clone(),
+                        js_runtime_deno: params.js_runtime_deno.clone(),
+                    };
+                    self.arm_load_with_prefetch_key(&url, options.clone(), Some(loadfile_key));
                     if let Some(started) = switch_started_at {
                         *lock(&self.play_requested_at) =
                             Some((LoadMeasureKind::QueueSwitch("loadfile"), started));

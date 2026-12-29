@@ -903,6 +903,8 @@ fn audio_manifest(path: &std::path::Path) -> StreamManifest {
         title: "manifest-test".to_string(),
         duration_seconds: 0.1,
         is_live: false,
+        raw_is_live: Some(false),
+        raw_live_status: Some("not_live".to_string()),
         format_expression: "bestaudio".to_string(),
         selected_format_id: "audio".to_string(),
         video: None,
@@ -1076,6 +1078,7 @@ fn p3_retry_004_resume_paused_state_is_preserved_across_reload() {
         streaming_audio: None,
         video: None,
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.core.lock().expect("session core poisoned").pause = true;
     session.finish_media_load(0, media, 0.0, true, Vec::new());
@@ -1318,6 +1321,7 @@ fn p9e_pause_001_pause_set_during_delayed_load_survives_file_loaded() {
         streaming_audio: None,
         video: None,
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.core.lock().expect("session core poisoned").pause = true;
     session.finish_media_load(0, media, 0.0, false, Vec::new());
@@ -2297,6 +2301,7 @@ fn finish_media_load_without_audio_releases_idle_sink_stream() {
             demux_reconnect: None,
             title: "silent-video".to_string(),
             subtitles: Vec::new(),
+            resolved_manifest: None,
         },
         0.0,
         false,
@@ -2499,6 +2504,7 @@ fn video_codec_emits_property_change_on_load_and_codec_switch() {
         demux_reconnect: None,
         title: "av1-clip".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.finish_media_load(0, av1_media, 0.0, false, Vec::new());
     let first_events = drain_video_codec_events(&mut rx);
@@ -2515,6 +2521,7 @@ fn video_codec_emits_property_change_on_load_and_codec_switch() {
         demux_reconnect: None,
         title: "vp9-clip".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.finish_media_load(0, vp9_media, 0.0, false, Vec::new());
     let second_events = drain_video_codec_events(&mut rx);
@@ -2543,6 +2550,7 @@ fn live_session_normalizes_nonzero_start_suppresses_seek_and_updates_anchor_mast
         demux_reconnect: None,
         title: "live-stream".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
 
     // 画質変更・403 再解決等で start = 45.0 が渡されてもライブは 0.0 起点へ正規化される
@@ -2624,6 +2632,7 @@ fn live_video_only_finish_media_load_normalizes_window_link_fallback_clock() {
         demux_reconnect: None,
         title: "video-only-live".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
 
     // 音声なしライブの再ロードで start = 45.0 が渡されても window_link の fallback_clock は 0.0 基準になる
@@ -2774,6 +2783,7 @@ fn issue_439_finish_media_load_same_source_reload_remaps_sid_and_emits_property_
         demux_reconnect: None,
         title: "subtitle-reload-test".to_string(),
         subtitles,
+        resolved_manifest: None,
     };
 
     let session = session();
@@ -2980,6 +2990,7 @@ fn load_live_av_session_from_input(
         demux_reconnect: None,
         title: "live-av".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.finish_media_load(0, media, 0.0, false, Vec::new());
     anchor
@@ -3101,6 +3112,7 @@ fn jtl_04_is_live_propagates_on_load_and_resets_on_stop() {
         demux_reconnect: None,
         title: "live-stream".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.finish_media_load(0, media, 0.0, false, Vec::new());
     assert_eq!(session.property_value("is-live"), Some(Value::Bool(true)));
@@ -3349,6 +3361,7 @@ fn jtl_07_jump_to_live_is_noop_for_vod_and_unloaded_sessions() {
         demux_reconnect: None,
         title: "vod".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     vod.finish_media_load(0, media, 0.0, false, Vec::new());
     let _ = vod.handle_command(
@@ -3607,6 +3620,7 @@ fn jtl_11_split_dash_live_jump_parallel_commit_and_atomic_rollback_on_partial_fa
         demux_reconnect: None,
         title: "split-dash-live".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.finish_media_load(0, media, 0.0, false, Vec::new());
 
@@ -3741,6 +3755,7 @@ fn issue_454_mute_property_and_window_input_events_sync_snapshot_and_observers()
         demux_reconnect: None,
         title: "overlay-test".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.finish_media_load(0, media, 0.0, false, Vec::new());
 
@@ -4368,6 +4383,7 @@ fn i474_p3_04_fail_load_emits_two_runtime_log_lines_for_retry_and_explicit_stop_
             streaming_audio: None,
             video: None,
             subtitles: Vec::new(),
+            resolved_manifest: None,
         },
         0.0,
         false,
@@ -4458,6 +4474,7 @@ fn i482_ses_01_stream_retry_recovery_anchor_and_max_three_cap() {
             streaming_audio: None,
             video: None,
             subtitles: Vec::new(),
+            resolved_manifest: None,
         },
         100.0,
         false,
@@ -4656,6 +4673,7 @@ fn i482_ses_01_stream_retry_recovery_anchor_and_max_three_cap() {
             streaming_audio: None,
             video: None,
             subtitles: Vec::new(),
+            resolved_manifest: None,
         },
         0.0,
         false,
@@ -5657,6 +5675,8 @@ fn demux_recon_badge_03_session_wiring_shares_signal_across_dash_and_window_link
         title: "dash-live-reconnect".to_string(),
         duration_seconds: 0.0,
         is_live: true,
+        raw_is_live: Some(true),
+        raw_live_status: Some("is_live".to_string()),
         format_expression: "bestvideo+bestaudio".to_string(),
         selected_format_id: "v+a".to_string(),
         video: Some(crate::model::StreamSource {
@@ -5867,6 +5887,7 @@ fn pr01_volume_and_speed_changed_during_start_on_device_survive_file_loaded() {
         demux_reconnect: None,
         title: "pr01".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
 
     let loader_session = Arc::clone(&session);
@@ -5998,6 +6019,7 @@ fn run_pr02_split_dash_partial_commit_case(video_commits_ok: bool) {
         demux_reconnect: None,
         title: "pr02-split-dash".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
     session.finish_media_load(0, media, 0.0, false, Vec::new());
 
@@ -6931,6 +6953,7 @@ fn pr09_finish_media_load_and_hdr_updates_apply_latest_core_state_atomically() {
         demux_reconnect: None,
         title: "pr09-atomic".to_string(),
         subtitles: Vec::new(),
+        resolved_manifest: None,
     };
 
     let loader_session = Arc::clone(&session);
@@ -7152,6 +7175,8 @@ fn pr17_spawn_manifest_load_works_outside_tokio_runtime() {
         title: "pr17".to_string(),
         duration_seconds: 0.0,
         is_live: false,
+        raw_is_live: Some(false),
+        raw_live_status: Some("not_live".to_string()),
         format_expression: "best".to_string(),
         selected_format_id: "0".to_string(),
         video: None,
@@ -7263,4 +7288,195 @@ fn d3d12va_05_session_set_and_get_hwdec_property() {
         session.property_value("hwdec"),
         Some(Value::from("d3d12va-copy"))
     );
+}
+
+#[test]
+fn wave2a_parse_stream_manifest_preserves_raw_live_fields() {
+    let base = |is_live: Option<bool>, live_status: Option<&str>, duration: f64| {
+        let mut obj = serde_json::json!({
+            "title": "Raw Live Fields",
+            "duration": duration,
+            "requested_formats": [{
+                "url": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=137",
+                "vcodec": "avc1",
+                "acodec": "none",
+                "ext": "mp4",
+                "protocol": "https"
+            }]
+        });
+        if let Some(flag) = is_live {
+            obj["is_live"] = serde_json::Value::Bool(flag);
+        }
+        if let Some(status) = live_status {
+            obj["live_status"] = serde_json::Value::String(status.to_string());
+        }
+        crate::ytdl::parse_stream_manifest(
+            &serde_json::to_vec(&obj).unwrap(),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "best",
+            vec![
+                "--extractor-args".to_string(),
+                "youtube:po_token=SECRET".to_string(),
+            ],
+        )
+        .unwrap()
+    };
+
+    let vod = base(Some(false), Some("not_live"), 120.0);
+    assert_eq!(vod.raw_is_live, Some(false));
+    assert_eq!(vod.raw_live_status.as_deref(), Some("not_live"));
+    assert!(!vod.is_live);
+
+    let upcoming = base(Some(false), Some("is_upcoming"), 0.0);
+    assert_eq!(upcoming.raw_is_live, Some(false));
+    assert_eq!(upcoming.raw_live_status.as_deref(), Some("is_upcoming"));
+    assert!(!upcoming.is_live);
+
+    let missing = base(None, None, 120.0);
+    assert_eq!(missing.raw_is_live, None);
+    assert_eq!(missing.raw_live_status, None);
+}
+
+#[test]
+fn wave2a_build_manifest_resolved_event_enforces_vod_security_and_size() {
+    let make_vod = || StreamManifest {
+        original_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+        title: "Sample VOD".to_string(),
+        duration_seconds: 180.5,
+        is_live: false,
+        raw_is_live: Some(false),
+        raw_live_status: Some("not_live".to_string()),
+        format_expression: "bv*[height<=1080]+ba/b[height<=1080]".to_string(),
+        selected_format_id: "137+251".to_string(),
+        video: Some(crate::model::StreamSource {
+            url: "https://rr1---sn-test.googlevideo.com/v?expire=9999999999".to_string(),
+            format_id: "137".to_string(),
+            protocol: "https".to_string(),
+            extension: "mp4".to_string(),
+            headers: Default::default(),
+            codec: "avc1".to_string(),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60.0),
+        }),
+        audio: Some(crate::model::StreamSource {
+            url: "https://rr1---sn-test.googlevideo.com/a?expire=9999999999".to_string(),
+            format_id: "251".to_string(),
+            protocol: "https".to_string(),
+            extension: "webm".to_string(),
+            headers: Default::default(),
+            codec: "opus".to_string(),
+            width: None,
+            height: None,
+            fps: None,
+        }),
+        subtitles: Vec::new(),
+        expires_at_unix: Some(9999999999),
+        resolution_args: vec!["youtube:po_token=SECRET_NEVER_LEAK".to_string()],
+    };
+
+    let vod = make_vod();
+    let ev = super::media_load::build_manifest_resolved_event(&vod).expect("VOD event");
+    let raw_str = serde_json::to_string(&ev).unwrap();
+    assert!(!raw_str.contains("SECRET_NEVER_LEAK"));
+    assert!(!raw_str.contains("resolution_args"));
+    assert_eq!(ev["event"], "manifest-resolved");
+    assert_eq!(
+        ev["source_url"],
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert_eq!(
+        ev["format_expression"],
+        "bv*[height<=1080]+ba/b[height<=1080]"
+    );
+    assert_eq!(ev["manifest"]["raw_is_live"], false);
+    assert_eq!(ev["manifest"]["video"]["ext"], "mp4");
+    assert_eq!(ev["manifest"]["audio"]["ext"], "webm");
+
+    // raw_is_live != Some(false) / is_upcoming / post_live / is_live / duration<=0 / HLS / http:// は拒否
+    let mut m = make_vod();
+    m.raw_is_live = None;
+    assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+
+    let mut m = make_vod();
+    m.raw_is_live = Some(true);
+    assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+
+    for bad_status in ["is_upcoming", "post_live", "is_live"] {
+        let mut m = make_vod();
+        m.raw_live_status = Some(bad_status.to_string());
+        assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+    }
+
+    let mut m = make_vod();
+    m.duration_seconds = 0.0;
+    assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+
+    let mut m = make_vod();
+    m.video.as_mut().unwrap().protocol = "m3u8_native".to_string();
+    assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+
+    let mut m = make_vod();
+    m.video.as_mut().unwrap().url = "http://127.0.0.1/v.mp4".to_string();
+    assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+
+    let mut m = make_vod();
+    m.video
+        .as_mut()
+        .unwrap()
+        .headers
+        .insert("X-Bad\r\nName".to_string(), "v".to_string());
+    assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+
+    // 字幕過大時は 64 / 0 件へ段階縮小し、256 KiB 未満に収める
+    let mut m = make_vod();
+    let big_sub = format!("https://www.youtube.com/sub/{}", "a".repeat(3000));
+    m.subtitles = (0..120)
+        .map(|i| crate::model::SubtitleStream {
+            url: format!("{big_sub}/{i}.vtt"),
+            language: format!("lang-{i:03}"),
+            extension: "vtt".to_string(),
+            automatic: false,
+            headers: Default::default(),
+        })
+        .collect();
+    let shrunk = super::media_load::build_manifest_resolved_event(&m).expect("shrunk event");
+    let shrunk_bytes = serde_json::to_vec(&shrunk).unwrap().len();
+    assert!(shrunk_bytes + 1 < crate::protocol::MAX_IPC_MANIFEST_LINE_BYTES);
+    assert!(shrunk["manifest"]["subtitles"].as_array().unwrap().len() <= 64);
+
+    // 映像 URL 自体が 256 KiB 超過時は送出しない
+    let mut m = make_vod();
+    m.video.as_mut().unwrap().url = format!(
+        "https://rr1---sn-test.googlevideo.com/{}",
+        "x".repeat(crate::protocol::MAX_IPC_MANIFEST_LINE_BYTES)
+    );
+    assert!(super::media_load::build_manifest_resolved_event(&m).is_none());
+
+    // finish_media_load は manifest-resolved を file-loaded より先に送出する
+    let session = session();
+    let mut rx = session.subscribe();
+    let media = LoadedMedia {
+        audio_track: None,
+        streaming_audio: None,
+        video: None,
+        duration: 180.5,
+        is_live: false,
+        live_pts_anchor: None,
+        demux_reconnect: None,
+        title: "Sample VOD".to_string(),
+        subtitles: Vec::new(),
+        resolved_manifest: Some(make_vod()),
+    };
+    session.finish_media_load(0, media, 0.0, false, Vec::new());
+    let first = match rx.try_recv().expect("manifest-resolved") {
+        SessionEvent::Broadcast(v) => v,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    let second = match rx.try_recv().expect("file-loaded") {
+        SessionEvent::Broadcast(v) => v,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(first["event"], "manifest-resolved");
+    assert_eq!(second["event"], "file-loaded");
 }

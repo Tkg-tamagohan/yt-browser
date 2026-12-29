@@ -163,6 +163,7 @@ pub type PlaylistButtonMenuCallback =
     Rc<dyn Fn(String, VideoRef, f32, f32, &mut gpui::Window, &mut App) + 'static>;
 pub type ContextMenuOpenCallback =
     Rc<dyn Fn(VideoRef, f32, f32, &mut gpui::Window, &mut App) + 'static>;
+pub type RelatedHoverCallback = Rc<dyn Fn(String, bool, &mut gpui::Window, &mut App) + 'static>;
 
 /// 関連動画パネル内の行操作コールバック群。
 pub struct RelatedPanelCallbacks {
@@ -175,6 +176,7 @@ pub struct RelatedPanelCallbacks {
     pub on_queue_add: VideoActionCallback,
     pub on_queue_play_next: VideoActionCallback,
     pub on_toggle_live_wait: VideoToggleCallback,
+    pub on_hover: RelatedHoverCallback,
 }
 
 /// 関連動画パネルの 1 行分を描画する（呼び出し側の `virtual_list` から利用）。
@@ -292,6 +294,15 @@ pub fn render_related_row(
     ));
 
     let sub_text = item.channel_title.clone().unwrap_or_default();
+    let on_hover_row = (item.duration_sec != Some(0)).then(|| {
+        let on_hover = Rc::clone(&callbacks.on_hover);
+        let vid_hover = item.video_id.clone();
+        Box::new(
+            move |hovered: &bool, win: &mut gpui::Window, cx: &mut App| {
+                on_hover(vid_hover.clone(), *hovered, win, cx);
+            },
+        ) as crate::components::video_row::RowHoverCallback
+    });
     let row = video_row(
         VideoRowProps {
             id: SharedString::from(format!("rel-{instance_id}-row-{idx}")).into(),
@@ -331,6 +342,7 @@ pub fn render_related_row(
                     cx,
                 );
             })),
+            on_hover: on_hover_row,
         },
     );
 

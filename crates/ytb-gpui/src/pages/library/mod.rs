@@ -198,6 +198,7 @@ pub struct LibraryPlaylistRowCallbacks {
     pub on_queue_add: LibraryVideoActionCb,
     pub on_queue_play_next: LibraryVideoActionCb,
     pub on_open_context_menu: LibraryContextMenuCb,
+    pub on_hover: LibraryHoverCb,
 }
 
 /// 選択中プレイリストのキュー表示用スナップショット。
@@ -246,6 +247,8 @@ pub fn library_collection_view_state(has_items: bool, loading: bool) -> LibraryC
 }
 
 /// 動画行ごとのコールバック束（履歴・お気に入り・あとで見る・横断検索で共用）。
+pub type LibraryHoverCb = Rc<dyn Fn(String, bool, &mut Window, &mut App) + 'static>;
+
 #[derive(Clone)]
 pub struct LibraryRowCallbacks {
     pub on_play: LibraryPlayCb,
@@ -258,6 +261,7 @@ pub struct LibraryRowCallbacks {
     pub on_toggle_watch_later: LibraryVideoActionToggleCb,
     pub on_queue_add: LibraryVideoActionCb,
     pub on_queue_play_next: LibraryVideoActionCb,
+    pub on_hover: LibraryHoverCb,
 }
 
 /// ライブラリページ外枠のコールバック束。

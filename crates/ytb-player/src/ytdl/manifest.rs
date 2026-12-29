@@ -196,11 +196,12 @@ pub fn parse_stream_manifest(
         .min();
     let subtitles = parse_subtitles(&root);
     let duration_seconds = root.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
-    let is_live = derive_is_live(
-        root.get("is_live").and_then(Value::as_bool),
-        root.get("live_status").and_then(Value::as_str),
-        duration_seconds,
-    );
+    let raw_is_live = root.get("is_live").and_then(Value::as_bool);
+    let raw_live_status = root
+        .get("live_status")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let is_live = derive_is_live(raw_is_live, raw_live_status.as_deref(), duration_seconds);
     let manifest = StreamManifest {
         original_url: original_url.to_string(),
         title: root
@@ -210,6 +211,8 @@ pub fn parse_stream_manifest(
             .to_string(),
         duration_seconds,
         is_live,
+        raw_is_live,
+        raw_live_status,
         format_expression: format_expression.to_string(),
         selected_format_id,
         video,

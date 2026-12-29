@@ -1541,3 +1541,269 @@ async fn prefetch_controller_skips_twitch_live_head() {
     assert_eq!(called.load(Ordering::SeqCst), 0);
     assert!(matches!(*ctrl.slot.lock().unwrap(), PrefetchSlot::Empty));
 }
+
+fn make_vod_entry(expires_in: Duration, vod_cacheable: bool) -> PrefetchedManifest {
+    PrefetchedManifest {
+        manifest: IpcManifestPayload {
+            video: IpcManifestStreamSource {
+                url: "https://rr1---sn-test.googlevideo.com/v?expire=9999999999".to_string(),
+                headers: BTreeMap::new(),
+                ext: "mp4".to_string(),
+                protocol: "https".to_string(),
+                codec: "avc1".to_string(),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+            },
+            audio: None,
+            duration_seconds: Some(120.0),
+            is_live: Some(false),
+            subtitles: Vec::new(),
+            title: "Hover VOD".to_string(),
+            source_url: None,
+        },
+        expires_at: Instant::now() + expires_in,
+        vod_cacheable,
+        evicted: Arc::default(),
+    }
+}
+
+#[test]
+fn wave2a_parse_manifest_resolved_event_enforces_vod_ttl_and_security() {
+    let now_unix = 1_700_000_000;
+    let now = Instant::now();
+    let valid_ev = json!({
+        "source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "format_expression": "best",
+        "manifest": {
+            "video": {
+                "url": format!("https://rr1---sn-test.googlevideo.com/v?expire={}", now_unix + 7200),
+                "ext": "mp4",
+                "protocol": "https",
+                "codec": "avc1",
+                "width": 1920,
+                "height": 1080,
+                "fps": 60.0
+            },
+            "duration_seconds": 180.0,
+            "raw_is_live": false,
+            "raw_live_status": "not_live",
+            "subtitles": [],
+            "title": "Sample VOD",
+            "source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        }
+    });
+    let (src_url, fmt, entry) =
+        manifest::parse_manifest_resolved_event(&valid_ev, now_unix, now).expect("valid VOD");
+    assert_eq!(src_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert_eq!(fmt, "best");
+    assert!(entry.vod_cacheable);
+    assert_eq!(entry.expires_at, now + MANIFEST_CACHE_MAX_TTL);
+
+    // 期限切れ expire URL は拒否
+    let mut expired = valid_ev.clone();
+    expired["manifest"]["video"]["url"] = json!(format!(
+        "https://rr1---sn-test.googlevideo.com/v?expire={}",
+        now_unix + 100
+    ));
+    assert!(manifest::parse_manifest_resolved_event(&expired, now_unix, now).is_err());
+
+    // raw_is_live 欠落・true・is_upcoming・HLS・http://・不正ヘッダは拒否
+    for mutate in [
+        Box::new(|v: &mut Value| {
+            v["manifest"].as_object_mut().unwrap().remove("raw_is_live");
+        }) as Box<dyn Fn(&mut Value)>,
+        Box::new(|v: &mut Value| v["manifest"]["raw_is_live"] = json!(true)),
+        Box::new(|v: &mut Value| v["manifest"]["raw_live_status"] = json!("is_upcoming")),
+        Box::new(|v: &mut Value| v["manifest"]["duration_seconds"] = json!(0.0)),
+        Box::new(|v: &mut Value| v["manifest"]["video"]["protocol"] = json!("m3u8_native")),
+        Box::new(|v: &mut Value| {
+            v["manifest"]["video"]["url"] = json!("http://127.0.0.1/v.mp4?expire=9999999999");
+        }),
+        Box::new(|v: &mut Value| {
+            v["manifest"]["video"]["headers"] = json!({ "X-Bad\r\nKey": "val" });
+        }),
+    ] {
+        let mut bad = valid_ev.clone();
+        mutate(&mut bad);
+        assert!(
+            manifest::parse_manifest_resolved_event(&bad, now_unix, now).is_err(),
+            "不正ペイロードを拒否すること: {bad}"
+        );
+    }
+
+    // 256 KiB 以上は拒否
+    let mut oversized = valid_ev;
+    oversized["manifest"]["video"]["url"] = json!(format!(
+        "https://rr1---sn-test.googlevideo.com/{}",
+        "x".repeat(MAX_IPC_LINE_BYTES)
+    ));
+    assert!(manifest::parse_manifest_resolved_event(&oversized, now_unix, now).is_err());
+}
+
+#[test]
+fn wave2a_is_ytdlp_rate_limited_stderr_detection() {
+    assert!(dns::is_ytdlp_rate_limited_stderr(
+        b"ERROR: [youtube] dQw4w9WgXcQ: HTTP Error 429: Too Many Requests"
+    ));
+    assert!(dns::is_ytdlp_rate_limited_stderr(b"429: too many requests"));
+    assert!(!dns::is_ytdlp_rate_limited_stderr(
+        b"ERROR: HTTP Error 403: Forbidden"
+    ));
+    assert!(!dns::is_ytdlp_rate_limited_stderr(b"Video unavailable"));
+}
+
+#[tokio::test]
+async fn wave2a_hover_prefetch_debounce_concurrency_cache_cooldown_and_guards() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Db::connect(&tmp.path().join("hover.db")).unwrap();
+    db.setting_set(crate::mpv::SETTING_PLAYER_BACKEND, "ytb-player")
+        .unwrap();
+    db.setting_set(SETTING_QUALITY_FORMAT, "best").unwrap();
+    let resolver = YtDlpResolver::new(None);
+    let cache = Arc::new(ManifestCache::default());
+    let rt = tokio::runtime::Handle::current();
+
+    // 1. デバウンス未満で離脱時は 0 回、連続切替時は最後 1 件のみ起動
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_cb = Arc::clone(&calls);
+    let hook: PrefetchResolverHook = Arc::new(move |key, _| {
+        calls_cb.lock().unwrap().push(key.video_id);
+        Box::pin(async { Ok(make_vod_entry(Duration::from_secs(300), true)) })
+    });
+    let ctrl = hover::HoverPrefetchController::new_for_test(
+        db.clone(),
+        resolver.clone(),
+        Arc::clone(&cache),
+        hook,
+        Duration::from_millis(60),
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
+    ctrl.on_hover_enter("vidHover001", &rt);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    ctrl.on_hover_leave("vidHover001");
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert!(calls.lock().unwrap().is_empty());
+
+    // Twitch live / 不正 ID は無視
+    ctrl.on_hover_enter("tw:live:shroud", &rt);
+    ctrl.on_hover_enter("invalid id!", &rt);
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert!(calls.lock().unwrap().is_empty());
+
+    // A -> B -> C の高速遷移は C のみ 1 回実行し ManifestCache へ格納
+    ctrl.on_hover_enter("vidHover00A", &rt);
+    ctrl.on_hover_enter("vidHover00B", &rt);
+    ctrl.on_hover_enter("vidHover00C", &rt);
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(*calls.lock().unwrap(), vec!["vidHover00C".to_string()]);
+    let key_c = PrefetchKey {
+        video_id: "vidHover00C".to_string(),
+        ytdl_format: "best".to_string(),
+        po_token: None,
+        ytdlp_program: resolver
+            .resolve_sync(&db)
+            .unwrap_or_else(|| "yt-dlp".to_string()),
+        js_runtime_deno: resolver.js_runtime_deno_sync(&db),
+    };
+    assert!(cache.get_at(&key_c, Instant::now()).is_some());
+
+    // 既にキャッシュ済みの C を再ホバーしても再起動しない
+    ctrl.on_hover_enter("vidHover00C", &rt);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // 2. mpv バックエンド時は一切先読み起動しない
+    db.setting_set(crate::mpv::SETTING_PLAYER_BACKEND, "mpv")
+        .unwrap();
+    ctrl.on_hover_enter("vidHoverMpv", &rt);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    db.setting_set(crate::mpv::SETTING_PLAYER_BACKEND, "ytb-player")
+        .unwrap();
+
+    // 3. 同時実行上限 1: A が待機中に B のデバウンスが完了すると A を中断して B を実行
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let started_a = Arc::new(tokio::sync::Notify::new());
+    let in_flight_cb = Arc::clone(&in_flight);
+    let max_cb = Arc::clone(&max_in_flight);
+    let started_a_cb = Arc::clone(&started_a);
+    let hook_conc: PrefetchResolverHook = Arc::new(move |key, _| {
+        let in_flight = Arc::clone(&in_flight_cb);
+        let max_in_flight = Arc::clone(&max_cb);
+        let started_a = Arc::clone(&started_a_cb);
+        Box::pin(async move {
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            let _g = Guard(in_flight);
+            if key.video_id == "vidConcAAA1" {
+                started_a.notify_one();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Ok(make_vod_entry(Duration::from_secs(300), true))
+        })
+    });
+    let ctrl_conc = hover::HoverPrefetchController::new_for_test(
+        db.clone(),
+        resolver.clone(),
+        Arc::clone(&cache),
+        hook_conc,
+        Duration::from_millis(30),
+        Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
+    ctrl_conc.on_hover_enter("vidConcAAA1", &rt);
+    tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A started");
+    ctrl_conc.on_hover_enter("vidConcBBB2", &rt);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+    // 4. HTTP 429 検知時はクールダウンに入り、期間中は抑止・経過後は再開
+    let rl_calls = Arc::new(AtomicUsize::new(0));
+    let rl_calls_cb = Arc::clone(&rl_calls);
+    let hook_rl: PrefetchResolverHook = Arc::new(move |_key, _| {
+        let n = rl_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                Err(PrefetchError::RateLimited)
+            } else {
+                Ok(make_vod_entry(Duration::from_secs(300), true))
+            }
+        })
+    });
+    let ctrl_rl = hover::HoverPrefetchController::new_for_test(
+        db.clone(),
+        resolver.clone(),
+        Arc::clone(&cache),
+        hook_rl,
+        Duration::from_millis(20),
+        Duration::from_millis(150),
+        Duration::from_millis(200),
+    );
+    ctrl_rl.on_hover_enter("vidRateLim1", &rt);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert!(ctrl_rl.is_in_cooldown_for_test());
+    assert_eq!(rl_calls.load(Ordering::SeqCst), 1);
+
+    ctrl_rl.on_hover_enter("vidRateLim2", &rt);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(rl_calls.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    ctrl_rl.on_hover_enter("vidRateLim2", &rt);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(rl_calls.load(Ordering::SeqCst), 2);
+}

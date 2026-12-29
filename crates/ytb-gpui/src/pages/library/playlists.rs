@@ -167,6 +167,8 @@ pub fn render_library_playlist_item_row(
 
     let on_play_row = Rc::clone(&callbacks.on_play);
     let vid_row = vid.clone();
+    let on_hover_cb = Rc::clone(&callbacks.on_hover);
+    let vid_hover = vid.clone();
     let service_badge = crate::components::video_row::service_badge_for_video_id(&vid, lang);
     let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
     let vref_ctx = vref;
@@ -206,6 +208,9 @@ pub fn render_library_playlist_item_row(
                     win,
                     cx,
                 );
+            })),
+            on_hover: Some(Box::new(move |hovered, win, cx| {
+                on_hover_cb(vid_hover.clone(), *hovered, win, cx);
             })),
         },
     )

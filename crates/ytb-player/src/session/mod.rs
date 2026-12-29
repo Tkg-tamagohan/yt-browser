@@ -73,6 +73,8 @@ struct LoadedMedia {
     demux_reconnect: Option<Arc<crate::model::DemuxReconnectSignal>>,
     title: String,
     subtitles: Vec<SubtitleTrack>,
+    /// 通常 `loadfile` の `yt-dlp` 解決経由でロードされた生マニフェスト（`ManifestCache` 還流用）。
+    resolved_manifest: Option<crate::model::StreamManifest>,
 }
 
 pub(super) const MAX_STREAM_RETRIES_PER_MEDIA: u32 = 3;

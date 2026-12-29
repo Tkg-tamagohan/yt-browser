@@ -358,6 +358,7 @@ pub type SearchVideoActionCb = Rc<dyn Fn(VideoRef, &mut Window, &mut App) + 'sta
 pub type SearchPlaylistMenuCb =
     Rc<dyn Fn(String, VideoRef, f32, f32, &mut Window, &mut App) + 'static>;
 pub type SearchContextMenuCb = Rc<dyn Fn(VideoRef, f32, f32, &mut Window, &mut App) + 'static>;
+pub type SearchHoverCb = Rc<dyn Fn(String, bool, &mut Window, &mut App) + 'static>;
 
 /// 検索結果行の操作コールバック群。
 #[derive(Clone)]
@@ -372,6 +373,7 @@ pub struct SearchRowCallbacks {
     pub on_queue_add: SearchVideoActionCb,
     pub on_queue_play_next: SearchVideoActionCb,
     pub on_toggle_live_wait: SearchVideoToggleCb,
+    pub on_hover: SearchHoverCb,
 }
 
 /// `/search` 画面全体の操作コールバック群。
@@ -605,6 +607,13 @@ pub fn render_search_row(
     let vid_title = vid.clone();
     let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
     let vref_ctx = vref;
+    let on_hover_row = (item.duration_sec != Some(0)).then(|| {
+        let on_hover = Rc::clone(&callbacks.on_hover);
+        let vid_hover = vid.clone();
+        Box::new(move |hovered: &bool, win: &mut Window, cx: &mut App| {
+            on_hover(vid_hover.clone(), *hovered, win, cx);
+        }) as crate::components::video_row::RowHoverCallback
+    });
 
     let row = video_row(
         VideoRowProps {
@@ -638,6 +647,7 @@ pub fn render_search_row(
                     cx,
                 );
             })),
+            on_hover: on_hover_row,
         },
     );
 

@@ -138,6 +138,17 @@ impl PrefetchController {
         self.manifest_cache.get_at(key, Instant::now())
     }
 
+    pub(crate) fn insert_cached_manifest(
+        &self,
+        key: PrefetchKey,
+        entry: Arc<PrefetchedManifest>,
+    ) -> bool {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return false;
+        }
+        self.manifest_cache.insert_at(key, entry, Instant::now())
+    }
+
     pub(crate) fn evict_cached_video(&self, video_id: &str) {
         self.manifest_cache.evict_video(video_id);
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());

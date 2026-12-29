@@ -572,6 +572,208 @@ pub(crate) fn build_load_manifest_command(
     serde_json::from_str(&raw).ok()
 }
 
+#[derive(Deserialize)]
+struct RawFeedbackStreamSource {
+    url: String,
+    #[serde(default, deserialize_with = "deserialize_headers_map")]
+    headers: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    ext: String,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    protocol: String,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    codec: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct RawFeedbackSubtitleSource {
+    url: String,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    language: String,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    extension: String,
+    #[serde(default)]
+    automatic: bool,
+    #[serde(default, deserialize_with = "deserialize_headers_map")]
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct RawFeedbackManifest {
+    video: RawFeedbackStreamSource,
+    #[serde(default)]
+    audio: Option<RawFeedbackStreamSource>,
+    #[serde(default)]
+    duration_seconds: Option<f64>,
+    #[serde(default)]
+    raw_is_live: Option<bool>,
+    #[serde(default)]
+    raw_live_status: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_default")]
+    subtitles: Vec<RawFeedbackSubtitleSource>,
+    #[serde(default, deserialize_with = "deserialize_string_default")]
+    title: String,
+    #[serde(default)]
+    source_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawManifestResolvedEvent {
+    source_url: String,
+    format_expression: String,
+    manifest: RawFeedbackManifest,
+}
+
+fn validate_feedback_source(
+    src: RawFeedbackStreamSource,
+    allow_http_for_test: bool,
+) -> Result<IpcManifestStreamSource, PrefetchError> {
+    validate_stream_url(&src.url, allow_http_for_test)?;
+    validate_headers(&src.headers)?;
+    Ok(IpcManifestStreamSource {
+        url: src.url,
+        headers: src.headers,
+        ext: src.ext,
+        protocol: src.protocol,
+        codec: src.codec,
+        width: src.width.filter(|&w| w > 0),
+        height: src.height.filter(|&h| h > 0),
+        fps: src.fps.filter(|f| f.is_finite() && *f > 0.0),
+    })
+}
+
+/// `ytb-player` が送出した `manifest-resolved` IPC イベントを厳格検証し、
+/// `(source_url, format_expression, PrefetchedManifest)` へ変換する。
+pub(crate) fn parse_manifest_resolved_event(
+    data: &Value,
+    now_unix_secs: u64,
+    now_instant: Instant,
+) -> Result<(String, String, PrefetchedManifest), PrefetchError> {
+    parse_manifest_resolved_event_inner(data, now_unix_secs, now_instant, false)
+}
+
+pub(super) fn parse_manifest_resolved_event_inner(
+    data: &Value,
+    now_unix_secs: u64,
+    now_instant: Instant,
+    allow_http_for_test: bool,
+) -> Result<(String, String, PrefetchedManifest), PrefetchError> {
+    let encoded_len = serde_json::to_vec(data)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
+    if encoded_len >= MAX_IPC_LINE_BYTES {
+        return Err(PrefetchError::SecurityRejected(
+            "manifest-resolved ペイロードが 256 KiB 上限を超えています".to_string(),
+        ));
+    }
+    let raw: RawManifestResolvedEvent =
+        serde_json::from_value(data.clone()).map_err(|e| PrefetchError::Json(e.to_string()))?;
+    let source_url = raw.source_url.trim().to_string();
+    if !(source_url.starts_with("https://") || source_url.starts_with("http://"))
+        || source_url.chars().any(char::is_control)
+    {
+        return Err(PrefetchError::SecurityRejected(
+            "manifest-resolved の source_url が不正です".to_string(),
+        ));
+    }
+    let format_expr = raw.format_expression.trim().to_string();
+    if format_expr.is_empty() {
+        return Err(PrefetchError::Malformed(
+            "manifest-resolved の format_expression が空です".to_string(),
+        ));
+    }
+    let video = validate_feedback_source(raw.manifest.video, allow_http_for_test)?;
+    let audio = raw
+        .manifest
+        .audio
+        .map(|a| validate_feedback_source(a, allow_http_for_test))
+        .transpose()?;
+    if raw.manifest.subtitles.len() > MAX_IPC_MANIFEST_SUBTITLE_TRACKS {
+        return Err(PrefetchError::SecurityRejected(
+            "manifest-resolved の字幕数が上限を超えています".to_string(),
+        ));
+    }
+    let mut subtitles = Vec::with_capacity(raw.manifest.subtitles.len());
+    for sub in raw.manifest.subtitles {
+        validate_stream_url(&sub.url, allow_http_for_test)?;
+        validate_headers(&sub.headers)?;
+        subtitles.push(IpcManifestSubtitleSource {
+            url: sub.url,
+            language: sub.language,
+            extension: sub.extension,
+            automatic: sub.automatic,
+            headers: sub.headers,
+        });
+    }
+    let duration_seconds = raw
+        .manifest
+        .duration_seconds
+        .filter(|d| d.is_finite() && *d > 0.0);
+    if !is_vod_cacheable_manifest(
+        raw.manifest.raw_is_live,
+        raw.manifest.raw_live_status.as_deref(),
+        duration_seconds,
+        &video,
+        audio.as_ref(),
+    ) {
+        return Err(PrefetchError::Malformed(
+            "manifest-resolved が VOD キャッシュ条件を満たしていません".to_string(),
+        ));
+    }
+    let ttl = compute_prefetch_ttl(
+        &video.url,
+        audio.as_ref().map(|a| a.url.as_str()),
+        now_unix_secs,
+    );
+    if ttl.is_zero() {
+        return Err(PrefetchError::Malformed(
+            "manifest-resolved の URL が既に期限切れです".to_string(),
+        ));
+    }
+    let expires_at = now_instant.checked_add(ttl).ok_or_else(|| {
+        PrefetchError::Malformed("manifest-resolved の有効期限計算が上限を超過しました".to_string())
+    })?;
+    let payload = IpcManifestPayload {
+        video,
+        audio,
+        duration_seconds,
+        is_live: Some(false),
+        subtitles,
+        title: raw.manifest.title,
+        source_url: raw
+            .manifest
+            .source_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                !s.is_empty()
+                    && (s.starts_with("https://") || s.starts_with("http://"))
+                    && !s.chars().any(char::is_control)
+            })
+            .or_else(|| Some(source_url.clone())),
+    };
+    if build_load_manifest_command_raw(&payload, 0.0, Some(&source_url)).is_none() {
+        return Err(PrefetchError::Malformed(
+            "manifest-resolved を 256 KiB 未満の load-manifest へ直列化できません".to_string(),
+        ));
+    }
+    Ok((
+        source_url,
+        format_expr,
+        PrefetchedManifest {
+            manifest: payload,
+            expires_at,
+            vod_cacheable: true,
+            evicted: Arc::default(),
+        },
+    ))
+}
+
 /// `yt-dlp` 起動引数を組み立てる。`network_timeout_ms > 0` の場合は `--socket-timeout` を反映する。
 pub(crate) fn build_prefetch_ytdlp_args(key: &PrefetchKey, network_timeout_ms: u64) -> Vec<String> {
     let mut args = vec![

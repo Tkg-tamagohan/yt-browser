@@ -41,6 +41,7 @@ impl PlayerManager {
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
         let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
+        self.hover_prefetch.cancel_for_play(video_id);
         #[cfg(test)]
         if let Some(ref recorder) = self.play_call_recorder {
             return recorder(super::RecordedPlayCall {
@@ -289,6 +290,7 @@ impl PlayerManager {
         }
         .ok_or(MpvError::NoSuchInstance(instance_id))?;
         let prev_video = player.video_id();
+        self.hover_prefetch.cancel_for_play(video_id);
         persist_now(&self.db, &player, player.terminal_completed()).await;
         player.switch_video(video_id, start_sec).await?;
         player.set_queue(Vec::new(), false, None);
@@ -343,6 +345,7 @@ impl PlayerManager {
 
     /// アプリ終了時のクリーンアップ。全インスタンスを止める。
     pub async fn close_all(&self) {
+        self.hover_prefetch.cancel_all();
         let entries: Vec<PlayerEntry> = lock(&self.players).drain().map(|(_, e)| e).collect();
         if !entries.is_empty() {
             self.players_changed.notify_waiters();

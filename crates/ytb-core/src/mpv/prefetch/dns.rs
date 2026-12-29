@@ -83,6 +83,14 @@ pub(crate) async fn prewarm_manifest_dns(manifest: &IpcManifestPayload) {
     .await;
 }
 
+/// `yt-dlp` の標準エラー出力に HTTP 429 / レート制限が含まれるか判定する。
+pub(super) fn is_ytdlp_rate_limited_stderr(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    lower.contains("http error 429")
+        || lower.contains("429: too many requests")
+        || lower.contains("too many requests")
+}
+
 /// 本番用の先読み `yt-dlp` 実行とマニフェスト解決＋DNS 事前ウォーム。
 pub(crate) async fn resolve_manifest_for_prefetch(
     key: PrefetchKey,
@@ -115,6 +123,9 @@ pub(crate) async fn resolve_manifest_for_prefetch(
     .map_err(|e| PrefetchError::Spawn(e.to_string()))?;
 
     if !output.status.success() {
+        if is_ytdlp_rate_limited_stderr(&output.stderr) {
+            return Err(PrefetchError::RateLimited);
+        }
         return Err(PrefetchError::Exit(output.status.code().unwrap_or(-1)));
     }
 

@@ -373,6 +373,7 @@ impl ShellView {
         let e_qadd = cx.entity().clone();
         let e_qnext = cx.entity().clone();
         let e_ctx = cx.entity().clone();
+        let e_hover = cx.entity().clone();
 
         LibraryPlaylistRowCallbacks {
             on_play: Rc::new(move |vid, resume, _, cx| {
@@ -398,6 +399,9 @@ impl ShellView {
                     this.open_video_context_menu(video, x, y, ContextMenuSource::Library, win, cx);
                 });
             }),
+            on_hover: Rc::new(move |vid, hovered, _, cx| {
+                e_hover.update(cx, |this, _| this.handle_video_row_hover(&vid, hovered));
+            }),
         }
     }
 
@@ -412,6 +416,7 @@ impl ShellView {
         let e_wl = cx.entity().clone();
         let e_qadd = cx.entity().clone();
         let e_qnext = cx.entity().clone();
+        let e_hover = cx.entity().clone();
 
         LibraryRowCallbacks {
             on_play: Rc::new(move |vid, resume, _, cx| {
@@ -458,6 +463,9 @@ impl ShellView {
             }),
             on_queue_play_next: Rc::new(move |video, _, cx| {
                 e_qnext.update(cx, |this, cx| this.queue_play_next_video_ref(video, cx));
+            }),
+            on_hover: Rc::new(move |vid, hovered, _, cx| {
+                e_hover.update(cx, |this, _| this.handle_video_row_hover(&vid, hovered));
             }),
         }
     }

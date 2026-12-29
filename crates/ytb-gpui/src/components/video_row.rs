@@ -300,6 +300,8 @@ pub struct VideoRowProps {
 pub type RowClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 /// 行右クリック時のコールバック型。
 pub type RowContextMenuCallback = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+/// 行ホバー進入・離脱時のコールバック型。
+pub type RowHoverCallback = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
 
 /// `video_row` のスロット・コールバック群。
 pub struct VideoRowSlots {
@@ -308,6 +310,7 @@ pub struct VideoRowSlots {
     pub actions: AnyElement,
     pub on_play: Option<RowClickCallback>,
     pub on_context_menu: Option<RowContextMenuCallback>,
+    pub on_hover: Option<RowHoverCallback>,
 }
 
 /// 共有動画行要素を構築する（既存画面向け後方互換ラッパ）。
@@ -516,6 +519,12 @@ pub fn video_row_with_uid(
         row = row.on_mouse_down(MouseButton::Right, move |ev, win, cx| {
             cx.stop_propagation();
             on_ctx(ev, win, cx);
+        });
+    }
+
+    if let Some(on_hover) = slots.on_hover {
+        row = row.on_hover(move |hovered, win, cx| {
+            on_hover(hovered, win, cx);
         });
     }
 

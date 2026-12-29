@@ -118,6 +118,7 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         );
                     }
                     player.clear_load_requested_at();
+                    player.clear_pending_loadfile_key();
                     player.end_loading();
                     player.on_end_file_for_prefetch();
                     player.mutate_state(|st| {
@@ -163,6 +164,9 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                     player.end_loading();
                     player.mark_healthy();
                     player.on_file_loaded_for_prefetch();
+                }
+                "manifest-resolved" => {
+                    player.record_resolved_manifest_event(&data);
                 }
                 "smtc-action" => {
                     if let Some(action) = parse_smtc_action(&data) {
@@ -311,6 +315,7 @@ async fn handle_load_error(player: Arc<MpvPlayer>, expected_gen: u64) {
         return;
     }
     player.clear_load_requested_at();
+    player.clear_pending_loadfile_key();
     player.end_loading();
     player.on_end_file_for_prefetch();
     player.mutate_state(|st| {

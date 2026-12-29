@@ -275,6 +275,13 @@ pub fn render_library_history_row(
                     cx,
                 );
             })),
+            on_hover: {
+                let on_hover_cb = Rc::clone(&callbacks.on_hover);
+                let vid_hover = vid.clone();
+                Some(Box::new(move |hovered, win, cx| {
+                    on_hover_cb(vid_hover.clone(), *hovered, win, cx);
+                }))
+            },
         },
     )
     .into_any_element();
@@ -414,6 +421,13 @@ pub fn render_library_favorite_row(
                     cx,
                 );
             })),
+            on_hover: {
+                let on_hover_cb = Rc::clone(&callbacks.on_hover);
+                let vid_hover = vid.clone();
+                Some(Box::new(move |hovered, win, cx| {
+                    on_hover_cb(vid_hover.clone(), *hovered, win, cx);
+                }))
+            },
         },
     )
     .into_any_element();
@@ -548,6 +562,13 @@ pub fn render_library_watch_later_row(
                     cx,
                 );
             })),
+            on_hover: {
+                let on_hover_cb = Rc::clone(&callbacks.on_hover);
+                let vid_hover = vid.clone();
+                Some(Box::new(move |hovered, win, cx| {
+                    on_hover_cb(vid_hover.clone(), *hovered, win, cx);
+                }))
+            },
         },
     )
     .into_any_element();
@@ -692,6 +713,13 @@ pub fn render_library_search_row(
                     cx,
                 );
             })),
+            on_hover: {
+                let on_hover_cb = Rc::clone(&callbacks.on_hover);
+                let vid_hover = vid.clone();
+                Some(Box::new(move |hovered, win, cx| {
+                    on_hover_cb(vid_hover.clone(), *hovered, win, cx);
+                }))
+            },
         },
     )
     .into_any_element();

@@ -4760,3 +4760,154 @@ async fn ytdl_sync_clears_po_token_on_twitch_and_restores_on_youtube() {
     player.abort_pump().await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn wave2a_record_resolved_manifest_event_matches_key_and_warms_shared_cache() {
+    let db = crate::db::Db::connect_in_memory().unwrap();
+    db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "best")
+        .unwrap();
+    let shared_cache = Arc::new(super::super::manifest_cache::ManifestCache::default());
+
+    let (ipc1, ev_rx1, _received1, _push_tx1, srv1) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx1 = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player1 = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc1,
+        ev_rx1,
+        Some(ctx1),
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let params = player1.prefetch.resolve_effective_params(None);
+    let vid = "dQw4w9WgXcQ";
+    let src_url = format!("https://www.youtube.com/watch?v={vid}");
+    let key = super::PrefetchKey {
+        video_id: vid.to_string(),
+        ytdl_format: params.ytdl_format.clone(),
+        po_token: None,
+        ytdlp_program: params.ytdlp_program.clone(),
+        js_runtime_deno: params.js_runtime_deno.clone(),
+    };
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let make_event = |url: &str, fmt: &str| {
+        json!({
+            "source_url": url,
+            "format_expression": fmt,
+            "manifest": {
+                "video": {
+                    "url": format!("https://rr1---sn-test.googlevideo.com/v?expire={}", now_unix + 3600),
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "codec": "avc1",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60.0
+                },
+                "duration_seconds": 180.0,
+                "raw_is_live": false,
+                "raw_live_status": "not_live",
+                "subtitles": [],
+                "title": "Feedback VOD",
+                "source_url": url
+            }
+        })
+    };
+
+    // arm_load_with_prefetch_key 後に URL / format 不一致の旧イベントが届いても消費せず拒否
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    assert!(!player1.record_resolved_manifest_event(&make_event(
+        "https://www.youtube.com/watch?v=OTHER_VIDEO",
+        &params.ytdl_format
+    )));
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, "720p")));
+    assert!(shared_cache
+        .get_at(&key, std::time::Instant::now())
+        .is_none());
+
+    // 正しいイベントで共有 ManifestCache へ登録され、スロットは 1 回で消費される
+    assert!(player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+    assert!(shared_cache
+        .get_at(&key, std::time::Instant::now())
+        .is_some());
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    // arm_load_manifest / clear_pending_loadfile_key 後は受理しない
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    player1.arm_load_manifest(&src_url, json!({}));
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    player1.clear_pending_loadfile_key();
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    // load_gen 進行後の旧イベントは拒否
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    player1
+        .load_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    // 別プレイヤーが共有 ManifestCache ヒットで初回 load-manifest を送出する
+    let (ipc2, ev_rx2, received2, _push_tx2, srv2) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx2 = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player2 = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc2,
+        ev_rx2,
+        Some(ctx2),
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    player2.mutate_state(|st| {
+        st.video_id = vid.to_string();
+        ((), true)
+    });
+    player2
+        .load_initial_media(super::PlayerBackend::YtbPlayer, 0.0)
+        .await
+        .expect("cache hit load_initial_media");
+    let cmds2 = received2.lock().unwrap().clone();
+    assert!(
+        cmds2.iter().any(|c| c[0] == "load-manifest"),
+        "共有 ManifestCache ヒットで load-manifest を送出すること: {cmds2:?}"
+    );
+    assert!(
+        !cmds2.iter().any(|c| c[0] == "loadfile"),
+        "キャッシュヒット時に loadfile へ落ちないこと: {cmds2:?}"
+    );
+
+    // 外部 mpv バックエンドでは manifest-resolved を受理しない
+    let (ipc3, ev_rx3, _received3, _push_tx3, srv3) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let mpv_player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::Mpv,
+        ipc3,
+        ev_rx3,
+        None,
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    mpv_player.arm_load_with_prefetch_key(&src_url, json!({}), Some(key));
+    assert!(!mpv_player.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    mpv_player.abort_pump().await;
+    srv3.abort();
+    player2.abort_pump().await;
+    srv2.abort();
+    player1.abort_pump().await;
+    srv1.abort();
+}
