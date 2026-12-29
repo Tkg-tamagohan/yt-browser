@@ -415,10 +415,17 @@ impl ShellView {
                                 .text_color(theme.accent)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(theme.bg_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(e) = platform::open_url(&url) {
-                                        this.push_toast(e, ToastKind::Danger, cx);
-                                    }
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let fut = platform::open_url_async(&url);
+                                    cx.spawn(async move |this, cx| {
+                                        if let Err(e) = fut.await {
+                                            tracing::warn!(error = %e, "概要欄 URL を開けませんでした");
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.push_toast(e, ToastKind::Danger, cx);
+                                            });
+                                        }
+                                    })
+                                    .detach();
                                 }))
                                 .child(label.clone()),
                         );

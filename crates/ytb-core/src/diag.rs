@@ -31,6 +31,14 @@ const READ_TAIL_INITIAL_CAP: u64 = 1024 * 1024;
 
 /// アプリログのファイル名プレフィックス（lib.rs の init_tracing と同一値）。
 const APP_LOG_PREFIX: &str = "yt-browser.log";
+/// パニックログのファイル名（lib.rs の install_panic_hook と同一値）。
+const PANIC_LOG_FILE_NAME: &str = "yt-browser-panic.log";
+/// パニックログのローテーション世代ファイル名（lib.rs の install_panic_hook と同一値）。
+const PANIC_LOG_ROTATED_FILE_NAME: &str = "yt-browser-panic.log.1";
+
+fn is_panic_log_name(name: &str) -> bool {
+    name == PANIC_LOG_FILE_NAME || name == PANIC_LOG_ROTATED_FILE_NAME
+}
 
 #[derive(Debug, Error)]
 pub enum DiagError {
@@ -113,7 +121,7 @@ const README: &str = "yt-browser 診断情報（FR-82）\n\
 \n\
 environment.json … OS・バージョン・依存コマンドの検出状況\n\
 settings.json … アプリ設定（秘匿系キーの値はマスク済み）\n\
-logs/ … アプリログ（最新 10 件・各 2MiB まで・秘匿情報マスク済み）\n\
+logs/ … アプリログ（最新 10 件）とパニックログ（最大 2 件・各 2MiB まで・秘匿情報マスク済み）\n\
 \n\
 署名 URL の署名・トークン類、絶対パス内のユーザー名は *** に置き換えています。\n\
 mpv ログは署名入り URL を含み得るため同梱していません。\n";
@@ -193,6 +201,7 @@ const SECRET_SETTING_KEYS: &[&str] = &["twitch.user_id", "twitch.user_login"];
 ///    `/Users/<名>`）のユーザー名を `***` に置き換える
 struct MaskRegexes {
     re_query: Regex,
+    re_json_escaped: Regex,
     re_json: Regex,
     re_auth_params_header: Regex,
     re_auth_sapisid_header: Regex,
@@ -221,10 +230,15 @@ fn mask_regexes() -> &'static MaskRegexes {
                 r#"(?i)([?&](?:{names})=)[^&\s"')>\]]+"#
             ))
             .expect("re_query"),
-            // `"name": "value"` / `"name": value` の value 部（JSON 片想定。
-            // エスケープ込みの文字列は `"..."` の最短一致で粗く潰す）
+            // Rust `fmt::Debug` でエスケープされた JSON 片（`\"name\": \"value\"` / `\"ns.name\": \"value\"`）。
+            // `\\{4}` を先に消費して `4k + 3` 個の `\` + `"` を値内エスケープ引用符として飛ばし、`4k + 1` 個を閉じ引用符とみなす。
+            re_json_escaped: Regex::new(&format!(
+                r#"(?i)(\\"(?:[a-z0-9_-]+\.)*(?:{names})\\"\s*[:=]\s*)(\\"(?:[^"\\]|\\{{4}}|\\{{3}}"|\\{{2}}|\\[^"\\])*\\"|[^,\\}}\]\s"]+)"#
+            ))
+            .expect("re_json_escaped"),
+            // `"name": "value"` / `"ns.name": "value"` の value 部（JSON 片・ドット区切り設定キー想定）。
             re_json: Regex::new(&format!(
-                r#"(?i)("(?:{names})"\s*:\s*)("([^"\\]|\\.)*"|[^,\}}\]\s]+)"#
+                r#"(?i)("(?:[a-z0-9_-]+\.)*(?:{names})"\s*:\s*)("([^"\\]|\\.)*"|[^,\}}\]\s]+)"#
             ))
             .expect("re_json"),
             // `Authorization: Digest ...` / `OAuth ...` / `AWS4-HMAC-SHA256 ...` のカンマ区切り認証パラメータ列
@@ -394,7 +408,10 @@ impl Masker {
         if let Cow::Owned(next) = re.re_query.replace_all(&out, "${1}***") {
             out = Cow::Owned(next);
         }
-        // 3. JSON 値の秘匿名
+        // 3. JSON 値の秘匿名（Debug エスケープ JSON 片を先に処理）
+        if let Cow::Owned(next) = re.re_json_escaped.replace_all(&out, r#"${1}\"***\""#) {
+            out = Cow::Owned(next);
+        }
         if let Cow::Owned(next) = re.re_json.replace_all(&out, "${1}\"***\"") {
             out = Cow::Owned(next);
         }
@@ -572,8 +589,9 @@ async fn environment_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<Stri
     Ok(serde_json::to_string_pretty(&env)?)
 }
 
-/// `log_dir` 内のアプリログを新しい順に最大 `LOG_KEEP` 件集める。
-/// 戻り値は `(ファイル名, 内容)` の並び。内容は末尾側 `LOG_MAX_BYTES` に
+/// `log_dir` 内のアプリログを新しい順に最大 `LOG_KEEP` 件集め、パニックログ
+/// （`yt-browser-panic.log` / `.1`）は日次アプリログの件数上限とは別枠で保持する。
+/// 戻り値は `(ファイル名, 内容)` の並び（更新時刻の新しい順）。内容は末尾側 `LOG_MAX_BYTES` に
 /// 収め、切り詰めた場合は先頭に省略マーカー行を付ける。
 /// ディレクトリが無い・読めない場合は空を返す（ログ無しの zip も正常）。
 fn collect_logs(log_dir: Option<&Path>) -> Vec<(String, Vec<u8>)> {
@@ -583,20 +601,33 @@ fn collect_logs(log_dir: Option<&Path>) -> Vec<(String, Vec<u8>)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut files: Vec<(String, std::time::SystemTime)> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            if !name.starts_with(APP_LOG_PREFIX) {
-                return None;
-            }
-            let mtime = e.metadata().and_then(|m| m.modified()).ok()?;
-            Some((name, mtime))
-        })
-        .collect();
+    let mut app_files: Vec<(String, std::time::SystemTime)> = Vec::new();
+    let mut panic_files: Vec<(String, std::time::SystemTime)> = Vec::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let is_panic = is_panic_log_name(&name);
+        if !is_panic && !name.starts_with(APP_LOG_PREFIX) {
+            continue;
+        }
+        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if is_panic {
+            panic_files.push((name, mtime));
+        } else {
+            app_files.push((name, mtime));
+        }
+    }
+    app_files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    app_files.truncate(LOG_KEEP);
+    let mut files = app_files;
+    files.extend(panic_files);
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
-    files.truncate(LOG_KEEP);
     files
         .into_iter()
         .filter_map(|(name, _)| {
@@ -1344,5 +1375,121 @@ mod tests {
             assert_eq!(sv[k], "***", "{k} must be masked");
         }
         assert_eq!(sv["ui.theme"], "dark");
+    }
+
+    /// DB-DG-13: `collect_logs` が `yt-browser-panic.log` / `.1` を収集し、無関係ファイルは除外する。
+    #[test]
+    fn collect_logs_includes_panic_logs_and_excludes_unrelated() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, name) in [
+            "yt-browser.log.2026-12-28",
+            "yt-browser-panic.log.1",
+            "yt-browser-panic.log",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("entry{i}")).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(200 + i as u64))
+                .unwrap();
+        }
+        std::fs::write(dir.path().join("yt-browser-panic.log.tmp"), "skip").unwrap();
+        std::fs::write(dir.path().join("mpv-1-1-1.log"), "mpv").unwrap();
+
+        let logs = collect_logs(Some(dir.path()));
+        let names: Vec<&str> = logs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "yt-browser-panic.log",
+                "yt-browser-panic.log.1",
+                "yt-browser.log.2026-12-28",
+            ]
+        );
+    }
+
+    /// DB-DG-14: 日次アプリログが `LOG_KEEP` 件を超えてもパニックログ（`.log` / `.1`）は追い出されない。
+    #[test]
+    fn collect_logs_retains_panic_logs_beyond_app_log_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, name) in ["yt-browser-panic.log.1", "yt-browser-panic.log"]
+            .iter()
+            .enumerate()
+        {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("panic{i}")).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10 + i as u64))
+                .unwrap();
+        }
+        for i in 0..(LOG_KEEP + 2) {
+            let p = dir.path().join(format!("yt-browser.log.2026-12-{i:02}"));
+            std::fs::write(&p, format!("app{i}")).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100 + i as u64))
+                .unwrap();
+        }
+
+        let logs = collect_logs(Some(dir.path()));
+        let names: Vec<&str> = logs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.len(), LOG_KEEP + 2);
+        assert!(names.contains(&"yt-browser-panic.log"));
+        assert!(names.contains(&"yt-browser-panic.log.1"));
+        assert!(!names.contains(&"yt-browser.log.2026-12-00"));
+        assert!(!names.contains(&"yt-browser.log.2026-12-01"));
+    }
+
+    /// DB-DG-15: `Masker::mask` が Debug エスケープ引用符 JSON（内部 `\\\"`・末尾 `\\\\\"` を含む）と
+    /// ドット区切り機微設定キー（`"twitch.access_token"` 等）を伏せ字化する。
+    #[test]
+    fn masker_redacts_debug_escaped_json_and_dotted_setting_keys() {
+        let masker = Masker::new(&[]);
+        let dbg_tok = format!("{}{}", "dmask_at_", "1122");
+        let dbg_ref = format!("{}{}", "dmask_rt_", "3344");
+        let dbg_sec_a = format!("{}{}", "dmask_sa_", "5566");
+        let dbg_sec_b = format!("{}{}", "dmask_sb_", "7788");
+        let dbg_bs = format!("{}{}", "dmask_bs_", "9900");
+        let dbg_sig = format!("{}{}", "dmask_sg_", "2468");
+        let dbg_xg = format!("{}{}", "dmask_xg_", "1357");
+        let dot_tw = format!("{}{}", "dmask_tw_", "8642");
+        let dot_po = format!("{}{}", "dmask_po_", "7531");
+        let dot_yt = format!("{}{}", "dmask_yt_", "6420");
+        let input = format!(
+            concat!(
+                r#"Err("HTTP 400: {{\"access_token\":\"{dbg_tok}\",\"refresh_token\":\"{dbg_ref}\","#,
+                r#"\"client_secret\":\"{dbg_sec_a}\\\"{dbg_sec_b}\",\"secret\":\"{dbg_bs}\\\\\","#,
+                r#"\"sig\":\"{dbg_sig}\",\"x-goog-api-key\": \"{dbg_xg}\"}}") "#,
+                r#"{{"twitch.access_token": "{dot_tw}", "ytdlp.po_token": "{dot_po}", "#,
+                r#""youtube.api_key": "{dot_yt}", "ui.theme": "dark"}}"#
+            ),
+            dbg_tok = dbg_tok,
+            dbg_ref = dbg_ref,
+            dbg_sec_a = dbg_sec_a,
+            dbg_sec_b = dbg_sec_b,
+            dbg_bs = dbg_bs,
+            dbg_sig = dbg_sig,
+            dbg_xg = dbg_xg,
+            dot_tw = dot_tw,
+            dot_po = dot_po,
+            dot_yt = dot_yt,
+        );
+        let masked = masker.mask(&input);
+        for leaked in [
+            dbg_tok.as_str(),
+            dbg_ref.as_str(),
+            dbg_sec_a.as_str(),
+            dbg_sec_b.as_str(),
+            dbg_bs.as_str(),
+            dbg_sig.as_str(),
+            dbg_xg.as_str(),
+            dot_tw.as_str(),
+            dot_po.as_str(),
+            dot_yt.as_str(),
+        ] {
+            assert!(!masked.contains(leaked), "leaked {leaked}: {masked}");
+        }
+        assert!(masked.contains(r#""ui.theme": "dark""#), "{masked}");
     }
 }
