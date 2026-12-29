@@ -944,7 +944,10 @@ impl Render for ShellView {
                 tracker.record_render(render_us);
             }
             let tracker = Arc::clone(&perf.tracker);
-            window.on_next_frame(move |_window, _cx| {
+            // `window.on_next_frame` は次フレーム要求の先頭（非アクティブ時は 33.333 ms スロットリング＋VSync 待ち後）
+            // に発火し待機時間が混入する。`window.defer` は同一フレームの `draw`・`present()`・`arena_clear_needed.clear`
+            // 完了直後の `flush_effects()` で同期実行されるため、UI スレッド完結時間を直接計測できる。
+            window.defer(cx, move |_window, _cx| {
                 let total_us = frame_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 if let Ok(mut guard) = tracker.try_lock() {
                     guard.record_frame_complete(total_us);
