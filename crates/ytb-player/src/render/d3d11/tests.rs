@@ -1428,7 +1428,23 @@ fn d3d12_share_11_free_indices_fifo_order() {
 
 #[test]
 fn d3d12_share_14_fence_timeout_diag_captures_caller_fences_and_removed_reason() {
+    use std::sync::{Arc, Mutex};
     use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, D3D12_FENCE_FLAG_NONE};
+
+    #[derive(Clone)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
     let shared_ctx = renderer.shared_device_context();
@@ -1444,17 +1460,71 @@ fn d3d12_share_14_fence_timeout_diag_captures_caller_fences_and_removed_reason()
     };
     let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
     let cancel = AtomicBool::new(false);
-    // SAFETY: `d3d12_device()` は有効。初期値 7 のフェンスを生成し、`copy_queue.Wait` が即時通過するようにする。
+    // SAFETY: `d3d12_device()` は有効。初期値 11 のフェンスを生成し、`copy_queue.Wait` が即時通過するようにする。
     let src_fence: ID3D12Fence =
-        unsafe { ring.d3d12_device().CreateFence(7, D3D12_FENCE_FLAG_NONE) }
+        unsafe { ring.d3d12_device().CreateFence(11, D3D12_FENCE_FLAG_NONE) }
             .expect("create src_sync_fence");
     let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, false);
-    let (_frame, copy_val) = ring
+    let (_frame_a, copy_val_a) = ring
         .copy_from_d3d12_resource(&src, 0, Some(&src_fence), 7, 16, 16, false, &cancel)
-        .expect("16x16 NV12 copy with src fence")
-        .expect("frame");
-    ring.wait_copy_value(copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS)
+        .expect("slot A copy with src fence=7")
+        .expect("frame A");
+    let (_frame_b, copy_val_b) = ring
+        .copy_from_d3d12_resource(&src, 0, Some(&src_fence), 11, 16, 16, false, &cancel)
+        .expect("slot B copy with src fence=11")
+        .expect("frame B");
+    let (_frame_c, copy_val_c) = ring
+        .copy_from_d3d12_resource(&src, 0, None, 0, 16, 16, false, &cancel)
+        .expect("slot C copy without src fence")
+        .expect("frame C");
+    ring.wait_copy_value(copy_val_c, D3D12_FENCE_WAIT_TIMEOUT_MS)
         .expect("copy completed");
+
+    // 正常完了経路では on_timeout_src クロージャを呼ばず COM AddRef/Release を発生させない。
+    let lazy_called = AtomicBool::new(false);
+    ring.wait_copy_value_with_diag_lazy(
+        "hwdec::retire_completed_sources",
+        copy_val_c,
+        D3D12_FENCE_WAIT_TIMEOUT_MS,
+        || {
+            lazy_called.store(true, Ordering::Release);
+            (Some(src_fence.clone()), Some(99))
+        },
+    )
+    .expect("completed copy should succeed without invoking timeout diag callback");
+    assert!(!lazy_called.load(Ordering::Acquire));
+
+    // 複数フレーム in-flight 後に各コピー値へ紐づく src_sync_target が他スロットで上書きされないこと。
+    let diag_a = ring.collect_fence_timeout_diag_for_test(
+        "d3d12_share::submit_copy_slot_reuse",
+        copy_val_a,
+        10,
+        None,
+        None,
+    );
+    assert_eq!(diag_a.caller, "d3d12_share::submit_copy_slot_reuse");
+    assert_eq!(diag_a.src_sync_target, Some(7));
+    assert_eq!(diag_a.src_sync_completed, None);
+
+    let diag_b = ring.collect_fence_timeout_diag_for_test(
+        "d3d12_share::submit_copy_slot_reuse",
+        copy_val_b,
+        10,
+        None,
+        None,
+    );
+    assert_eq!(diag_b.src_sync_target, Some(11));
+    assert_eq!(diag_b.src_sync_completed, None);
+
+    let diag_c = ring.collect_fence_timeout_diag_for_test(
+        "d3d12_share::submit_copy_slot_reuse",
+        copy_val_c,
+        10,
+        None,
+        None,
+    );
+    assert_eq!(diag_c.src_sync_target, None);
+    assert_eq!(diag_c.src_sync_completed, None);
 
     let live_diag = ring.collect_fence_timeout_diag_for_test(
         "hwdec::retire_completed_sources",
@@ -1467,27 +1537,43 @@ fn d3d12_share_14_fence_timeout_diag_captures_caller_fences_and_removed_reason()
     assert_eq!(live_diag.timeout_ms, 10);
     assert_eq!(live_diag.d3d12_to_d3d11_target, 99);
     assert!(live_diag.d3d12_to_d3d11_completed < 99);
-    assert_eq!(live_diag.d3d12_last_signaled, copy_val);
+    assert_eq!(live_diag.d3d12_last_signaled, copy_val_c);
     assert_eq!(live_diag.src_sync_target, Some(7));
-    assert_eq!(live_diag.src_sync_completed, Some(7));
+    assert_eq!(live_diag.src_sync_completed, Some(11));
     assert_eq!(live_diag.d3d12_device_removed_hr, 0);
 
-    // ライブの src_sync_fence ハンドルがない場合は last_src_sync_target のみ返し completed は None に保つ。
-    let fallback_diag = ring.collect_fence_timeout_diag_for_test(
-        "d3d12_share::submit_copy_pool_drain",
-        99,
-        10,
-        None,
-        None,
-    );
-    assert_eq!(fallback_diag.caller, "d3d12_share::submit_copy_pool_drain");
-    assert_eq!(fallback_diag.src_sync_target, Some(7));
-    assert_eq!(fallback_diag.src_sync_completed, None);
-
-    // 実際にタイムアウトすると Err を返しつつ aborted / has_wait_failed を立てる。
-    let res = ring.wait_copy_value_with_diag("test::timeout", 999, 5, Some(&src_fence), Some(7));
+    // 実際にタイムアウトすると Err / has_wait_failed を立て、tracing::warn! へ構造化フィールドを出力する。
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer_buf = SharedBuf(Arc::clone(&output));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer_buf.clone())
+        .finish();
+    let res = tracing::subscriber::with_default(subscriber, || {
+        ring.wait_copy_value_with_diag("test::timeout", 999, 5, Some(&src_fence), Some(7))
+    });
     assert!(res.is_err());
     assert!(ring.has_wait_failed());
+    let log_text = String::from_utf8(output.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .expect("utf8 log");
+    for expected in [
+        "caller=\"test::timeout\"",
+        "timeout_ms=5",
+        "d3d12_to_d3d11_target=999",
+        "d3d12_to_d3d11_completed=",
+        &format!("d3d12_last_signaled={copy_val_c}"),
+        "d3d11_to_d3d12_target=",
+        "d3d11_to_d3d12_completed=",
+        "src_sync_target=Some(7)",
+        "src_sync_completed=Some(11)",
+        "d3d12_device_removed_hr=0x00000000",
+    ] {
+        assert!(
+            log_text.contains(expected),
+            "tracing::warn! 出力に `{expected}` が含まれること: {log_text}"
+        );
+    }
 }
 
 #[cfg(windows)]

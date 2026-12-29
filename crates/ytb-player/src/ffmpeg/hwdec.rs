@@ -615,18 +615,16 @@ impl Drop for D3d12ZeroCopyState {
         let Some((newest_copy_val, newest_frame)) = self.in_flight_sources.back() else {
             return;
         };
-        let (src_fence, src_target) = extract_d3d12_sync_fence(&newest_frame.0);
         let completed = !self.shared.is_invalidated()
             && !self.ring.has_wait_failed()
             && self.ring.device_removed_reason().is_ok()
             && self
                 .ring
-                .wait_copy_value_with_diag(
+                .wait_copy_value_with_diag_lazy(
                     "hwdec::drop",
                     *newest_copy_val,
                     D3D12_FENCE_WAIT_TIMEOUT_MS,
-                    src_fence.as_ref(),
-                    src_target,
+                    || extract_d3d12_sync_fence(&newest_frame.0),
                 )
                 .is_ok();
         if completed {
@@ -713,13 +711,11 @@ impl D3d12ZeroCopyState {
                 break;
             };
             let target = *oldest_val;
-            let (src_fence, src_target) = extract_d3d12_sync_fence(&oldest_frame.0);
-            self.ring.wait_copy_value_with_diag(
+            self.ring.wait_copy_value_with_diag_lazy(
                 "hwdec::retire_completed_sources",
                 target,
                 D3D12_FENCE_WAIT_TIMEOUT_MS,
-                src_fence.as_ref(),
-                src_target,
+                || extract_d3d12_sync_fence(&oldest_frame.0),
             )?;
             self.in_flight_sources.pop_front();
         }

@@ -478,7 +478,27 @@ impl D3d12ZeroCopyRing {
         self.core.wait_copy_value(target_value, timeout_ms)
     }
 
-    pub fn wait_copy_value_with_diag(
+    pub fn wait_copy_value_with_diag_lazy(
+        &self,
+        caller: &'static str,
+        target_value: u64,
+        timeout_ms: u32,
+        on_timeout_src: impl FnOnce() -> (
+            Option<windows::Win32::Graphics::Direct3D12::ID3D12Fence>,
+            Option<u64>,
+        ),
+    ) -> Result<(), YtbError> {
+        self.core.wait_copy_value_with_diag_lazy(
+            caller,
+            target_value,
+            timeout_ms,
+            None,
+            on_timeout_src,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_copy_value_with_diag(
         &self,
         caller: &'static str,
         target_value: u64,
@@ -486,14 +506,9 @@ impl D3d12ZeroCopyRing {
         src_sync_fence: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Fence>,
         src_sync_target: Option<u64>,
     ) -> Result<(), YtbError> {
-        self.core.wait_copy_value_with_diag(
-            caller,
-            target_value,
-            timeout_ms,
-            None,
-            src_sync_fence,
-            src_sync_target,
-        )
+        self.wait_copy_value_with_diag_lazy(caller, target_value, timeout_ms, || {
+            (src_sync_fence.cloned(), src_sync_target)
+        })
     }
 
     #[cfg(test)]

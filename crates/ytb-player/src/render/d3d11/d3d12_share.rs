@@ -347,6 +347,8 @@ pub(super) struct D3d12RingSlotEntry {
     pub(super) y_srv: ID3D11ShaderResourceView,
     pub(super) uv_srv: ID3D11ShaderResourceView,
     copy_done_value: AtomicU64,
+    last_copy_d3d11_wait_target: AtomicU64,
+    last_copy_src_sync_target: AtomicU64,
     pub(super) last_release_value: AtomicU64,
 }
 
@@ -557,8 +559,19 @@ impl D3d12CrossApiRingCore {
         let d3d12_to_d3d11_completed = unsafe { self.ctx.d3d12_to_d3d11_fence.GetCompletedValue() };
         // SAFETY: `d3d11_to_d3d12_fence` は有効な `ID3D12Fence`。
         let d3d11_to_d3d12_completed = unsafe { self.ctx.d3d11_to_d3d12_fence.GetCompletedValue() };
+        // タイムアウト時のみ現在のプール（5 スロット）から `copy_done_value == target_value` を探索し、
+        // 対象コピーに紐づく正確な `d3d11_to_d3d12` / `src_sync` 待機値を復元する。
+        let matched_slot = self.pool.as_ref().and_then(|pool| {
+            pool.slots
+                .iter()
+                .find(|s| s.copy_done_value.load(Ordering::Acquire) == target_value)
+        });
         let d3d11_to_d3d12_target = d3d11_release_target_override
+            .or_else(|| matched_slot.map(|s| s.last_copy_d3d11_wait_target.load(Ordering::Acquire)))
             .unwrap_or_else(|| self.last_d3d11_release_target.load(Ordering::Acquire));
+        let resolved_slot_src_target = matched_slot
+            .map(|s| s.last_copy_src_sync_target.load(Ordering::Acquire))
+            .map(|v| (v > 0).then_some(v));
         let (src_sync_target, src_sync_completed) = match (src_sync_fence, src_sync_target_override)
         {
             (Some(fence), target_opt) => {
@@ -568,8 +581,14 @@ impl D3d12CrossApiRingCore {
             }
             (None, Some(target)) => (Some(target), None),
             (None, None) => {
-                let last = self.last_src_sync_target.load(Ordering::Acquire);
-                ((last > 0).then_some(last), None)
+                let target = match resolved_slot_src_target {
+                    Some(slot_val) => slot_val,
+                    None => {
+                        let last = self.last_src_sync_target.load(Ordering::Acquire);
+                        (last > 0).then_some(last)
+                    }
+                };
+                (target, None)
             }
         };
         let d3d12_device_removed_hr = match self.ctx.device_removed_reason() {
@@ -595,24 +614,22 @@ impl D3d12CrossApiRingCore {
         target_value: u64,
         timeout_ms: u32,
     ) -> Result<(), YtbError> {
-        self.wait_copy_value_with_diag(
+        self.wait_copy_value_with_diag_lazy(
             "d3d12_share::wait_copy_value",
             target_value,
             timeout_ms,
             None,
-            None,
-            None,
+            || (None, None),
         )
     }
 
-    pub(super) fn wait_copy_value_with_diag(
+    pub(super) fn wait_copy_value_with_diag_lazy(
         &self,
         caller: &'static str,
         target_value: u64,
         timeout_ms: u32,
         d3d11_release_target_override: Option<u64>,
-        src_sync_fence: Option<&ID3D12Fence>,
-        src_sync_target_override: Option<u64>,
+        on_timeout_src: impl FnOnce() -> (Option<ID3D12Fence>, Option<u64>),
     ) -> Result<(), YtbError> {
         if self.has_wait_failed() {
             return Err(YtbError::Render(
@@ -626,12 +643,13 @@ impl D3d12CrossApiRingCore {
             timeout_ms,
         )
         .inspect_err(|err| {
+            let (src_sync_fence, src_sync_target_override) = on_timeout_src();
             let diag = self.collect_fence_timeout_diag(
                 caller,
                 target_value,
                 timeout_ms,
                 d3d11_release_target_override,
-                src_sync_fence,
+                src_sync_fence.as_ref(),
                 src_sync_target_override,
             );
             self.mark_aborted();
@@ -730,13 +748,12 @@ impl D3d12CrossApiRingCore {
                 // 解像度・ビット深度切替時は旧プールの最後のコピー完了を有界待機してから差し替える。
                 // 失敗・タイムアウト時はフェイルクローズして新プール確保やコマンドリスト再利用を行わない。
                 if self.next_copy_fence_value > 1 {
-                    self.wait_copy_value_with_diag(
+                    self.wait_copy_value_with_diag_lazy(
                         "d3d12_share::submit_copy_pool_drain",
                         self.next_copy_fence_value - 1,
                         D3D12_FENCE_WAIT_TIMEOUT_MS,
                         None,
-                        None,
-                        None,
+                        || (None, None),
                     )?;
                 }
                 let new_pool = Arc::new(create_d3d12_shared_ring_pool(
@@ -791,14 +808,14 @@ impl D3d12CrossApiRingCore {
         let slot = &pool.slots[slot_index];
         let prev_copy_val = slot.copy_done_value.load(Ordering::Acquire);
         if prev_copy_val > 0 {
-            let slot_release_val = slot.last_release_value.load(Ordering::Acquire);
-            self.wait_copy_value_with_diag(
+            let slot_d3d11_wait_val = slot.last_copy_d3d11_wait_target.load(Ordering::Acquire);
+            let slot_src_val = slot.last_copy_src_sync_target.load(Ordering::Acquire);
+            self.wait_copy_value_with_diag_lazy(
                 "d3d12_share::submit_copy_slot_reuse",
                 prev_copy_val,
                 D3D12_FENCE_WAIT_TIMEOUT_MS,
-                Some(slot_release_val),
-                None,
-                None,
+                Some(slot_d3d11_wait_val),
+                || (None, (slot_src_val > 0).then_some(slot_src_val)),
             )?;
         }
 
@@ -898,8 +915,6 @@ impl D3d12CrossApiRingCore {
 
         // D3D11 → D3D12: 前回このスロットを参照していた D3D11 描画・計算の完了を GPU Wait する。
         let release_val = slot.last_release_value.load(Ordering::Acquire);
-        self.last_d3d11_release_target
-            .fetch_max(release_val, Ordering::Release);
         if release_val > 0 {
             // SAFETY: `d3d11_to_d3d12_fence` は有効な `ID3D12Fence`。
             let completed_release = unsafe { self.ctx.d3d11_to_d3d12_fence.GetCompletedValue() };
@@ -924,9 +939,7 @@ impl D3d12CrossApiRingCore {
         }
 
         // FFmpeg デコーダ → D3D12 DIRECT キュー: `AVD3D12VAFrame::sync_ctx` を GPU Wait する。
-        if let Some(src_fence) = src_sync_fence {
-            self.last_src_sync_target
-                .store(src_sync_fence_value, Ordering::Release);
+        let committed_src_sync_val = if let Some(src_fence) = src_sync_fence {
             if src_sync_fence_value > 0 {
                 // SAFETY: `copy_queue` と FFmpeg 由来の `src_fence` は同一 `ID3D12Device` 上の有効な COM 参照。
                 unsafe { self.ctx.copy_queue.Wait(src_fence, src_sync_fence_value) }.map_err(
@@ -936,9 +949,10 @@ impl D3d12CrossApiRingCore {
                     },
                 )?;
             }
+            src_sync_fence_value
         } else {
-            self.last_src_sync_target.store(0, Ordering::Release);
-        }
+            0
+        };
 
         let cmd_list_base: ID3D12CommandList = cmd_list
             .cast()
@@ -963,6 +977,15 @@ impl D3d12CrossApiRingCore {
             self.mark_aborted();
             YtbError::Render(format!("D3D12 Queue Signal(copy done) 失敗: {e}"))
         })?;
+        // `Signal` 成功後にのみ診断メタデータをコミットし、未コミット失敗や別スロット投入による汚染を防ぐ。
+        slot.last_copy_d3d11_wait_target
+            .store(release_val, Ordering::Release);
+        slot.last_copy_src_sync_target
+            .store(committed_src_sync_val, Ordering::Release);
+        self.last_d3d11_release_target
+            .store(release_val, Ordering::Release);
+        self.last_src_sync_target
+            .store(committed_src_sync_val, Ordering::Release);
         slot.copy_done_value
             .store(copy_fence_value, Ordering::Release);
 
@@ -1185,6 +1208,8 @@ fn create_d3d12_shared_ring_pool(
             uv_srv: uv_srv
                 .ok_or_else(|| YtbError::Render("D3D12 共有リング UV SRV が null".into()))?,
             copy_done_value: AtomicU64::new(0),
+            last_copy_d3d11_wait_target: AtomicU64::new(0),
+            last_copy_src_sync_target: AtomicU64::new(0),
             last_release_value: AtomicU64::new(0),
         });
     }
