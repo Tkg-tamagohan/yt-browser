@@ -106,6 +106,7 @@ impl NoticeHistoryStore {
     }
 
     /// 保持件数を返す。
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -280,6 +281,7 @@ pub fn is_ops_confirm_modal_active(on_settings_tab: bool, has_ops_confirm: bool)
 }
 
 /// `/settings` の確認モーダル（未保存離脱確認または運用確認）がアクティブか統合判定する。
+#[cfg(test)]
 pub fn is_settings_modal_active(
     on_settings_tab: bool,
     has_pending_leave: bool,

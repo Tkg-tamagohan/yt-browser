@@ -32,6 +32,7 @@ impl ThemeMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dark => "dark",
@@ -79,6 +80,7 @@ impl Density {
         }
     }
 
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Comfortable => "comfortable",
@@ -187,6 +189,7 @@ pub struct Theme {
     pub bg_selected: Hsla,
     pub bg_subtle: Hsla,
     /// 将来の情報通知バナー用予約トークン（情報通知面。Light は暫定的に `bg_selected` と同値のため導入時に視覚差を再確認する）。選択状態や展開トリガーには `bg_selected` を使う。
+    #[allow(dead_code)]
     pub bg_notice: Hsla,
     pub bg_superchat: Hsla,
     pub bg_highlight: Hsla,
@@ -205,11 +208,14 @@ pub struct Theme {
     pub warn: Hsla,
     pub warn_soft: Hsla,
     pub nav_active_fg: Hsla,
+    #[allow(dead_code)]
     pub warn_band: Hsla,
     pub on_warn: Hsla,
     pub danger: Hsla,
     pub danger_border: Hsla,
+    #[allow(dead_code)]
     pub danger_soft: Hsla,
+    #[allow(dead_code)]
     pub danger_soft_border: Hsla,
     pub success: Hsla,
     /// LIVE 放送バッジ背景。
@@ -217,6 +223,7 @@ pub struct Theme {
     /// LIVE 放送バッジ前景。
     pub live_badge_fg: Hsla,
     pub overlay: Hsla,
+    #[allow(dead_code)]
     pub shadow: Hsla,
 }
 

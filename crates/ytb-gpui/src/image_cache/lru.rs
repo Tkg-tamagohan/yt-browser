@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
 use super::ImageCacheStats;
 
 struct LruSlot<V> {
@@ -160,6 +161,7 @@ impl<V: Clone> LruStore<V> {
         evicted
     }
 
+    #[cfg(test)]
     pub fn stats(&self) -> ImageCacheStats {
         ImageCacheStats {
             items: self.index.len(),

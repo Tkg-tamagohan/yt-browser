@@ -3,7 +3,7 @@
 
 pub mod audio;
 pub mod cli;
-pub mod clock;
+pub(crate) mod clock;
 pub mod decode;
 pub mod demux;
 pub mod error;
@@ -12,14 +12,14 @@ pub mod hdr;
 pub mod ipc;
 pub mod model;
 pub mod overlay;
-pub mod protocol;
+pub(crate) mod protocol;
 pub mod render;
 pub mod ringbuf;
 pub mod session;
 pub mod subtitle;
-pub mod sync;
+pub(crate) mod sync;
 pub mod window;
-pub mod ytdl;
+pub(crate) mod ytdl;
 
 /// 初期疎通確認用のバージョン文字列を返す。
 pub fn engine_version() -> &'static str {

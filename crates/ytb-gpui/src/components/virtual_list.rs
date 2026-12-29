@@ -12,12 +12,14 @@ use gpui::{
 };
 
 /// 既定のオーバースキャン行数（上下それぞれ）。
+#[cfg(test)]
 pub const DEFAULT_OVERSCAN_ROWS: usize = 4;
 
 /// スクロールオフセットとビューポート高さから可視範囲＋オーバースキャン範囲を計算する純粋関数。
 ///
 /// GPUI の `uniform_list` 内部でも同等計算が行われるが、Phase 4-3 以降の事前フェッチや
 /// 単体テスト用に公開しておく。
+#[cfg(test)]
 pub fn visible_range_with_overscan(
     total_items: usize,
     row_height: f32,

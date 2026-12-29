@@ -45,6 +45,7 @@ pub fn context_menu_max_height(top_y: f32, vh: f32) -> f32 {
 
 /// メニュー閉鎖後にリアクティブな状態が破棄されても追加完了通知が欠落しないよう、
 /// 呼び出し前にコールバック所有権を確保したうえで `on_close` → `on_playlist_add` の順に実行する。
+#[cfg(test)]
 pub fn finish_playlist_add<FClose, FAdd>(
     playlist_id: i64,
     on_close: Option<FClose>,

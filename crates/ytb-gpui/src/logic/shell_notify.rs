@@ -15,6 +15,7 @@ pub enum ShellTab {
 
 impl ShellTab {
     /// 全 5 タブの網羅検証用テーブル。
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::Play,
         Self::Feed,
@@ -39,6 +40,7 @@ pub enum QueuePanelSurface {
 
 impl QueuePanelSurface {
     /// 全 4 表示面の網羅検証用テーブル。
+    #[cfg(test)]
     pub const ALL: [Self; 4] = [Self::Closed, Self::QueueList, Self::Waits, Self::Bookmarks];
 
     /// キュー一覧が実際に画面上へ表示されているか返す。
@@ -87,6 +89,7 @@ pub const fn should_notify_shell_on_player_state(input: PlayerStateNotifyInput) 
 }
 
 /// `AppEvent` の種別（`ytb_core::ports::AppEvent` から抽出した通知判定用分類）。
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreEventKind {
     OpenUrl,

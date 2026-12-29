@@ -14,21 +14,24 @@ use std::collections::{BTreeSet, HashMap};
 use crate::i18n::{t, Language};
 
 pub use diff::{diff_settings_form_state, format_screen_label, SettingsChangeItem};
+#[cfg(test)]
+pub use draft::execute_settings_save;
 pub use draft::{
-    apply_committed_field, build_save_plan, default_settings_form_state, execute_settings_save,
-    parse_settings_form_state, CommittedField, SettingsFormState, SettingsSaveExecution,
-    SettingsSavePlan, SettingsWriteOp,
+    apply_committed_field, build_save_plan, default_settings_form_state, parse_settings_form_state,
+    CommittedField, SettingsFormState,
 };
 pub use validation::{
     can_edit_or_save_settings, decide_tab_switch, effective_quality_format,
     is_settings_custom_quality_input_visible, is_settings_section_input_visible,
-    is_unsaved_leave_modal_active, is_valid_pip_geometry, normalize_optional_raw,
-    parse_feed_auto_read_days, parse_off_disabled_enabled, parse_on_off_enabled,
-    resolve_quality_to_apply, select_quality_apply_targets, should_confirm_unsaved_leave,
-    should_show_ytapi_test_result, ui_confirm_unsaved_enabled, validate_auto_read_days,
-    validate_non_negative_int_optional, validate_optional_range, validate_wheel_delta, RangeResult,
-    TabSwitchDecision, TabSwitchGuardInput, TabSwitchOrigin, UnsavedLeaveModalFocusState,
-    WheelDeltaResult,
+    is_unsaved_leave_modal_active, resolve_quality_to_apply, select_quality_apply_targets,
+    should_show_ytapi_test_result, ui_confirm_unsaved_enabled, TabSwitchDecision,
+    TabSwitchGuardInput, TabSwitchOrigin, UnsavedLeaveModalFocusState,
+};
+#[cfg(test)]
+pub use validation::{
+    is_valid_pip_geometry, normalize_optional_raw, should_confirm_unsaved_leave,
+    validate_auto_read_days, validate_non_negative_int_optional, validate_optional_range,
+    validate_wheel_delta, RangeResult, WheelDeltaResult,
 };
 
 /// カスタム画質式の選択肢値。
@@ -561,6 +564,7 @@ pub const SETTINGS_SECTION_DEFS: &[SettingsSectionDef; 21] = &[
 ];
 
 /// 1 節が絞り込みクエリに一致するか判定する（空クエリは常に一致、大小文字無視部分一致）。
+#[allow(dead_code)]
 pub fn section_matches(query: &str, labels: &[String]) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {

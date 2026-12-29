@@ -20,6 +20,7 @@ pub const MIN_THUMB_HEIGHT_PX: f32 = 24.0;
 /// サブピクセル丸め誤差による不要表示を防ぐ最小スクロール可能量（論理 px）。
 pub const MIN_SCROLLABLE_DELTA_PX: f32 = 0.5;
 /// ライブチャット自動下端追従を維持する下端からの許容距離（論理 px）。
+#[cfg(test)]
 pub const CHAT_STICK_TO_BOTTOM_THRESHOLD_PX: f32 = 24.0;
 
 /// 中ボタンオートスクロールの不感帯半径（論理 px）。
@@ -167,6 +168,7 @@ pub fn scroll_top_from_track_click(
 /// ライブチャットの新規メッセージ到着時に自動下端追従を行うべきか判定する。
 /// ユーザーがドラッグまたはオートスクロール中なら `false`、`metrics` が `None`（非スクロール）なら `true`、
 /// `Some(m)` なら下端からの距離が `CHAT_STICK_TO_BOTTOM_THRESHOLD_PX` 以下なら `true`。
+#[cfg(test)]
 pub fn should_auto_scroll_chat_to_bottom(
     metrics: Option<ScrollMetrics>,
     is_user_scrolling: bool,

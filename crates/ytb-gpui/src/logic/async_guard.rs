@@ -19,6 +19,7 @@ pub struct GenerationToken(u64);
 
 impl GenerationToken {
     /// テスト・診断ログ用の生世代番号を返す。
+    #[cfg(test)]
     #[inline]
     pub const fn raw(self) -> u64 {
         self.0
@@ -119,6 +120,7 @@ impl<K> InFlightTracker<K> {
     }
 
     /// 現在進行中のキー件数を返す。
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -130,6 +132,7 @@ impl<K> InFlightTracker<K> {
     }
 
     /// 登録済みの全キーをクリアする（テストや強制リセット用）。
+    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.active
             .lock()
@@ -187,6 +190,7 @@ impl<K: Eq + Hash + fmt::Debug> fmt::Debug for InFlightPermit<K> {
 
 impl<K: Eq + Hash> InFlightPermit<K> {
     /// 取得中のキー参照を返す。
+    #[cfg(test)]
     pub fn key(&self) -> Option<&K> {
         self.key.as_ref()
     }

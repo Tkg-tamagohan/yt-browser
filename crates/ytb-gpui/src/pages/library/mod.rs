@@ -27,7 +27,9 @@ pub use rows::{
     render_library_favorite_row, render_library_history_load_more_row, render_library_history_row,
     render_library_search_row, render_library_watch_later_row, LibraryRowRenderCtx,
 };
-pub use state::{LibraryPageState, LibrarySessionState, PostMutationSyncAction};
+#[cfg(test)]
+pub use state::LibrarySessionState;
+pub use state::{LibraryPageState, PostMutationSyncAction};
 
 /// ライブラリ一覧のサムネイル先読みウィンドウ半径（可視先頭前後 24 件ずつ）。
 pub const LIBRARY_THUMB_PREFETCH_WINDOW: usize = 24;
@@ -86,6 +88,7 @@ pub fn library_effective_width(viewport_width: f32, queue_open: bool) -> f32 {
 }
 
 /// 狭い実効幅のため、アクション群をサムネイル下の全幅へ折り返すレイアウトを使うべきか。
+#[cfg(test)]
 pub fn library_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
     library_effective_width(viewport_width, queue_open) < LIBRARY_NARROW_BREAKPOINT_PX
 }
@@ -111,6 +114,7 @@ pub fn library_playlist_items_effective_width(viewport_width: f32, queue_open: b
 }
 
 /// プレイリスト項目行でアクション群をサムネイル下全幅へ折り返すべきか。
+#[cfg(test)]
 pub fn library_playlist_items_is_narrow(viewport_width: f32, queue_open: bool) -> bool {
     library_playlist_items_effective_width(viewport_width, queue_open)
         < LIBRARY_NARROW_BREAKPOINT_PX

@@ -107,6 +107,7 @@ impl ScrollbarSource {
     }
 
     /// 正規化済み `ScrollMetrics` のみを返す（チャット下端追従判定などで利用）。
+    #[allow(dead_code)]
     pub fn metrics(&self) -> Option<ScrollMetrics> {
         self.snapshot().map(|(_, metrics)| metrics)
     }

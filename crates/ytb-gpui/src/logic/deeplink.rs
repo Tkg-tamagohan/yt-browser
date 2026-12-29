@@ -2,9 +2,9 @@
 //!
 //! コア実装は `ytb_core::deep_link` に置き、ここでは再エクスポートと単体テストを提供する。
 
-pub use ytb_core::deep_link::{
-    classify_target, parse_open_url, parse_time_param_from_str, OpenTarget, SeqDeduper,
-};
+#[cfg(test)]
+pub use ytb_core::deep_link::parse_time_param_from_str;
+pub use ytb_core::deep_link::{parse_open_url, OpenTarget, SeqDeduper};
 
 /// `OpenUrlItem` 受信時の振り分け決定（重複排除・パース・キュー初期化待ちを含む）。
 #[derive(Clone, Debug, PartialEq)]

@@ -192,6 +192,7 @@ impl ChatBufferState {
         Self::default()
     }
 
+    #[allow(dead_code)]
     pub fn from_items(initial_items: Vec<ChatItem>) -> Self {
         let mut known_ids = HashSet::new();
         let mut deleted_ids = HashSet::new();
@@ -212,6 +213,7 @@ impl ChatBufferState {
         }
     }
 
+    #[cfg(test)]
     pub fn has_pending(&self) -> bool {
         !self.pending_events.is_empty() || self.has_pending_deletes
     }
@@ -363,6 +365,7 @@ pub fn push_buffered_chat_events(buf: &mut ChatBufferState, evs: &[ChatEvent], c
 }
 
 /// 未フラッシュの保留イベントを破棄し、`known_ids` / `deleted_ids` を確定済み `items` へ戻す。
+#[cfg(test)]
 pub fn discard_pending_chat_events(buf: &mut ChatBufferState) {
     buf.pending_events.clear();
     buf.has_pending_deletes = false;

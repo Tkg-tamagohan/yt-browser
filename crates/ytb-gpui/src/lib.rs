@@ -1,15 +1,15 @@
 //! `ytb-gpui`: GPUI ネイティブシェル・最小自社 UI 基盤・Windows OS 連携代替。
 
 mod adapters;
-pub mod components;
-pub mod i18n;
-pub mod image_cache;
-pub mod logic;
-pub mod nav_icons;
-pub mod pages;
-pub mod platform;
+pub(crate) mod components;
+pub(crate) mod i18n;
+pub(crate) mod image_cache;
+pub(crate) mod logic;
+pub(crate) mod nav_icons;
+pub(crate) mod pages;
+pub(crate) mod platform;
 mod shell;
-pub mod theme;
+pub(crate) mod theme;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};

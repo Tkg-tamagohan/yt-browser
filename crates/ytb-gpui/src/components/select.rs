@@ -87,6 +87,7 @@ pub fn select_group(
 }
 
 /// Opt-in で `Tab` フォーカス・可視フォーカス枠・Enter/Space 選択に対応したセグメント選択肢。
+#[allow(dead_code)]
 pub fn select_group_focusable(
     id_prefix: impl Into<SharedString>,
     label: impl Into<SharedString>,

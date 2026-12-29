@@ -199,6 +199,7 @@ pub fn normalize_library_search_query(raw: &str) -> &str {
 }
 
 /// 横断検索ヒット区分の正準順（`history` → `favorites` → `playlists` → `watchLater`）。
+#[cfg(test)]
 pub const LIBRARY_SOURCE_ORDER: [LibrarySource; 4] = [
     LibrarySource::History,
     LibrarySource::Favorites,
@@ -224,6 +225,7 @@ pub fn sort_library_sources(sources: &[LibrarySource]) -> Vec<LibrarySource> {
 
 /// 区分名文字列を正準順（`history` → `favorites` → `playlists` → `watchLater`）へ並べ替える。
 /// 既知外の値は元の相対順を保って末尾へ寄せる。
+#[cfg(test)]
 pub fn sort_library_source_names<'a>(sources: &[&'a str]) -> Vec<&'a str> {
     let mut out = sources.to_vec();
     out.sort_by_key(|&s| match s {

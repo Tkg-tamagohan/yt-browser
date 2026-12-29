@@ -114,11 +114,13 @@ pub fn search_row_width_band(effective_width: f32) -> SearchRowWidthBand {
 }
 
 /// 実効幅 `effective_width`（px）から `/search` 動画行のアクション配置を返す。
+#[cfg(test)]
 pub fn search_actions_placement(effective_width: f32) -> ActionsPlacement {
     search_row_width_band(effective_width).actions_placement()
 }
 
 /// 狭い実効幅のため、アクション群をサムネイル下の全幅へ折り返すレイアウトを使うべきか。
+#[cfg(test)]
 pub fn search_is_narrow_layout(viewport_width: f32, queue_open: bool) -> bool {
     matches!(
         search_actions_placement(search_effective_width(viewport_width, queue_open)),

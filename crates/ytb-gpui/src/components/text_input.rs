@@ -174,6 +174,7 @@ impl TextInput {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_masked(&self) -> bool {
         self.masked
     }

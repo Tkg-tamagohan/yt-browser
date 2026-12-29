@@ -109,6 +109,7 @@ pub(super) fn decode_thumbnail_bytes(
 }
 
 /// ラスタ形式のサムネイル画像をデコードし、中央 16:9 クロップ・必要時縮小・BGRA 変換を行う。
+#[cfg(test)]
 pub fn decode_thumbnail_image(img: &Image) -> Result<Arc<RenderImage>, String> {
     decode_thumbnail_bytes(img.format(), img.bytes())
 }
@@ -150,6 +151,7 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 }
 
 /// 動作確認・テスト用に単色 BMP（24bit）バイト列を外部依存なしで生成する。
+#[cfg(test)]
 pub fn generate_solid_bmp(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
     let row_stride = (width as usize * 3).div_ceil(4) * 4;
     let pixel_data_size = row_stride * height as usize;
