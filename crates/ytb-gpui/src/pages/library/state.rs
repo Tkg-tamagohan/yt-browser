@@ -244,6 +244,7 @@ impl LibrarySessionState {
 
     /// 履歴仮想リストの行数（項目 1 件以上のときのみ末尾「さらに読み込む」行を含む。
     /// 削除により 0 件かつ `history_has_more == true` の場合は空表示下に独立ボタンを置く）。
+    #[cfg(test)]
     pub fn history_virtual_row_count(&self) -> usize {
         if self.history.is_empty() {
             0
@@ -467,6 +468,7 @@ impl LibrarySessionState {
     }
 
     /// プレイリスト項目仮想リストの行数（「さらに読み込む」行を含む）。
+    #[cfg(test)]
     pub fn playlist_virtual_row_count(&self) -> usize {
         let n = self.playlist.items.len();
         if n == 0 {

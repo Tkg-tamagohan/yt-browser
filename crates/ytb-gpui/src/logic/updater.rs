@@ -85,6 +85,7 @@ impl UpdateState {
     }
 
     /// 手動確認ボタンが押下可能か返す。
+    #[cfg(test)]
     pub fn can_trigger_manual_check(&self) -> bool {
         !self.checking && !self.installing
     }

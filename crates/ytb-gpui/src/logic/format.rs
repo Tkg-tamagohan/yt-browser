@@ -88,6 +88,7 @@ pub fn fmt_broadcast_datetime(epoch_ms: i64, tz_offset_minutes: i32) -> String {
 }
 
 /// URL 形式の仮 `media_title` を空文字へ潰す（FR-34、仕様決定 BC）。
+#[allow(dead_code)]
 pub fn sanitize_media_title(title: &str) -> &str {
     let trimmed = title.trim();
     if trimmed.starts_with("watch?")

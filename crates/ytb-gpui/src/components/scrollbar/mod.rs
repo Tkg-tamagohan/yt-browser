@@ -17,16 +17,17 @@ use gpui::{div, prelude::*, App, Div, ElementId, Entity, IntoElement};
 use crate::theme::Theme;
 
 pub use autoscroll::{
-    attach_middle_autoscroll, autoscroll_capture_layer, autoscroll_overlay, clamp_anchor_center,
-    AutoScrollBind, AutoScrollController, AutoScrollMoveOutcome, AutoScrollPhase,
-    AutoScrollTickOutcome, ScrollTargetKey,
+    attach_middle_autoscroll, autoscroll_capture_layer, autoscroll_overlay, AutoScrollBind,
+    AutoScrollController, ScrollTargetKey,
 };
-pub use overlay::{vertical_scrollbar_overlay, VerticalScrollbarView};
 #[cfg(test)]
-pub use state::MockScrollData;
-pub use state::{
-    ScrollablePane, ScrollbarBlockedCb, ScrollbarPreInteractCb, ScrollbarSource, ScrollbarState,
+pub use autoscroll::{
+    clamp_anchor_center, AutoScrollMoveOutcome, AutoScrollPhase, AutoScrollTickOutcome,
 };
+pub use overlay::VerticalScrollbarView;
+#[cfg(test)]
+pub use state::{MockScrollData, ScrollbarState};
+pub use state::{ScrollablePane, ScrollbarSource};
 
 #[allow(clippy::too_many_arguments)]
 fn wrap_scroll_with_container(

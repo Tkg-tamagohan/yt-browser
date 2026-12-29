@@ -25,11 +25,12 @@ use tokio::sync::{broadcast, Semaphore};
 
 #[cfg(test)]
 use decode::decode_thumbnail_bytes;
+#[cfg(test)]
 pub use decode::{
-    compute_16_9_center_crop, decode_thumbnail_image, detect_image_format, generate_solid_bmp,
-    make_decoder, make_thumbnail_decoder, swap_rgba_to_bgra_in_place, ImageDecoder,
-    MAX_THUMB_DECODE_ALLOC_BYTES, MAX_THUMB_SOURCE_DIM, THUMB_TARGET_HEIGHT, THUMB_TARGET_WIDTH,
+    compute_16_9_center_crop, decode_thumbnail_image, generate_solid_bmp,
+    swap_rgba_to_bgra_in_place, MAX_THUMB_SOURCE_DIM, THUMB_TARGET_HEIGHT, THUMB_TARGET_WIDTH,
 };
+pub use decode::{detect_image_format, make_thumbnail_decoder, ImageDecoder};
 use disk::DiskThumbCache;
 #[cfg(test)]
 use disk::{is_cache_img_name, is_orphan_tmp_name, sha256_hex};
@@ -79,6 +80,7 @@ impl Default for ImageCacheConfig {
 }
 
 /// キャッシュ統計のスナップショット。
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageCacheStats {
     pub items: usize,
@@ -199,6 +201,7 @@ impl ImageCache {
     }
 
     /// 共有 HTTP クライアントの複製を返す（検証用の小容量キャッシュ生成等に利用）。
+    #[allow(dead_code)]
     pub fn http_client(&self) -> reqwest::Client {
         self.http.clone()
     }
@@ -216,6 +219,7 @@ impl ImageCache {
     }
 
     /// キャッシュ統計を返す。
+    #[cfg(test)]
     pub fn stats(&self) -> ImageCacheStats {
         self.store
             .lock()
@@ -228,6 +232,7 @@ impl ImageCache {
     }
 
     /// バイト列をデコードしてキャッシュへ登録する（テスト・埋め込み画像・ローカル検証用）。
+    #[cfg(test)]
     pub fn insert_encoded_bytes(
         &self,
         key: impl Into<String>,
@@ -513,6 +518,7 @@ impl ImageCache {
         }
     }
 
+    #[cfg(test)]
     fn store_decoded(&self, key: String, render_img: Arc<RenderImage>, decoded_bytes: usize) {
         let evicted = match self.store.lock() {
             Ok(mut store) => store.insert(key, render_img, decoded_bytes),

@@ -73,6 +73,7 @@ impl QueueStore {
     }
 
     /// `player://state` で届いた `media_title` により、フォールバック項目を実タイトルで補完する。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn on_player_media_title(&mut self, video_id: &str, media_title: &str) -> QueueEffects {
         self.on_player_media_title_checked(video_id, media_title).0
     }

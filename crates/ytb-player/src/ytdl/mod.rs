@@ -79,6 +79,7 @@ pub struct CancelToken {
 #[derive(Debug)]
 struct CancelTokenInner {
     cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
     external_flag: bool,
     wait_lock: Mutex<u64>,
     wait_cv: Condvar,
@@ -95,6 +96,7 @@ impl CancelToken {
         Self {
             inner: Arc::new(CancelTokenInner {
                 cancelled: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
                 external_flag: false,
                 wait_lock: Mutex::new(0),
                 wait_cv: Condvar::new(),
@@ -107,6 +109,7 @@ impl CancelToken {
         Self {
             inner: Arc::new(CancelTokenInner {
                 cancelled: flag,
+                #[cfg(test)]
                 external_flag: true,
                 wait_lock: Mutex::new(0),
                 wait_cv: Condvar::new(),
@@ -115,6 +118,7 @@ impl CancelToken {
     }
 
     /// キャンセル状態を設定し、待機中スレッドを即座に起床させる。
+    #[cfg(test)]
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
         self.notify_state_change();
@@ -124,11 +128,13 @@ impl CancelToken {
         self.inner.cancelled.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn as_atomic(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.inner.cancelled)
     }
 
     /// キャンセルされるまで `Condvar` で待機する。
+    #[cfg(test)]
     pub fn wait_cancelled(&self) {
         let mut epoch = crate::sync::lock_or_recover(&self.inner.wait_lock);
         while !self.is_cancelled() {
@@ -146,6 +152,7 @@ impl CancelToken {
     }
 
     /// キャンセルまたはタイムアウトまで待機し、キャンセル済みなら `true` を返す。
+    #[cfg(test)]
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         if self.is_cancelled() {
             return true;

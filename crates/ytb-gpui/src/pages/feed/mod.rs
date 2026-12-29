@@ -25,20 +25,16 @@ use crate::theme::{DensityMetrics, Theme};
 
 pub use layout::{
     feed_channel_row_height, feed_channel_row_is_stacked, feed_channels_narrow_list_height,
-    feed_effective_width, feed_is_narrow_layout, feed_list_effective_width, feed_row_width_band,
-    feed_virtual_row_height, normalize_feed_category_filters, should_close_feed_dropdown,
-    FeedDropdownKind, FeedDropdownState, FeedReloadApplyResult, FeedRowWidthBand,
-    FEED_CHANNELS_NARROW_MAX_HEIGHT_PX, FEED_CHANNEL_ROW_HEIGHT_PX,
-    FEED_CHANNEL_ROW_STACKED_HEIGHT_PX, FEED_CHANNEL_ROW_STACK_BREAKPOINT_PX, FEED_GRID_GAP_PX,
-    FEED_LEFT_COL_WIDTH_PX, FEED_NARROW_BREAKPOINT_PX, FEED_PREFETCH_BUCKET_SIZE,
-    FEED_QUEUE_PANEL_WIDTH_PX, FEED_THUMB_PREFETCH_WINDOW,
+    feed_is_narrow_layout, feed_list_effective_width, feed_row_width_band, feed_virtual_row_height,
+    should_close_feed_dropdown, FeedDropdownKind, FeedReloadApplyResult, FEED_PREFETCH_BUCKET_SIZE,
+    FEED_THUMB_PREFETCH_WINDOW,
 };
 pub use panels::render_feed_dropdown_overlay;
 pub use rows::{
     now_epoch_ms, render_feed_channel_header_row, render_feed_channel_row,
     render_feed_load_more_row, render_feed_row,
 };
-pub use state::{FeedChannelDisplay, FeedPageState, FeedRowDisplay};
+pub use state::FeedPageState;
 
 pub type FeedClickCb = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 pub type FeedDropdownToggleCb =
@@ -77,7 +73,9 @@ pub struct FeedPageCallbacks {
     pub on_subscribe: FeedClickCb,
     pub on_create_category: FeedClickCb,
     pub on_toggle_dropdown: FeedDropdownToggleCb,
+    #[allow(dead_code)]
     pub on_select_channel_feed: FeedChannelCb,
+    #[allow(dead_code)]
     pub on_unsubscribe: FeedChannelCb,
     pub on_toggle_unread_only: FeedClickCb,
     pub on_toggle_group_by_channel: FeedClickCb,

@@ -302,6 +302,7 @@ pub fn restored_playlist_index(saved_index: i64, item_count: usize) -> Option<us
 }
 
 /// 「キューに追加」の追加先キューの解決（FR-45、仕様決定 BV）。
+#[cfg(test)]
 pub fn resolve_add_target(selected: QueueKey, selected_exists: bool) -> QueueKey {
     if selected.is_some() && selected_exists {
         selected

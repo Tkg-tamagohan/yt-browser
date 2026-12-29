@@ -5,9 +5,10 @@
 
 use std::collections::HashSet;
 
+#[cfg(test)]
+use ytb_core::model::WatchHistory;
 use ytb_core::model::{
-    FavoriteEntry, FeedItem, Playlist, PlaylistEntry, SearchResult, VideoRef, WatchHistory,
-    WatchLaterEntry,
+    FavoriteEntry, FeedItem, Playlist, PlaylistEntry, SearchResult, VideoRef, WatchLaterEntry,
 };
 
 /// 動画サムネイル URL が許可された HTTPS 画像ホスト（YouTube / Twitch 公式 CDN）かを検証する（CWE-918 対策）。
@@ -63,6 +64,7 @@ pub fn video_ref_from_feed(item: &FeedItem) -> VideoRef {
 }
 
 /// `FavoriteEntry` から `VideoRef` へ変換する。
+#[allow(dead_code)]
 pub fn video_ref_from_favorite(entry: &FavoriteEntry) -> VideoRef {
     VideoRef {
         video_id: entry.video_id.clone(),
@@ -74,6 +76,7 @@ pub fn video_ref_from_favorite(entry: &FavoriteEntry) -> VideoRef {
 }
 
 /// `WatchLaterEntry` から `VideoRef` へ変換する。
+#[allow(dead_code)]
 pub fn video_ref_from_watch_later(entry: &WatchLaterEntry) -> VideoRef {
     VideoRef {
         video_id: entry.video_id.clone(),
@@ -85,6 +88,7 @@ pub fn video_ref_from_watch_later(entry: &WatchLaterEntry) -> VideoRef {
 }
 
 /// `PlaylistEntry` から `VideoRef` へ変換する。
+#[allow(dead_code)]
 pub fn video_ref_from_playlist_entry(entry: &PlaylistEntry) -> VideoRef {
     VideoRef {
         video_id: entry.video_id.clone(),
@@ -96,6 +100,7 @@ pub fn video_ref_from_playlist_entry(entry: &PlaylistEntry) -> VideoRef {
 }
 
 /// `WatchHistory` から `VideoRef` へ変換する（サムネイルは `None`）。
+#[cfg(test)]
 pub fn video_ref_from_history(entry: &WatchHistory) -> VideoRef {
     VideoRef {
         video_id: entry.video_id.clone(),

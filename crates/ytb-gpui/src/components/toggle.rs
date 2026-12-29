@@ -60,6 +60,7 @@ pub fn toggle(
 }
 
 /// Opt-in で `Tab` フォーカス・可視フォーカス枠・Enter/Space 切替に対応したトグルスイッチを生成する。
+#[allow(dead_code)]
 pub fn toggle_focusable(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

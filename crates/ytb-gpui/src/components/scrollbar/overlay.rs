@@ -46,6 +46,7 @@ impl VerticalScrollbarView {
         }
     }
 
+    #[allow(dead_code)]
     pub fn state(&self) -> &ScrollbarState {
         &self.state
     }

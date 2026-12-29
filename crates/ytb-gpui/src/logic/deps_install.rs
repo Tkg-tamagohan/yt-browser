@@ -135,6 +135,7 @@ impl DepsInstallState {
         !self.is_any_running()
     }
 
+    #[cfg(test)]
     pub fn is_cancel_requested(&self, tool: ManagedTool) -> bool {
         matches!(
             self.tool_state(tool),

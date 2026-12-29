@@ -820,6 +820,7 @@ impl FeedPageState {
 
     /// 現在の表示順（通常・グループ両モード共通の `display_rows` 順）で
     /// 動画行の `(display_row_index, FeedItem)` を返す（一覧ショートカット・スクロール追従用）。
+    #[allow(dead_code)]
     pub fn display_order_items(&self) -> Vec<(usize, FeedItem)> {
         self.display_rows
             .iter()

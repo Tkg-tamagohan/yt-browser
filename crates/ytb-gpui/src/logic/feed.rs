@@ -10,7 +10,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use ytb_core::db::FEED_LIST_LIMIT;
-use ytb_core::model::{Channel, FeedCursor, FeedItem};
+#[cfg(test)]
+use ytb_core::model::Channel;
+use ytb_core::model::{FeedCursor, FeedItem};
 use ytb_core::util::iso8601_ms;
 
 /// 再生開始時に `/` へ遷移する設定キー（`src/lib/ui-prefs.ts` と同一）。
@@ -86,6 +88,7 @@ impl FeedKindFilter {
         self.as_api_str().unwrap_or("")
     }
 
+    #[allow(dead_code)]
     pub fn from_value_str(s: &str) -> Self {
         match s {
             "video" => Self::Video,
@@ -111,6 +114,7 @@ impl FeedKindFilter {
 
 /// on/off 系設定値の共有解釈（`feed-settings.ts` の `onOffEnabled` と同一）。
 /// 明示的なオン系値（`on` / `true` / `1` / `yes`、前後空白・大小文字許容）のみ `true`。
+#[cfg(test)]
 pub fn on_off_enabled(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| {
         matches!(
@@ -523,6 +527,7 @@ pub fn mark_feed_item_read(items: &[FeedItem], video_id: &str, unread_only: bool
 }
 
 /// チャンネル別グループ表示の 1 セクション。
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ChannelGroup {
     pub channel_id: String,
@@ -532,6 +537,7 @@ pub struct ChannelGroup {
 
 /// チャンネル別表示用のグルーピング。初出順を維持し、各グループ内は一覧順そのままにする。
 /// `channel_title` が欠落しているときは `channel_id` へフォールバックする。
+#[cfg(test)]
 pub fn group_feed_items_by_channel(items: &[FeedItem]) -> Vec<ChannelGroup> {
     let mut index_by_channel: HashMap<&str, usize> = HashMap::new();
     let mut groups: Vec<ChannelGroup> = Vec::new();
@@ -572,6 +578,7 @@ pub fn should_show_empty_load_more(item_count: usize, feed_has_more: bool) -> bo
 }
 
 /// 登録チャンネル一覧の表示用カテゴリ絞込（`None`=すべて / `Some(0)`=未分類 / `Some(id)`=指定カテゴリ）。
+#[cfg(test)]
 pub fn filter_channels_by_category(
     channels: &[Channel],
     chan_cat_filter: Option<i64>,
@@ -667,6 +674,7 @@ pub fn can_load_more_feed(
 
 /// 大量フィード（500 件以上）で `ImageCache`（LRU 上限 256 件）を溢れさせないための
 /// 可視ウィンドウ周辺のサムネイル先読み範囲（最大 `max_count` 件）を計算する。
+#[cfg(test)]
 pub fn feed_prefetch_window(
     total: usize,
     anchor_index: usize,
@@ -792,11 +800,13 @@ impl PrefetchGuard {
     }
 
     /// 最後に記録した先頭バケット番号を返す。
+    #[cfg(test)]
     pub fn last_bucket(&self) -> Option<usize> {
         self.last_bucket
     }
 
     /// 最後に記録した先読みカバー範囲を返す。
+    #[cfg(test)]
     pub fn covered_range(&self) -> std::ops::Range<usize> {
         self.covered_start..self.covered_end
     }
@@ -837,6 +847,7 @@ impl ChannelCategoryQueue {
     }
 
     /// 対象チャンネルのカテゴリ変更が飛行中または追い送り待ちか返す。
+    #[cfg(test)]
     pub fn is_busy(&self, channel_id: &str) -> bool {
         self.in_flight.contains(channel_id) || self.pending.contains_key(channel_id)
     }

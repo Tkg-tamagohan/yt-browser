@@ -201,6 +201,7 @@ pub enum ShortcutRowKey {
 
 /// 選択中の行識別子（例: `ShortcutRowKey`）から現在の可視一覧内インデックスを解決する。
 /// 一覧更新（先行カード閉鎖・パネル再展開・チャンネルブロック等）で該当行が消滅した場合は `-1` を返す。
+#[cfg(test)]
 pub fn resolve_selected_index<K: PartialEq>(selected: Option<&K>, visible_keys: &[K]) -> isize {
     selected
         .and_then(|sel| visible_keys.iter().position(|k| k == sel))

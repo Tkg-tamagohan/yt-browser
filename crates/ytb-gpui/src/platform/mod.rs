@@ -17,6 +17,7 @@ pub const NSIS_UPDATE_ARGS: &[&str] = &["/S", "/UPDATE", "/R"];
 /// 終了クリーンアップ（単一インスタンス Mutex 解放後）に起動する予約種別（再起動と更新の相互排他）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingExitLaunch {
+    #[cfg_attr(not(test), allow(dead_code))]
     Restart(PathBuf),
     Installer(PathBuf),
 }
@@ -58,6 +59,7 @@ pub fn write_clipboard_text(cx: &mut App, text: impl Into<String>) {
 }
 
 /// クリップボードから文字列を読み取る（`tauri-plugin-clipboard-manager` 代替）。
+#[allow(dead_code)]
 pub fn read_clipboard_text(cx: &App) -> Option<String> {
     cx.read_from_clipboard().and_then(|item| item.text())
 }
@@ -111,6 +113,7 @@ fn validate_installer_exe(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn schedule_pending_restart(
     slot: &Mutex<Option<PendingExitLaunch>>,
     exe: PathBuf,
@@ -193,6 +196,7 @@ where
 /// 単一インスタンス Mutex 解放前に子プロセスを起動すると既存インスタンスへ転送されて
 /// 即終了する競合が起きるため、ここでは実行パスを検証・予約して `cx.quit()` のみを呼び、
 /// 終了クリーンアップで Mutex 解放後に [`spawn_pending_restart_if_requested`] が起動する。
+#[allow(dead_code)]
 pub fn restart_self(cx: &mut App) -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("実行ファイルパスを取得できません: {e}"))?;

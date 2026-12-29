@@ -289,6 +289,7 @@ impl ChatPopupView {
         view
     }
 
+    #[allow(dead_code)]
     pub fn hwnd(&self) -> Option<isize> {
         self.hwnd
     }

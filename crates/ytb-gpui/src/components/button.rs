@@ -99,6 +99,7 @@ pub fn button(
 ///
 /// フォーカス保持要素として `MouseButton::Left` / `Right` 双方の `on_mouse_down` で
 /// `cx.stop_propagation()` を呼び、ルートの外側クリック閉鎖ハンドラへの伝播を防ぐ。
+#[allow(dead_code)]
 pub fn button_focusable(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

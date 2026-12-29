@@ -17,19 +17,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub use ytb_core::workflow::queue::MAX_QUEUE_ITEMS;
 
 pub use pure::{
-    apply_invalidated_add_targets, apply_player_media_title_to_queue, arm_plan_for,
-    flush_deferred_playlist_persists, head_playing_after_remove, index_after_move,
-    index_after_remove, index_after_stop, invalidate_pending_queue_adds, is_fallback_title,
+    apply_invalidated_add_targets, apply_player_media_title_to_queue, is_fallback_title,
     is_pending_queue_add_current, next_rand_unit, persist_items_of, pop_valid_pending_queue_add,
-    queue_clear_gen_for, queue_end_outcome, reconcile_index, record_deferred_playlist_persist,
-    resolve_add_target, restored_index, restored_playlist_index, save_items_of,
-    should_emit_player_ended_toast, should_persist_playlist_queue, shuffle_tail,
+    queue_clear_gen_for, record_deferred_playlist_persist, should_emit_player_ended_toast,
+    should_persist_playlist_queue,
+};
+#[cfg(test)]
+pub use pure::{
+    arm_plan_for, head_playing_after_remove, index_after_move, index_after_remove,
+    index_after_stop, invalidate_pending_queue_adds, queue_end_outcome, reconcile_index,
+    resolve_add_target, restored_index, restored_playlist_index, shuffle_tail,
     smtc_nav_availability_for, smtc_step_target_index,
 };
+#[cfg(test)]
+pub use types::{ArmPlan, QueueEndOutcome, QueueLimitError};
 pub use types::{
-    ArmPlan, ArmTarget, LoopMode, PendingQueueAdd, PersistJob, PlaylistPersistOp, QueueEffects,
-    QueueEndOutcome, QueueEntry, QueueItemMeta, QueueKey, QueueLimitError, QueuePanelSideTab,
-    QueueState, QueueStepTarget, SavePlaylistInputState,
+    ArmTarget, LoopMode, PendingQueueAdd, PersistJob, PlaylistPersistOp, QueueEffects, QueueEntry,
+    QueueItemMeta, QueueKey, QueuePanelSideTab, QueueState, SavePlaylistInputState,
 };
 
 // =============================================================================
@@ -172,14 +176,17 @@ impl QueueStore {
         self.armed_seqs.get(&instance_id).copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn is_rearm_pending(&self, instance_id: u32) -> bool {
         self.rearm_pending.contains(&instance_id)
     }
 
+    #[cfg(test)]
     pub fn playlist_persist_gen(&self) -> u64 {
         self.playlist_persist_gen
     }
 
+    #[cfg(test)]
     pub fn is_playlist_import_suspended(&self) -> bool {
         self.playlist_import_suspended
     }

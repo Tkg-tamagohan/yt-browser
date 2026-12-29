@@ -48,6 +48,7 @@ pub enum ScrollTargetKey {
 /// オートスクロールの現在フェーズ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoScrollPhase {
+    #[cfg_attr(not(test), allow(dead_code))]
     Idle,
     HoldingMiddle,
     Toggled,
@@ -121,6 +122,7 @@ impl AutoScrollController {
         self.session.is_some()
     }
 
+    #[cfg(test)]
     pub fn phase(&self) -> AutoScrollPhase {
         self.session
             .as_ref()
@@ -135,6 +137,7 @@ impl AutoScrollController {
         self.session.as_ref().is_some_and(|s| s.target_key == key)
     }
 
+    #[cfg(test)]
     pub fn frame_scheduled(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.frame_scheduled)
     }
@@ -410,6 +413,7 @@ impl AutoScrollController {
     }
 
     /// 現行アクティブセッションに対する `step_frame`（主にテスト・直接駆動用）。
+    #[cfg(test)]
     pub fn step_frame(&mut self, now: Instant) -> AutoScrollTickOutcome {
         let Some(id) = self.session.as_ref().map(|s| s.session_id) else {
             return AutoScrollTickOutcome::Inactive;

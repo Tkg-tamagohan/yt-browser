@@ -89,6 +89,7 @@ impl ToastQueue {
     }
 
     /// 新しいトーストを追加し、割り当てた `id` を返す。
+    #[cfg(test)]
     pub fn push(&mut self, message: impl Into<SharedString>, kind: ToastKind) -> u64 {
         self.push_with_action(message, kind, None, None)
     }
@@ -158,10 +159,12 @@ impl ToastQueue {
         }
     }
 
+    #[cfg(test)]
     pub fn hovered_ids(&self) -> &HashSet<u64> {
         &self.hovered_ids
     }
 
+    #[cfg(test)]
     pub fn pending_expire_ids(&self) -> &HashSet<u64> {
         &self.pending_expire_ids
     }
@@ -303,6 +306,7 @@ impl Render for ToastOverlayView {
 }
 
 /// 画面右下に表示するトースト一覧オーバーレイを生成する。
+#[allow(dead_code)]
 pub fn toast_stack(
     items: &[ToastItem],
     theme: Theme,

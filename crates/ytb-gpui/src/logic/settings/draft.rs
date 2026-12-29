@@ -834,6 +834,7 @@ pub fn apply_committed_field(saved: &mut SettingsFormState, field: &CommittedFie
 }
 
 /// 同期書込コールバックに対する `onCommitted` 逐次保存実行結果（単体テスト・逐次コミット検証用）。
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsSaveExecution {
     pub committed_keys: Vec<&'static str>,
@@ -845,6 +846,7 @@ pub struct SettingsSaveExecution {
 
 /// 保存計画を 1 件ずつ実行し、書込成功直後にのみ `saved` を更新する。
 /// 途中で書込失敗した場合、失敗項目は `saved` へ反映せず未保存のまま残す。
+#[cfg(test)]
 pub fn execute_settings_save<F>(
     saved: &mut SettingsFormState,
     form: &SettingsFormState,

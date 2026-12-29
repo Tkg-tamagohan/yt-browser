@@ -9,10 +9,9 @@
 //! 直結するロック（例: `ReentrantDeviceLock::state`）には本ヘルパを適用せず、
 //! 意図的なフェイルストップを維持すること。
 
-use std::sync::{
-    Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-    WaitTimeoutResult,
-};
+use std::sync::{Condvar, Mutex, MutexGuard, TryLockError, WaitTimeoutResult};
+#[cfg(test)]
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 /// `Mutex` をロックし、汚染状態であっても保持中の値を回収して返す。
@@ -35,6 +34,7 @@ pub fn try_lock_or_recover<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 
 /// `RwLock` の読み取りロックを取得し、汚染状態であっても保持中の値を回収して返す。
+#[cfg(test)]
 #[inline]
 pub fn read_or_recover<T>(rwlock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     rwlock
@@ -43,6 +43,7 @@ pub fn read_or_recover<T>(rwlock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 }
 
 /// `RwLock` の書き込みロックを取得し、汚染状態であっても保持中の値を回収して返す。
+#[cfg(test)]
 #[inline]
 pub fn write_or_recover<T>(rwlock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     rwlock

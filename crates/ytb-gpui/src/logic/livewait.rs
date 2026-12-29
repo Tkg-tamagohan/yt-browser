@@ -9,6 +9,7 @@ use ytb_core::model::{LiveWait, LiveWaitAddOutcome};
 use crate::i18n::{t, t_fmt, Language};
 
 /// 同一動画が既に待機中か（重複抑止の表示側判定）。
+#[cfg(test)]
 pub fn is_waiting(waits: &[LiveWait], video_id: &str) -> bool {
     waits.iter().any(|w| w.video_id == video_id)
 }
