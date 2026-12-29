@@ -241,27 +241,25 @@ impl MpvPlayer {
             let video_id = self.video_id();
             let effective_po =
                 crate::mpv::effective_po_token_for_video(&video_id, params.po_token.as_deref());
-            let sync_cmds =
-                self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
+            let (sync_cmds, sync_js_deno) = self
+                .build_worker_ytdl_sync_commands_with_deno_snapshot(
+                    &params.ytdl_format,
+                    effective_po.as_deref(),
+                );
             if !sync_cmds.is_empty() {
                 if let Ok(sync_res) = ipc.command_batch(sync_cmds).await {
                     if sync_res.iter().all(Result::is_ok) {
-                        self.record_worker_ytdl_applied(
+                        self.record_worker_ytdl_applied_with_deno(
                             &params.ytdl_format,
                             effective_po.as_deref(),
+                            sync_js_deno,
                         );
                     }
                 }
             }
             if self.backend == PlayerBackend::YtbPlayer {
-                let fallback_key = PrefetchKey {
-                    video_id,
-                    // `sync_cmds` 失敗時も実際にワーカーへ適用済みの条件と一致させて誤登録を防ぐ。
-                    ytdl_format: lock(&self.applied_ytdl_format).clone(),
-                    po_token: lock(&self.applied_po_token).clone(),
-                    ytdlp_program: params.ytdlp_program,
-                    js_runtime_deno: params.js_runtime_deno,
-                };
+                // `sync_cmds` 失敗時も起動時 `ytdlp_path` を含むワーカー実適用条件と一致させる。
+                let fallback_key = self.applied_prefetch_key(video_id);
                 *lock(&self.pending_loadfile_key) =
                     Some((expected_load_gen, url.clone(), fallback_key));
             }
@@ -295,11 +293,24 @@ impl MpvPlayer {
             .unwrap_or_else(|| lock(&self.spawn_opts).js_runtime_deno.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn build_worker_ytdl_sync_commands(
         &self,
         effective_format: &str,
         effective_po_token: Option<&str>,
     ) -> Vec<Vec<serde_json::Value>> {
+        self.build_worker_ytdl_sync_commands_with_deno_snapshot(
+            effective_format,
+            effective_po_token,
+        )
+        .0
+    }
+
+    pub(super) fn build_worker_ytdl_sync_commands_with_deno_snapshot(
+        &self,
+        effective_format: &str,
+        effective_po_token: Option<&str>,
+    ) -> (Vec<Vec<serde_json::Value>>, Option<std::path::PathBuf>) {
         let mut cmds = Vec::new();
         if *lock(&self.applied_ytdl_format) != effective_format {
             cmds.push(vec![
@@ -336,7 +347,7 @@ impl MpvPlayer {
                 ]);
             }
         }
-        cmds
+        (cmds, effective_js_deno)
     }
 
     pub(super) fn record_worker_ytdl_applied(
@@ -344,12 +355,25 @@ impl MpvPlayer {
         effective_format: &str,
         effective_po_token: Option<&str>,
     ) {
+        let effective_js_deno = self.effective_js_runtime_deno();
+        self.record_worker_ytdl_applied_with_deno(
+            effective_format,
+            effective_po_token,
+            effective_js_deno,
+        );
+    }
+
+    pub(super) fn record_worker_ytdl_applied_with_deno(
+        &self,
+        effective_format: &str,
+        effective_po_token: Option<&str>,
+        effective_js_deno: Option<std::path::PathBuf>,
+    ) {
         *lock(&self.applied_ytdl_format) = effective_format.to_string();
         let normalized_po = effective_po_token
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let effective_js_deno = self.effective_js_runtime_deno();
         let effective_js_raw = crate::yt::js_runtime_raw_option(effective_js_deno.as_deref());
         let po_changed = {
             let mut applied_po = lock(&self.applied_po_token);
@@ -367,6 +391,7 @@ impl MpvPlayer {
             }
             changed
         };
+        *lock(&self.applied_js_runtime_deno) = effective_js_deno;
         if po_changed || js_changed {
             // `change-list ytdl-raw-options set/clr` で `verbose=` も上書き消去されるため
             // 次回の FR-95 リトライ診断で再付与できるようフラグを戻す。
@@ -425,6 +450,7 @@ impl MpvPlayer {
         video_id: &str,
         effective_format: &str,
         effective_po_token: Option<&str>,
+        effective_js_deno: Option<std::path::PathBuf>,
     ) -> Result<(), MpvError> {
         let results = match self
             .ipc
@@ -444,7 +470,11 @@ impl MpvPlayer {
         };
         if batch.sync_len > 0 && results.len() >= batch.sync_len {
             if results[..batch.sync_len].iter().all(Result::is_ok) {
-                self.record_worker_ytdl_applied(effective_format, effective_po_token);
+                self.record_worker_ytdl_applied_with_deno(
+                    effective_format,
+                    effective_po_token,
+                    effective_js_deno,
+                );
             } else if !is_manifest_load {
                 // 同期コマンド失敗時はワーカー側の実条件と pending キーが食い違うため還流を中止する。
                 self.clear_pending_loadfile_key();
@@ -636,8 +666,10 @@ impl MpvPlayer {
 
         // 再生途中の HTTP 403 ワーカー内再解決でも最新の画質式・PO Token が使われるよう
         // 差分があればロード前に同期コマンドを積む（未変更時は 0 件で往復増なし）。
-        let sync_cmds =
-            self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
+        let (sync_cmds, sync_js_deno) = self.build_worker_ytdl_sync_commands_with_deno_snapshot(
+            &params.ytdl_format,
+            effective_po.as_deref(),
+        );
 
         match self.backend {
             PlayerBackend::YtbPlayer => {
@@ -659,6 +691,7 @@ impl MpvPlayer {
                         video_id,
                         &params.ytdl_format,
                         effective_po.as_deref(),
+                        sync_js_deno,
                     )
                     .await?;
                 } else {
@@ -666,8 +699,9 @@ impl MpvPlayer {
                         video_id: video_id.to_string(),
                         ytdl_format: params.ytdl_format.clone(),
                         po_token: effective_po.clone(),
-                        ytdlp_program: params.ytdlp_program.clone(),
-                        js_runtime_deno: params.js_runtime_deno.clone(),
+                        // `ytdlp_path` は起動引数固定のため IPC 更新不可。常に実適用値を使う。
+                        ytdlp_program: lock(&self.applied_ytdlp_program).clone(),
+                        js_runtime_deno: sync_js_deno.clone(),
                     };
                     self.arm_load_with_prefetch_key(&url, options.clone(), Some(loadfile_key));
                     if let Some(started) = switch_started_at {
@@ -693,6 +727,7 @@ impl MpvPlayer {
                         video_id,
                         &params.ytdl_format,
                         effective_po.as_deref(),
+                        sync_js_deno,
                     )
                     .await?;
                 }

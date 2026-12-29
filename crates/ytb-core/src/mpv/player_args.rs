@@ -206,6 +206,15 @@ pub(super) fn format_ytdl_path_script_opt(path: &str) -> Option<String> {
     }
 }
 
+/// 起動引数 `--script-opts=ytdl_hook-ytdl_path=...` の受理可否に合わせて、
+/// ワーカープロセスへ実適用される `yt-dlp` 実行ファイル名を正規化する。
+pub(super) fn effective_ytdlp_program(ytdlp_path: Option<&str>) -> String {
+    ytdlp_path
+        .filter(|path| format_ytdl_path_script_opt(path).is_some())
+        .map(str::to_string)
+        .unwrap_or_else(|| "yt-dlp".to_string())
+}
+
 fn ytdl_raw_options_value(opts: &SpawnOptions) -> Option<String> {
     let po_token = super::effective_po_token_for_video(&opts.video_id, opts.po_token.as_deref());
     combine_ytdl_raw_options(po_token.as_deref(), opts.js_runtime_deno.as_deref())

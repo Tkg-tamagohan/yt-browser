@@ -5035,7 +5035,7 @@ async fn wave2a_load_error_evicts_pending_video_cache_and_clears_pending_key() {
         false,
     );
     let res = player2
-        .dispatch_ytb_player_batch_load(batch, false, false, "VID_FAIL003", "best", None)
+        .dispatch_ytb_player_batch_load(batch, false, false, "VID_FAIL003", "best", None, None)
         .await;
     assert!(res.is_err());
     assert!(player2
@@ -5044,4 +5044,210 @@ async fn wave2a_load_error_evicts_pending_video_cache_and_clears_pending_key() {
 
     player2.abort_pump().await;
     srv2.abort();
+}
+
+#[tokio::test]
+async fn wave2a_feedback_key_tracks_worker_applied_settings_after_db_change() {
+    use super::super::player_args::effective_ytdlp_program;
+
+    // 1. effective_ytdlp_program は format_ytdl_path_script_opt の受理可否と一致して正規化する
+    assert_eq!(effective_ytdlp_program(None), "yt-dlp");
+    assert_eq!(effective_ytdlp_program(Some("")), "yt-dlp");
+    assert_eq!(
+        effective_ytdlp_program(Some("C:\\bad\nytdlp.exe")),
+        "yt-dlp"
+    );
+    assert_eq!(
+        effective_ytdlp_program(Some(r#"C:\bad"quote\yt-dlp.exe"#)),
+        "yt-dlp"
+    );
+    assert_eq!(
+        effective_ytdlp_program(Some("/usr/local/bin/yt-dlp")),
+        "/usr/local/bin/yt-dlp"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let make_dummy_exec = |name: &str| {
+        let p = tmp.path().join(crate::yt::executable_file_name(name));
+        std::fs::write(&p, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+    let old_ytdlp = make_dummy_exec("ytdlp_old");
+    let new_ytdlp = make_dummy_exec("ytdlp_new");
+    let old_deno = make_dummy_exec("deno_old");
+    let new_deno = make_dummy_exec("deno_new");
+
+    let db = crate::db::Db::connect_in_memory().unwrap();
+    db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "1080p")
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+OLD")
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_YTDLP_PATH, &old_ytdlp.to_string_lossy())
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_DENO_PATH, &old_deno.to_string_lossy())
+        .unwrap();
+
+    let shared_cache = Arc::new(super::super::manifest_cache::ManifestCache::default());
+    let (ipc, ev_rx, _received, _push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        Some(ctx),
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let vid = "dQw4w9WgXcQ";
+    let src_url = format!("https://www.youtube.com/watch?v={vid}");
+    player.mutate_state(|st| {
+        st.video_id = vid.to_string();
+        ((), true)
+    });
+    *crate::util::lock(&player.applied_ytdl_format) = "1080p".to_string();
+    *crate::util::lock(&player.applied_po_token) = Some("web.gvs+OLD".to_string());
+    *crate::util::lock(&player.applied_ytdlp_program) = old_ytdlp.to_string_lossy().to_string();
+    *crate::util::lock(&player.applied_js_runtime_deno) = Some(old_deno.clone());
+    *crate::util::lock(&player.applied_js_runtime_raw) =
+        crate::yt::js_runtime_raw_option(Some(old_deno.as_path()));
+
+    // DB 上の po_token / ytdlp.path / deno.path を新値へ変更（ワーカーは旧条件のまま継続稼働）
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+NEW")
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_YTDLP_PATH, &new_ytdlp.to_string_lossy())
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_DENO_PATH, &new_deno.to_string_lossy())
+        .unwrap();
+
+    // 2. apply_global_quality (-> reload_with_quality) は ytdl-format のみ更新するため、
+    // 還流キーは旧 po_token / ytdlp / deno を維持する
+    player
+        .apply_global_quality("720p")
+        .await
+        .expect("apply_global_quality 成功");
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ev_720 = json!({
+        "source_url": src_url,
+        "format_expression": "720p",
+        "manifest": {
+            "video": {
+                "url": format!("https://rr1---sn-test.googlevideo.com/v?expire={}", now_unix + 3600),
+                "ext": "mp4",
+                "protocol": "https",
+                "codec": "avc1"
+            },
+            "duration_seconds": 120.0,
+            "raw_is_live": false,
+            "raw_live_status": "not_live",
+            "subtitles": [],
+            "title": "Reload VOD",
+            "source_url": src_url
+        }
+    });
+    assert!(player.record_resolved_manifest_event(&ev_720));
+
+    let old_applied_key_720 = super::PrefetchKey {
+        video_id: vid.to_string(),
+        ytdl_format: "720p".to_string(),
+        po_token: Some("web.gvs+OLD".to_string()),
+        ytdlp_program: old_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(old_deno.clone()),
+    };
+    let stale_db_key_720 = super::PrefetchKey {
+        video_id: vid.to_string(),
+        ytdl_format: "720p".to_string(),
+        po_token: Some("web.gvs+NEW".to_string()),
+        ytdlp_program: new_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(new_deno.clone()),
+    };
+    assert!(
+        shared_cache
+            .get_at(&old_applied_key_720, std::time::Instant::now())
+            .is_some(),
+        "reload_with_quality の還流はワーカー実適用キーへ登録されること"
+    );
+    assert!(
+        shared_cache
+            .get_at(&stale_db_key_720, std::time::Instant::now())
+            .is_none(),
+        "未適用の新 DB 条件キーへ誤登録されないこと"
+    );
+
+    // 3. switch_video (load_video_inner) で sync_cmds が成功すると po_token / deno は新値へ追従するが、
+    // IPC 更新不可の ytdlp_program は起動時の旧値を維持する
+    let vid2 = "M7lc1UVf-VE";
+    let src_url2 = format!("https://www.youtube.com/watch?v={vid2}");
+    player
+        .switch_video(vid2, 0.0)
+        .await
+        .expect("switch_video 成功");
+    let ev_vid2 = json!({
+        "source_url": src_url2,
+        "format_expression": "1080p",
+        "manifest": {
+            "video": {
+                "url": format!("https://rr1---sn-test.googlevideo.com/v2?expire={}", now_unix + 3600),
+                "ext": "mp4",
+                "protocol": "https",
+                "codec": "avc1"
+            },
+            "duration_seconds": 120.0,
+            "raw_is_live": false,
+            "raw_live_status": "not_live",
+            "subtitles": [],
+            "title": "Switch VOD",
+            "source_url": src_url2
+        }
+    });
+    assert!(player.record_resolved_manifest_event(&ev_vid2));
+
+    let expected_switch_key = super::PrefetchKey {
+        video_id: vid2.to_string(),
+        ytdl_format: "1080p".to_string(),
+        po_token: Some("web.gvs+NEW".to_string()),
+        ytdlp_program: old_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(new_deno.clone()),
+    };
+    let wrong_ytdlp_switch_key = super::PrefetchKey {
+        video_id: vid2.to_string(),
+        ytdl_format: "1080p".to_string(),
+        po_token: Some("web.gvs+NEW".to_string()),
+        ytdlp_program: new_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(new_deno),
+    };
+    assert!(
+        shared_cache
+            .get_at(&expected_switch_key, std::time::Instant::now())
+            .is_some(),
+        "switch_video の還流は実適用 ytdlp + 同期済み po_token / deno キーへ登録されること"
+    );
+    assert!(
+        shared_cache
+            .get_at(&wrong_ytdlp_switch_key, std::time::Instant::now())
+            .is_none(),
+        "IPC 更新不可の未適用 ytdlp_program で誤登録されないこと"
+    );
+    assert_eq!(
+        player.prefetch.resolve_ytdlp_path_sync().flatten(),
+        Some(new_ytdlp.to_string_lossy().to_string()),
+        "respawn 用の resolve_ytdlp_path_sync は新 DB 値を返すこと"
+    );
+
+    player.abort_pump().await;
+    srv.abort();
 }

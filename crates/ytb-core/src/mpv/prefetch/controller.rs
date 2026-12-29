@@ -167,6 +167,14 @@ impl PrefetchController {
             .map(|ctx| ctx.ytdlp_resolver.js_runtime_deno_sync(&ctx.db))
     }
 
+    /// 実行時コンテキストから yt-dlp 実行ファイルパスを同期解決する。
+    /// コンテキスト未接続の経路（`None`）と、解決結果が未検出（`Some(None)`）を区別する。
+    pub(crate) fn resolve_ytdlp_path_sync(&self) -> Option<Option<String>> {
+        self.ctx
+            .as_ref()
+            .map(|ctx| ctx.ytdlp_resolver.resolve_sync(&ctx.db))
+    }
+
     pub(crate) fn resolve_effective_params(
         &self,
         explicit_format: Option<&str>,
