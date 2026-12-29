@@ -19,18 +19,20 @@ use crate::mpv::prefetch::{
 use crate::mpv::spawn::{ipc_endpoint, launch, loadfile_replace};
 use crate::mpv::terminal::TerminalTracker;
 #[cfg(test)]
-use crate::mpv::{IpcClient, IpcEvent, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT};
+use crate::mpv::IpcEvent;
+#[cfg(any(test, feature = "test-support"))]
+use crate::mpv::{IpcClient, DEFAULT_PIP_GEOMETRY, DEFAULT_YTDL_FORMAT};
 use crate::mpv::{IpcError, MpvError, PlayerBackend};
 use crate::ports::EventSink;
 use crate::util::lock;
 use serde_json::json;
 use std::path::Path;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use tokio::sync::mpsc;
 use tokio::sync::{broadcast, watch, RwLock};
 
@@ -536,7 +538,7 @@ impl MpvPlayer {
     }
 
     /// テスト用: チャットリプレイ同期テスト向けの軽量 `MpvPlayer` を構築する。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn new_for_replay_test(
         instance_id: u32,
         video_id: &str,

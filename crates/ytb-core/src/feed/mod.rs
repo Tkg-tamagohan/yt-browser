@@ -420,6 +420,8 @@ pub struct FeedPoller {
     test_wake_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     test_poll_count: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    test_wake_twitch_count: std::sync::atomic::AtomicUsize,
 }
 
 /// shorts 判定 1 件あたりの上限時間。
@@ -470,6 +472,8 @@ impl FeedPoller {
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            test_wake_twitch_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -505,6 +509,7 @@ impl FeedPoller {
             test_fail_channel_get: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+            test_wake_twitch_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -576,7 +581,16 @@ impl FeedPoller {
         let mut tw = lock(&self.twitch_sched);
         tw.next_streams_at = None;
         tw.backoff_until = None;
+        #[cfg(any(test, feature = "test-support"))]
+        self.test_wake_twitch_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.wake.notify_one();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_wake_twitch_count(&self) -> usize {
+        self.test_wake_twitch_count
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// 初回購読等で `/videos` を取得済みの Twitch チャンネルの VOD 次回予定を設定し、直後の重複取得を抑止する。
@@ -1569,6 +1583,7 @@ mod w2a_feed_tests {
             test_fail_channel_get: std::sync::atomic::AtomicBool::new(false),
             test_wake_count: std::sync::atomic::AtomicUsize::new(0),
             test_poll_count: std::sync::atomic::AtomicUsize::new(0),
+            test_wake_twitch_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 

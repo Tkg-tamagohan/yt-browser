@@ -23,6 +23,8 @@ mod scroll;
 mod search;
 mod settings;
 mod settings_mgmt;
+#[cfg(test)]
+mod tests_integration;
 mod updater;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

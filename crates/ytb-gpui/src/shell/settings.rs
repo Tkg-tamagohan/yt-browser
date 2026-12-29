@@ -1352,7 +1352,7 @@ impl ShellView {
         .detach();
     }
 
-    fn settings_twitch_import_follows(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn settings_twitch_import_follows(&mut self, cx: &mut Context<Self>) {
         if !can_edit_or_save_settings(
             self.settings.initialized,
             self.settings.loading,
