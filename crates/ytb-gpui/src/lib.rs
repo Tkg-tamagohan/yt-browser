@@ -71,6 +71,8 @@ const PANIC_LOG_ROTATED_FILE_NAME: &str = "yt-browser-panic.log.1";
 const PANIC_LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// パニックメッセージ 1 件の最大バイト数（巨大ペイロードによるログ肥大防止）。
 const MAX_PANIC_MSG_BYTES: usize = 4096;
+/// 切り詰め境界を跨ぐ秘匿値（`AIza` + 35 文字・`"key":` 等）を検出するための先読み幅。
+const PANIC_LOOKAHEAD_BYTES: usize = 256;
 
 /// パニックログのローテーション競合を避ける非ブロッキングフラグ。
 static PANIC_LOG_ROTATING: std::sync::atomic::AtomicBool =
@@ -161,7 +163,87 @@ fn scan_quoted_end(bytes: &[u8], start: usize, quote: u8) -> usize {
     i.min(bytes.len())
 }
 
-/// `key=` / `key:` / `"key":`（区切り前後の水平空白許容）に一致すれば `(一致キー, 値開始位置)` を返す。
+/// Rust `fmt::Debug` でエスケープされた引用符付き値（`\"...\"` / `\'...\'`）の終端を返す。
+///
+/// 連続する `\` の個数が `4k + 1` の閉じ引用符は `\` の位置を、`2m` の外枠閉じ引用符は引用符の位置を返し、
+/// `4k + 3` の値内部エスケープ引用符はスキップして走査を継続する。
+fn scan_escaped_quoted_end(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\\' {
+            let mut bs = 0usize;
+            while bytes.get(i.saturating_add(bs)) == Some(&b'\\') {
+                bs += 1;
+            }
+            let after_bs = i.saturating_add(bs);
+            if bytes.get(after_bs) == Some(&quote) {
+                if bs % 2 == 0 {
+                    return after_bs;
+                }
+                if bs % 4 == 1 {
+                    return after_bs - 1;
+                }
+                i = after_bs + 1;
+                continue;
+            }
+            i = after_bs;
+            continue;
+        }
+        if b == quote {
+            break;
+        }
+        i += 1;
+    }
+    i.min(bytes.len())
+}
+
+fn is_escaped_quote_at(bytes: &[u8], pos: usize) -> Option<u8> {
+    if bytes.get(pos) != Some(&b'\\') {
+        return None;
+    }
+    match bytes.get(pos.saturating_add(1)) {
+        Some(&q @ (b'"' | b'\'')) => Some(q),
+        _ => None,
+    }
+}
+
+fn match_key_at<'a>(
+    bytes: &[u8],
+    key_start: usize,
+    keys: &[&'a [u8]],
+    quote: Option<u8>,
+    escaped_quote: bool,
+) -> Option<(&'a [u8], usize)> {
+    for &key in keys {
+        if !matches_ascii_prefix_ci(bytes, key_start, key) {
+            continue;
+        }
+        let mut j = key_start + key.len();
+        if let Some(q) = quote {
+            if escaped_quote {
+                if bytes.get(j) != Some(&b'\\') || bytes.get(j.saturating_add(1)) != Some(&q) {
+                    continue;
+                }
+                j += 2;
+            } else {
+                if bytes.get(j) != Some(&q) {
+                    continue;
+                }
+                j += 1;
+            }
+        }
+        j = skip_hws(bytes, j);
+        if !matches!(bytes.get(j), Some(b':' | b'=')) {
+            continue;
+        }
+        j = skip_hws(bytes, j + 1);
+        return Some((key, j));
+    }
+    None
+}
+
+/// `key=` / `key:` / `"key":` / `\"key\":` / `"ns.key":`（区切り前後の水平空白許容）に
+/// 一致すれば `(一致キー, 値開始位置)` を返す。
 fn match_delimited_key<'a>(
     bytes: &[u8],
     i: usize,
@@ -170,31 +252,46 @@ fn match_delimited_key<'a>(
     allow_unquoted: bool,
 ) -> Option<(&'a [u8], usize)> {
     let at_word_start = prev.is_none_or(|b| !is_ascii_ident_byte(b));
-    let quote = match bytes.get(i) {
-        Some(&q @ (b'"' | b'\'')) if prev != Some(b'\\') => Some(q),
-        _ => None,
+    let (quote, escaped_quote) = if prev != Some(b'\\') {
+        if let Some(q) = is_escaped_quote_at(bytes, i) {
+            (Some(q), true)
+        } else if let Some(&q @ (b'"' | b'\'')) = bytes.get(i) {
+            (Some(q), false)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
     };
     if quote.is_none() && (!allow_unquoted || !at_word_start) {
         return None;
     }
-    let key_start = i + usize::from(quote.is_some());
-    for &key in keys {
-        if !matches_ascii_prefix_ci(bytes, key_start, key) {
-            continue;
-        }
-        let mut j = key_start + key.len();
-        if let Some(q) = quote {
-            if bytes.get(j) != Some(&q) {
-                continue;
+    let quote_len = match (quote, escaped_quote) {
+        (Some(_), true) => 2,
+        (Some(_), false) => 1,
+        (None, _) => 0,
+    };
+    let mut key_start = i + quote_len;
+    if let Some(matched) = match_key_at(bytes, key_start, keys, quote, escaped_quote) {
+        return Some(matched);
+    }
+    if quote.is_some() {
+        while let Some(&b) = bytes.get(key_start) {
+            if !is_ascii_ident_byte(b) {
+                break;
             }
-            j += 1;
+            let mut seg_end = key_start + 1;
+            while bytes.get(seg_end).is_some_and(|&c| is_ascii_ident_byte(c)) {
+                seg_end += 1;
+            }
+            if bytes.get(seg_end) != Some(&b'.') {
+                break;
+            }
+            key_start = seg_end + 1;
+            if let Some(matched) = match_key_at(bytes, key_start, keys, quote, escaped_quote) {
+                return Some(matched);
+            }
         }
-        j = skip_hws(bytes, j);
-        if !matches!(bytes.get(j), Some(b':' | b'=')) {
-            continue;
-        }
-        j = skip_hws(bytes, j + 1);
-        return Some((key, j));
     }
     None
 }
@@ -250,6 +347,30 @@ fn redact_single_value(
         push_str_slice(out, input, i, i + 4);
         return i + 4;
     }
+    redact_single_value_inner(input, bytes, i, out, opts, in_some)
+}
+
+fn redact_single_value_inner(
+    input: &str,
+    bytes: &[u8],
+    mut i: usize,
+    out: &mut String,
+    opts: ValueScanOptions,
+    in_some: bool,
+) -> usize {
+    if let Some(q) = is_escaped_quote_at(bytes, i) {
+        push_str_slice(out, input, i, i + 2);
+        let val_start = i + 2;
+        let end = scan_escaped_quoted_end(bytes, val_start, q);
+        if end > val_start {
+            out.push_str("***");
+        }
+        if bytes.get(end) == Some(&b'\\') && bytes.get(end.saturating_add(1)) == Some(&q) {
+            push_str_slice(out, input, end, end + 2);
+            return end + 2;
+        }
+        return end;
+    }
 
     if let Some(&q @ (b'"' | b'\'')) = bytes.get(i) {
         push_str_slice(out, input, i, i + 1);
@@ -269,6 +390,7 @@ fn redact_single_value(
     while let Some(&b) = bytes.get(i) {
         if (opts.stop_on_ws && b.is_ascii_whitespace())
             || matches!(b, b'\r' | b'\n' | b'"' | b'\'' | b',' | b'}' | b']' | b'>')
+            || (b == b'\\' && matches!(bytes.get(i.saturating_add(1)), Some(b'"' | b'\'')))
             || (opts.stop_on_semicolon && b == b';')
             || (opts.stop_on_amp && b == b'&')
             || ((opts.stop_on_rparen || in_some) && b == b')')
@@ -283,7 +405,7 @@ fn redact_single_value(
     i
 }
 
-fn redact_authorization_value(input: &str, bytes: &[u8], i: usize, out: &mut String) -> usize {
+fn redact_authorization_value(input: &str, bytes: &[u8], mut i: usize, out: &mut String) -> usize {
     const SINGLE_TOKEN_SCHEMES: &[&[u8]] = &[
         b"bearer",
         b"basic",
@@ -297,14 +419,24 @@ fn redact_authorization_value(input: &str, bytes: &[u8], i: usize, out: &mut Str
     const PARAM_SCHEMES: &[&[u8]] = &[b"digest", b"oauth", b"aws4-hmac-sha256"];
     const SAPISID_SCHEMES: &[&[u8]] = &[b"sapisid1phash", b"sapisid3phash", b"sapisidhash"];
 
-    if matches!(bytes.get(i), Some(b'"' | b'\''))
-        || bytes.get(i..i.saturating_add(5)) == Some(b"Some(")
-        || (bytes.get(i..i.saturating_add(4)) == Some(b"None")
-            && !bytes
-                .get(i.saturating_add(4))
-                .is_some_and(|&b| is_ascii_ident_byte(b)))
+    let mut in_some = false;
+    if bytes.get(i..i.saturating_add(5)) == Some(b"Some(") {
+        push_str_slice(out, input, i, i + 5);
+        let ws_end = skip_hws(bytes, i + 5);
+        push_str_slice(out, input, i + 5, ws_end);
+        i = ws_end;
+        in_some = true;
+    } else if bytes.get(i..i.saturating_add(4)) == Some(b"None")
+        && !bytes
+            .get(i.saturating_add(4))
+            .is_some_and(|&b| is_ascii_ident_byte(b))
     {
-        return redact_single_value(input, bytes, i, out, ValueScanOptions::TOKEN);
+        push_str_slice(out, input, i, i + 4);
+        return i + 4;
+    }
+
+    if matches!(bytes.get(i), Some(b'"' | b'\'')) || is_escaped_quote_at(bytes, i).is_some() {
+        return redact_single_value_inner(input, bytes, i, out, ValueScanOptions::TOKEN, in_some);
     }
 
     for &scheme in SINGLE_TOKEN_SCHEMES {
@@ -313,7 +445,14 @@ fn redact_authorization_value(input: &str, bytes: &[u8], i: usize, out: &mut Str
             if bytes.get(after_scheme).is_some_and(|&b| is_hws(b)) {
                 let val_start = skip_hws(bytes, after_scheme);
                 push_str_slice(out, input, i, val_start);
-                return redact_single_value(input, bytes, val_start, out, ValueScanOptions::TOKEN);
+                return redact_single_value_inner(
+                    input,
+                    bytes,
+                    val_start,
+                    out,
+                    ValueScanOptions::TOKEN,
+                    in_some,
+                );
             }
         }
     }
@@ -326,7 +465,7 @@ fn redact_authorization_value(input: &str, bytes: &[u8], i: usize, out: &mut Str
                 push_str_slice(out, input, i, val_start);
                 let mut j = val_start;
                 while let Some(&b) = bytes.get(j) {
-                    if matches!(b, b';' | b'}' | b']' | b'\r' | b'\n') {
+                    if matches!(b, b';' | b'}' | b']' | b'\r' | b'\n') || (in_some && b == b')') {
                         break;
                     }
                     j += 1;
@@ -363,12 +502,13 @@ fn redact_authorization_value(input: &str, bytes: &[u8], i: usize, out: &mut Str
         }
     }
 
-    redact_single_value(input, bytes, i, out, ValueScanOptions::TOKEN)
+    redact_single_value_inner(input, bytes, i, out, ValueScanOptions::TOKEN, in_some)
 }
 
 /// パニックフック内でも安全（ロックフリー・正規表現不使用・O(n)）に秘匿値を伏せ字化する。
 /// 対象キー名は `ytb-core::diag` の `SECRET_NAMES` と整合させる。
-fn redact_panic_secrets(input: &str) -> String {
+/// `emit_limit` 未満で開始した秘匿値のみを走査対象とし、`input` の末尾は先読み窓として使用する。
+fn redact_panic_secrets_bounded(input: &str, emit_limit: usize) -> String {
     const HEADER_KEYS: &[&[u8]] = &[
         b"authorization",
         b"set-cookie",
@@ -436,10 +576,11 @@ fn redact_panic_secrets(input: &str) -> String {
     ];
 
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let scan_end = emit_limit.min(bytes.len());
+    let mut out = String::with_capacity(scan_end);
     let mut i = 0;
 
-    while i < bytes.len() {
+    while i < scan_end {
         let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
         let at_word_start = prev.is_none_or(|b| !is_ascii_ident_byte(b));
 
@@ -525,19 +666,25 @@ fn redact_panic_secrets(input: &str) -> String {
     out
 }
 
-/// パニックメッセージから改行を除去してサイズ上限で打ち切り、代表的な秘匿値を伏せ字化する。
+/// パニックメッセージへ先に秘匿値伏せ字化（改行保持・先読み窓付き）を適用し、
+/// その後で改行除去とサイズ上限切り詰めを行う。
 fn sanitize_panic_message(raw: &str) -> String {
-    let mut normalized = String::with_capacity(raw.len().min(MAX_PANIC_MSG_BYTES + 16));
-    let mut truncated = false;
-    for ch in raw.chars() {
+    let emit_limit = raw.floor_char_boundary(MAX_PANIC_MSG_BYTES);
+    let window_end = raw.floor_char_boundary(emit_limit.saturating_add(PANIC_LOOKAHEAD_BYTES));
+    let Some(window) = raw.get(..window_end) else {
+        return String::new();
+    };
+    let redacted = redact_panic_secrets_bounded(window, emit_limit);
+    let mut out = String::with_capacity(redacted.len().min(MAX_PANIC_MSG_BYTES + 16));
+    let mut truncated = raw.len() > emit_limit;
+    for ch in redacted.chars() {
         let ch = if ch == '\r' || ch == '\n' { ' ' } else { ch };
-        if normalized.len().saturating_add(ch.len_utf8()) > MAX_PANIC_MSG_BYTES {
+        if out.len().saturating_add(ch.len_utf8()) > MAX_PANIC_MSG_BYTES {
             truncated = true;
             break;
         }
-        normalized.push(ch);
+        out.push(ch);
     }
-    let mut out = redact_panic_secrets(&normalized);
     if truncated {
         out.push_str("...(truncated)");
     }
@@ -2068,6 +2215,107 @@ mod tests {
         assert!(adv_line.contains("v=keep_v"), "{adv_line}");
         assert!(adv_line.contains("while loading"), "{adv_line}");
         assert!(adv_line.contains("key=Enter"), "{adv_line}");
+
+        // Debug エスケープ引用符 JSON（値内部 `\\\"` および末尾 `\\\\\"` を含む）、
+        // ドット区切り設定キー（`"twitch.access_token"` 等）、非引用 `Some(Bearer ...)` / `Some(Digest ...)`
+        let dbg_tok = format!("{}{}", "dbg_at_", "9911");
+        let dbg_ref = format!("{}{}", "dbg_rt_", "8822");
+        let dbg_sig = format!("{}{}", "dbg_sg_", "7733");
+        let dbg_sec_head = format!("{}{}", "dbg_sh_", "6644");
+        let dbg_sec_tail = format!("{}{}", "dbg_st_", "5566");
+        let dbg_end_bs = format!("{}{}", "dbg_bs_", "4477");
+        let dbg_xg = format!("{}{}", "dbg_xg_", "3388");
+        let dot_tw_tok = format!("{}{}", "dot_tw_", "2299");
+        let dot_po_tok = format!("{}{}", "dot_po_", "1100");
+        let dot_api_key = format!("{}{}", "dot_yt_", "0011");
+        let dot_cid = format!("{}{}", "dot_ci_", "1234");
+        let some_bearer = format!("{}{}", "sb_tok_", "5678");
+        let some_digest = format!("{}{}", "sd_tok_", "9012");
+        let dbg_raw = format!(
+            concat!(
+                r#"Err("HTTP 400: {{\"access_token\":\"{dbg_tok}\",\"refresh_token\":\"{dbg_ref}\","#,
+                r#"\"client_secret\":\"{dbg_sec_head}\\\"{dbg_sec_tail}\",\"secret\":\"{dbg_end_bs}\\\\\","#,
+                r#"\"sig\":\"{dbg_sig}\",\"x-goog-api-key\": \"{dbg_xg}\"}}") "#,
+                r#"{{"twitch.access_token": "{dot_tw_tok}", "ytdlp.po_token": "{dot_po_tok}", "#,
+                r#""youtube.api_key": "{dot_api_key}", "twitch.client_id": "{dot_cid}"}} "#,
+                r#"Authorization: Some(Bearer {some_bearer}) Authorization: Some(Digest username="{some_digest}") "#,
+                r#"keep_after_debug=ok"#
+            ),
+            dbg_tok = dbg_tok,
+            dbg_ref = dbg_ref,
+            dbg_sec_head = dbg_sec_head,
+            dbg_sec_tail = dbg_sec_tail,
+            dbg_end_bs = dbg_end_bs,
+            dbg_sig = dbg_sig,
+            dbg_xg = dbg_xg,
+            dot_tw_tok = dot_tw_tok,
+            dot_po_tok = dot_po_tok,
+            dot_api_key = dot_api_key,
+            dot_cid = dot_cid,
+            some_bearer = some_bearer,
+            some_digest = some_digest,
+        );
+        let dbg_line = format_panic_log_line(ts, "main", None, &dbg_raw);
+        for leaked in [
+            dbg_tok.as_str(),
+            dbg_ref.as_str(),
+            dbg_sec_head.as_str(),
+            dbg_sec_tail.as_str(),
+            dbg_end_bs.as_str(),
+            dbg_sig.as_str(),
+            dbg_xg.as_str(),
+            dot_tw_tok.as_str(),
+            dot_po_tok.as_str(),
+            dot_api_key.as_str(),
+            dot_cid.as_str(),
+            some_bearer.as_str(),
+            some_digest.as_str(),
+        ] {
+            assert!(!dbg_line.contains(leaked), "leaked {leaked}: {dbg_line}");
+        }
+        assert!(
+            dbg_line.contains("Authorization: Some(Bearer ***)"),
+            "{dbg_line}"
+        );
+        assert!(
+            dbg_line.contains("Authorization: Some(Digest ***)"),
+            "{dbg_line}"
+        );
+        assert!(dbg_line.contains("keep_after_debug=ok"), "{dbg_line}");
+
+        // 4096 バイト境界を跨ぐ Google API キー（AIza + 35 文字）が先読みで完全伏せ字化されること
+        let boundary_key = format!("{}{}", "AIzaSyB", "01234567890123456789012345678901");
+        let boundary_prefix = "p".repeat(MAX_PANIC_MSG_BYTES - 10);
+        let boundary_msg = format!("{boundary_prefix} {boundary_key} tail");
+        let boundary_sanitized = sanitize_panic_message(&boundary_msg);
+        assert!(
+            !boundary_sanitized.contains("AIza"),
+            "boundary key leaked: {boundary_sanitized}"
+        );
+        assert!(
+            boundary_sanitized.ends_with("...(truncated)"),
+            "{boundary_sanitized}"
+        );
+
+        // 改行前の Cookie / Digest / SAPISIDHASH のみ伏せ字化され、改行以降の後続行が保持されること
+        let ml_cookie = format!("{}{}", "ml_sid_", "123");
+        let ml_digest = format!("{}{}", "ml_dig_", "456");
+        let ml_sapi = format!("{}{}", "ml_sap_", "789");
+        let multiline_msg = format!(
+            "Cookie: SID={ml_cookie}; SAPISID=keep_drop\nnext_after_cookie\nAuthorization: Digest realm=\"r\", response=\"{ml_digest}\"\nnext_after_digest\nAuthorization: SAPISIDHASH {ml_sapi}\nnext_after_sapi"
+        );
+        let ml_line = format_panic_log_line(ts, "main", None, &multiline_msg);
+        for leaked in [
+            ml_cookie.as_str(),
+            "keep_drop",
+            ml_digest.as_str(),
+            ml_sapi.as_str(),
+        ] {
+            assert!(!ml_line.contains(leaked), "leaked {leaked}: {ml_line}");
+        }
+        assert!(ml_line.contains("next_after_cookie"), "{ml_line}");
+        assert!(ml_line.contains("next_after_digest"), "{ml_line}");
+        assert!(ml_line.contains("next_after_sapi"), "{ml_line}");
     }
 
     /// PANIC-02: パニックログ書き出しが正常追記・サイズ上限超過時のローテーションを行う。

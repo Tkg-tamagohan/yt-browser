@@ -201,6 +201,7 @@ const SECRET_SETTING_KEYS: &[&str] = &["twitch.user_id", "twitch.user_login"];
 ///    `/Users/<名>`）のユーザー名を `***` に置き換える
 struct MaskRegexes {
     re_query: Regex,
+    re_json_escaped: Regex,
     re_json: Regex,
     re_auth_params_header: Regex,
     re_auth_sapisid_header: Regex,
@@ -229,10 +230,15 @@ fn mask_regexes() -> &'static MaskRegexes {
                 r#"(?i)([?&](?:{names})=)[^&\s"')>\]]+"#
             ))
             .expect("re_query"),
-            // `"name": "value"` / `"name": value` の value 部（JSON 片想定。
-            // エスケープ込みの文字列は `"..."` の最短一致で粗く潰す）
+            // Rust `fmt::Debug` でエスケープされた JSON 片（`\"name\": \"value\"` / `\"ns.name\": \"value\"`）。
+            // `\\{4}` を先に消費して `4k + 3` 個の `\` + `"` を値内エスケープ引用符として飛ばし、`4k + 1` 個を閉じ引用符とみなす。
+            re_json_escaped: Regex::new(&format!(
+                r#"(?i)(\\"(?:[a-z0-9_-]+\.)*(?:{names})\\"\s*[:=]\s*)(\\"(?:[^"\\]|\\{{4}}|\\{{3}}"|\\{{2}}|\\[^"\\])*\\"|[^,\\}}\]\s"]+)"#
+            ))
+            .expect("re_json_escaped"),
+            // `"name": "value"` / `"ns.name": "value"` の value 部（JSON 片・ドット区切り設定キー想定）。
             re_json: Regex::new(&format!(
-                r#"(?i)("(?:{names})"\s*:\s*)("([^"\\]|\\.)*"|[^,\}}\]\s]+)"#
+                r#"(?i)("(?:[a-z0-9_-]+\.)*(?:{names})"\s*:\s*)("([^"\\]|\\.)*"|[^,\}}\]\s]+)"#
             ))
             .expect("re_json"),
             // `Authorization: Digest ...` / `OAuth ...` / `AWS4-HMAC-SHA256 ...` のカンマ区切り認証パラメータ列
@@ -402,7 +408,10 @@ impl Masker {
         if let Cow::Owned(next) = re.re_query.replace_all(&out, "${1}***") {
             out = Cow::Owned(next);
         }
-        // 3. JSON 値の秘匿名
+        // 3. JSON 値の秘匿名（Debug エスケープ JSON 片を先に処理）
+        if let Cow::Owned(next) = re.re_json_escaped.replace_all(&out, r#"${1}\"***\""#) {
+            out = Cow::Owned(next);
+        }
         if let Cow::Owned(next) = re.re_json.replace_all(&out, "${1}\"***\"") {
             out = Cow::Owned(next);
         }
@@ -1430,5 +1439,57 @@ mod tests {
         assert!(names.contains(&"yt-browser-panic.log.1"));
         assert!(!names.contains(&"yt-browser.log.2026-12-00"));
         assert!(!names.contains(&"yt-browser.log.2026-12-01"));
+    }
+
+    /// DB-DG-15: `Masker::mask` が Debug エスケープ引用符 JSON（内部 `\\\"`・末尾 `\\\\\"` を含む）と
+    /// ドット区切り機微設定キー（`"twitch.access_token"` 等）を伏せ字化する。
+    #[test]
+    fn masker_redacts_debug_escaped_json_and_dotted_setting_keys() {
+        let masker = Masker::new(&[]);
+        let dbg_tok = format!("{}{}", "dmask_at_", "1122");
+        let dbg_ref = format!("{}{}", "dmask_rt_", "3344");
+        let dbg_sec_a = format!("{}{}", "dmask_sa_", "5566");
+        let dbg_sec_b = format!("{}{}", "dmask_sb_", "7788");
+        let dbg_bs = format!("{}{}", "dmask_bs_", "9900");
+        let dbg_sig = format!("{}{}", "dmask_sg_", "2468");
+        let dbg_xg = format!("{}{}", "dmask_xg_", "1357");
+        let dot_tw = format!("{}{}", "dmask_tw_", "8642");
+        let dot_po = format!("{}{}", "dmask_po_", "7531");
+        let dot_yt = format!("{}{}", "dmask_yt_", "6420");
+        let input = format!(
+            concat!(
+                r#"Err("HTTP 400: {{\"access_token\":\"{dbg_tok}\",\"refresh_token\":\"{dbg_ref}\","#,
+                r#"\"client_secret\":\"{dbg_sec_a}\\\"{dbg_sec_b}\",\"secret\":\"{dbg_bs}\\\\\","#,
+                r#"\"sig\":\"{dbg_sig}\",\"x-goog-api-key\": \"{dbg_xg}\"}}") "#,
+                r#"{{"twitch.access_token": "{dot_tw}", "ytdlp.po_token": "{dot_po}", "#,
+                r#""youtube.api_key": "{dot_yt}", "ui.theme": "dark"}}"#
+            ),
+            dbg_tok = dbg_tok,
+            dbg_ref = dbg_ref,
+            dbg_sec_a = dbg_sec_a,
+            dbg_sec_b = dbg_sec_b,
+            dbg_bs = dbg_bs,
+            dbg_sig = dbg_sig,
+            dbg_xg = dbg_xg,
+            dot_tw = dot_tw,
+            dot_po = dot_po,
+            dot_yt = dot_yt,
+        );
+        let masked = masker.mask(&input);
+        for leaked in [
+            dbg_tok.as_str(),
+            dbg_ref.as_str(),
+            dbg_sec_a.as_str(),
+            dbg_sec_b.as_str(),
+            dbg_bs.as_str(),
+            dbg_sig.as_str(),
+            dbg_xg.as_str(),
+            dot_tw.as_str(),
+            dot_po.as_str(),
+            dot_yt.as_str(),
+        ] {
+            assert!(!masked.contains(leaked), "leaked {leaked}: {masked}");
+        }
+        assert!(masked.contains(r#""ui.theme": "dark""#), "{masked}");
     }
 }
