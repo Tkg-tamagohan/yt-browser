@@ -1426,6 +1426,70 @@ fn d3d12_share_11_free_indices_fifo_order() {
         .expect("follow-up copies completed");
 }
 
+#[test]
+fn d3d12_share_14_fence_timeout_diag_captures_caller_fences_and_removed_reason() {
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, D3D12_FENCE_FLAG_NONE};
+
+    let renderer = GpuYuvRenderer::new_headless().expect("headless renderer");
+    let shared_ctx = renderer.shared_device_context();
+    if shared_ctx.is_warp() || !shared_ctx.supports_zero_copy() {
+        eprintln!("skip d3d12_share_14: hardware D3D11 zero-copy adapter unavailable");
+        return;
+    }
+    let Ok(d3d12_ctx) =
+        D3d12CrossApiContext::create_for_d3d11(shared_ctx.adapter_luid(), shared_ctx.device())
+    else {
+        eprintln!("skip d3d12_share_14: D3D12 cross-API init unavailable");
+        return;
+    };
+    let mut ring = D3d12ZeroCopyRing::new(shared_ctx, d3d12_ctx);
+    let cancel = AtomicBool::new(false);
+    // SAFETY: `d3d12_device()` は有効。初期値 7 のフェンスを生成し、`copy_queue.Wait` が即時通過するようにする。
+    let src_fence: ID3D12Fence =
+        unsafe { ring.d3d12_device().CreateFence(7, D3D12_FENCE_FLAG_NONE) }
+            .expect("create src_sync_fence");
+    let src = create_test_d3d12_nv12_p010_source(ring.d3d12_device(), 16, 16, 1, false);
+    let (_frame, copy_val) = ring
+        .copy_from_d3d12_resource(&src, 0, Some(&src_fence), 7, 16, 16, false, &cancel)
+        .expect("16x16 NV12 copy with src fence")
+        .expect("frame");
+    ring.wait_copy_value(copy_val, D3D12_FENCE_WAIT_TIMEOUT_MS)
+        .expect("copy completed");
+
+    let live_diag = ring.collect_fence_timeout_diag_for_test(
+        "hwdec::retire_completed_sources",
+        99,
+        10,
+        Some(&src_fence),
+        Some(7),
+    );
+    assert_eq!(live_diag.caller, "hwdec::retire_completed_sources");
+    assert_eq!(live_diag.timeout_ms, 10);
+    assert_eq!(live_diag.d3d12_to_d3d11_target, 99);
+    assert!(live_diag.d3d12_to_d3d11_completed < 99);
+    assert_eq!(live_diag.d3d12_last_signaled, copy_val);
+    assert_eq!(live_diag.src_sync_target, Some(7));
+    assert_eq!(live_diag.src_sync_completed, Some(7));
+    assert_eq!(live_diag.d3d12_device_removed_hr, 0);
+
+    // ライブの src_sync_fence ハンドルがない場合は last_src_sync_target のみ返し completed は None に保つ。
+    let fallback_diag = ring.collect_fence_timeout_diag_for_test(
+        "d3d12_share::submit_copy_pool_drain",
+        99,
+        10,
+        None,
+        None,
+    );
+    assert_eq!(fallback_diag.caller, "d3d12_share::submit_copy_pool_drain");
+    assert_eq!(fallback_diag.src_sync_target, Some(7));
+    assert_eq!(fallback_diag.src_sync_completed, None);
+
+    // 実際にタイムアウトすると Err を返しつつ aborted / has_wait_failed を立てる。
+    let res = ring.wait_copy_value_with_diag("test::timeout", 999, 5, Some(&src_fence), Some(7));
+    assert!(res.is_err());
+    assert!(ring.has_wait_failed());
+}
+
 #[cfg(windows)]
 fn test_transition_barrier(
     resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
