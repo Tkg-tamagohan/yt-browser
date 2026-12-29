@@ -19,6 +19,23 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
 
+/// 起動時の `(explicit_format, effective_launch_format)` を解決する。
+/// `ytdl_format: None` のときも `quality.format` の DB 値を起動引数へ反映し、
+/// `ytb-player` 起動時条件と `resolve_effective_params(None)` のキー食い違いを防ぐ。
+pub(super) fn resolve_initial_ytdl_format(
+    ytdl_format: Option<&str>,
+    db_global_fmt: Option<String>,
+) -> (Option<String>, String) {
+    let db_default_fmt = crate::yt::resolve_launch_format(None, db_global_fmt);
+    let effective_default_fmt = db_default_fmt.as_deref().unwrap_or(DEFAULT_YTDL_FORMAT);
+    let normalized = ytdl_format.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_format = normalized
+        .filter(|s| effective_default_fmt != *s)
+        .map(str::to_string);
+    let effective_launch_format = normalized.unwrap_or(effective_default_fmt).to_string();
+    (explicit_format, effective_launch_format)
+}
+
 impl PlayerManager {
     /// `play_video` の実体。再生ワーカー起動→監視タスク起動→履歴行の確保まで行う。
     /// `start_sec` はレジューム位置（0 で先頭）。
@@ -41,6 +58,7 @@ impl PlayerManager {
         channel_hint: Option<HistoryChannelHint<'_>>,
     ) -> Result<u32, MpvError> {
         let play_requested_at = crate::util::perf::enabled().then(std::time::Instant::now);
+        self.hover_prefetch.cancel_for_play(video_id);
         #[cfg(test)]
         if let Some(ref recorder) = self.play_call_recorder {
             return recorder(super::RecordedPlayCall {
@@ -115,19 +133,14 @@ impl PlayerManager {
             .setting_get(crate::yt::SETTING_QUALITY_FORMAT)
             .ok()
             .flatten();
-        let db_default_fmt = crate::yt::resolve_launch_format(None, db_global_fmt);
-        let explicit_format = ytdl_format
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|s| db_default_fmt.as_deref().unwrap_or(DEFAULT_YTDL_FORMAT) != *s)
-            .map(str::to_string);
+        let (explicit_format, effective_launch_format) =
+            resolve_initial_ytdl_format(ytdl_format.as_deref(), db_global_fmt);
         let opts = SpawnOptions {
             backend,
             worker_program,
             video_id: video_id.to_string(),
             start_sec,
-            ytdl_format: ytdl_format.unwrap_or_else(|| DEFAULT_YTDL_FORMAT.to_string()),
+            ytdl_format: effective_launch_format,
             ytdlp_path,
             // PO Token（FR-86、仕様決定 DK）。ここでは生値を保持し、
             // 起動引数構築・適用状態記録・先読み時にサービス能力で抑止する
@@ -289,6 +302,7 @@ impl PlayerManager {
         }
         .ok_or(MpvError::NoSuchInstance(instance_id))?;
         let prev_video = player.video_id();
+        self.hover_prefetch.cancel_for_play(video_id);
         persist_now(&self.db, &player, player.terminal_completed()).await;
         player.switch_video(video_id, start_sec).await?;
         player.set_queue(Vec::new(), false, None);
@@ -343,6 +357,7 @@ impl PlayerManager {
 
     /// アプリ終了時のクリーンアップ。全インスタンスを止める。
     pub async fn close_all(&self) {
+        self.hover_prefetch.cancel_all();
         let entries: Vec<PlayerEntry> = lock(&self.players).drain().map(|(_, e)| e).collect();
         if !entries.is_empty() {
             self.players_changed.notify_waiters();

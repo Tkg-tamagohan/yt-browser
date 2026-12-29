@@ -138,6 +138,17 @@ impl PrefetchController {
         self.manifest_cache.get_at(key, Instant::now())
     }
 
+    pub(crate) fn insert_cached_manifest(
+        &self,
+        key: PrefetchKey,
+        entry: Arc<PrefetchedManifest>,
+    ) -> bool {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return false;
+        }
+        self.manifest_cache.insert_at(key, entry, Instant::now())
+    }
+
     pub(crate) fn evict_cached_video(&self, video_id: &str) {
         self.manifest_cache.evict_video(video_id);
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,6 +165,14 @@ impl PrefetchController {
         self.ctx
             .as_ref()
             .map(|ctx| ctx.ytdlp_resolver.js_runtime_deno_sync(&ctx.db))
+    }
+
+    /// 実行時コンテキストから yt-dlp 実行ファイルパスを同期解決する。
+    /// コンテキスト未接続の経路（`None`）と、解決結果が未検出（`Some(None)`）を区別する。
+    pub(crate) fn resolve_ytdlp_path_sync(&self) -> Option<Option<String>> {
+        self.ctx
+            .as_ref()
+            .map(|ctx| ctx.ytdlp_resolver.resolve_sync(&ctx.db))
     }
 
     pub(crate) fn resolve_effective_params(

@@ -228,6 +228,7 @@ fn load_media_file_lazy(
         demux_reconnect: active_reconnect_signal,
         title,
         subtitles: Vec::new(),
+        resolved_manifest: None,
     })
 }
 
@@ -441,7 +442,7 @@ fn load_resolved_media_once(
         ));
     }
     let direct_manifest_probe = should_enable_ytdl_direct_manifest_probe(&manifest);
-    load_stream_manifest_with_options(
+    let mut media = load_stream_manifest_with_options(
         &manifest,
         acquire_output_spec,
         start,
@@ -454,7 +455,9 @@ fn load_resolved_media_once(
         direct_manifest_probe,
         before_decoder_init,
         reconnect_signal,
-    )
+    )?;
+    media.resolved_manifest = Some(manifest);
+    Ok(media)
 }
 
 pub(super) fn should_resolve_with_ytdl(url: &str, enabled: bool) -> bool {
@@ -868,7 +871,204 @@ where
         demux_reconnect: reconnect_signal,
         title: manifest.title.clone(),
         subtitles,
+        resolved_manifest: None,
     })
+}
+
+fn is_https_no_ctrl(url: &str) -> bool {
+    url.starts_with("https://")
+        && !url.chars().any(char::is_control)
+        && url[8..]
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| !authority.is_empty())
+}
+
+fn is_valid_feedback_headers(headers: &std::collections::BTreeMap<String, String>) -> bool {
+    headers
+        .iter()
+        .all(|(k, v)| crate::subtitle::is_valid_header(k, v))
+}
+
+fn serialize_feedback_source(source: &StreamSource) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "url".to_string(),
+        serde_json::Value::String(source.url.clone()),
+    );
+    if !source.headers.is_empty() {
+        let mut hdrs = serde_json::Map::new();
+        for (k, v) in &source.headers {
+            hdrs.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        obj.insert("headers".to_string(), serde_json::Value::Object(hdrs));
+    }
+    if !source.extension.is_empty() {
+        obj.insert(
+            "ext".to_string(),
+            serde_json::Value::String(source.extension.clone()),
+        );
+    }
+    if !source.protocol.is_empty() {
+        obj.insert(
+            "protocol".to_string(),
+            serde_json::Value::String(source.protocol.clone()),
+        );
+    }
+    if !source.codec.is_empty() {
+        obj.insert(
+            "codec".to_string(),
+            serde_json::Value::String(source.codec.clone()),
+        );
+    }
+    if let Some(w) = source.width.filter(|&w| w > 0) {
+        obj.insert("width".to_string(), serde_json::Value::from(w));
+    }
+    if let Some(h) = source.height.filter(|&h| h > 0) {
+        obj.insert("height".to_string(), serde_json::Value::from(h));
+    }
+    if let Some(fps) = source.fps.filter(|f| f.is_finite() && *f > 0.0) {
+        if let Some(num) = serde_json::Number::from_f64(fps) {
+            obj.insert("fps".to_string(), serde_json::Value::Number(num));
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// 通常 `loadfile` で解決済みの VOD マニフェストを `manifest-resolved` IPC イベントへ変換する。
+///
+/// 安全条件:
+/// - `raw_is_live == Some(false)` かつ `raw_live_status` が `None | Some("not_live" | "was_live")`
+/// - 正の有限 `duration_seconds`
+/// - 非 HLS かつ `https://` 限定（ヘッダは RFC 7230 `tchar`・制御文字なし）
+/// - `resolution_args`（PO Token 等）は絶対に含めない
+/// - JSON 1 行長（末尾 `\n` 込み）が `MAX_IPC_MANIFEST_LINE_BYTES`（256 KiB）未満
+pub(super) fn build_manifest_resolved_event(
+    manifest: &StreamManifest,
+) -> Option<serde_json::Value> {
+    if manifest.raw_is_live != Some(false) {
+        return None;
+    }
+    if !matches!(
+        manifest.raw_live_status.as_deref(),
+        None | Some("not_live" | "was_live")
+    ) {
+        return None;
+    }
+    if !manifest.duration_seconds.is_finite() || manifest.duration_seconds <= 0.0 {
+        return None;
+    }
+    let format_expr = manifest.format_expression.trim();
+    if format_expr.is_empty() {
+        return None;
+    }
+    let source_url = manifest.original_url.trim();
+    if !(source_url.starts_with("https://") || source_url.starts_with("http://"))
+        || source_url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let video = manifest.video.as_ref()?;
+    if is_hls_stream_source(video)
+        || !is_https_no_ctrl(&video.url)
+        || !is_valid_feedback_headers(&video.headers)
+    {
+        return None;
+    }
+    if let Some(audio) = manifest.audio.as_ref() {
+        if is_hls_stream_source(audio)
+            || !is_https_no_ctrl(&audio.url)
+            || !is_valid_feedback_headers(&audio.headers)
+        {
+            return None;
+        }
+    }
+
+    let valid_subtitles: Vec<serde_json::Value> = manifest
+        .subtitles
+        .iter()
+        .filter(|sub| is_https_no_ctrl(&sub.url) && is_valid_feedback_headers(&sub.headers))
+        .take(crate::protocol::MAX_IPC_MANIFEST_SUBTITLE_TRACKS)
+        .map(|sub| {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "url".to_string(),
+                serde_json::Value::String(sub.url.clone()),
+            );
+            obj.insert(
+                "language".to_string(),
+                serde_json::Value::String(sub.language.clone()),
+            );
+            obj.insert(
+                "extension".to_string(),
+                serde_json::Value::String(sub.extension.clone()),
+            );
+            obj.insert(
+                "automatic".to_string(),
+                serde_json::Value::Bool(sub.automatic),
+            );
+            if !sub.headers.is_empty() {
+                let mut hdrs = serde_json::Map::new();
+                for (k, v) in &sub.headers {
+                    hdrs.insert(k.clone(), serde_json::Value::String(v.clone()));
+                }
+                obj.insert("headers".to_string(), serde_json::Value::Object(hdrs));
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+
+    let video_json = serialize_feedback_source(video);
+    let audio_json = manifest.audio.as_ref().map(serialize_feedback_source);
+    let mut prev_sub_len = None;
+    for cap in [crate::protocol::MAX_IPC_MANIFEST_SUBTITLE_TRACKS, 64, 0] {
+        let sub_len = valid_subtitles.len().min(cap);
+        if prev_sub_len == Some(sub_len) {
+            continue;
+        }
+        prev_sub_len = Some(sub_len);
+        let mut inner = serde_json::Map::new();
+        inner.insert("video".to_string(), video_json.clone());
+        if let Some(ref audio_val) = audio_json {
+            inner.insert("audio".to_string(), audio_val.clone());
+        }
+        inner.insert(
+            "duration_seconds".to_string(),
+            serde_json::Value::Number(serde_json::Number::from_f64(manifest.duration_seconds)?),
+        );
+        inner.insert("is_live".to_string(), serde_json::Value::Bool(false));
+        inner.insert("raw_is_live".to_string(), serde_json::Value::Bool(false));
+        if let Some(ref status) = manifest.raw_live_status {
+            inner.insert(
+                "raw_live_status".to_string(),
+                serde_json::Value::String(status.clone()),
+            );
+        }
+        inner.insert(
+            "subtitles".to_string(),
+            serde_json::Value::Array(valid_subtitles[..sub_len].to_vec()),
+        );
+        inner.insert(
+            "title".to_string(),
+            serde_json::Value::String(manifest.title.clone()),
+        );
+        inner.insert(
+            "source_url".to_string(),
+            serde_json::Value::String(source_url.to_string()),
+        );
+        let event = serde_json::json!({
+            "event": "manifest-resolved",
+            "source_url": source_url,
+            "format_expression": format_expr,
+            "manifest": serde_json::Value::Object(inner),
+        });
+        if let Ok(encoded) = serde_json::to_vec(&event) {
+            if encoded.len() + 1 < crate::protocol::MAX_IPC_MANIFEST_LINE_BYTES {
+                return Some(event);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -903,6 +1103,8 @@ mod tests {
             title: "test".to_string(),
             duration_seconds: if is_live { 0.0 } else { 120.0 },
             is_live,
+            raw_is_live: Some(is_live),
+            raw_live_status: Some(if is_live { "is_live" } else { "not_live" }.to_string()),
             format_expression: "bestvideo+bestaudio".to_string(),
             selected_format_id: String::new(),
             video,

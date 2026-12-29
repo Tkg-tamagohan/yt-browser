@@ -4760,3 +4760,494 @@ async fn ytdl_sync_clears_po_token_on_twitch_and_restores_on_youtube() {
     player.abort_pump().await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn wave2a_record_resolved_manifest_event_matches_key_and_warms_shared_cache() {
+    let db = crate::db::Db::connect_in_memory().unwrap();
+    db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "best")
+        .unwrap();
+    let shared_cache = Arc::new(super::super::manifest_cache::ManifestCache::default());
+
+    let (ipc1, ev_rx1, _received1, _push_tx1, srv1) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx1 = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player1 = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc1,
+        ev_rx1,
+        Some(ctx1),
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let params = player1.prefetch.resolve_effective_params(None);
+    let vid = "dQw4w9WgXcQ";
+    let src_url = format!("https://www.youtube.com/watch?v={vid}");
+    let key = super::PrefetchKey {
+        video_id: vid.to_string(),
+        ytdl_format: params.ytdl_format.clone(),
+        po_token: None,
+        ytdlp_program: params.ytdlp_program.clone(),
+        js_runtime_deno: params.js_runtime_deno.clone(),
+    };
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let make_event = |url: &str, fmt: &str| {
+        json!({
+            "source_url": url,
+            "format_expression": fmt,
+            "manifest": {
+                "video": {
+                    "url": format!("https://rr1---sn-test.googlevideo.com/v?expire={}", now_unix + 3600),
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "codec": "avc1",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60.0
+                },
+                "duration_seconds": 180.0,
+                "raw_is_live": false,
+                "raw_live_status": "not_live",
+                "subtitles": [],
+                "title": "Feedback VOD",
+                "source_url": url
+            }
+        })
+    };
+
+    // arm_load_with_prefetch_key 後に URL / format 不一致の旧イベントが届いても消費せず拒否
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    assert!(!player1.record_resolved_manifest_event(&make_event(
+        "https://www.youtube.com/watch?v=OTHER_VIDEO",
+        &params.ytdl_format
+    )));
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, "720p")));
+    assert!(shared_cache
+        .get_at(&key, std::time::Instant::now())
+        .is_none());
+
+    // 正しいイベントで共有 ManifestCache へ登録され、スロットは 1 回で消費される
+    assert!(player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+    assert!(shared_cache
+        .get_at(&key, std::time::Instant::now())
+        .is_some());
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    // arm_load_manifest / clear_pending_loadfile_key 後は受理しない
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    player1.arm_load_manifest(&src_url, json!({}));
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    player1.clear_pending_loadfile_key();
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    // load_gen 進行後の旧イベントは拒否
+    player1.arm_load_with_prefetch_key(&src_url, json!({}), Some(key.clone()));
+    player1
+        .load_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(!player1.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    // 別プレイヤーが共有 ManifestCache ヒットで初回 load-manifest を送出する
+    let (ipc2, ev_rx2, received2, _push_tx2, srv2) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx2 = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player2 = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc2,
+        ev_rx2,
+        Some(ctx2),
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    player2.mutate_state(|st| {
+        st.video_id = vid.to_string();
+        ((), true)
+    });
+    player2
+        .load_initial_media(super::PlayerBackend::YtbPlayer, 0.0)
+        .await
+        .expect("cache hit load_initial_media");
+    let cmds2 = received2.lock().unwrap().clone();
+    assert!(
+        cmds2.iter().any(|c| c[0] == "load-manifest"),
+        "共有 ManifestCache ヒットで load-manifest を送出すること: {cmds2:?}"
+    );
+    assert!(
+        !cmds2.iter().any(|c| c[0] == "loadfile"),
+        "キャッシュヒット時に loadfile へ落ちないこと: {cmds2:?}"
+    );
+
+    // 外部 mpv バックエンドでは manifest-resolved を受理しない
+    let (ipc3, ev_rx3, _received3, _push_tx3, srv3) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let mpv_player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::Mpv,
+        ipc3,
+        ev_rx3,
+        None,
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    mpv_player.arm_load_with_prefetch_key(&src_url, json!({}), Some(key));
+    assert!(!mpv_player.record_resolved_manifest_event(&make_event(&src_url, &params.ytdl_format)));
+
+    mpv_player.abort_pump().await;
+    srv3.abort();
+    player2.abort_pump().await;
+    srv2.abort();
+    player1.abort_pump().await;
+    srv1.abort();
+}
+
+#[tokio::test]
+async fn wave2a_load_error_evicts_pending_video_cache_and_clears_pending_key() {
+    use std::time::Duration;
+
+    let shared_cache = Arc::new(super::super::manifest_cache::ManifestCache::default());
+    let (ipc, ev_rx, _received, push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        None,
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let now = std::time::Instant::now();
+    let k_fail = make_vod_cache_key("VID_FAIL001", "best");
+    let k_keep = make_vod_cache_key("VID_KEEP002", "best");
+    shared_cache.insert_at(
+        k_fail.clone(),
+        make_vod_cache_entry("VID_FAIL001", Duration::from_secs(300)),
+        now,
+    );
+    shared_cache.insert_at(
+        k_keep.clone(),
+        make_vod_cache_entry("VID_KEEP002", Duration::from_secs(300)),
+        now,
+    );
+    // 旧動画 VID_KEEP002 が state に残っている切替直後のエラーでも、
+    // pending_loadfile_key の新動画 VID_FAIL001 だけ Evict され VID_KEEP002 は温存されること。
+    player.mutate_state(|st| {
+        st.video_id = "VID_KEEP002".to_string();
+        ((), true)
+    });
+    let mut ended_rx = player.subscribe_ended();
+    player.arm_load_with_prefetch_key(
+        "https://www.youtube.com/watch?v=VID_FAIL001",
+        json!({}),
+        Some(k_fail.clone()),
+    );
+    push_tx
+        .send(
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "ERROR: [youtube] VID_FAIL001: Video unavailable\n"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    push_tx
+        .send(
+            json!({
+                "event": "log-message",
+                "prefix": "ytdl_hook",
+                "level": "error",
+                "text": "youtube-dl failed\n"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    push_tx
+        .send(json!({ "event": "end-file", "reason": "error" }).to_string())
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(2), ended_rx.recv())
+        .await
+        .expect("ended timeout")
+        .expect("ended recv");
+    assert_eq!(ended.reason, "error");
+    assert!(
+        shared_cache
+            .get_at(&k_fail, std::time::Instant::now())
+            .is_none(),
+        "失敗した動画のキャッシュが Evict されること"
+    );
+    assert!(
+        shared_cache
+            .get_at(&k_keep, std::time::Instant::now())
+            .is_some(),
+        "無関係な旧動画のキャッシュは誤 Evict されないこと"
+    );
+    assert!(player
+        .pending_loadfile_video_id(player.load_gen.load(std::sync::atomic::Ordering::SeqCst))
+        .is_none());
+
+    player.abort_pump().await;
+    srv.abort();
+
+    // dispatch_ytb_player_batch_load で loadfile が MpvError で失敗した際も pending_loadfile_key をクリアする
+    let (ipc2, ev_rx2, _received2, _push_tx2, srv2) =
+        spawn_mock_ipc_worker(MockManifestBehavior::FailLoadfileMpvError).await;
+    let player2 = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc2,
+        ev_rx2,
+        None,
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let key2 = make_vod_cache_key("VID_FAIL003", "best");
+    player2.arm_load_with_prefetch_key(
+        "https://www.youtube.com/watch?v=VID_FAIL003",
+        json!({}),
+        Some(key2),
+    );
+    let batch = super::manifest_load::build_ytb_player_load_batch(
+        Vec::new(),
+        crate::mpv::ipc::IpcBatchCommand::Json(vec![
+            json!("loadfile"),
+            json!("https://www.youtube.com/watch?v=VID_FAIL003"),
+            json!("replace"),
+            json!(-1),
+            json!({}),
+        ]),
+        false,
+    );
+    let res = player2
+        .dispatch_ytb_player_batch_load(batch, false, false, "VID_FAIL003", "best", None, None)
+        .await;
+    assert!(res.is_err());
+    assert!(player2
+        .pending_loadfile_video_id(player2.load_gen.load(std::sync::atomic::Ordering::SeqCst))
+        .is_none());
+
+    player2.abort_pump().await;
+    srv2.abort();
+}
+
+#[tokio::test]
+async fn wave2a_feedback_key_tracks_worker_applied_settings_after_db_change() {
+    use super::super::player_args::effective_ytdlp_program;
+
+    // 1. effective_ytdlp_program は format_ytdl_path_script_opt の受理可否と一致して正規化する
+    assert_eq!(effective_ytdlp_program(None), "yt-dlp");
+    assert_eq!(effective_ytdlp_program(Some("")), "yt-dlp");
+    assert_eq!(
+        effective_ytdlp_program(Some("C:\\bad\nytdlp.exe")),
+        "yt-dlp"
+    );
+    assert_eq!(
+        effective_ytdlp_program(Some(r#"C:\bad"quote\yt-dlp.exe"#)),
+        "yt-dlp"
+    );
+    assert_eq!(
+        effective_ytdlp_program(Some("/usr/local/bin/yt-dlp")),
+        "/usr/local/bin/yt-dlp"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let make_dummy_exec = |name: &str| {
+        let p = tmp.path().join(crate::yt::executable_file_name(name));
+        std::fs::write(&p, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+    let old_ytdlp = make_dummy_exec("ytdlp_old");
+    let new_ytdlp = make_dummy_exec("ytdlp_new");
+    let old_deno = make_dummy_exec("deno_old");
+    let new_deno = make_dummy_exec("deno_new");
+
+    let db = crate::db::Db::connect_in_memory().unwrap();
+    db.setting_set(crate::yt::SETTING_QUALITY_FORMAT, "1080p")
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+OLD")
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_YTDLP_PATH, &old_ytdlp.to_string_lossy())
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_DENO_PATH, &old_deno.to_string_lossy())
+        .unwrap();
+
+    let shared_cache = Arc::new(super::super::manifest_cache::ManifestCache::default());
+    let (ipc, ev_rx, _received, _push_tx, srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ctx = super::PrefetchContext {
+        db: db.clone(),
+        ytdlp_resolver: crate::yt::YtDlpResolver::new(None),
+    };
+    let player = super::MpvPlayer::new_for_ipc_test_with_cache(
+        super::PlayerBackend::YtbPlayer,
+        ipc,
+        ev_rx,
+        Some(ctx),
+        None,
+        Arc::clone(&shared_cache),
+    )
+    .await;
+    let vid = "dQw4w9WgXcQ";
+    let src_url = format!("https://www.youtube.com/watch?v={vid}");
+    player.mutate_state(|st| {
+        st.video_id = vid.to_string();
+        ((), true)
+    });
+    *crate::util::lock(&player.applied_ytdl_format) = "1080p".to_string();
+    *crate::util::lock(&player.applied_po_token) = Some("web.gvs+OLD".to_string());
+    *crate::util::lock(&player.applied_ytdlp_program) = old_ytdlp.to_string_lossy().to_string();
+    *crate::util::lock(&player.applied_js_runtime_deno) = Some(old_deno.clone());
+    *crate::util::lock(&player.applied_js_runtime_raw) =
+        crate::yt::js_runtime_raw_option(Some(old_deno.as_path()));
+
+    // DB 上の po_token / ytdlp.path / deno.path を新値へ変更（ワーカーは旧条件のまま継続稼働）
+    db.setting_set(crate::yt::SETTING_PO_TOKEN, "web.gvs+NEW")
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_YTDLP_PATH, &new_ytdlp.to_string_lossy())
+        .unwrap();
+    db.setting_set(crate::yt::SETTING_DENO_PATH, &new_deno.to_string_lossy())
+        .unwrap();
+
+    // 2. apply_global_quality (-> reload_with_quality) は ytdl-format のみ更新するため、
+    // 還流キーは旧 po_token / ytdlp / deno を維持する
+    player
+        .apply_global_quality("720p")
+        .await
+        .expect("apply_global_quality 成功");
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ev_720 = json!({
+        "source_url": src_url,
+        "format_expression": "720p",
+        "manifest": {
+            "video": {
+                "url": format!("https://rr1---sn-test.googlevideo.com/v?expire={}", now_unix + 3600),
+                "ext": "mp4",
+                "protocol": "https",
+                "codec": "avc1"
+            },
+            "duration_seconds": 120.0,
+            "raw_is_live": false,
+            "raw_live_status": "not_live",
+            "subtitles": [],
+            "title": "Reload VOD",
+            "source_url": src_url
+        }
+    });
+    assert!(player.record_resolved_manifest_event(&ev_720));
+
+    let old_applied_key_720 = super::PrefetchKey {
+        video_id: vid.to_string(),
+        ytdl_format: "720p".to_string(),
+        po_token: Some("web.gvs+OLD".to_string()),
+        ytdlp_program: old_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(old_deno.clone()),
+    };
+    let stale_db_key_720 = super::PrefetchKey {
+        video_id: vid.to_string(),
+        ytdl_format: "720p".to_string(),
+        po_token: Some("web.gvs+NEW".to_string()),
+        ytdlp_program: new_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(new_deno.clone()),
+    };
+    assert!(
+        shared_cache
+            .get_at(&old_applied_key_720, std::time::Instant::now())
+            .is_some(),
+        "reload_with_quality の還流はワーカー実適用キーへ登録されること"
+    );
+    assert!(
+        shared_cache
+            .get_at(&stale_db_key_720, std::time::Instant::now())
+            .is_none(),
+        "未適用の新 DB 条件キーへ誤登録されないこと"
+    );
+
+    // 3. switch_video (load_video_inner) で sync_cmds が成功すると po_token / deno は新値へ追従するが、
+    // IPC 更新不可の ytdlp_program は起動時の旧値を維持する
+    let vid2 = "M7lc1UVf-VE";
+    let src_url2 = format!("https://www.youtube.com/watch?v={vid2}");
+    player
+        .switch_video(vid2, 0.0)
+        .await
+        .expect("switch_video 成功");
+    let ev_vid2 = json!({
+        "source_url": src_url2,
+        "format_expression": "1080p",
+        "manifest": {
+            "video": {
+                "url": format!("https://rr1---sn-test.googlevideo.com/v2?expire={}", now_unix + 3600),
+                "ext": "mp4",
+                "protocol": "https",
+                "codec": "avc1"
+            },
+            "duration_seconds": 120.0,
+            "raw_is_live": false,
+            "raw_live_status": "not_live",
+            "subtitles": [],
+            "title": "Switch VOD",
+            "source_url": src_url2
+        }
+    });
+    assert!(player.record_resolved_manifest_event(&ev_vid2));
+
+    let expected_switch_key = super::PrefetchKey {
+        video_id: vid2.to_string(),
+        ytdl_format: "1080p".to_string(),
+        po_token: Some("web.gvs+NEW".to_string()),
+        ytdlp_program: old_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(new_deno.clone()),
+    };
+    let wrong_ytdlp_switch_key = super::PrefetchKey {
+        video_id: vid2.to_string(),
+        ytdl_format: "1080p".to_string(),
+        po_token: Some("web.gvs+NEW".to_string()),
+        ytdlp_program: new_ytdlp.to_string_lossy().to_string(),
+        js_runtime_deno: Some(new_deno),
+    };
+    assert!(
+        shared_cache
+            .get_at(&expected_switch_key, std::time::Instant::now())
+            .is_some(),
+        "switch_video の還流は実適用 ytdlp + 同期済み po_token / deno キーへ登録されること"
+    );
+    assert!(
+        shared_cache
+            .get_at(&wrong_ytdlp_switch_key, std::time::Instant::now())
+            .is_none(),
+        "IPC 更新不可の未適用 ytdlp_program で誤登録されないこと"
+    );
+    assert_eq!(
+        player.prefetch.resolve_ytdlp_path_sync().flatten(),
+        Some(new_ytdlp.to_string_lossy().to_string()),
+        "respawn 用の resolve_ytdlp_path_sync は新 DB 値を返すこと"
+    );
+
+    player.abort_pump().await;
+    srv.abort();
+}

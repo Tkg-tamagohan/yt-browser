@@ -80,6 +80,7 @@ impl ShellView {
                     view.close_video_context_menu(cx);
                     view.close_feed_dropdown(cx);
                     view.close_play_dropdown(cx);
+                    view.players.hover_prefetch_cancel_all();
                     view.update_modal_focus_index = 0;
                     view.update_modal_focus_state.request_deferred_focus();
                 }

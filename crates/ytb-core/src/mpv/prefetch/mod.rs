@@ -14,6 +14,7 @@ use crate::yt::YtDlpResolver;
 
 mod controller;
 mod dns;
+mod hover;
 mod manifest;
 #[cfg(test)]
 mod tests;
@@ -26,12 +27,13 @@ pub(crate) use super::manifest_cache::{PrefetchKey, PrefetchedManifest};
 pub(crate) use controller::PrefetchController;
 #[cfg(test)]
 pub(crate) use controller::{PrefetchAbortGuard, PrefetchSlot, PrefetchWatchValue};
-pub(crate) use manifest::build_load_manifest_command_raw;
+pub(crate) use hover::HoverPrefetchController;
 #[cfg(test)]
 pub(crate) use manifest::{
     build_load_manifest_command, build_prefetch_ytdlp_args, compute_prefetch_ttl,
     parse_ytdlp_manifest_bytes, MAX_IPC_LINE_BYTES, MAX_IPC_MANIFEST_SUBTITLE_TRACKS,
 };
+pub(crate) use manifest::{build_load_manifest_command_raw, parse_manifest_resolved_event};
 // `crate::mpv::prefetch::*` の `pub(crate)` 再エクスポート面を維持する。
 #[allow(unused_imports)]
 pub(crate) use super::manifest_cache::is_vod_cacheable_manifest;
@@ -54,6 +56,7 @@ pub enum PrefetchStatus {
 pub(crate) enum PrefetchError {
     Spawn(String),
     Exit(i32),
+    RateLimited,
     Timeout,
     Json(String),
     Malformed(String),

@@ -18,8 +18,9 @@ use crate::ytdl::{YtdlDiagnostic, YtdlOptions};
 
 use super::ipc_dispatch::manifest_failure_diagnostics;
 use super::media_load::{
-    load_media_target_with_diagnostics, load_stream_manifest_with_options,
-    should_resolve_with_ytdl, wait_shared_zero_copy_device, SharedZeroCopyDevice,
+    build_manifest_resolved_event, load_media_target_with_diagnostics,
+    load_stream_manifest_with_options, should_resolve_with_ytdl, wait_shared_zero_copy_device,
+    SharedZeroCopyDevice,
 };
 use super::{
     fallback_position, paused_for_cache, video_eof_reached, ActiveStreamFailure, LoadedMedia,
@@ -229,6 +230,7 @@ impl PlayerSession {
             streaming_audio: None,
             video: None,
             subtitles: Vec::new(),
+            resolved_manifest: None,
         };
         self.finish_media_load(generation, media, start, false, Vec::new());
     }
@@ -247,6 +249,7 @@ impl PlayerSession {
         }
         self.join_previous_teardown();
         self.emit_ytdl_log_messages(&diagnostics);
+        let resolved_manifest = media.resolved_manifest;
         let mut playback = None;
         let mut sink_handle = None;
         let mut effective_audio_device = None;
@@ -418,7 +421,14 @@ impl PlayerSession {
         }
         self.window_link.wake();
         self.notify_state_change();
-        let mut events = vec![SessionEvent::Broadcast(simple_event("file-loaded"))];
+        let mut events = Vec::new();
+        if let Some(manifest_event) = resolved_manifest
+            .as_ref()
+            .and_then(build_manifest_resolved_event)
+        {
+            events.push(SessionEvent::Broadcast(manifest_event));
+        }
+        events.push(SessionEvent::Broadcast(simple_event("file-loaded")));
         for property in [
             ObservableProperty::Duration,
             ObservableProperty::IsLive,

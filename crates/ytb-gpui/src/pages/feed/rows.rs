@@ -321,6 +321,14 @@ pub fn render_feed_row(
     let play_item = Rc::clone(&display.item_rc);
     let on_ctx = Rc::clone(&callbacks.on_open_context_menu);
     let vref_ctx = Rc::clone(&display.video_ref);
+    let on_hover_row = (!matches!(item.broadcast_state.as_deref(), Some("live" | "upcoming")))
+        .then(|| {
+            let on_hover = Rc::clone(&callbacks.on_hover);
+            let vid_hover = item.video_id.clone();
+            Box::new(move |hovered: &bool, win: &mut Window, cx: &mut App| {
+                on_hover(vid_hover.clone(), *hovered, win, cx);
+            }) as crate::components::video_row::RowHoverCallback
+        });
 
     let row = video_row_with_uid(
         VideoRowProps {
@@ -358,6 +366,7 @@ pub fn render_feed_row(
                     cx,
                 );
             })),
+            on_hover: on_hover_row,
         },
     );
 

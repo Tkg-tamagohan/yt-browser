@@ -257,8 +257,16 @@ impl MpvPlayer {
         let armed_replace = self.terminal.prepare_replace();
         let options = json!({ "start": format!("{}", pos) });
         self.clear_load_requested_at();
-        self.arm_load(&url, options.clone());
+        let quality_key = (self.backend == crate::mpv::PlayerBackend::YtbPlayer).then(|| {
+            // `reload_with_quality` は `ytdl-format` のみを更新し `ytdl-raw-options` や
+            // 起動時 `ytdlp_path` は変更しないため、還流キーはワーカー実適用状態から組み立てる。
+            let mut key = self.applied_prefetch_key(self.video_id());
+            key.ytdl_format = format.trim().to_string();
+            key
+        });
+        self.arm_load_with_prefetch_key(&url, options.clone(), quality_key);
         if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.clear_pending_loadfile_key();
             self.terminal.cancel_prepared_replace(armed_replace);
             self.end_loading();
             return Err(MpvError::Ipc(e));

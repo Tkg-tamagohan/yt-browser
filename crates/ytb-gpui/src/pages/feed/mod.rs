@@ -52,6 +52,7 @@ pub type FeedVideoActionCb = Rc<dyn Fn(VideoRef, &mut Window, &mut App) + 'stati
 pub type FeedPlaylistMenuCb =
     Rc<dyn Fn(String, VideoRef, f32, f32, &mut Window, &mut App) + 'static>;
 pub type FeedContextMenuCb = Rc<dyn Fn(VideoRef, f32, f32, &mut Window, &mut App) + 'static>;
+pub type FeedHoverCb = Rc<dyn Fn(String, bool, &mut Window, &mut App) + 'static>;
 
 /// 動画行ごとのコールバック群（仮想リスト・グループ一覧で共用）。
 #[derive(Clone)]
@@ -66,6 +67,7 @@ pub struct FeedRowCallbacks {
     pub on_queue_add: FeedVideoActionCb,
     pub on_queue_play_next: FeedVideoActionCb,
     pub on_toggle_live_wait: FeedVideoToggleCb,
+    pub on_hover: FeedHoverCb,
 }
 
 pub type FeedServiceSelectCb = Rc<dyn Fn(FeedServiceFilter, &mut Window, &mut App) + 'static>;

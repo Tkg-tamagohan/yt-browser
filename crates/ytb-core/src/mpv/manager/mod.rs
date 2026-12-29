@@ -11,6 +11,7 @@ mod tests;
 
 use super::manifest_cache::ManifestCache;
 use super::player::{prune_mpv_logs, EventPumpFn, MpvPlayer, MPV_LOG_KEEP};
+use super::prefetch::HoverPrefetchController;
 use super::{
     is_valid_pip_geometry, screen_index_of, DEFAULT_PIP_GEOMETRY, SETTING_PIP_GEOMETRY,
     SETTING_WINDOW_SCREEN,
@@ -90,6 +91,8 @@ pub struct PlayerManager {
     on_video_start: VideoStartHook,
     /// 全プレイヤー間で共有する VOD 限定マニフェストキャッシュ（CORE-OPT-09 Phase B）。
     manifest_cache: Arc<ManifestCache>,
+    /// ホバー起点の投機的 VOD マニフェスト先読み調停器（CORE-POST-04）。
+    hover_prefetch: Arc<HoverPrefetchController>,
     event_pump_fn: EventPumpFn,
     #[cfg(test)]
     worker_resolver_override: Option<WorkerResolverFn>,
@@ -131,6 +134,12 @@ impl PlayerManager {
                 prune_mpv_logs(dir, MPV_LOG_KEEP);
             }
         }
+        let manifest_cache = Arc::new(ManifestCache::default());
+        let hover_prefetch = HoverPrefetchController::new(
+            db.clone(),
+            ytdlp_resolver.clone(),
+            Arc::clone(&manifest_cache),
+        );
         Self {
             players: Arc::new(Mutex::new(HashMap::new())),
             players_changed: Arc::new(tokio::sync::Notify::new()),
@@ -145,7 +154,8 @@ impl PlayerManager {
             http,
             on_video_end,
             on_video_start,
-            manifest_cache: Arc::new(ManifestCache::default()),
+            manifest_cache,
+            hover_prefetch,
             event_pump_fn: super::event_pump_boxed,
             #[cfg(test)]
             worker_resolver_override: None,

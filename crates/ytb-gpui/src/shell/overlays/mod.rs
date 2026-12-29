@@ -44,6 +44,7 @@ impl ShellView {
                 .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
             self.cancel_all_scrollbar_drags(cx);
             self.cancel_autoscroll(cx);
+            self.players.hover_prefetch_cancel_all();
             self.modal_prev_focus = None;
             self.mouse_down_prev_focus = None;
             self.clear_protected_thumbnail_keys();

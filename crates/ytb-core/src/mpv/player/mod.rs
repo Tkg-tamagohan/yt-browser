@@ -239,8 +239,14 @@ pub(crate) struct MpvPlayer {
     applied_po_token: Mutex<Option<String>>,
     /// ワーカーへ直近適用済みの `js-runtimes` raw option 文字列（`ytdl-raw-options` 差分同期用）。
     applied_js_runtime_raw: Mutex<Option<String>>,
+    /// ワーカー起動引数で固定適用済みの `yt-dlp` 実行ファイル（IPC 更新不可、`respawn` 時のみ再解決）。
+    applied_ytdlp_program: Mutex<String>,
+    /// ワーカーへ直近適用済みの `deno` 実行ファイルパス（`applied_js_runtime_raw` と対で更新）。
+    applied_js_runtime_deno: Mutex<Option<PathBuf>>,
     /// 現在の読み込みが `file-loaded` へ到達済みか（ライブ配信 `duration == 0.0` を含む再生中判定）。
     current_file_loaded: AtomicBool,
+    /// `ytb-player` の通常 `loadfile` 発行時に記録する還流照合キー（`(load_gen, source_url, key)`）。
+    pending_loadfile_key: Mutex<Option<(u64, String, super::prefetch::PrefetchKey)>>,
     /// 現在の読み込みが `eof-reached` に達しているか。
     eof_reached: AtomicBool,
     /// `ytb-player` 向けの次項目ストリーム先読み調停器（最大 1 件・3 状態スロット）。
@@ -450,12 +456,22 @@ impl MpvPlayer {
     /// パラメータを世代付きで記録する。あわせて `ytdl_hook` 診断バッファを空にし、
     /// `load_gen` を進めて旧ロード向けの終端印待機タスクを打ち切る（FR-95、仕様決定 EA）。
     fn arm_load(&self, url: &str, options: serde_json::Value) {
-        self.load_gen.fetch_add(1, Ordering::SeqCst);
+        self.arm_load_with_prefetch_key(url, options, None);
+    }
+
+    fn arm_load_with_prefetch_key(
+        &self,
+        url: &str,
+        options: serde_json::Value,
+        prefetch_key: Option<super::prefetch::PrefetchKey>,
+    ) {
+        let new_gen = self.load_gen.fetch_add(1, Ordering::SeqCst) + 1;
         lock(&self.ytdl_errors).clear();
         lock(&self.runtime_errors).clear();
         self.notify_ytdl_signal();
         self.begin_loading();
         lock(&self.load_retry).arm(url, options);
+        *lock(&self.pending_loadfile_key) = prefetch_key.map(|key| (new_gen, url.to_string(), key));
     }
 
     fn arm_load_manifest(&self, url: &str, options: serde_json::Value) {
@@ -465,6 +481,29 @@ impl MpvPlayer {
         self.notify_ytdl_signal();
         self.begin_loading();
         lock(&self.load_retry).arm_manifest(url, options);
+        *lock(&self.pending_loadfile_key) = None;
+    }
+
+    pub(super) fn clear_pending_loadfile_key(&self) {
+        *lock(&self.pending_loadfile_key) = None;
+    }
+
+    /// ワーカーへ実適用済みの ytdl 解決条件から `PrefetchKey` を組み立てる。
+    pub(super) fn applied_prefetch_key(&self, video_id: String) -> super::prefetch::PrefetchKey {
+        super::prefetch::PrefetchKey {
+            video_id,
+            ytdl_format: lock(&self.applied_ytdl_format).clone(),
+            po_token: lock(&self.applied_po_token).clone(),
+            ytdlp_program: lock(&self.applied_ytdlp_program).clone(),
+            js_runtime_deno: lock(&self.applied_js_runtime_deno).clone(),
+        }
+    }
+
+    pub(super) fn pending_loadfile_video_id(&self, expected_gen: u64) -> Option<String> {
+        lock(&self.pending_loadfile_key)
+            .as_ref()
+            .filter(|(armed_gen, _, _)| *armed_gen == expected_gen)
+            .map(|(_, _, key)| key.video_id.clone())
     }
 
     pub(super) fn is_prefetched_manifest_load(&self, expected_load_gen: u64) -> bool {

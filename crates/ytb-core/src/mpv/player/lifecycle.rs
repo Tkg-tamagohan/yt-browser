@@ -10,7 +10,7 @@ use crate::mpv::error_diag::{RuntimeErrorLogBuffer, YtdlErrorBuffer};
 use crate::mpv::ipc::IpcBatchCommand;
 use crate::mpv::manifest_cache::ManifestCache;
 use crate::mpv::player_args::{
-    log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
+    effective_ytdlp_program, log_file_path, mpv_args, parse_sid, prepare_mpv_log_file, SpawnOptions,
 };
 use crate::mpv::prefetch::{
     build_load_manifest_command_raw, PrefetchContext, PrefetchController, PrefetchKey,
@@ -229,7 +229,10 @@ impl MpvPlayer {
             applied_js_runtime_raw: Mutex::new(crate::yt::js_runtime_raw_option(
                 opts.js_runtime_deno.as_deref(),
             )),
+            applied_ytdlp_program: Mutex::new(effective_ytdlp_program(opts.ytdlp_path.as_deref())),
+            applied_js_runtime_deno: Mutex::new(opts.js_runtime_deno.clone()),
             current_file_loaded: AtomicBool::new(false),
+            pending_loadfile_key: Mutex::new(None),
             eof_reached: AtomicBool::new(false),
             prefetch,
             has_wheel_script: opts.wheel_script.is_some(),
@@ -272,6 +275,7 @@ impl MpvPlayer {
         let video_id = self.video_id();
         let url = crate::mpv::watch_url_for_playback(&video_id);
         let options = json!({ "start": format!("{start_sec}") });
+        let mut fallback_prefetch_key = None;
         if backend == PlayerBackend::YtbPlayer {
             let explicit_fmt = lock(&self.explicit_format).clone();
             let params = self
@@ -293,8 +297,11 @@ impl MpvPlayer {
                         build_load_manifest_command_raw(&entry.manifest, start_sec, Some(&url))
                     });
             if let Some(load_manifest_cmd) = cached_manifest_cmd {
-                let sync_cmds = self
-                    .build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
+                let (sync_cmds, sync_js_deno) = self
+                    .build_worker_ytdl_sync_commands_with_deno_snapshot(
+                        &params.ytdl_format,
+                        effective_po.as_deref(),
+                    );
                 let sync_len = sync_cmds.len();
                 let mut commands: Vec<IpcBatchCommand> =
                     sync_cmds.into_iter().map(IpcBatchCommand::Json).collect();
@@ -311,7 +318,11 @@ impl MpvPlayer {
                     && results.len() >= sync_len
                     && results[..sync_len].iter().all(Result::is_ok)
                 {
-                    self.record_worker_ytdl_applied(&params.ytdl_format, effective_po.as_deref());
+                    self.record_worker_ytdl_applied_with_deno(
+                        &params.ytdl_format,
+                        effective_po.as_deref(),
+                        sync_js_deno,
+                    );
                 }
                 return match results.get(sync_len) {
                     Some(Ok(_)) => Ok(()),
@@ -331,14 +342,17 @@ impl MpvPlayer {
                     None => Err(MpvError::Ipc(IpcError::Closed)),
                 };
             }
+            fallback_prefetch_key = Some(self.applied_prefetch_key(target_key.video_id));
         }
         // ファイルロード（レジューム位置つき）。mpv 0.38 で loadfile の引数形式が
         // 変わったため loadfile_replace が新旧両形式に対応する。
         // options の値は文字列のみ受ける mpv（0.34 系など）があるため文字列で渡す。
-        self.arm_load(&url, options.clone());
-        loadfile_replace(&*self.ipc.read().await, &url, options)
-            .await
-            .map_err(MpvError::Ipc)
+        self.arm_load_with_prefetch_key(&url, options.clone(), fallback_prefetch_key);
+        if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.clear_pending_loadfile_key();
+            return Err(MpvError::Ipc(e));
+        }
+        Ok(())
     }
 
     /// 生存確認用の軽いコマンド（ウォッチドッグの ping、仕様決定 BE）。
@@ -418,6 +432,10 @@ impl MpvPlayer {
         );
         opts.po_token = effective_po_token.clone();
         opts.js_runtime_deno = self.effective_js_runtime_deno();
+        opts.ytdlp_path = self
+            .prefetch
+            .resolve_ytdlp_path_sync()
+            .unwrap_or_else(|| opts.ytdlp_path.clone());
         let log_file = log_file_path(&opts, self.instance_id, generation);
         if let Some(ref path) = log_file {
             prepare_mpv_log_file(path);
@@ -452,9 +470,15 @@ impl MpvPlayer {
         self.eof_reached.store(false, Ordering::Release);
         *lock(&self.applied_ytdl_format) = opts.ytdl_format.clone();
         *lock(&self.applied_po_token) = effective_po_token;
-        lock(&self.spawn_opts).js_runtime_deno = opts.js_runtime_deno.clone();
+        {
+            let mut spawn_opts = lock(&self.spawn_opts);
+            spawn_opts.js_runtime_deno = opts.js_runtime_deno.clone();
+            spawn_opts.ytdlp_path = opts.ytdlp_path.clone();
+        }
         *lock(&self.applied_js_runtime_raw) =
             crate::yt::js_runtime_raw_option(opts.js_runtime_deno.as_deref());
+        *lock(&self.applied_ytdlp_program) = effective_ytdlp_program(opts.ytdlp_path.as_deref());
+        *lock(&self.applied_js_runtime_deno) = opts.js_runtime_deno.clone();
         *lock(&self.last_healthy) = None;
         self.reset_sponsor_state();
         *lock(&self.video_aspect) = None;
@@ -468,8 +492,11 @@ impl MpvPlayer {
 
         let url = crate::mpv::watch_url_for_playback(&self.video_id());
         let options = json!({ "start": format!("{}", snap.position) });
-        self.arm_load(&url, options.clone());
+        let respawn_key = (opts.backend == PlayerBackend::YtbPlayer)
+            .then(|| self.applied_prefetch_key(opts.video_id.clone()));
+        self.arm_load_with_prefetch_key(&url, options.clone(), respawn_key);
         if let Err(e) = loadfile_replace(&*self.ipc.read().await, &url, options).await {
+            self.clear_pending_loadfile_key();
             self.end_loading();
             return Err(MpvError::Ipc(e));
         }
@@ -695,7 +722,10 @@ impl MpvPlayer {
             applied_ytdl_format: Mutex::new(default_fmt),
             applied_po_token: Mutex::new(None),
             applied_js_runtime_raw: Mutex::new(None),
+            applied_ytdlp_program: Mutex::new("yt-dlp".to_string()),
+            applied_js_runtime_deno: Mutex::new(None),
             current_file_loaded: AtomicBool::new(false),
+            pending_loadfile_key: Mutex::new(None),
             eof_reached: AtomicBool::new(false),
             prefetch,
             has_wheel_script: false,
@@ -858,7 +888,10 @@ impl MpvPlayer {
             applied_ytdl_format: Mutex::new(default_fmt),
             applied_po_token: Mutex::new(None),
             applied_js_runtime_raw: Mutex::new(None),
+            applied_ytdlp_program: Mutex::new("yt-dlp".to_string()),
+            applied_js_runtime_deno: Mutex::new(None),
             current_file_loaded: AtomicBool::new(true),
+            pending_loadfile_key: Mutex::new(None),
             eof_reached: AtomicBool::new(false),
             prefetch,
             has_wheel_script: false,
@@ -1002,7 +1035,10 @@ impl MpvPlayer {
             applied_ytdl_format: Mutex::new(default_fmt),
             applied_po_token: Mutex::new(None),
             applied_js_runtime_raw: Mutex::new(None),
+            applied_ytdlp_program: Mutex::new("yt-dlp".to_string()),
+            applied_js_runtime_deno: Mutex::new(None),
             current_file_loaded: AtomicBool::new(false),
+            pending_loadfile_key: Mutex::new(None),
             eof_reached: AtomicBool::new(false),
             prefetch,
             has_wheel_script: false,

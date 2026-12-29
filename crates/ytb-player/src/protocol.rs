@@ -76,6 +76,11 @@ pub fn end_file_event(reason: &str) -> Value {
     })
 }
 
+/// `manifest-resolved` イベントの 1 行上限（256 KiB）。
+pub const MAX_IPC_MANIFEST_LINE_BYTES: usize = 256 * 1024;
+/// `manifest-resolved` / `load-manifest` の字幕トラック数上限。
+pub const MAX_IPC_MANIFEST_SUBTITLE_TRACKS: usize = 128;
+
 /// SMTC の次曲・前曲アクションイベントを作る。
 pub fn smtc_action_event(action: &str) -> Value {
     serde_json::json!({

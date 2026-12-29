@@ -139,6 +139,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.blur_any_focused_text_input(window, cx);
+        self.players.hover_prefetch_cancel_all();
         self.feed.close_dropdown();
         self.play_dropdown = None;
         self.context_menu.open_at(
@@ -164,6 +165,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         self.blur_any_focused_text_input(window, cx);
+        self.players.hover_prefetch_cancel_all();
         self.feed.close_dropdown();
         self.play_dropdown = None;
         let _opened =

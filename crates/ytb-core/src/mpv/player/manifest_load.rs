@@ -7,7 +7,9 @@ use super::state::{
 use super::{LoadMeasureKind, MpvPlayer, LOAD_RETRY_DELAY};
 use crate::model::PlayStatus;
 use crate::mpv::ipc::IpcBatchCommand;
-use crate::mpv::prefetch::{build_load_manifest_command_raw, PrefetchKey};
+use crate::mpv::prefetch::{
+    build_load_manifest_command_raw, parse_manifest_resolved_event, PrefetchKey,
+};
 use crate::mpv::spawn::{enable_ytdl_verbose_once, loadfile_replace};
 use crate::mpv::{IpcError, MpvError, PlayerBackend};
 use crate::util::lock;
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// `ytb-player` 向け 1 バッチロードのコマンド列と各エントリの位置索引。
-struct YtbPlayerLoadBatch {
+pub(super) struct YtbPlayerLoadBatch {
     commands: Vec<IpcBatchCommand>,
     sync_len: usize,
     load_idx: usize,
@@ -29,7 +31,7 @@ struct YtbPlayerLoadBatch {
 
 /// 動画切替時の `ytb-player` 向け 1 バッチ（差分 ytdl 同期 → ロード → pause 解除 →
 /// フルスクリーン再保証 → A-B リピート解除）を組み立てる。
-fn build_ytb_player_load_batch(
+pub(super) fn build_ytb_player_load_batch(
     sync_cmds: Vec<Vec<serde_json::Value>>,
     load_cmd: IpcBatchCommand,
     reassert_fs: bool,
@@ -148,9 +150,53 @@ impl MpvPlayer {
         self.current_file_loaded.store(false, Ordering::Release);
     }
 
+    /// `ytb-player` の通常 `loadfile` から届いた `manifest-resolved` IPC イベントを照合し、
+    /// 現行 `load_gen`・`source_url`・`ytdl_format` が完全一致した VOD マニフェストのみを
+    /// 共有 `ManifestCache` へ還流登録する。
+    pub(super) fn record_resolved_manifest_event(&self, data: &serde_json::Value) -> bool {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return false;
+        }
+        let has_pending = lock(&self.pending_loadfile_key).is_some();
+        if !has_pending {
+            return false;
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Ok((source_url, format_expr, prefetched)) =
+            parse_manifest_resolved_event(data, now_unix, Instant::now())
+        else {
+            return false;
+        };
+        let current_gen = self.load_gen.load(Ordering::SeqCst);
+        let matched_key = {
+            let mut pending = lock(&self.pending_loadfile_key);
+            let matches = matches!(
+                pending.as_ref(),
+                Some((armed_gen, armed_url, armed_key))
+                    if *armed_gen == current_gen
+                        && *armed_url == source_url
+                        && armed_key.ytdl_format == format_expr
+            );
+            if matches {
+                pending.take().map(|(_, _, key)| key)
+            } else {
+                None
+            }
+        };
+        let Some(key) = matched_key else {
+            return false;
+        };
+        self.prefetch
+            .insert_cached_manifest(key, Arc::new(prefetched))
+    }
+
     /// 切断・再起動・終了時に進行中の先読みタスクとキャッシュを即時破棄する。
     pub(super) fn cancel_all_prefetch(&self) {
         self.current_file_loaded.store(false, Ordering::Release);
+        self.clear_pending_loadfile_key();
         self.prefetch.cancel_all();
     }
 
@@ -192,26 +238,36 @@ impl MpvPlayer {
         if immediate_manifest_fallback {
             let explicit = lock(&self.explicit_format).clone();
             let params = self.prefetch.resolve_effective_params(explicit.as_deref());
-            let effective_po = crate::mpv::effective_po_token_for_video(
-                &self.video_id(),
-                params.po_token.as_deref(),
-            );
-            let sync_cmds =
-                self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
+            let video_id = self.video_id();
+            let effective_po =
+                crate::mpv::effective_po_token_for_video(&video_id, params.po_token.as_deref());
+            let (sync_cmds, sync_js_deno) = self
+                .build_worker_ytdl_sync_commands_with_deno_snapshot(
+                    &params.ytdl_format,
+                    effective_po.as_deref(),
+                );
             if !sync_cmds.is_empty() {
                 if let Ok(sync_res) = ipc.command_batch(sync_cmds).await {
                     if sync_res.iter().all(Result::is_ok) {
-                        self.record_worker_ytdl_applied(
+                        self.record_worker_ytdl_applied_with_deno(
                             &params.ytdl_format,
                             effective_po.as_deref(),
+                            sync_js_deno,
                         );
                     }
                 }
+            }
+            if self.backend == PlayerBackend::YtbPlayer {
+                // `sync_cmds` 失敗時も起動時 `ytdlp_path` を含むワーカー実適用条件と一致させる。
+                let fallback_key = self.applied_prefetch_key(video_id);
+                *lock(&self.pending_loadfile_key) =
+                    Some((expected_load_gen, url.clone(), fallback_key));
             }
         } else {
             enable_ytdl_verbose_once(&self.ytdl_verbose_enabled, &ipc).await;
         }
         if let Err(e) = loadfile_replace(&ipc, &url, options).await {
+            self.clear_pending_loadfile_key();
             self.terminal.cancel_prepared_replace(false);
             self.end_loading();
             tracing::warn!(
@@ -237,11 +293,24 @@ impl MpvPlayer {
             .unwrap_or_else(|| lock(&self.spawn_opts).js_runtime_deno.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn build_worker_ytdl_sync_commands(
         &self,
         effective_format: &str,
         effective_po_token: Option<&str>,
     ) -> Vec<Vec<serde_json::Value>> {
+        self.build_worker_ytdl_sync_commands_with_deno_snapshot(
+            effective_format,
+            effective_po_token,
+        )
+        .0
+    }
+
+    pub(super) fn build_worker_ytdl_sync_commands_with_deno_snapshot(
+        &self,
+        effective_format: &str,
+        effective_po_token: Option<&str>,
+    ) -> (Vec<Vec<serde_json::Value>>, Option<std::path::PathBuf>) {
         let mut cmds = Vec::new();
         if *lock(&self.applied_ytdl_format) != effective_format {
             cmds.push(vec![
@@ -278,7 +347,7 @@ impl MpvPlayer {
                 ]);
             }
         }
-        cmds
+        (cmds, effective_js_deno)
     }
 
     pub(super) fn record_worker_ytdl_applied(
@@ -286,12 +355,25 @@ impl MpvPlayer {
         effective_format: &str,
         effective_po_token: Option<&str>,
     ) {
+        let effective_js_deno = self.effective_js_runtime_deno();
+        self.record_worker_ytdl_applied_with_deno(
+            effective_format,
+            effective_po_token,
+            effective_js_deno,
+        );
+    }
+
+    pub(super) fn record_worker_ytdl_applied_with_deno(
+        &self,
+        effective_format: &str,
+        effective_po_token: Option<&str>,
+        effective_js_deno: Option<std::path::PathBuf>,
+    ) {
         *lock(&self.applied_ytdl_format) = effective_format.to_string();
         let normalized_po = effective_po_token
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let effective_js_deno = self.effective_js_runtime_deno();
         let effective_js_raw = crate::yt::js_runtime_raw_option(effective_js_deno.as_deref());
         let po_changed = {
             let mut applied_po = lock(&self.applied_po_token);
@@ -309,6 +391,7 @@ impl MpvPlayer {
             }
             changed
         };
+        *lock(&self.applied_js_runtime_deno) = effective_js_deno;
         if po_changed || js_changed {
             // `change-list ytdl-raw-options set/clr` で `verbose=` も上書き消去されるため
             // 次回の FR-95 リトライ診断で再付与できるようフラグを戻す。
@@ -359,7 +442,7 @@ impl MpvPlayer {
 
     /// 同梱 `ytb-player` 向け 1 バッチロード（`load-manifest` 拡張 IPC または `loadfile`）を実行する。
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_ytb_player_batch_load(
+    pub(super) async fn dispatch_ytb_player_batch_load(
         &self,
         batch: YtbPlayerLoadBatch,
         is_manifest_load: bool,
@@ -367,6 +450,7 @@ impl MpvPlayer {
         video_id: &str,
         effective_format: &str,
         effective_po_token: Option<&str>,
+        effective_js_deno: Option<std::path::PathBuf>,
     ) -> Result<(), MpvError> {
         let results = match self
             .ipc
@@ -378,16 +462,23 @@ impl MpvPlayer {
             Ok(results) => results,
             Err(e) => {
                 self.clear_load_requested_at();
+                self.clear_pending_loadfile_key();
                 self.terminal.cancel_prepared_replace(armed_replace);
                 self.end_loading();
                 return Err(MpvError::Ipc(e));
             }
         };
-        if batch.sync_len > 0
-            && results.len() >= batch.sync_len
-            && results[..batch.sync_len].iter().all(Result::is_ok)
-        {
-            self.record_worker_ytdl_applied(effective_format, effective_po_token);
+        if batch.sync_len > 0 && results.len() >= batch.sync_len {
+            if results[..batch.sync_len].iter().all(Result::is_ok) {
+                self.record_worker_ytdl_applied_with_deno(
+                    effective_format,
+                    effective_po_token,
+                    effective_js_deno,
+                );
+            } else if !is_manifest_load {
+                // 同期コマンド失敗時はワーカー側の実条件と pending キーが食い違うため還流を中止する。
+                self.clear_pending_loadfile_key();
+            }
         }
         if let Some(Err(e)) = results.get(batch.load_idx) {
             if is_manifest_load && matches!(e, IpcError::Mpv(_)) {
@@ -407,6 +498,7 @@ impl MpvPlayer {
                 return Ok(());
             } else {
                 self.clear_load_requested_at();
+                self.clear_pending_loadfile_key();
                 self.terminal.cancel_prepared_replace(armed_replace);
                 self.end_loading();
                 return Err(MpvError::Ipc(clone_ipc_error(e)));
@@ -574,8 +666,10 @@ impl MpvPlayer {
 
         // 再生途中の HTTP 403 ワーカー内再解決でも最新の画質式・PO Token が使われるよう
         // 差分があればロード前に同期コマンドを積む（未変更時は 0 件で往復増なし）。
-        let sync_cmds =
-            self.build_worker_ytdl_sync_commands(&params.ytdl_format, effective_po.as_deref());
+        let (sync_cmds, sync_js_deno) = self.build_worker_ytdl_sync_commands_with_deno_snapshot(
+            &params.ytdl_format,
+            effective_po.as_deref(),
+        );
 
         match self.backend {
             PlayerBackend::YtbPlayer => {
@@ -597,10 +691,19 @@ impl MpvPlayer {
                         video_id,
                         &params.ytdl_format,
                         effective_po.as_deref(),
+                        sync_js_deno,
                     )
                     .await?;
                 } else {
-                    self.arm_load(&url, options.clone());
+                    let loadfile_key = PrefetchKey {
+                        video_id: video_id.to_string(),
+                        ytdl_format: params.ytdl_format.clone(),
+                        po_token: effective_po.clone(),
+                        // `ytdlp_path` は起動引数固定のため IPC 更新不可。常に実適用値を使う。
+                        ytdlp_program: lock(&self.applied_ytdlp_program).clone(),
+                        js_runtime_deno: sync_js_deno.clone(),
+                    };
+                    self.arm_load_with_prefetch_key(&url, options.clone(), Some(loadfile_key));
                     if let Some(started) = switch_started_at {
                         *lock(&self.play_requested_at) =
                             Some((LoadMeasureKind::QueueSwitch("loadfile"), started));
@@ -624,6 +727,7 @@ impl MpvPlayer {
                         video_id,
                         &params.ytdl_format,
                         effective_po.as_deref(),
+                        sync_js_deno,
                     )
                     .await?;
                 }

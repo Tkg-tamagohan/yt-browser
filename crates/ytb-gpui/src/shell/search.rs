@@ -415,6 +415,7 @@ impl ShellView {
         let e_qadd = cx.entity().clone();
         let e_qnext = cx.entity().clone();
         let e_lw = cx.entity().clone();
+        let e_hover = cx.entity().clone();
 
         SearchRowCallbacks {
             on_play: Rc::new(move |vid, _, cx| {
@@ -463,6 +464,9 @@ impl ShellView {
             }),
             on_toggle_live_wait: Rc::new(move |video, waiting, _, cx| {
                 e_lw.update(cx, |this, cx| this.toggle_live_wait(video, waiting, cx));
+            }),
+            on_hover: Rc::new(move |vid, hovered, _, cx| {
+                e_hover.update(cx, |this, _| this.handle_video_row_hover(&vid, hovered));
             }),
         }
     }

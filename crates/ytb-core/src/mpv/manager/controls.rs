@@ -122,6 +122,7 @@ impl PlayerManager {
     /// 画質・PO Token・yt-dlp パス・タイムアウト等の設定変更を稼働中インスタンスの
     /// 先読み状態機械へ通知し、条件が変わったキャッシュを即時破棄して再評価する。
     pub fn refresh_prefetch_all(&self) {
+        self.hover_prefetch.reset_on_settings_change();
         let players: Vec<Arc<MpvPlayer>> = lock(&self.players)
             .values()
             .map(|e| e.player.clone())
@@ -129,6 +130,21 @@ impl PlayerManager {
         for p in players {
             p.reevaluate_prefetch();
         }
+    }
+
+    /// 動画行へのホバー進入時に投機的 VOD マニフェスト先読みを予約する（300ms デバウンス）。
+    pub fn hover_prefetch_enter(&self, video_id: &str, rt: &tokio::runtime::Handle) {
+        self.hover_prefetch.on_hover_enter(video_id, rt);
+    }
+
+    /// 動画行からのホバー離脱時に未発火のデバウンス予約を取り消す。
+    pub fn hover_prefetch_leave(&self, video_id: &str) {
+        self.hover_prefetch.on_hover_leave(video_id);
+    }
+
+    /// 進行中・予約済みのホバー投機的先読みを即時キャンセルする。
+    pub fn hover_prefetch_cancel_all(&self) {
+        self.hover_prefetch.cancel_all();
     }
 
     /// 指定インスタンスの同梱 `ytb-player` へ `set-smtc-meta` を送信する（Issue #514）。

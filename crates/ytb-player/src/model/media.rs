@@ -101,6 +101,11 @@ pub struct StreamManifest {
     pub title: String,
     pub duration_seconds: f64,
     pub is_live: bool,
+    /// `yt-dlp` JSON の生 `is_live` フィールド（未欠落時は `Some(true|false)`）。
+    /// `is_live` は `"is_upcoming"` 等を `false` へ畳むため、VOD キャッシュ判定で直接参照する。
+    pub raw_is_live: Option<bool>,
+    /// `yt-dlp` JSON の生 `live_status` フィールド（例: `"not_live"`, `"was_live"`, `"is_upcoming"`）。
+    pub raw_live_status: Option<String>,
     pub format_expression: String,
     pub selected_format_id: String,
     pub video: Option<StreamSource>,
