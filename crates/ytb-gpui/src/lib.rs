@@ -116,26 +116,325 @@ fn is_ascii_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+fn is_hws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
 fn matches_ascii_prefix_ci(bytes: &[u8], pos: usize, pattern: &[u8]) -> bool {
     bytes
         .get(pos..pos.saturating_add(pattern.len()))
         .is_some_and(|slice| slice.eq_ignore_ascii_case(pattern))
 }
 
+fn skip_hws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(|&b| is_hws(b)) {
+        i += 1;
+    }
+    i
+}
+
+fn push_str_slice(out: &mut String, input: &str, start: usize, end: usize) {
+    if let Some(slice) = input.get(start..end) {
+        out.push_str(slice);
+    }
+}
+
+/// 引用符付き値の終端（エスケープ済み引用符を飛ばした閉じ引用符の位置）を返す。
+fn scan_quoted_end(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\\' {
+            // 非 ASCII バイトを跨がないよう、次バイトが ASCII のときだけ 2 バイト進める。
+            let step = if bytes.get(i + 1).is_some_and(u8::is_ascii) {
+                2
+            } else {
+                1
+            };
+            i = i.saturating_add(step);
+            continue;
+        }
+        if b == quote {
+            break;
+        }
+        i += 1;
+    }
+    i.min(bytes.len())
+}
+
+/// `key=` / `key:` / `"key":`（区切り前後の水平空白許容）に一致すれば `(一致キー, 値開始位置)` を返す。
+fn match_delimited_key<'a>(
+    bytes: &[u8],
+    i: usize,
+    prev: Option<u8>,
+    keys: &[&'a [u8]],
+    allow_unquoted: bool,
+) -> Option<(&'a [u8], usize)> {
+    let at_word_start = prev.is_none_or(|b| !is_ascii_ident_byte(b));
+    let quote = match bytes.get(i) {
+        Some(&q @ (b'"' | b'\'')) if prev != Some(b'\\') => Some(q),
+        _ => None,
+    };
+    if quote.is_none() && (!allow_unquoted || !at_word_start) {
+        return None;
+    }
+    let key_start = i + usize::from(quote.is_some());
+    for &key in keys {
+        if !matches_ascii_prefix_ci(bytes, key_start, key) {
+            continue;
+        }
+        let mut j = key_start + key.len();
+        if let Some(q) = quote {
+            if bytes.get(j) != Some(&q) {
+                continue;
+            }
+            j += 1;
+        }
+        j = skip_hws(bytes, j);
+        if !matches!(bytes.get(j), Some(b':' | b'=')) {
+            continue;
+        }
+        j = skip_hws(bytes, j + 1);
+        return Some((key, j));
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct ValueScanOptions {
+    stop_on_semicolon: bool,
+    stop_on_ws: bool,
+    stop_on_amp: bool,
+    stop_on_rparen: bool,
+}
+
+impl ValueScanOptions {
+    const TOKEN: Self = Self {
+        stop_on_semicolon: true,
+        stop_on_ws: true,
+        stop_on_amp: false,
+        stop_on_rparen: true,
+    };
+    const PARAM: Self = Self {
+        stop_on_semicolon: true,
+        stop_on_ws: true,
+        stop_on_amp: true,
+        stop_on_rparen: true,
+    };
+    const COOKIE: Self = Self {
+        stop_on_semicolon: false,
+        stop_on_ws: false,
+        stop_on_amp: false,
+        stop_on_rparen: true,
+    };
+}
+
+fn redact_single_value(
+    input: &str,
+    bytes: &[u8],
+    mut i: usize,
+    out: &mut String,
+    opts: ValueScanOptions,
+) -> usize {
+    let mut in_some = false;
+    if bytes.get(i..i.saturating_add(5)) == Some(b"Some(") {
+        push_str_slice(out, input, i, i + 5);
+        let ws_end = skip_hws(bytes, i + 5);
+        push_str_slice(out, input, i + 5, ws_end);
+        i = ws_end;
+        in_some = true;
+    } else if bytes.get(i..i.saturating_add(4)) == Some(b"None")
+        && !bytes
+            .get(i.saturating_add(4))
+            .is_some_and(|&b| is_ascii_ident_byte(b))
+    {
+        push_str_slice(out, input, i, i + 4);
+        return i + 4;
+    }
+
+    if let Some(&q @ (b'"' | b'\'')) = bytes.get(i) {
+        push_str_slice(out, input, i, i + 1);
+        let val_start = i + 1;
+        let end = scan_quoted_end(bytes, val_start, q);
+        if end > val_start {
+            out.push_str("***");
+        }
+        if bytes.get(end) == Some(&q) {
+            push_str_slice(out, input, end, end + 1);
+            return end + 1;
+        }
+        return end;
+    }
+
+    let val_start = i;
+    while let Some(&b) = bytes.get(i) {
+        if (opts.stop_on_ws && b.is_ascii_whitespace())
+            || matches!(b, b'\r' | b'\n' | b'"' | b'\'' | b',' | b'}' | b']' | b'>')
+            || (opts.stop_on_semicolon && b == b';')
+            || (opts.stop_on_amp && b == b'&')
+            || ((opts.stop_on_rparen || in_some) && b == b')')
+        {
+            break;
+        }
+        i += 1;
+    }
+    if i > val_start {
+        out.push_str("***");
+    }
+    i
+}
+
+fn redact_authorization_value(input: &str, bytes: &[u8], i: usize, out: &mut String) -> usize {
+    const SINGLE_TOKEN_SCHEMES: &[&[u8]] = &[
+        b"bearer",
+        b"basic",
+        b"token",
+        b"apikey",
+        b"hmac",
+        b"negotiate",
+        b"ntlm",
+        b"dpop",
+    ];
+    const PARAM_SCHEMES: &[&[u8]] = &[b"digest", b"oauth", b"aws4-hmac-sha256"];
+    const SAPISID_SCHEMES: &[&[u8]] = &[b"sapisid1phash", b"sapisid3phash", b"sapisidhash"];
+
+    if matches!(bytes.get(i), Some(b'"' | b'\''))
+        || bytes.get(i..i.saturating_add(5)) == Some(b"Some(")
+        || (bytes.get(i..i.saturating_add(4)) == Some(b"None")
+            && !bytes
+                .get(i.saturating_add(4))
+                .is_some_and(|&b| is_ascii_ident_byte(b)))
+    {
+        return redact_single_value(input, bytes, i, out, ValueScanOptions::TOKEN);
+    }
+
+    for &scheme in SINGLE_TOKEN_SCHEMES {
+        if matches_ascii_prefix_ci(bytes, i, scheme) {
+            let after_scheme = i + scheme.len();
+            if bytes.get(after_scheme).is_some_and(|&b| is_hws(b)) {
+                let val_start = skip_hws(bytes, after_scheme);
+                push_str_slice(out, input, i, val_start);
+                return redact_single_value(input, bytes, val_start, out, ValueScanOptions::TOKEN);
+            }
+        }
+    }
+
+    for &scheme in PARAM_SCHEMES {
+        if matches_ascii_prefix_ci(bytes, i, scheme) {
+            let after_scheme = i + scheme.len();
+            if bytes.get(after_scheme).is_some_and(|&b| is_hws(b)) {
+                let val_start = skip_hws(bytes, after_scheme);
+                push_str_slice(out, input, i, val_start);
+                let mut j = val_start;
+                while let Some(&b) = bytes.get(j) {
+                    if matches!(b, b';' | b'}' | b']' | b'\r' | b'\n') {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j > val_start {
+                    out.push_str("***");
+                }
+                return j;
+            }
+        }
+    }
+
+    for &scheme in SAPISID_SCHEMES {
+        if matches_ascii_prefix_ci(bytes, i, scheme) {
+            let after_scheme = i + scheme.len();
+            if bytes.get(after_scheme).is_some_and(|&b| is_hws(b)) {
+                let val_start = skip_hws(bytes, after_scheme);
+                push_str_slice(out, input, i, val_start);
+                let mut j = val_start;
+                while let Some(&b) = bytes.get(j) {
+                    if matches!(
+                        b,
+                        b',' | b';' | b'}' | b']' | b'"' | b'\'' | b'\r' | b'\n' | b')'
+                    ) {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j > val_start {
+                    out.push_str("***");
+                }
+                return j;
+            }
+        }
+    }
+
+    redact_single_value(input, bytes, i, out, ValueScanOptions::TOKEN)
+}
+
+/// パニックフック内でも安全（ロックフリー・正規表現不使用・O(n)）に秘匿値を伏せ字化する。
+/// 対象キー名は `ytb-core::diag` の `SECRET_NAMES` と整合させる。
 fn redact_panic_secrets(input: &str) -> String {
-    const HEADER_KEYS: &[&[u8]] = &[b"authorization", b"cookie", b"x-goog-api-key", b"x-api-key"];
+    const HEADER_KEYS: &[&[u8]] = &[
+        b"authorization",
+        b"set-cookie",
+        b"cookie",
+        b"x-goog-api-key",
+        b"x-api-key",
+        b"client-id",
+    ];
     const VALUE_KEYS: &[&[u8]] = &[
         b"access_token",
         b"refresh_token",
+        b"id_token",
         b"client_secret",
-        b"client-id",
+        b"client_id",
+        b"device_code",
+        b"user_code",
         b"api_key",
         b"apikey",
         b"po_token",
+        b"session_id",
+        b"visitor_data",
+        b"continuation",
+        b"password",
+        b"passwd",
         b"token",
         b"secret",
-        b"password",
     ];
+    // URL クエリ（`?name=` / `&name=`）および引用符付きキー（`"name":`）でマスクする全集合。
+    const ALL_SECRET_KEYS: &[&[u8]] = &[
+        b"x-goog-api-key",
+        b"refresh_token",
+        b"client_secret",
+        b"access_token",
+        b"visitor_data",
+        b"authorization",
+        b"continuation",
+        b"device_code",
+        b"session_id",
+        b"set-cookie",
+        b"x-api-key",
+        b"signature",
+        b"client-id",
+        b"client_id",
+        b"user_code",
+        b"id_token",
+        b"po_token",
+        b"password",
+        b"api_key",
+        b"cookies",
+        b"session",
+        b"apikey",
+        b"secret",
+        b"passwd",
+        b"bearer",
+        b"cookie",
+        b"ipbits",
+        b"token",
+        b"auth",
+        b"lsig",
+        b"sig",
+        b"pot",
+        b"sid",
+        b"key",
+        b"ip",
+    ];
+
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -144,129 +443,76 @@ fn redact_panic_secrets(input: &str) -> String {
         let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
         let at_word_start = prev.is_none_or(|b| !is_ascii_ident_byte(b));
 
-        if at_word_start && matches_ascii_prefix_ci(bytes, i, b"bearer ") {
-            if let Some(prefix) = input.get(i..i + 7) {
-                out.push_str(prefix);
+        // 1. 単独の Google API キー（`AIza` + 35 文字以上）
+        if at_word_start && bytes.get(i..i.saturating_add(4)) == Some(b"AIza") {
+            let mut j = i + 4;
+            while bytes.get(j).is_some_and(|&b| is_ascii_ident_byte(b)) {
+                j += 1;
             }
-            i += 7;
-            while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-                if let Some(ws) = input.get(i..i + 1) {
-                    out.push_str(ws);
-                }
-                i += 1;
-            }
-            let val_start = i;
-            while let Some(&b) = bytes.get(i) {
-                if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']')
-                {
-                    break;
-                }
-                i += 1;
-            }
-            if i > val_start {
+            if j - (i + 4) >= 35 {
                 out.push_str("***");
-            }
-            continue;
-        }
-
-        if at_word_start && matches_ascii_prefix_ci(bytes, i, b"oauth:") {
-            if let Some(prefix) = input.get(i..i + 6) {
-                out.push_str(prefix);
-            }
-            i += 6;
-            let val_start = i;
-            while let Some(&b) = bytes.get(i) {
-                if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']')
-                {
-                    break;
-                }
-                i += 1;
-            }
-            if i > val_start {
-                out.push_str("***");
-            }
-            continue;
-        }
-
-        let mut matched_header = false;
-        if at_word_start {
-            for &key in HEADER_KEYS {
-                if matches_ascii_prefix_ci(bytes, i, key) {
-                    let after_key = i + key.len();
-                    if bytes.get(after_key) == Some(&b':') {
-                        let mut j = after_key + 1;
-                        while matches!(bytes.get(j), Some(b' ' | b'\t')) {
-                            j += 1;
-                        }
-                        if let Some(prefix) = input.get(i..j) {
-                            out.push_str(prefix);
-                        }
-                        i = j;
-                        let val_start = i;
-                        while let Some(&b) = bytes.get(i) {
-                            if matches!(b, b'"' | b'\'' | b',' | b';' | b'}' | b']') {
-                                break;
-                            }
-                            i += 1;
-                        }
-                        if i > val_start {
-                            out.push_str("***");
-                        }
-                        matched_header = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if matched_header {
-            continue;
-        }
-
-        if at_word_start {
-            let is_query_key =
-                matches!(prev, Some(b'?' | b'&')) && matches_ascii_prefix_ci(bytes, i, b"key=");
-            let matched_key = if is_query_key {
-                Some(&b"key"[..])
-            } else {
-                VALUE_KEYS.iter().copied().find(|key| {
-                    matches_ascii_prefix_ci(bytes, i, key)
-                        && matches!(bytes.get(i + key.len()), Some(b'=' | b':'))
-                })
-            };
-            if let Some(key) = matched_key {
-                let mut j = i + key.len() + 1;
-                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
-                    j += 1;
-                }
-                let quote = if matches!(bytes.get(j), Some(b'"' | b'\'')) {
-                    let q = bytes.get(j).copied();
-                    j += 1;
-                    q
-                } else {
-                    None
-                };
-                if let Some(prefix) = input.get(i..j) {
-                    out.push_str(prefix);
-                }
                 i = j;
-                let val_start = i;
-                while let Some(&b) = bytes.get(i) {
-                    if let Some(q) = quote {
-                        if b == q {
-                            break;
-                        }
-                    } else if b.is_ascii_whitespace()
-                        || matches!(b, b'&' | b'"' | b'\'' | b',' | b';' | b'}' | b']')
-                    {
-                        break;
-                    }
-                    i += 1;
-                }
-                if i > val_start {
-                    out.push_str("***");
-                }
                 continue;
             }
+        }
+
+        // 2. 単独の `Bearer <token>`
+        if at_word_start && matches_ascii_prefix_ci(bytes, i, b"bearer") {
+            let after = i + 6;
+            if bytes.get(after).is_some_and(|&b| is_hws(b)) {
+                let val_start = skip_hws(bytes, after);
+                push_str_slice(&mut out, input, i, val_start);
+                i = redact_single_value(input, bytes, val_start, &mut out, ValueScanOptions::TOKEN);
+                continue;
+            }
+        }
+
+        // 3. Twitch IRC 等の `oauth:<token>`
+        if at_word_start && matches_ascii_prefix_ci(bytes, i, b"oauth:") {
+            let val_start = i + 6;
+            push_str_slice(&mut out, input, i, val_start);
+            i = redact_single_value(input, bytes, val_start, &mut out, ValueScanOptions::TOKEN);
+            continue;
+        }
+
+        // 4. URL クエリパラメータ（`?name=` / `&name=`）
+        if matches!(prev, Some(b'?' | b'&')) {
+            if let Some((_, val_start)) = ALL_SECRET_KEYS.iter().find_map(|&key| {
+                let after = i + key.len();
+                (matches_ascii_prefix_ci(bytes, i, key) && bytes.get(after) == Some(&b'='))
+                    .then_some((key, after + 1))
+            }) {
+                push_str_slice(&mut out, input, i, val_start);
+                i = redact_single_value(input, bytes, val_start, &mut out, ValueScanOptions::PARAM);
+                continue;
+            }
+        }
+
+        // 5. ヘッダ系（引用符付きキー / `:`・`=` / 複数 Cookie ペア / 認証スキームに対応）
+        if let Some((key, val_start)) = match_delimited_key(bytes, i, prev, HEADER_KEYS, true) {
+            push_str_slice(&mut out, input, i, val_start);
+            i = if key == b"authorization" {
+                redact_authorization_value(input, bytes, val_start, &mut out)
+            } else if matches!(key, b"cookie" | b"set-cookie") {
+                redact_single_value(input, bytes, val_start, &mut out, ValueScanOptions::COOKIE)
+            } else {
+                redact_single_value(input, bytes, val_start, &mut out, ValueScanOptions::TOKEN)
+            };
+            continue;
+        }
+
+        // 6. 高信頼の秘匿キー（引用符有無どちらも対象）
+        if let Some((_, val_start)) = match_delimited_key(bytes, i, prev, VALUE_KEYS, true) {
+            push_str_slice(&mut out, input, i, val_start);
+            i = redact_single_value(input, bytes, val_start, &mut out, ValueScanOptions::PARAM);
+            continue;
+        }
+
+        // 7. JSON 等の引用符付きキー（`"key":` 等、`SECRET_NAMES` 全集合）
+        if let Some((_, val_start)) = match_delimited_key(bytes, i, prev, ALL_SECRET_KEYS, false) {
+            push_str_slice(&mut out, input, i, val_start);
+            i = redact_single_value(input, bytes, val_start, &mut out, ValueScanOptions::PARAM);
+            continue;
         }
 
         if let Some(ch) = input.get(i..).and_then(|rest| rest.chars().next()) {
@@ -306,11 +552,15 @@ fn format_panic_log_line(
     message: &str,
 ) -> String {
     let ts = format_utc_timestamp(now);
+    let clean_thread: String = thread_name
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect();
     let loc = location
         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
         .unwrap_or_else(|| "<unknown>".to_string());
     let sanitized = sanitize_panic_message(message);
-    format!("{ts} PANIC thread={thread_name} location={loc} message={sanitized}\n")
+    format!("{ts} PANIC thread={clean_thread} location={loc} message={sanitized}\n")
 }
 
 /// `PanicHookInfo` からクラッシュログ 1 行を生成する。
@@ -1755,6 +2005,69 @@ mod tests {
         let truncated = sanitize_panic_message(&long_jp);
         assert!(truncated.ends_with("...(truncated)"));
         assert!(truncated.len() <= MAX_PANIC_MSG_BYTES + "...(truncated)".len());
+
+        // JSON 引用符付きキー、空白入り区切り、引用符付きヘッダ、Set-Cookie、複数 Cookie ペア、
+        // Rust Debug の Some("...")、エスケープ引用符、単独 AIza キー、URL クエリ署名系、スレッド名改行
+        let gapi_key = format!("{}{}", "AIzaSyD", "12345678901234567890123456789012");
+        let json_msg = format!(
+            concat!(
+                r#"{{"access_token":"j_tok","refresh_token" : "j_ref","client_secret":"j_sec\"tail","#,
+                r#""client_id":"j_cid","api_key":"j_api","x-goog-api-key":"j_xg","cookie":"SID=j_sid; SAPISID=j_sapi"}} "#,
+                r#"x-goog-api-key: "h_xg" Authorization: "Basic h_basic" Authorization: Bearer "b_quoted" "#,
+                r#"Cookie: session=c_one; SID=c_two; SAPISID=c_three, Set-Cookie: SID=sc_val; HttpOnly, "#,
+                r#"x-goog-api-key=eq_xg client_secret: Some("dbg_sec") token: Some(dbg_raw) token: None "#,
+                r#"invalid key {gapi_key} "#,
+                r#"https://rr1.googlevideo.com/videoplayback?sig=q_sig&lsig=q_lsig&signature=q_sign&pot=q_pot&ip=198.51.100.7&ipbits=0&v=keep_v "#,
+                r#"Authorization: Bearer keep_ctx_tok while loading key=Enter"#
+            ),
+            gapi_key = gapi_key,
+        );
+        let adv_line = format_panic_log_line(ts, "bad\nthread\rname", None, &json_msg);
+        assert!(
+            !adv_line.trim_end_matches('\n').contains('\n'),
+            "{adv_line}"
+        );
+        assert!(!adv_line.contains('\r'), "{adv_line}");
+        assert!(adv_line.contains("thread=bad thread name "), "{adv_line}");
+        for leaked in [
+            "j_tok",
+            "j_ref",
+            "j_sec",
+            "tail",
+            "j_cid",
+            "j_api",
+            "j_xg",
+            "j_sid",
+            "j_sapi",
+            "h_xg",
+            "h_basic",
+            "b_quoted",
+            "c_one",
+            "c_two",
+            "c_three",
+            "sc_val",
+            "eq_xg",
+            "dbg_sec",
+            "dbg_raw",
+            gapi_key.as_str(),
+            "q_sig",
+            "q_lsig",
+            "q_sign",
+            "q_pot",
+            "198.51.100.7",
+            "keep_ctx_tok",
+        ] {
+            assert!(!adv_line.contains(leaked), "leaked {leaked}: {adv_line}");
+        }
+        assert!(
+            adv_line.contains(r#"client_secret: Some("***")"#),
+            "{adv_line}"
+        );
+        assert!(adv_line.contains("token: Some(***)"), "{adv_line}");
+        assert!(adv_line.contains("token: None"), "{adv_line}");
+        assert!(adv_line.contains("v=keep_v"), "{adv_line}");
+        assert!(adv_line.contains("while loading"), "{adv_line}");
+        assert!(adv_line.contains("key=Enter"), "{adv_line}");
     }
 
     /// PANIC-02: パニックログ書き出しが正常追記・サイズ上限超過時のローテーションを行う。

@@ -36,10 +36,8 @@ const PANIC_LOG_FILE_NAME: &str = "yt-browser-panic.log";
 /// パニックログのローテーション世代ファイル名（lib.rs の install_panic_hook と同一値）。
 const PANIC_LOG_ROTATED_FILE_NAME: &str = "yt-browser-panic.log.1";
 
-fn is_collected_log_name(name: &str) -> bool {
-    name.starts_with(APP_LOG_PREFIX)
-        || name == PANIC_LOG_FILE_NAME
-        || name == PANIC_LOG_ROTATED_FILE_NAME
+fn is_panic_log_name(name: &str) -> bool {
+    name == PANIC_LOG_FILE_NAME || name == PANIC_LOG_ROTATED_FILE_NAME
 }
 
 #[derive(Debug, Error)]
@@ -123,7 +121,7 @@ const README: &str = "yt-browser 診断情報（FR-82）\n\
 \n\
 environment.json … OS・バージョン・依存コマンドの検出状況\n\
 settings.json … アプリ設定（秘匿系キーの値はマスク済み）\n\
-logs/ … アプリログ（最新 10 件・各 2MiB まで・秘匿情報マスク済み）\n\
+logs/ … アプリログ（最新 10 件）とパニックログ（最大 2 件・各 2MiB まで・秘匿情報マスク済み）\n\
 \n\
 署名 URL の署名・トークン類、絶対パス内のユーザー名は *** に置き換えています。\n\
 mpv ログは署名入り URL を含み得るため同梱していません。\n";
@@ -582,8 +580,9 @@ async fn environment_json(ctx: &DiagContext<'_>, masker: &Masker) -> Result<Stri
     Ok(serde_json::to_string_pretty(&env)?)
 }
 
-/// `log_dir` 内のアプリログおよびパニックログを新しい順に最大 `LOG_KEEP` 件集める。
-/// 戻り値は `(ファイル名, 内容)` の並び。内容は末尾側 `LOG_MAX_BYTES` に
+/// `log_dir` 内のアプリログを新しい順に最大 `LOG_KEEP` 件集め、パニックログ
+/// （`yt-browser-panic.log` / `.1`）は日次アプリログの件数上限とは別枠で保持する。
+/// 戻り値は `(ファイル名, 内容)` の並び（更新時刻の新しい順）。内容は末尾側 `LOG_MAX_BYTES` に
 /// 収め、切り詰めた場合は先頭に省略マーカー行を付ける。
 /// ディレクトリが無い・読めない場合は空を返す（ログ無しの zip も正常）。
 fn collect_logs(log_dir: Option<&Path>) -> Vec<(String, Vec<u8>)> {
@@ -593,20 +592,33 @@ fn collect_logs(log_dir: Option<&Path>) -> Vec<(String, Vec<u8>)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut files: Vec<(String, std::time::SystemTime)> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            if !is_collected_log_name(&name) {
-                return None;
-            }
-            let mtime = e.metadata().and_then(|m| m.modified()).ok()?;
-            Some((name, mtime))
-        })
-        .collect();
+    let mut app_files: Vec<(String, std::time::SystemTime)> = Vec::new();
+    let mut panic_files: Vec<(String, std::time::SystemTime)> = Vec::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let is_panic = is_panic_log_name(&name);
+        if !is_panic && !name.starts_with(APP_LOG_PREFIX) {
+            continue;
+        }
+        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if is_panic {
+            panic_files.push((name, mtime));
+        } else {
+            app_files.push((name, mtime));
+        }
+    }
+    app_files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    app_files.truncate(LOG_KEEP);
+    let mut files = app_files;
+    files.extend(panic_files);
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
-    files.truncate(LOG_KEEP);
     files
         .into_iter()
         .filter_map(|(name, _)| {
@@ -1387,5 +1399,36 @@ mod tests {
                 "yt-browser.log.2026-12-28",
             ]
         );
+    }
+
+    /// DB-DG-14: 日次アプリログが `LOG_KEEP` 件を超えてもパニックログ（`.log` / `.1`）は追い出されない。
+    #[test]
+    fn collect_logs_retains_panic_logs_beyond_app_log_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, name) in ["yt-browser-panic.log.1", "yt-browser-panic.log"]
+            .iter()
+            .enumerate()
+        {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("panic{i}")).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(10 + i as u64))
+                .unwrap();
+        }
+        for i in 0..(LOG_KEEP + 2) {
+            let p = dir.path().join(format!("yt-browser.log.2026-12-{i:02}"));
+            std::fs::write(&p, format!("app{i}")).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100 + i as u64))
+                .unwrap();
+        }
+
+        let logs = collect_logs(Some(dir.path()));
+        let names: Vec<&str> = logs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.len(), LOG_KEEP + 2);
+        assert!(names.contains(&"yt-browser-panic.log"));
+        assert!(names.contains(&"yt-browser-panic.log.1"));
+        assert!(!names.contains(&"yt-browser.log.2026-12-00"));
+        assert!(!names.contains(&"yt-browser.log.2026-12-01"));
     }
 }
