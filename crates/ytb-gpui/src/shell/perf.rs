@@ -9,7 +9,7 @@ use super::{M6BenchPhase, M6BenchState, ShellView};
 /// `YB_PERF_UI_FRAMES=1` 専用環境変数で隔離した UI フレーム完結時間・再描画回数計測（`BENCH-OPT-02`）。
 ///
 /// `YB_PERF_LOG=1`（M5 計測共用）とは完全に分離し、バックグラウンド定期タイマーを一切持たない。
-/// 主指標は `window.on_next_frame` によるフレーム完結時間（レイアウト・prepaint・paint・GPU 提出包含）、
+/// 主指標は `window.defer` による同一フレーム完結時間（render・レイアウト・prepaint・paint・D3D11 提出包含）、
 /// 内訳として `ShellView::render` 単体所要時間を併記する。
 const UI_FRAME_PERF_SAMPLE_CAP: usize = 4096;
 const UI_FRAME_PERF_INLINE_FLUSH_INTERVAL: u64 = 240;

@@ -544,6 +544,7 @@ pub fn run() {
 
     util::perf::log_startup_phase("setup_done", util::perf::elapsed_ms(), None);
 
+    let isolated_perf = paths.isolated_perf;
     // GPUI メインループ起動
     let shell_init = ShellInit {
         db: db.clone(),
@@ -618,19 +619,7 @@ pub fn run() {
                 const MAIN_WINDOW_TITLE: &str = "yt-browser";
                 let main_for_open = Rc::clone(&main_window_handle);
                 let open_task = cx.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(SharedString::from(MAIN_WINDOW_TITLE)),
-                            appears_transparent: false,
-                            ..Default::default()
-                        }),
-                        window_min_size: Some(size(
-                            px(MIN_WINDOW_WIDTH_PX),
-                            px(MIN_WINDOW_HEIGHT_PX),
-                        )),
-                        ..Default::default()
-                    },
+                    build_main_window_options(bounds, MAIN_WINDOW_TITLE, isolated_perf),
                     move |window, cx| {
                         // 初回描画・起動時タスクより前にメインハンドル・HWND・16x16 ICON_SMALL を同期登録する
                         main_for_open.set(Some(window.window_handle()));
@@ -1173,6 +1162,30 @@ fn spawn_isolated_perf_scenario(
     }
 }
 
+fn build_main_window_options(
+    bounds: Bounds<gpui::Pixels>,
+    title: &'static str,
+    isolated_perf: bool,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(SharedString::from(title)),
+            appears_transparent: false,
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
+        // 計測隔離時は他ウィンドウ前面化による非アクティブ 33.333 ms スロットリングの混入を防ぐ。
+        // 通常起動時は省電力のため GPUI 既定値（約 30 fps 上限）を維持する。
+        inactive_frame_interval: if isolated_perf {
+            None
+        } else {
+            WindowOptions::default().inactive_frame_interval
+        },
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1364,5 +1377,30 @@ mod tests {
             matching.len()
         );
         assert!(unrelated.exists(), "unrelated log file must not be deleted");
+    }
+
+    /// UI-PERF-01: `isolated_perf` 起動時のみ `inactive_frame_interval` を解除し、通常起動時は GPUI 既定値を維持する。
+    #[test]
+    fn ui_perf_01_build_main_window_options_disables_inactive_throttle_only_when_isolated() {
+        let bounds = Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(960.0), px(640.0)));
+        let default_interval = WindowOptions::default().inactive_frame_interval;
+        assert!(
+            default_interval.is_some(),
+            "GPUI default inactive_frame_interval should be Some"
+        );
+
+        let isolated = build_main_window_options(bounds, "yt-browser", true);
+        assert_eq!(isolated.inactive_frame_interval, None);
+        assert_eq!(
+            isolated.titlebar.as_ref().and_then(|t| t.title.as_deref()),
+            Some("yt-browser")
+        );
+        assert_eq!(
+            isolated.window_min_size,
+            Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX)))
+        );
+
+        let normal = build_main_window_options(bounds, "yt-browser", false);
+        assert_eq!(normal.inactive_frame_interval, default_interval);
     }
 }
