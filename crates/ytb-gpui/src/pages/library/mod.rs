@@ -27,7 +27,7 @@ pub use rows::{
     render_library_favorite_row, render_library_history_load_more_row, render_library_history_row,
     render_library_search_row, render_library_watch_later_row, LibraryRowRenderCtx,
 };
-pub use state::{LibraryPageState, LibrarySessionState};
+pub use state::{LibraryPageState, LibrarySessionState, PostMutationSyncAction};
 
 /// ライブラリ一覧のサムネイル先読みウィンドウ半径（可視先頭前後 24 件ずつ）。
 pub const LIBRARY_THUMB_PREFETCH_WINDOW: usize = 24;

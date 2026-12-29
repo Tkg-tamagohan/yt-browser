@@ -60,6 +60,9 @@ impl ShellView {
         same_filter: bool,
         cx: &mut Context<Self>,
     ) {
+        let svc = self.library.session.service_filter;
+        let service_param = svc.as_db_filter().map(str::to_string);
+        self.library.session.history_loaded_service = Some(svc);
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
@@ -80,9 +83,10 @@ impl ShellView {
             }
             let res = rt
                 .spawn(async move {
-                    workflow::library::history_list(
+                    workflow::library::history_list_for_service(
                         None,
                         Some(query),
+                        service_param,
                         Some(LIBRARY_HISTORY_PAGE_LIMIT),
                         &db,
                     )
@@ -119,6 +123,7 @@ impl ShellView {
                     }
                     Ok(Err(e)) => {
                         if view.library.session.finish_history_err(req) {
+                            view.library.session.history_loaded_service = None;
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -129,6 +134,7 @@ impl ShellView {
                     }
                     Err(e) => {
                         if view.library.session.finish_history_err(req) {
+                            view.library.session.history_loaded_service = None;
                             let msg = e.to_string();
                             view.push_toast(
                                 t_fmt(view.lang, "library.failed", &[("message", &msg)]),
@@ -148,6 +154,12 @@ impl ShellView {
         let Some((req, cursor, query)) = self.library.session.begin_history_load_more() else {
             return;
         };
+        let service_param = self
+            .library
+            .session
+            .service_filter
+            .as_db_filter()
+            .map(str::to_string);
         let db = self.db.clone();
         let rt = self.rt_handle.clone();
         cx.notify();
@@ -155,9 +167,10 @@ impl ShellView {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    workflow::library::history_list(
+                    workflow::library::history_list_for_service(
                         Some(cursor),
                         Some(query),
+                        service_param,
                         Some(LIBRARY_HISTORY_PAGE_LIMIT),
                         &db,
                     )

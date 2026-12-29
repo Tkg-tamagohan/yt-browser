@@ -124,7 +124,7 @@ impl TwitchStreamSyncOutcome {
     }
 }
 
-fn normalized_service_filter(raw: Option<&str>) -> Option<Result<&'static str, ()>> {
+pub(super) fn normalized_service_filter(raw: Option<&str>) -> Option<Result<&'static str, ()>> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(s) if s.eq_ignore_ascii_case("youtube") => Some(Ok("youtube")),

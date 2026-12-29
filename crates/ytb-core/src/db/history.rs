@@ -45,6 +45,78 @@ const HISTORY_LIST_SQL_CURSOR_QUERY: &str = "SELECT video_id, title, channel_id,
      ORDER BY last_watched_at DESC, rowid DESC
      LIMIT ?4";
 
+// #703 案 B: DB クエリ側サービス絞り込み用の静的 SQL。
+// `yt_*` は `idx_history_recent` 逆方向走査を維持し `USE TEMP B-TREE` を発生させない。
+// `tw_*` は主キー接頭辞レンジ検索（`sqlite_autoindex_watch_history_1`）と
+// `USE TEMP B-TREE FOR ORDER BY`（または `idx_history_recent`）となり、索引なし全表走査を回避する。
+const HISTORY_LIST_SQL_YT_NO_CURSOR_NO_QUERY: &str =
+    "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE video_id NOT GLOB 'tw:*'
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?1";
+const HISTORY_LIST_SQL_YT_CURSOR_NO_QUERY: &str =
+    "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE (last_watched_at, rowid) < (?1, ?2)
+       AND video_id NOT GLOB 'tw:*'
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?3";
+const HISTORY_LIST_SQL_YT_NO_CURSOR_QUERY: &str =
+    "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE video_id NOT GLOB 'tw:*'
+       AND (title LIKE ?1 ESCAPE '\\'
+            OR channel_title LIKE ?1 ESCAPE '\\')
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?2";
+const HISTORY_LIST_SQL_YT_CURSOR_QUERY: &str = "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE (last_watched_at, rowid) < (?1, ?2)
+       AND video_id NOT GLOB 'tw:*'
+       AND (title LIKE ?3 ESCAPE '\\'
+            OR channel_title LIKE ?3 ESCAPE '\\')
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?4";
+
+const HISTORY_LIST_SQL_TW_NO_CURSOR_NO_QUERY: &str =
+    "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE video_id GLOB 'tw:*'
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?1";
+const HISTORY_LIST_SQL_TW_CURSOR_NO_QUERY: &str =
+    "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE (last_watched_at, rowid) < (?1, ?2)
+       AND video_id GLOB 'tw:*'
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?3";
+const HISTORY_LIST_SQL_TW_NO_CURSOR_QUERY: &str =
+    "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE video_id GLOB 'tw:*'
+       AND (title LIKE ?1 ESCAPE '\\'
+            OR channel_title LIKE ?1 ESCAPE '\\')
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?2";
+const HISTORY_LIST_SQL_TW_CURSOR_QUERY: &str = "SELECT video_id, title, channel_id, channel_title,
+            position_sec, duration_sec, last_watched_at, completed, rowid
+     FROM watch_history
+     WHERE (last_watched_at, rowid) < (?1, ?2)
+       AND video_id GLOB 'tw:*'
+       AND (title LIKE ?3 ESCAPE '\\'
+            OR channel_title LIKE ?3 ESCAPE '\\')
+     ORDER BY last_watched_at DESC, rowid DESC
+     LIMIT ?4";
+
 impl Db {
     /// 再生開始時に履歴行を確保する。既存行は位置や完了状態を壊さない。
     /// 明示的な再生開始なので、手動削除による保存抑止をここで解除する。
@@ -247,6 +319,29 @@ impl Db {
         query: Option<&str>,
         limit: u32,
     ) -> Result<HistoryPage, DbError> {
+        self.history_list_for_service(cursor, query, None, limit)
+    }
+
+    /// サービス絞り込み付きの視聴履歴一覧（#703 案 B）。
+    /// `service` は `None`（全サービス）/ `"youtube"` / `"twitch"`（大文字小文字・前後空白無視）。
+    /// 未知の非空サービス文字列は fail-closed で空ページを返す。
+    pub fn history_list_for_service(
+        &self,
+        cursor: Option<&HistoryCursor>,
+        query: Option<&str>,
+        service: Option<&str>,
+        limit: u32,
+    ) -> Result<HistoryPage, DbError> {
+        let svc = match feed::normalized_service_filter(service) {
+            None => None,
+            Some(Ok(s)) => Some(s),
+            Some(Err(())) => {
+                return Ok(HistoryPage {
+                    items: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+        };
         let pattern = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
@@ -255,15 +350,35 @@ impl Db {
         // next_cursor は返す側の末尾行を指す（フィード一覧の
         // 「末尾行の次から」の読み替えと同じ構造、FR-25・仕様決定 AR 系）
         let fetch_limit = limit.saturating_add(1);
+        let (sql_no_c_no_q, sql_c_no_q, sql_no_c_q, sql_c_q) = match svc {
+            None => (
+                HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY,
+                HISTORY_LIST_SQL_CURSOR_NO_QUERY,
+                HISTORY_LIST_SQL_NO_CURSOR_QUERY,
+                HISTORY_LIST_SQL_CURSOR_QUERY,
+            ),
+            Some("youtube") => (
+                HISTORY_LIST_SQL_YT_NO_CURSOR_NO_QUERY,
+                HISTORY_LIST_SQL_YT_CURSOR_NO_QUERY,
+                HISTORY_LIST_SQL_YT_NO_CURSOR_QUERY,
+                HISTORY_LIST_SQL_YT_CURSOR_QUERY,
+            ),
+            Some(_) => (
+                HISTORY_LIST_SQL_TW_NO_CURSOR_NO_QUERY,
+                HISTORY_LIST_SQL_TW_CURSOR_NO_QUERY,
+                HISTORY_LIST_SQL_TW_NO_CURSOR_QUERY,
+                HISTORY_LIST_SQL_TW_CURSOR_QUERY,
+            ),
+        };
         self.with_read_conn(|conn| {
             let mut stmt;
             let mut rows = match (cursor, pattern.as_deref()) {
                 (None, None) => {
-                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY)?;
+                    stmt = conn.prepare_cached(sql_no_c_no_q)?;
                     stmt.query(rusqlite::params![fetch_limit])?
                 }
                 (Some(c), None) => {
-                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_CURSOR_NO_QUERY)?;
+                    stmt = conn.prepare_cached(sql_c_no_q)?;
                     stmt.query(rusqlite::params![
                         c.last_watched_at.as_str(),
                         c.rowid,
@@ -271,11 +386,11 @@ impl Db {
                     ])?
                 }
                 (None, Some(pat)) => {
-                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_NO_CURSOR_QUERY)?;
+                    stmt = conn.prepare_cached(sql_no_c_q)?;
                     stmt.query(rusqlite::params![pat, fetch_limit])?
                 }
                 (Some(c), Some(pat)) => {
-                    stmt = conn.prepare_cached(HISTORY_LIST_SQL_CURSOR_QUERY)?;
+                    stmt = conn.prepare_cached(sql_c_q)?;
                     stmt.query(rusqlite::params![
                         c.last_watched_at.as_str(),
                         c.rowid,
@@ -531,21 +646,133 @@ mod tests {
         let db = Db::connect_in_memory().unwrap();
         let conn = db.lock().unwrap();
         for (name, sql) in [
-            ("no_cursor_no_query", HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY),
-            ("cursor_no_query", HISTORY_LIST_SQL_CURSOR_NO_QUERY),
-            ("no_cursor_query", HISTORY_LIST_SQL_NO_CURSOR_QUERY),
-            ("cursor_query", HISTORY_LIST_SQL_CURSOR_QUERY),
+            (
+                "all_no_cursor_no_query",
+                HISTORY_LIST_SQL_NO_CURSOR_NO_QUERY,
+            ),
+            ("all_cursor_no_query", HISTORY_LIST_SQL_CURSOR_NO_QUERY),
+            ("all_no_cursor_query", HISTORY_LIST_SQL_NO_CURSOR_QUERY),
+            ("all_cursor_query", HISTORY_LIST_SQL_CURSOR_QUERY),
+            (
+                "yt_no_cursor_no_query",
+                HISTORY_LIST_SQL_YT_NO_CURSOR_NO_QUERY,
+            ),
+            ("yt_cursor_no_query", HISTORY_LIST_SQL_YT_CURSOR_NO_QUERY),
+            ("yt_no_cursor_query", HISTORY_LIST_SQL_YT_NO_CURSOR_QUERY),
+            ("yt_cursor_query", HISTORY_LIST_SQL_YT_CURSOR_QUERY),
+            (
+                "tw_no_cursor_no_query",
+                HISTORY_LIST_SQL_TW_NO_CURSOR_NO_QUERY,
+            ),
+            ("tw_cursor_no_query", HISTORY_LIST_SQL_TW_CURSOR_NO_QUERY),
+            ("tw_no_cursor_query", HISTORY_LIST_SQL_TW_NO_CURSOR_QUERY),
+            ("tw_cursor_query", HISTORY_LIST_SQL_TW_CURSOR_QUERY),
         ] {
             let plan = explain(&conn, sql);
             assert!(
-                !plan.contains("USE TEMP B-TREE"),
-                "{name} の実行計画に USE TEMP B-TREE が残っています:\n{plan}"
+                !plan.lines().any(|l| l.ends_with("|SCAN watch_history")),
+                "{name} が索引なしの全表走査になっています:\n{plan}"
             );
-            assert!(
-                plan.contains("idx_history_recent"),
-                "{name} が idx_history_recent を使っていません:\n{plan}"
-            );
+            if name.starts_with("tw_") {
+                // Twitch は主キー接頭辞レンジ（tw:*）の索引シークで 0 件時 O(log N) になるため、
+                // idx_history_recent（TEMP B-TREE なし）または主キー範囲検索のいずれかを許容する。
+                let uses_recent_no_temp =
+                    plan.contains("idx_history_recent") && !plan.contains("USE TEMP B-TREE");
+                let uses_pk_prefix = plan.contains("sqlite_autoindex_watch_history_1")
+                    && plan.contains("video_id>?")
+                    && plan.contains("video_id<?");
+                assert!(
+                    uses_recent_no_temp || uses_pk_prefix,
+                    "{name} の実行計画が想定外です:\n{plan}"
+                );
+            } else {
+                assert!(
+                    !plan.contains("USE TEMP B-TREE"),
+                    "{name} の実行計画に USE TEMP B-TREE が残っています:\n{plan}"
+                );
+                assert!(
+                    plan.contains("idx_history_recent"),
+                    "{name} が idx_history_recent を使っていません:\n{plan}"
+                );
+            }
         }
+    }
+
+    /// HIST-SVC-01: `history_list_for_service` の DB 側絞り込み・カーソル境界・検索併用・不正値 fail-closed（#703）。
+    #[test]
+    fn hist_svc_01_history_list_for_service_filters_and_paginates() {
+        let db = Db::connect_in_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO watch_history (video_id, title, channel_title, last_watched_at) VALUES
+                 ('yt_00000001', 'Alpha YT1', 'CH', '2026-01-01 00:00:00'),
+                 ('yt_00000002', 'Alpha YT2', 'CH', '2026-01-01 00:00:00'),
+                 ('tw:vod:1001', 'Alpha TW1', 'CH', '2026-01-01 00:00:00'),
+                 ('yt_00000003', 'Beta YT3',  'CH', '2026-01-02 00:00:00'),
+                 ('tw:live:foo', 'Alpha TW2', 'CH', '2026-01-03 00:00:00'),
+                 ('yt_00000004', 'Alpha YT4', 'CH', '2026-01-04 00:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+        // Twitch のみ: 前後空白・大文字小文字を正規化し、同時刻 rowid 境界を欠落・重複なく辿る
+        let tw1 = db
+            .history_list_for_service(None, None, Some(" Twitch "), 1)
+            .unwrap();
+        assert_eq!(
+            tw1.items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tw:live:foo"]
+        );
+        let tw2 = db
+            .history_list_for_service(tw1.next_cursor.as_ref(), None, Some("twitch"), 1)
+            .unwrap();
+        assert_eq!(
+            tw2.items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tw:vod:1001"]
+        );
+        assert!(tw2.next_cursor.is_none());
+
+        // YouTube + query 併用: 先頭ページから Twitch 行を飛ばして返す
+        let yt1 = db
+            .history_list_for_service(None, Some("Alpha"), Some("youtube"), 2)
+            .unwrap();
+        assert_eq!(
+            yt1.items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["yt_00000004", "yt_00000002"]
+        );
+        let yt2 = db
+            .history_list_for_service(yt1.next_cursor.as_ref(), Some("Alpha"), Some("youtube"), 2)
+            .unwrap();
+        assert_eq!(
+            yt2.items
+                .iter()
+                .map(|i| i.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["yt_00000001"]
+        );
+        assert!(yt2.next_cursor.is_none());
+
+        // 未知サービスは fail-closed で空ページ、limit=0 も空ページ
+        let unknown = db
+            .history_list_for_service(None, None, Some("vimeo"), 10)
+            .unwrap();
+        assert!(unknown.items.is_empty());
+        assert!(unknown.next_cursor.is_none());
+        let zero = db
+            .history_list_for_service(None, None, Some("twitch"), 0)
+            .unwrap();
+        assert!(zero.items.is_empty());
+        assert!(zero.next_cursor.is_none());
     }
 
     #[test]

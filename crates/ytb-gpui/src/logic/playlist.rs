@@ -130,6 +130,8 @@ pub struct PlaylistTabState {
     pub pl_loading_more_target: Option<(GenerationToken, i64)>,
     pub pl_tail_dirty: bool,
     pub items_removed_during_load: HashSet<String>,
+    /// サービス絞り込み適用中（`items` が部分集合のため並替・一括操作を抑止する、#703）。
+    pub items_service_filtered: bool,
     pub creating: bool,
     pub importing: bool,
     pub renaming_id: Option<i64>,
@@ -252,14 +254,16 @@ impl PlaylistTabState {
     }
 
     pub fn can_bulk_op(&self, playlist_id: i64) -> bool {
-        self.selected_id == Some(playlist_id)
+        !self.items_service_filtered
+            && self.selected_id == Some(playlist_id)
             && !self.sort_busy
             && !self.play_queue_busy.is_active()
             && self.syncing_id != Some(playlist_id)
     }
 
     pub fn can_move_item(&self, index: usize, dir: isize) -> bool {
-        if self.reorder_busy
+        if self.items_service_filtered
+            || self.reorder_busy
             || self.sort_busy
             || self.play_queue_busy.is_active()
             || (self.syncing_id.is_some() && self.syncing_id == self.selected_id)
@@ -556,7 +560,9 @@ impl PlaylistTabState {
     }
 
     pub fn apply_local_item_move(&mut self, from: usize, to: usize) -> bool {
-        if self.sort_busy
+        if self.items_service_filtered
+            || self.reorder_busy
+            || self.sort_busy
             || (self.syncing_id.is_some() && self.syncing_id == self.selected_id)
             || from == to
             || from >= self.items.len()
@@ -678,13 +684,14 @@ impl PlaylistTabState {
         removed_pos: i64,
         lowered_tail_on_remove: bool,
         snapshot_before: u64,
+        matches_filter: bool,
     ) -> RestoreItemOutcome {
         let refreshed_during_restore = self.lists_snapshot_seq != snapshot_before;
         self.lists_req.invalidate();
         self.bump_playlist_mut(playlist_id);
         self.items_removed_during_load.remove(&restored.video_id);
         let mut needs_initial_refetch = false;
-        if self.selected_id == Some(playlist_id) {
+        if matches_filter && self.selected_id == Some(playlist_id) {
             if self.items_loading {
                 // 先頭ページ取得進行中の Undo 復元で空一覧へ 1 件のみ差し込むと
                 // 先行取得が世代失効して 1 件表示へ固着するため、再取得へ切り替える
@@ -906,7 +913,7 @@ mod tests {
 
         // 直後の Undo 復元で pos=99 に戻ると表示一覧へ復帰し pl_tail_pos も 99 へ戻る
         let rest_out =
-            st.apply_restored_item_local(7, sample_entry("v099", 99), 99, true, snap_before);
+            st.apply_restored_item_local(7, sample_entry("v099", 99), 99, true, snap_before, true);
         assert!(!rest_out.needs_refresh_lists);
         assert_eq!(st.items.len(), 100);
         assert_eq!(st.pl_tail_pos, Some(99));
@@ -914,7 +921,8 @@ mod tests {
         // 末尾の埋まった別位置（pos=150）へ復元された場合は未読を飛び越えないためローカル挿入しない
         let out2 = st.apply_remove_item_local(7, "v099", 99);
         assert!(out2.lowered_tail_on_remove);
-        let _ = st.apply_restored_item_local(7, sample_entry("v099", 150), 99, true, snap_before);
+        let _ =
+            st.apply_restored_item_local(7, sample_entry("v099", 150), 99, true, snap_before, true);
         assert_eq!(st.items.len(), 99);
 
         // ensure_all_items_loaded は pl_has_more == true なら req と tail_pos を返し、反映後に pl_has_more = false
@@ -979,7 +987,8 @@ mod tests {
         assert!(st.items.is_empty());
 
         let snap_before = st.lists_snapshot_seq;
-        let out = st.apply_restored_item_local(12, sample_entry("v001", 0), 0, false, snap_before);
+        let out =
+            st.apply_restored_item_local(12, sample_entry("v001", 0), 0, false, snap_before, true);
         assert!(out.needs_initial_refetch);
         assert!(!st.items_loading);
         assert!(st.items.is_empty());
@@ -1112,5 +1121,50 @@ mod tests {
         assert!(st.pl_loading_more);
         assert!(st.apply_load_more(lm_req4, 1, vec![sample_entry("fresh", 100)]));
         assert!(!st.pl_loading_more);
+    }
+
+    /// PLP-11: サービス絞り込みと一致しない Undo 復元（`matches_filter = false`）は
+    /// 表示中 `items` / `pl_tail_pos` / 進行中の `items_loading` を汚染・失効させない（#703）。
+    #[test]
+    fn plp_11_undo_restore_skips_local_insert_when_filtered_out() {
+        let mut st = PlaylistTabState::default();
+        let req = st.select_playlist(9);
+        assert!(st.apply_initial_items(req, 9, vec![sample_entry("yt000000001", 0)]));
+        st.items_service_filtered = true;
+        st.items_removed_during_load
+            .insert("tw:vod:1001".to_string());
+        let snap_before = st.lists_snapshot_seq;
+        let mut_before = st.playlist_mut_seq(9);
+
+        let out = st.apply_restored_item_local(
+            9,
+            sample_entry("tw:vod:1001", 1),
+            1,
+            false,
+            snap_before,
+            false,
+        );
+        assert!(!out.needs_initial_refetch);
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].video_id, "yt000000001");
+        assert_eq!(st.pl_tail_pos, Some(0));
+        assert!(st.items_removed_during_load.is_empty());
+        assert_eq!(st.playlist_mut_seq(9), mut_before.wrapping_add(1));
+
+        // 先頭ページ取得進行中にフィルタ外項目を復元しても進行中リクエストを失効させない
+        let req_load = st.select_playlist(9);
+        assert!(st.items_loading);
+        let out_loading = st.apply_restored_item_local(
+            9,
+            sample_entry("tw:vod:2002", 2),
+            2,
+            false,
+            snap_before,
+            false,
+        );
+        assert!(!out_loading.needs_initial_refetch);
+        assert!(st.items_loading);
+        assert!(st.items_req.is_current(req_load));
+        assert!(st.items.is_empty());
     }
 }

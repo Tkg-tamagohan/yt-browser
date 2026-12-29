@@ -51,6 +51,22 @@ const LIBRARY_SEARCH_STEP_B_SOURCES: [(LibrarySource, &str); 3] = [
     ),
 ];
 
+/// `playlist_items_page_for_service` のサービス絞り込み付き静的 SQL（#703 案 B）。
+const PLAYLIST_ITEMS_PAGE_SERVICE_NO_CURSOR_SQL: &str =
+    "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
+            v.channel_title, v.thumbnail_url, v.published_at
+     FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
+     WHERE i.playlist_id = ?1 AND v.service = ?2
+     ORDER BY i.position, i.rowid
+     LIMIT ?3";
+const PLAYLIST_ITEMS_PAGE_SERVICE_CURSOR_SQL: &str =
+    "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
+            v.channel_title, v.thumbnail_url, v.published_at
+     FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
+     WHERE i.playlist_id = ?1 AND i.position > ?2 AND v.service = ?3
+     ORDER BY i.position, i.rowid
+     LIMIT ?4";
+
 impl Db {
     /// `videos` 台帳への登録（お気に入り・プレイリスト追加の前段）。
     /// フィード由来でない動画は channel_id を `VideoRef` の値（または空文字）で
@@ -516,21 +532,49 @@ impl Db {
         after_position: Option<i64>,
         limit: Option<u32>,
     ) -> Result<Vec<PlaylistEntry>, DbError> {
+        self.playlist_items_page_for_service(playlist_id, after_position, limit, None)
+    }
+
+    /// サービス絞り込み付きのプレイリスト項目分割取得（#703 案 B）。
+    /// `service` は `None`（全サービス）/ `"youtube"` / `"twitch"`（大文字小文字・前後空白無視）。
+    /// 未知の非空サービス文字列は fail-closed で空配列を返す。
+    pub fn playlist_items_page_for_service(
+        &self,
+        playlist_id: i64,
+        after_position: Option<i64>,
+        limit: Option<u32>,
+        service: Option<&str>,
+    ) -> Result<Vec<PlaylistEntry>, DbError> {
+        let svc = match feed::normalized_service_filter(service) {
+            None => None,
+            Some(Ok(s)) => Some(s),
+            Some(Err(())) => return Ok(Vec::new()),
+        };
+        // SQLite は LIMIT -1 で制限なしになる
+        let sql_limit = limit.map(|l| l as i64).unwrap_or(-1);
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
-                        v.channel_title, v.thumbnail_url, v.published_at
-                 FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
-                 WHERE i.playlist_id = ?1 AND (?2 IS NULL OR i.position > ?2)
-                 ORDER BY i.position, i.rowid
-                 LIMIT ?3",
-            )?;
-            // SQLite は LIMIT -1 で制限なしになる
-            let mut rows = stmt.query(rusqlite::params![
-                playlist_id,
-                after_position,
-                limit.map(|l| l as i64).unwrap_or(-1)
-            ])?;
+            let mut stmt;
+            let mut rows = match (svc, after_position) {
+                (None, _) => {
+                    stmt = conn.prepare_cached(
+                        "SELECT i.position, i.video_id, v.title, NULLIF(v.channel_id, ''),
+                                v.channel_title, v.thumbnail_url, v.published_at
+                         FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
+                         WHERE i.playlist_id = ?1 AND (?2 IS NULL OR i.position > ?2)
+                         ORDER BY i.position, i.rowid
+                         LIMIT ?3",
+                    )?;
+                    stmt.query(rusqlite::params![playlist_id, after_position, sql_limit])?
+                }
+                (Some(s), None) => {
+                    stmt = conn.prepare_cached(PLAYLIST_ITEMS_PAGE_SERVICE_NO_CURSOR_SQL)?;
+                    stmt.query(rusqlite::params![playlist_id, s, sql_limit])?
+                }
+                (Some(s), Some(pos)) => {
+                    stmt = conn.prepare_cached(PLAYLIST_ITEMS_PAGE_SERVICE_CURSOR_SQL)?;
+                    stmt.query(rusqlite::params![playlist_id, pos, s, sql_limit])?
+                }
+            };
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 out.push(PlaylistEntry {
@@ -1462,5 +1506,79 @@ mod tests {
             "v29 適用後に idx_playlist_items_video の索引検索になっていません:\n{after}"
         );
         assert!(!after.contains("SCAN i"), "{after}");
+    }
+
+    /// PL-SVC-01: `playlist_items_page_for_service` が `idx_playlist_items_pos` を用いて
+    /// 混在プレイリストを DB 側でサービス絞り込み・ページングし、未知サービスは fail-closed 空配列を返す（#703）。
+    #[test]
+    fn pl_svc_01_playlist_items_page_for_service_uses_index_and_paginates() {
+        let db = Db::connect_in_memory().unwrap();
+        {
+            let conn = db.lock().unwrap();
+            for (name, sql) in [
+                ("no_cursor", PLAYLIST_ITEMS_PAGE_SERVICE_NO_CURSOR_SQL),
+                ("cursor", PLAYLIST_ITEMS_PAGE_SERVICE_CURSOR_SQL),
+            ] {
+                let plan = explain_plan(&conn, sql);
+                assert!(
+                    plan.contains("idx_playlist_items_pos"),
+                    "{name} が idx_playlist_items_pos を使っていません:\n{plan}"
+                );
+                assert!(
+                    !plan.contains("SCAN i"),
+                    "{name} の実行計画に SCAN i が残っています:\n{plan}"
+                );
+            }
+        }
+        let pl = db.playlist_create("混在PL").unwrap();
+        let mk = |vid: &str, title: &str| crate::model::VideoRef {
+            video_id: vid.to_string(),
+            title: title.to_string(),
+            channel_id: None,
+            channel_title: None,
+            thumbnail_url: None,
+        };
+        db.playlist_add_many(
+            pl.id,
+            &[
+                mk("aaaaaaaaaa1", "YT1"),
+                mk("bbbbbbbbbb2", "YT2"),
+                mk("tw:vod:1001", "TW1"),
+                mk("cccccccccc3", "YT3"),
+                mk("tw:live:foo", "TW2"),
+            ],
+        )
+        .unwrap();
+        fn ids(rows: &[PlaylistEntry]) -> Vec<&str> {
+            rows.iter().map(|r| r.video_id.as_str()).collect()
+        }
+
+        // 先頭ページから Twitch 行だけを取得
+        let tw1 = db
+            .playlist_items_page_for_service(pl.id, None, Some(1), Some(" Twitch "))
+            .unwrap();
+        assert_eq!(ids(&tw1), vec!["tw:vod:1001"]);
+        assert_eq!(tw1[0].position, 2);
+        let tw2 = db
+            .playlist_items_page_for_service(pl.id, Some(tw1[0].position), Some(1), Some("twitch"))
+            .unwrap();
+        assert_eq!(ids(&tw2), vec!["tw:live:foo"]);
+        assert_eq!(tw2[0].position, 4);
+        let tw3 = db
+            .playlist_items_page_for_service(pl.id, Some(tw2[0].position), Some(1), Some("twitch"))
+            .unwrap();
+        assert!(tw3.is_empty());
+
+        // YouTube のみ
+        let yt = db
+            .playlist_items_page_for_service(pl.id, None, Some(10), Some("youtube"))
+            .unwrap();
+        assert_eq!(ids(&yt), vec!["aaaaaaaaaa1", "bbbbbbbbbb2", "cccccccccc3"]);
+
+        // 未知サービスは fail-closed で空
+        assert!(db
+            .playlist_items_page_for_service(pl.id, None, Some(10), Some("vimeo"))
+            .unwrap()
+            .is_empty());
     }
 }
