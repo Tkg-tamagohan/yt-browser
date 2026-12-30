@@ -324,9 +324,11 @@ impl ShellView {
         }
         if self.active_tab == NavTab::Play {
             for entry in self.cards.values() {
-                let fh = entry.seek_bar.read(cx).focus_handle(cx);
-                if fh.is_focused(window) {
-                    return Some(ModalPrevFocus(ModalPrevFocusKind::Handle(fh)));
+                if let Some(sb) = &entry.seek_bar {
+                    let fh = sb.read(cx).focus_handle(cx);
+                    if fh.is_focused(window) {
+                        return Some(ModalPrevFocus(ModalPrevFocusKind::Handle(fh)));
+                    }
                 }
             }
         }
@@ -405,10 +407,12 @@ impl ShellView {
             ModalPrevFocusKind::Handle(fh) => {
                 let on_play_tab = self.active_tab == NavTab::Play;
                 if on_play_tab {
-                    let handle_alive = self
-                        .cards
-                        .values()
-                        .any(|entry| entry.seek_bar.read(cx).focus_handle(cx) == fh);
+                    let handle_alive = self.cards.values().any(|entry| {
+                        entry
+                            .seek_bar
+                            .as_ref()
+                            .is_some_and(|sb| sb.read(cx).focus_handle(cx) == fh)
+                    });
                     if can_restore_seek_bar_focus(on_play_tab, handle_alive) {
                         window.focus(&fh, cx);
                     }

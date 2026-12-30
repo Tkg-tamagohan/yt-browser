@@ -202,6 +202,8 @@ pub struct WindowOverlaySnapshot {
     pub quality_options_rev: u64,
     pub loop_mode: crate::model::OverlayLoopMode,
     pub can_bookmark: bool,
+    pub sponsor_segments: Vec<crate::model::OverlaySponsorSegment>,
+    pub can_chat_popout: bool,
     pub ab_loop_a: Option<f64>,
     pub ab_loop_b: Option<f64>,
 }
@@ -227,6 +229,8 @@ impl Default for WindowOverlaySnapshot {
             quality_options_rev: 0,
             loop_mode: crate::model::OverlayLoopMode::None,
             can_bookmark: false,
+            sponsor_segments: Vec::new(),
+            can_chat_popout: false,
             ab_loop_a: None,
             ab_loop_b: None,
         }
@@ -261,6 +265,7 @@ pub enum WindowInputEvent {
     RequestCycleLoop,
     RequestCopyLink,
     RequestAddBookmark,
+    RequestChatPopout,
     CycleAbLoop,
 }
 

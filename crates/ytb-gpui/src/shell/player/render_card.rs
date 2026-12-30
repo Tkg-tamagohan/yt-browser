@@ -79,7 +79,6 @@ impl ShellView {
             .is_some_and(|c| c.input.is_some() && !c.subscribed);
         let is_subscribed = entry.channel.as_ref().is_some_and(|c| c.subscribed);
 
-        let pause_next = !st.pause;
         let is_mpv = st.backend == PlayerBackend::Mpv;
 
         // 速度切替（セグメント選択）: ytb-player では再生窓側で操作するため mpv のみ表示する。
@@ -260,20 +259,12 @@ impl ShellView {
         // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
         let carrying_queue = self.queue_store.queue_key_of_instance(instance_id);
         let vid_for_chat = st.video_id.clone();
-        let vid_for_popout = st.video_id.clone();
         let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
-        let chat_popup_open = self.has_open_chat_popup(&st.video_id);
         let chat_btn_disabled = is_chat_button_disabled(&st.video_id, chat_open);
-        let chat_popout_disabled = is_chat_button_disabled(&st.video_id, chat_popup_open);
         let chat_tooltip_key = if chat_btn_disabled {
             "chat.unsupportedService"
         } else {
             "player.chat.tooltip"
-        };
-        let chat_popout_tooltip_key = if chat_popout_disabled {
-            "chat.unsupportedService"
-        } else {
-            "player.chatPopout.tooltip"
         };
 
         let extra_actions_row = div()
@@ -506,87 +497,93 @@ impl ShellView {
                 .child(card_header_actions)
         };
 
-        let mut card = div()
-            .id(("ytb-player-card", instance_id as usize))
-            .min_w_0()
-            .p(px(metrics.row_pad_y + 4.0))
-            .rounded_md()
-            .bg(theme.bg_panel)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_2()
-            // タイトル + 状態バッジ + チャンネル購読
-            .child(card_header)
-            // 自前シークバー（固定高境界でキャッシュし、カード再描画時のサブツリー再生成を抑止する）
-            .child(
-                entry.seek_bar.clone().cached(
-                    StyleRefinement::default()
-                        .w_full()
-                        .h(px(SEEK_BAR_TOTAL_HEIGHT_PX))
-                        .flex_shrink_0(),
-                ),
-            )
-            // トランスポート・音量・コマ送り
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .child(button(
-                        SharedString::from(format!("p-{instance_id}-pause")),
-                        if st.pause {
-                            t(lang, "player.resume")
-                        } else {
-                            t(lang, "player.pause")
-                        },
-                        ButtonVariant::Primary,
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.send_player_action(
-                                instance_id,
-                                PlayerAction::Pause { value: pause_next },
-                                cx,
-                            );
-                        }),
-                    ))
-                    .when(is_mpv && should_show_jump_to_live_button(st), |el| {
-                        el.child(button(
-                            SharedString::from(format!("p-{instance_id}-live")),
-                            t(lang, "player.jumpToLive"),
-                            ButtonVariant::Default,
+        let mpv_transport_block = is_mpv.then(|| {
+            let pause_next = !st.pause;
+            let vid_for_popout = st.video_id.clone();
+            let chat_popup_open = self.has_open_chat_popup(&st.video_id);
+            let chat_popout_disabled = is_chat_button_disabled(&st.video_id, chat_popup_open);
+            let chat_popout_tooltip_key = if chat_popout_disabled {
+                "chat.unsupportedService"
+            } else {
+                "player.chatPopout.tooltip"
+            };
+            let vol_down = (st.volume - 10.0).clamp(0.0, 130.0);
+            let vol_up = (st.volume + 10.0).clamp(0.0, 130.0);
+            let vol_pct = st.volume.round() as i64;
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                // 自前シークバー（固定高境界でキャッシュし、カード再描画時のサブツリー再生成を抑止する）
+                .when_some(entry.seek_bar.clone(), |el, sb| {
+                    el.child(
+                        sb.cached(
+                            StyleRefinement::default()
+                                .w_full()
+                                .h(px(SEEK_BAR_TOTAL_HEIGHT_PX))
+                                .flex_shrink_0(),
+                        ),
+                    )
+                })
+                // トランスポート・音量・コマ送り
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(button(
+                            SharedString::from(format!("p-{instance_id}-pause")),
+                            if st.pause {
+                                t(lang, "player.resume")
+                            } else {
+                                t(lang, "player.pause")
+                            },
+                            ButtonVariant::Primary,
                             false,
                             theme,
                             cx.listener(move |this, _, _, cx| {
-                                this.send_player_action(instance_id, PlayerAction::JumpToLive, cx);
+                                this.send_player_action(
+                                    instance_id,
+                                    PlayerAction::Pause { value: pause_next },
+                                    cx,
+                                );
                             }),
                         ))
-                    })
-                    .child(
-                        button(
-                            SharedString::from(format!("p-{instance_id}-chat-popout")),
-                            t(lang, "player.chatPopout"),
-                            if chat_popup_open {
-                                ButtonVariant::Selected
-                            } else {
-                                ButtonVariant::Default
-                            },
-                            chat_popout_disabled,
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_chat_popup(instance_id, vid_for_popout.clone(), cx);
-                            }),
+                        .when(should_show_jump_to_live_button(st), |el| {
+                            el.child(button(
+                                SharedString::from(format!("p-{instance_id}-live")),
+                                t(lang, "player.jumpToLive"),
+                                ButtonVariant::Default,
+                                false,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.send_player_action(
+                                        instance_id,
+                                        PlayerAction::JumpToLive,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        })
+                        .child(
+                            button(
+                                SharedString::from(format!("p-{instance_id}-chat-popout")),
+                                t(lang, "player.chatPopout"),
+                                if chat_popup_open {
+                                    ButtonVariant::Selected
+                                } else {
+                                    ButtonVariant::Default
+                                },
+                                chat_popout_disabled,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_chat_popup(instance_id, vid_for_popout.clone(), cx);
+                                }),
+                            )
+                            .tooltip(text_tooltip(t(lang, chat_popout_tooltip_key), theme)),
                         )
-                        .tooltip(text_tooltip(t(lang, chat_popout_tooltip_key), theme)),
-                    )
-                    .when(is_mpv, |el| {
-                        let vol_down = (st.volume - 10.0).clamp(0.0, 130.0);
-                        let vol_up = (st.volume + 10.0).clamp(0.0, 130.0);
-                        let vol_pct = st.volume.round() as i64;
-                        el.child(
+                        .child(
                             button(
                                 SharedString::from(format!("p-{instance_id}-fb")),
                                 t(lang, "player.frameBack"),
@@ -660,9 +657,25 @@ impl ShellView {
                                 }),
                             )
                             .tooltip(text_tooltip(t(lang, "player.volumeUp.tooltip"), theme)),
-                        )
-                    }),
-            )
+                        ),
+                )
+        });
+
+        let mut card = div()
+            .id(("ytb-player-card", instance_id as usize))
+            .min_w_0()
+            .p(px(metrics.row_pad_y + 4.0))
+            .rounded_md()
+            .bg(theme.bg_panel)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap_2()
+            // タイトル + 状態バッジ + チャンネル購読
+            .child(card_header)
+            // 自前シークバーと旧トランスポート行（ytb-player では再生窓側へ集約するため mpv のみ表示）
+            .when_some(mpv_transport_block, |el, block| el.child(block))
             // 再生設定とセレクタ（ytb-player では再生窓側へ集約するため mpv のみ表示）
             .when(is_mpv, |el| {
                 el.child(

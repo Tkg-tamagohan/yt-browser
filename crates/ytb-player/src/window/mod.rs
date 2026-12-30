@@ -185,7 +185,7 @@ struct PlayerWindowApp {
     active_control_drag: Option<ActiveControlDrag>,
     /// シーク解放直後から `WindowPlaybackLink::notify_seek` 到達まで表示位置の巻き戻りを防ぐ保留値 `(target_sec, emitted_seek_rev)`。
     pending_seek_preview: Option<(f64, u64)>,
-    hover_seek_preview: Option<(u64, u32)>,
+    hover_seek_preview: Option<overlay_sync::HoverSeekPreview>,
     last_cursor_logical: Option<(f64, f64)>,
     last_drawn_overlay_visible: bool,
     cached_overlay_keys: OverlayFrameVisualKeys,
@@ -488,6 +488,7 @@ impl PlayerWindowApp {
             quality_options_rev: snap.quality_options_rev,
             loop_mode: snap.loop_mode,
             can_bookmark: snap.can_bookmark,
+            can_chat_popout: snap.can_chat_popout,
             ab_loop_a: snap.ab_loop_a,
             ab_loop_b: snap.ab_loop_b,
         };

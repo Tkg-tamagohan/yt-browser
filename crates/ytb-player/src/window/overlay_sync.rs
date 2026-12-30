@@ -7,16 +7,84 @@ use crate::overlay::{
     build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
     compute_popover_layout_for_status_badge, control_bar_height_px, effective_overlay_scale,
     hit_test_window_with_context, is_pos_in_window, quantize_duration_sec, quantize_position_sec,
-    quantize_scale_milli, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
+    quantize_scale_milli, quantize_seek_fill_px, quantize_speed_centi,
+    quantize_sponsor_bands_with_indices, quantize_volume_percent, resolve_hover_sponsor_label,
     seek_ratio_at_x, title_bar_height_px, ControlBarVisualKey, ControlWidget, HitTestContext,
-    HitZone, OverlayFrameVisualKeys, PopoverData, PopoverItemId, PopoverKind, TitleBarButton,
-    TitleBarVisualKey,
+    HitZone, LogicalRect, OverlayFrameVisualKeys, PopoverData, PopoverItemId, PopoverKind,
+    TitleBarButton, TitleBarVisualKey,
 };
 
 use super::geometry::{cursor_icon_for_hit, sanitize_scale, OVERLAY_AUTO_HIDE_DELAY};
 use super::input::ActiveControlDrag;
 use super::link::{WindowControlFlags, WindowOverlaySnapshot};
 use super::should_hide_os_cursor;
+
+/// シークバーホバー時の高精度プレビュー情報（秒境界外の SponsorBlock 判定と表示秒で共有）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HoverSeekPreview {
+    pub(super) preview_ms: u64,
+    pub(super) x_px: u32,
+    /// トラック左端からの物理ピクセル相対位置（非整数 DPI での丸めズレによる帯判定ミスを防ぐ）。
+    pub(super) rel_x_px: Option<u32>,
+}
+
+impl HoverSeekPreview {
+    pub(super) fn from_track_pos(
+        track: LogicalRect,
+        preview_seconds: f64,
+        pos_x_logical: f64,
+        scale: f64,
+        surface_width: u32,
+    ) -> Self {
+        let preview_ms = if preview_seconds.is_finite() && preview_seconds > 0.0 {
+            (preview_seconds * 1000.0)
+                .floor()
+                .clamp(0.0, u64::MAX as f64) as u64
+        } else {
+            0
+        };
+        let x_px = (pos_x_logical * scale)
+            .round()
+            .clamp(0.0, f64::from(surface_width)) as u32;
+        let raw_rel_x = (pos_x_logical - track.x) * scale;
+        let rel_x_px = (raw_rel_x.is_finite() && raw_rel_x >= 0.0)
+            .then(|| (raw_rel_x + 1e-9).floor().min(f64::from(u32::MAX)) as u32);
+        Self {
+            preview_ms,
+            x_px,
+            rel_x_px,
+        }
+    }
+
+    pub(super) fn preview_sec(self) -> u64 {
+        self.preview_ms / 1000
+    }
+
+    pub(super) fn preview_sec_f64(self) -> f64 {
+        self.preview_ms as f64 / 1000.0
+    }
+}
+
+pub(super) fn compute_hover_seek_preview(
+    win_size_logical: (f64, f64),
+    has_hour: bool,
+    duration: Option<f64>,
+    pos_x_logical: f64,
+    scale: f64,
+    surface_width: u32,
+) -> Option<HoverSeekPreview> {
+    let dur = duration.filter(|d| d.is_finite() && *d > 0.0)?;
+    let track = compute_control_bar_layout(win_size_logical, false, has_hour)
+        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))?;
+    let ratio = seek_ratio_at_x(track, pos_x_logical);
+    Some(HoverSeekPreview::from_track_pos(
+        track,
+        ratio * dur,
+        pos_x_logical,
+        scale,
+        surface_width,
+    ))
+}
 
 /// `OverlayFrameVisualKeys` の再構築要否を判定する全 `Copy` フィールドの入力スタンプ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +99,7 @@ pub(super) struct OverlayKeyInputsStamp {
     overlay_snapshot_revision: u64,
     position_sec: u64,
     seek_fill_px: u32,
-    hover_seek_preview: Option<(u64, u32)>,
+    hover_seek_preview: Option<HoverSeekPreview>,
     hovered_button: Option<TitleBarButton>,
     pressed_button: Option<TitleBarButton>,
     hovered_control: Option<ControlWidget>,
@@ -110,20 +178,14 @@ impl super::PlayerWindowApp {
             (Some(pos), Some(HitZone::ControlBarWidget(ControlWidget::SeekTrack)))
                 if want_visible && !snap.is_live =>
             {
-                snap.duration
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .and_then(|dur| {
-                        compute_control_bar_layout(win_size_logical, false, has_hour)
-                            .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
-                            .map(|track| {
-                                let ratio = seek_ratio_at_x(track, pos.0);
-                                let sec = quantize_position_sec(ratio * dur);
-                                let x_px =
-                                    (pos.0 * scale).round().clamp(0.0, f64::from(surface_width))
-                                        as u32;
-                                (sec, x_px)
-                            })
-                    })
+                compute_hover_seek_preview(
+                    win_size_logical,
+                    has_hour,
+                    snap.duration,
+                    pos.0,
+                    scale,
+                    surface_width,
+                )
             }
             _ => None,
         };
@@ -425,13 +487,30 @@ impl super::PlayerWindowApp {
             } else {
                 quantize_seek_fill_px(position, snap.duration, track_width_px)
             };
-            let (hover_preview_sec, hover_x_px) = if snap.is_live {
-                (None, None)
-            } else if let Some((sec, x_px)) = self.hover_seek_preview {
-                (Some(sec), Some(x_px))
+            let indexed_bands = if snap.is_live {
+                Vec::new()
             } else {
-                (None, None)
+                quantize_sponsor_bands_with_indices(
+                    &snap.sponsor_segments,
+                    snap.duration,
+                    track_width_px,
+                    scale,
+                )
             };
+            let (hover_preview_sec, hover_x_px, hover_sponsor_label) = if snap.is_live {
+                (None, None, None)
+            } else if let Some(preview) = self.hover_seek_preview {
+                let lbl = resolve_hover_sponsor_label(
+                    &snap.sponsor_segments,
+                    &indexed_bands,
+                    preview.preview_sec_f64(),
+                    preview.rel_x_px,
+                );
+                (Some(preview.preview_sec()), Some(preview.x_px), lbl)
+            } else {
+                (None, None, None)
+            };
+            let sponsor_bands = indexed_bands.into_iter().map(|(band, _)| band).collect();
             Some(ControlBarVisualKey {
                 surface_width,
                 surface_height,
@@ -445,6 +524,8 @@ impl super::PlayerWindowApp {
                 seek_fill_px,
                 hover_preview_sec,
                 hover_x_px,
+                sponsor_bands,
+                hover_sponsor_label,
                 volume_percent: quantize_volume_percent(snap.volume),
                 muted: snap.mute,
                 open_popover: self.open_popover,
@@ -478,6 +559,7 @@ impl super::PlayerWindowApp {
                     quality_options_rev: snap.quality_options_rev,
                     loop_mode: snap.loop_mode,
                     can_bookmark: snap.can_bookmark,
+                    can_chat_popout: snap.can_chat_popout,
                     ab_loop_a: snap.ab_loop_a,
                     ab_loop_b: snap.ab_loop_b,
                 };

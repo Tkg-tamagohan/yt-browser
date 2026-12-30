@@ -842,6 +842,8 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
                     quality_options: expected_q_ja,
                     loop_mode: "none".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: false,
                 },
             )
             .is_none());
@@ -852,9 +854,9 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
             mpv_id,
             super::PlayerCardEntry {
                 state: make_state(mpv_id, ytb_core::model::PlayerBackend::Mpv),
-                seek_bar: cx.new(|cx| {
+                seek_bar: Some(cx.new(|cx| {
                     crate::components::seek_bar::SeekBar::new(cx, theme, Language::Ja, false)
-                }),
+                })),
                 channel: None,
                 channel_video_id: String::new(),
                 channel_req: 0,
@@ -881,6 +883,8 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
                     quality_options: expected_q_en.clone(),
                     loop_mode: "none".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: false,
                 },
             )
             .is_none());
@@ -903,6 +907,8 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
                     quality_options: expected_q_en,
                     loop_mode: "none".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: false,
                 },
             )
             .is_none());
@@ -977,10 +983,12 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
                     quality_options: expected_c1.clone(),
                     loop_mode: "none".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
                 },
             )
             .is_none());
-        // Twitch ライブは can_bookmark == false
+        // Twitch ライブは can_bookmark == false、can_chat_popout == true
         assert!(view
             .overlay_meta_sync
             .prepare_update(
@@ -990,6 +998,8 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
                     quality_options: expected_c1,
                     loop_mode: "none".to_string(),
                     can_bookmark: false,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
                 },
             )
             .is_none());
@@ -1015,6 +1025,8 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
                     quality_options: expected_c2.clone(),
                     loop_mode: "none".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
                 },
             )
             .is_none());
@@ -1051,6 +1063,8 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
                     quality_options: expected_c2.clone(),
                     loop_mode: "all".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
                 },
             )
             .is_none());
@@ -1110,6 +1124,8 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
                     quality_options: expected_c2,
                     loop_mode: "none".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
                 },
             )
             .is_none());
@@ -1149,6 +1165,8 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
                     quality_options: expected_c3,
                     loop_mode: "none".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
                 },
             )
             .is_none());
@@ -1314,6 +1332,8 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
                     quality_options: bad_free,
                     loop_mode: "one".to_string(),
                     can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
                 },
             )
             .is_none());
@@ -1444,5 +1464,275 @@ fn sv_adev_01_backend_save_and_import_without_mpv_skip_audio_refresh(cx: &mut Te
             .all(|item| item.kind != crate::components::toast::ToastKind::Warn));
     });
 
+    h.shutdown(vcx);
+}
+
+/// P4-GPUI-INT-01: `AppEvent::SponsorSegments`（先着・後着・別動画無視）、設定切替、言語切替、
+/// 動画切替クリア、`can_chat_popout` 動画種別判定、`PlayerWindowAction::ChatPopout` 配送、
+/// および `YtbPlayer` の `seek_bar.is_none()` / `Mpv` の `seek_bar.is_some()` を結合検証する。
+#[gpui::test]
+fn p4_gpui_int_01_sponsor_sync_chat_popout_and_optional_seek_bar(cx: &mut TestAppContext) {
+    let (h, vcx) = TestShellHarness::build(cx, None, None);
+    let make_state =
+        |instance_id: u32, video_id: &str, backend: ytb_core::model::PlayerBackend| PlayerState {
+            instance_id,
+            video_id: video_id.to_string(),
+            pause: false,
+            position: 10.0,
+            duration: 120.0,
+            fps: 30.0,
+            state: PlayStatus::Playing,
+            volume: 100.0,
+            mute: false,
+            speed: 1.0,
+            media_title: "P4 Test".to_string(),
+            format: String::new(),
+            audio_device: "auto".to_string(),
+            sub_tracks: Vec::new().into(),
+            sid: "no".to_string(),
+            is_live: false,
+            backend,
+        };
+    let sample_ev = |instance_id: u32, video_id: &str| {
+        AppEvent::SponsorSegments(ytb_core::model::SegmentsPayload {
+            instance_id,
+            video_id: video_id.to_string(),
+            segments: vec![ytb_core::model::SegmentInfo {
+                category: "sponsor".to_string(),
+                start: 10.0,
+                end: 25.0,
+                action: "skip",
+            }],
+        })
+    };
+    let ytb_early = 301;
+    let ytb_late = 302;
+    let mpv_id = 303;
+
+    h.view.update(vcx, |view, cx| {
+        view.audio_devices_loaded = true;
+        // 1) SponsorSegments 先着 → YtbPlayer カード生成時に同期され seek_bar は None
+        let _ = view.handle_core_event(&sample_ev(ytb_early, "jNQXAC9IVRw"), cx);
+        let _ = view.upsert_player_state(
+            make_state(
+                ytb_early,
+                "jNQXAC9IVRw",
+                ytb_core::model::PlayerBackend::YtbPlayer,
+            ),
+            cx,
+        );
+        assert!(view.cards.get(&ytb_early).unwrap().seek_bar.is_none());
+        let expected_q_ja = super::player::build_overlay_quality_options(Language::Ja, "", None);
+        let expected_seg_ja = vec![ytb_core::mpv::OverlaySponsorSegment {
+            start: 10.0,
+            end: 25.0,
+            color_rgb: 0x00D400,
+            label: "広告・提供読み (スキップ)".to_string(),
+        }];
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_early,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_q_ja.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                    sponsor_segments: expected_seg_ja.clone(),
+                    can_chat_popout: true,
+                },
+            )
+            .is_none());
+
+        // 2) SponsorSegments 後着（一致）→ 同期され、別動画は無視される
+        let _ = view.upsert_player_state(
+            make_state(
+                ytb_late,
+                "tw:vod:555",
+                ytb_core::model::PlayerBackend::YtbPlayer,
+            ),
+            cx,
+        );
+        assert!(view.cards.get(&ytb_late).unwrap().seek_bar.is_none());
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_late,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_q_ja.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: false,
+                },
+            )
+            .is_none());
+        let _ = view.handle_core_event(&sample_ev(ytb_late, "OTHER_VID"), cx);
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_late,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_q_ja.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: false,
+                },
+            )
+            .is_none());
+        let _ = view.handle_core_event(&sample_ev(ytb_late, "tw:vod:555"), cx);
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_late,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_q_ja.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                    sponsor_segments: expected_seg_ja,
+                    can_chat_popout: false,
+                },
+            )
+            .is_none());
+
+        // 3) apply_language(En) で区間ラベルも英語へ再同期される
+        view.apply_language(Language::En, cx);
+        let expected_q_en = super::player::build_overlay_quality_options(Language::En, "", None);
+        let expected_seg_en = vec![ytb_core::mpv::OverlaySponsorSegment {
+            start: 10.0,
+            end: 25.0,
+            color_rgb: 0x00D400,
+            label: "Ads & sponsored segments (Skip)".to_string(),
+        }];
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_early,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "en".to_string(),
+                    quality_options: expected_q_en.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                    sponsor_segments: expected_seg_en,
+                    can_chat_popout: true,
+                },
+            )
+            .is_none());
+
+        // 4) apply_sponsor_show_segments(false) で空配列へ同期される
+        view.apply_sponsor_show_segments(false, cx);
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_early,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "en".to_string(),
+                    quality_options: expected_q_en.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: true,
+                },
+            )
+            .is_none());
+
+        // 5) 動画切替（show_segments=true に戻しても前動画の区間帯はクリアされ、can_chat_popout も更新）
+        view.apply_sponsor_show_segments(true, cx);
+        let _ = view.upsert_player_state(
+            make_state(
+                ytb_early,
+                "tw:vod:777",
+                ytb_core::model::PlayerBackend::YtbPlayer,
+            ),
+            cx,
+        );
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_early,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "en".to_string(),
+                    quality_options: expected_q_en,
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                    sponsor_segments: Vec::new(),
+                    can_chat_popout: false,
+                },
+            )
+            .is_none());
+
+        // 6) Mpv カードのみ seek_bar が Some になる
+        let _ = view.upsert_player_state(
+            make_state(mpv_id, "jNQXAC9IVRw", ytb_core::model::PlayerBackend::Mpv),
+            cx,
+        );
+        assert!(view.cards.get(&mpv_id).unwrap().seek_bar.is_some());
+
+        // 7) PlayerWindowAction::ChatPopout: チャット非対応動画はエラートーストで拒否される
+        let toasts_before = view.toast_overlay.read(cx).items().len();
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_early,
+                action: ytb_core::ports::PlayerWindowAction::ChatPopout,
+            },
+            cx,
+        ));
+        assert_eq!(view.toast_overlay.read(cx).items().len(), toasts_before + 1);
+    });
+
+    // 8) PlayerWindowAction::ChatPopout: チャット対応動画（YouTube）は open_chat_popup 成功経路へ進む
+    let ytb_chat_id = 304;
+    h.rt.block_on(
+        h.players
+            .insert_dummy_test_player(ytb_chat_id, "jNQXAC9IVRw"),
+    );
+    h.view.update(vcx, |view, cx| {
+        let _ = view.upsert_player_state(
+            make_state(
+                ytb_chat_id,
+                "jNQXAC9IVRw",
+                ytb_core::model::PlayerBackend::YtbPlayer,
+            ),
+            cx,
+        );
+        let toasts_before = view.toast_overlay.read(cx).items().len();
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_chat_id,
+                action: ytb_core::ports::PlayerWindowAction::ChatPopout,
+            },
+            cx,
+        ));
+        assert_eq!(view.toast_overlay.read(cx).items().len(), toasts_before);
+        assert!(view.chat_popup_opening.contains("jNQXAC9IVRw"));
+    });
+
+    vcx.run_until_parked();
+    wait_until(vcx, Duration::from_secs(5), |vcx| {
+        h.view.read_with(vcx, |view, _| {
+            !view.chat_popup_opening.contains("jNQXAC9IVRw")
+        })
+    });
+    h.view.update(vcx, |view, cx| {
+        assert!(
+            view.has_open_chat_popup("jNQXAC9IVRw"),
+            "PlayerWindowAction::ChatPopout でチャットポップアップが開かれること"
+        );
+        // 既存ポップアップ開状態での再送もトーストエラーを出さず正常処理される
+        let toasts_before = view.toast_overlay.read(cx).items().len();
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_chat_id,
+                action: ytb_core::ports::PlayerWindowAction::ChatPopout,
+            },
+            cx,
+        ));
+        assert_eq!(view.toast_overlay.read(cx).items().len(), toasts_before);
+        assert!(view.has_open_chat_popup("jNQXAC9IVRw"));
+    });
     h.shutdown(vcx);
 }

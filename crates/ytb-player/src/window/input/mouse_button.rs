@@ -25,6 +25,9 @@ use super::super::geometry::PixelRect;
 use super::super::geometry::OVERLAY_AUTO_HIDE_DELAY;
 use super::super::geometry::{cursor_icon_for_hit, sanitize_scale};
 use super::super::link::WindowInputEvent;
+#[cfg(not(windows))]
+use super::super::overlay_sync::compute_hover_seek_preview;
+use super::super::overlay_sync::HoverSeekPreview;
 use super::super::PlayerWindowApp;
 use super::pointer::{should_emit_seek_on_release, ActiveControlDrag};
 use super::popover::{classify_left_press_while_popover_open, PopoverLeftPressDecision};
@@ -182,12 +185,14 @@ impl PlayerWindowApp {
                                             last_emitted_seconds: Some(target),
                                             emitted_seek_revision: seek_rev,
                                         });
-                                        let x_px = (pos.0 * scale)
-                                            .round()
-                                            .clamp(0.0, f64::from(inner.width))
-                                            as u32;
                                         self.hover_seek_preview =
-                                            Some((quantize_position_sec(target), x_px));
+                                            Some(HoverSeekPreview::from_track_pos(
+                                                track,
+                                                target,
+                                                pos.0,
+                                                scale,
+                                                inner.width,
+                                            ));
                                         #[cfg(windows)]
                                         if let Some(hwnd) = win32_hwnd(&window) {
                                             win32_set_capture(hwnd);
@@ -401,22 +406,16 @@ impl PlayerWindowApp {
                             (
                                 Some(pos),
                                 Some(HitZone::ControlBarWidget(ControlWidget::SeekTrack)),
-                            ) if self.overlay_visible && !snap.is_live => snap
-                                .duration
-                                .filter(|d| d.is_finite() && *d > 0.0)
-                                .and_then(|dur| {
-                                    compute_control_bar_layout(win_size_logical, false, has_hour)
-                                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
-                                        .map(|track| {
-                                            let ratio = seek_ratio_at_x(track, pos.0);
-                                            let sec = quantize_position_sec(ratio * dur);
-                                            let x_px = (pos.0 * scale)
-                                                .round()
-                                                .clamp(0.0, f64::from(inner.width))
-                                                as u32;
-                                            (sec, x_px)
-                                        })
-                                }),
+                            ) if self.overlay_visible && !snap.is_live => {
+                                compute_hover_seek_preview(
+                                    win_size_logical,
+                                    has_hour,
+                                    snap.duration,
+                                    pos.0,
+                                    scale,
+                                    inner.width,
+                                )
+                            }
                             _ => None,
                         };
                         window.set_cursor(match hit {

@@ -411,7 +411,7 @@ impl ShellView {
     /// 埋め込みパネルから独立ポップアップ窓 `/chat` へ切り替える。
     /// 既存窓があれば前面化のみ行い、新規作成時は先に `POPUP_CONSUMER` を登録してから
     /// パネルを閉じて `panel:<id>` を解放する（共有ポーラーを途切れさせない）。
-    pub(super) fn open_chat_popup(
+    pub(in crate::shell) fn open_chat_popup(
         &mut self,
         instance_id: u32,
         video_id: String,
@@ -648,6 +648,8 @@ impl ShellView {
                                 window.remove_window();
                                 false
                             } else {
+                                window.activate_window();
+                                popup.bring_to_front();
                                 true
                             }
                         })

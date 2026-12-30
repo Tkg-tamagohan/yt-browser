@@ -36,6 +36,8 @@ pub enum PlayerWindowAction {
     CopyLink,
     /// 現在再生位置へのブックマーク追加要求。
     AddBookmark,
+    /// チャットポップアウトウィンドウの起動・前面化要求。
+    ChatPopout,
 }
 
 /// アプリケーション全体で送受信する型付きイベント（CORE-OPT-10 / GPUI-POST-02）。

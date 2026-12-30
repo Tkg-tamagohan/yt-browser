@@ -40,6 +40,7 @@ pub struct PopoverData<'a> {
     pub quality_options_rev: u64,
     pub loop_mode: OverlayLoopMode,
     pub can_bookmark: bool,
+    pub can_chat_popout: bool,
     pub ab_loop_a: Option<f64>,
     pub ab_loop_b: Option<f64>,
 }
@@ -77,7 +78,7 @@ pub fn format_subtitle_track_label(track: &OverlaySubTrack) -> String {
 pub fn build_popover_item_ids(kind: PopoverKind, data: &PopoverData<'_>) -> Vec<PopoverItemId> {
     match kind {
         PopoverKind::SettingsRoot => {
-            let mut ids = Vec::with_capacity(8);
+            let mut ids = Vec::with_capacity(9);
             if !data.quality_options.is_empty() {
                 ids.push(PopoverItemId::OpenQuality);
             }
@@ -91,6 +92,9 @@ pub fn build_popover_item_ids(kind: PopoverKind, data: &PopoverData<'_>) -> Vec<
             ids.push(PopoverItemId::CopyLink);
             if data.can_bookmark {
                 ids.push(PopoverItemId::AddBookmark);
+            }
+            if data.can_chat_popout {
+                ids.push(PopoverItemId::ChatPopout);
             }
             ids
         }
@@ -366,6 +370,13 @@ pub fn build_popover_visual_key(
                 let text = match data.lang {
                     OverlayLang::Ja => "ブックマーク追加",
                     OverlayLang::En => "Add bookmark",
+                };
+                (text.to_string(), false, false, false)
+            }
+            PopoverItemId::ChatPopout => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "チャットをポップアウト",
+                    OverlayLang::En => "Pop out chat",
                 };
                 (text.to_string(), false, false, false)
             }

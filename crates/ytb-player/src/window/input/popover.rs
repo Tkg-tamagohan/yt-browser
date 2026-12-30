@@ -164,6 +164,11 @@ impl PlayerWindowApp {
                     .push_input_event(WindowInputEvent::RequestAddBookmark);
                 self.close_popover();
             }
+            PopoverItemId::ChatPopout => {
+                self.link
+                    .push_input_event(WindowInputEvent::RequestChatPopout);
+                self.close_popover();
+            }
             PopoverItemId::Speed(centi) => {
                 self.link
                     .push_input_event(WindowInputEvent::SetSpeed(f64::from(centi) / 100.0));

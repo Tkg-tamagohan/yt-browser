@@ -209,39 +209,63 @@ impl ShellView {
                     queue_title_changed: false,
                 });
             }
+            let is_mpv = state.backend == ytb_core::model::PlayerBackend::Mpv;
             let video_changed = entry.state.video_id != video_id;
             let display_changed = player_card_display_changed(&entry.state, &state);
             if video_changed {
                 prev_video_for_chat = Some(entry.state.video_id.clone());
                 self.ab_store.drop_instance(instance_id);
             }
-            let segments_on_change = if video_changed {
-                Some(
-                    self.sponsor_segments
-                        .get(&instance_id)
-                        .filter(|(vid, _)| vid == &video_id)
-                        .map(|(_, segs)| segs.clone())
-                        .unwrap_or_default(),
-                )
-            } else {
-                None
-            };
             let pos = state.position;
             let dur = state.duration;
             entry.state = state;
-            entry.seek_bar.update(cx, |sb, cx| {
-                if on_play_tab {
-                    sb.update_state(pos, dur, theme, show_segments, cx);
-                    if let Some(segs) = segments_on_change {
-                        sb.set_segments(segs, cx);
-                    }
+            if is_mpv {
+                if let Some(sb) = &entry.seek_bar {
+                    let segments_on_change = if video_changed {
+                        Some(
+                            self.sponsor_segments
+                                .get(&instance_id)
+                                .filter(|(vid, _)| vid == &video_id)
+                                .map(|(_, segs)| segs.clone())
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+                    sb.update(cx, |sb, cx| {
+                        if on_play_tab {
+                            sb.update_state(pos, dur, theme, show_segments, cx);
+                            if let Some(segs) = segments_on_change {
+                                sb.set_segments(segs, cx);
+                            }
+                        } else {
+                            sb.update_state_silent(pos, dur, theme, show_segments);
+                            if let Some(segs) = segments_on_change {
+                                sb.set_segments_silent(segs);
+                            }
+                        }
+                    });
                 } else {
-                    sb.update_state_silent(pos, dur, theme, show_segments);
-                    if let Some(segs) = segments_on_change {
-                        sb.set_segments_silent(segs);
-                    }
+                    let cached_segments = self
+                        .sponsor_segments
+                        .get(&instance_id)
+                        .filter(|(vid, _)| vid == &video_id)
+                        .map(|(_, segs)| segs.clone());
+                    entry.seek_bar = Some(Self::create_seek_bar_for_card(
+                        instance_id,
+                        pos,
+                        dur,
+                        theme,
+                        self.lang,
+                        show_segments,
+                        on_play_tab,
+                        cached_segments,
+                        cx,
+                    ));
                 }
-            });
+            } else {
+                entry.seek_bar = None;
+            }
             if entry.channel_video_id != video_id {
                 entry.channel_video_id = video_id.clone();
                 entry.channel = None;
@@ -269,42 +293,25 @@ impl ShellView {
             }
             (false, display_changed)
         } else {
-            let cached_segments = self
-                .sponsor_segments
-                .get(&instance_id)
-                .filter(|(vid, _)| vid == &video_id)
-                .map(|(_, segs)| segs.clone());
-            let pos = state.position;
-            let dur = state.duration;
-            let seek_bar = cx.new(|cx| SeekBar::new(cx, theme, self.lang, show_segments));
-            seek_bar.update(cx, |sb, cx| {
-                if on_play_tab {
-                    sb.update_state(pos, dur, theme, show_segments, cx);
-                    if let Some(segs) = cached_segments {
-                        sb.set_segments(segs, cx);
-                    }
-                } else {
-                    sb.update_state_silent(pos, dur, theme, show_segments);
-                    if let Some(segs) = cached_segments {
-                        sb.set_segments_silent(segs);
-                    }
-                }
-            });
-            cx.subscribe(
-                &seek_bar,
-                move |this, _, event: &SeekBarEvent, cx| match *event {
-                    SeekBarEvent::Seek(seconds) => {
-                        this.send_player_action(instance_id, PlayerAction::Seek { seconds }, cx);
-                    }
-                    SeekBarEvent::Focus => {
-                        this.close_video_context_menu(cx);
-                        this.close_play_dropdown(cx);
-                    }
-                },
-            )
-            .detach();
-
             let is_mpv = state.backend == ytb_core::model::PlayerBackend::Mpv;
+            let seek_bar = is_mpv.then(|| {
+                let cached_segments = self
+                    .sponsor_segments
+                    .get(&instance_id)
+                    .filter(|(vid, _)| vid == &video_id)
+                    .map(|(_, segs)| segs.clone());
+                Self::create_seek_bar_for_card(
+                    instance_id,
+                    state.position,
+                    state.duration,
+                    theme,
+                    self.lang,
+                    show_segments,
+                    on_play_tab,
+                    cached_segments,
+                    cx,
+                )
+            });
             self.cards.insert(
                 instance_id,
                 PlayerCardEntry {
@@ -385,8 +392,51 @@ impl ShellView {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn create_seek_bar_for_card(
+        instance_id: u32,
+        pos: f64,
+        dur: f64,
+        theme: crate::theme::Theme,
+        lang: crate::i18n::Language,
+        show_segments: bool,
+        on_play_tab: bool,
+        cached_segments: Option<Vec<crate::logic::seek::SponsorSegment>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<SeekBar> {
+        let seek_bar = cx.new(|cx| SeekBar::new(cx, theme, lang, show_segments));
+        seek_bar.update(cx, |sb, cx| {
+            if on_play_tab {
+                sb.update_state(pos, dur, theme, show_segments, cx);
+                if let Some(segs) = cached_segments {
+                    sb.set_segments(segs, cx);
+                }
+            } else {
+                sb.update_state_silent(pos, dur, theme, show_segments);
+                if let Some(segs) = cached_segments {
+                    sb.set_segments_silent(segs);
+                }
+            }
+        });
+        cx.subscribe(
+            &seek_bar,
+            move |this, _, event: &SeekBarEvent, cx| match *event {
+                SeekBarEvent::Seek(seconds) => {
+                    this.send_player_action(instance_id, PlayerAction::Seek { seconds }, cx);
+                }
+                SeekBarEvent::Focus => {
+                    this.close_video_context_menu(cx);
+                    this.close_play_dropdown(cx);
+                }
+            },
+        )
+        .detach();
+        seek_bar
+    }
+
     /// 稼働中 `ytb-player` インスタンスのオーバーレイメタ情報（言語・画質候補・ループ状態・
-    /// ブックマーク可否）を差分キャッシュ経由で `set-overlay-meta` へ同期する。
+    /// ブックマーク可否・SponsorBlock 区間・チャットポップアウト可否）を差分キャッシュ経由で
+    /// `set-overlay-meta` へ同期する。
     pub(in crate::shell) fn sync_overlay_meta_for_instance(
         &mut self,
         instance_id: u32,
@@ -408,11 +458,27 @@ impl ShellView {
             &entry.state.video_id,
             entry.state.is_live,
         );
+        let raw_segments = self
+            .sponsor_segments
+            .get(&instance_id)
+            .filter(|(vid, _)| vid == &entry.state.video_id)
+            .map(|(_, segs)| segs.as_slice())
+            .unwrap_or(&[]);
+        let sponsor_segments = build_overlay_sponsor_segments(
+            self.lang,
+            self.sponsor_show_segments,
+            entry.state.is_live,
+            raw_segments,
+        );
+        let can_chat_popout =
+            !crate::logic::player::is_chat_button_disabled(&entry.state.video_id, false);
         let snapshot = crate::logic::overlay_meta::OverlayMetaSnapshot {
             lang: self.lang.as_str().to_string(),
             quality_options,
             loop_mode,
             can_bookmark,
+            sponsor_segments,
+            can_chat_popout,
         };
         let Some(update) = self.overlay_meta_sync.prepare_update(instance_id, snapshot) else {
             return;
@@ -565,6 +631,64 @@ pub(in crate::shell) fn build_overlay_quality_options(
         });
     }
     options
+}
+
+const MAX_OVERLAY_SPONSOR_SEGMENTS: usize = 256;
+const MAX_OVERLAY_SPONSOR_LABEL_LEN: usize = 256;
+
+/// 稼働中 `ytb-player` へ渡す解決済み SponsorBlock 区間配列を組み立てる（Issue #747）。
+/// `show_segments == false` またはライブ時は空配列を返す。
+/// 制御文字除去・前後トリム・UTF-8 安全な 256B 切り詰め・256 件上限・非有限値/0 長除外を適用する。
+pub(in crate::shell) fn build_overlay_sponsor_segments(
+    lang: crate::i18n::Language,
+    show_segments: bool,
+    is_live: bool,
+    raw_segments: &[crate::logic::seek::SponsorSegment],
+) -> Vec<ytb_core::mpv::OverlaySponsorSegment> {
+    if !show_segments || is_live {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for seg in crate::logic::seek::visible_segments(raw_segments) {
+        if out.len() >= MAX_OVERLAY_SPONSOR_SEGMENTS {
+            break;
+        }
+        if !seg.start.is_finite() || !seg.end.is_finite() {
+            continue;
+        }
+        let start = if seg.start <= 0.0 { 0.0 } else { seg.start };
+        if seg.end <= start {
+            continue;
+        }
+        let raw_label = format!(
+            "{} ({})",
+            crate::i18n::sponsor_category_label(lang, &seg.category),
+            crate::i18n::sponsor_action_label(lang, &seg.action),
+        );
+        let filtered: String = raw_label.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = filtered.trim();
+        let mut bytes = 0usize;
+        let mut label = String::new();
+        for ch in trimmed.chars() {
+            let len = ch.len_utf8();
+            if bytes + len > MAX_OVERLAY_SPONSOR_LABEL_LEN {
+                break;
+            }
+            label.push(ch);
+            bytes += len;
+        }
+        let label = label.trim().to_string();
+        if label.is_empty() {
+            continue;
+        }
+        out.push(ytb_core::mpv::OverlaySponsorSegment {
+            start,
+            end: seg.end,
+            color_rgb: crate::logic::seek::sponsor_category_color(&seg.category) & 0x00FF_FFFF,
+            label,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -797,6 +921,85 @@ mod tests {
         assert_eq!(
             super::overlay_loop_mode_str(crate::logic::queue::LoopMode::One),
             "one"
+        );
+    }
+
+    /// P4-GPUI-SB-01: `build_overlay_sponsor_segments` の off 除外・0長/非有限値除外・
+    /// `show_segments=false`/ライブ空配列・JA/EN ラベル・制御文字除去・UTF-8 安全な 256B 切り詰め・
+    /// 256 件上限を検証する。
+    #[test]
+    fn p4_gpui_sb_01_build_overlay_sponsor_segments_filters_and_truncates() {
+        use crate::i18n::Language;
+        use crate::logic::seek::SponsorSegment;
+
+        let raw = vec![
+            SponsorSegment {
+                category: "sponsor".to_string(),
+                start: -0.0,
+                end: 15.0,
+                action: "skip".to_string(),
+            },
+            SponsorSegment {
+                category: "intro".to_string(),
+                start: 15.0,
+                end: 15.0,
+                action: "skip".to_string(),
+            },
+            SponsorSegment {
+                category: "outro".to_string(),
+                start: 20.0,
+                end: 40.0,
+                action: "off".to_string(),
+            },
+            SponsorSegment {
+                category: "preview".to_string(),
+                start: f64::NAN,
+                end: 50.0,
+                action: "mute".to_string(),
+            },
+            SponsorSegment {
+                category: "selfpromo\n\0".to_string(),
+                start: -5.0,
+                end: 10.0,
+                action: "あ".repeat(120),
+            },
+        ];
+
+        assert!(super::build_overlay_sponsor_segments(Language::Ja, false, false, &raw).is_empty());
+        assert!(super::build_overlay_sponsor_segments(Language::Ja, true, true, &raw).is_empty());
+
+        let ja = super::build_overlay_sponsor_segments(Language::Ja, true, false, &raw);
+        assert_eq!(ja.len(), 2);
+        assert_eq!(ja[0].start.to_bits(), 0.0f64.to_bits());
+        assert_eq!(ja[0].end, 15.0);
+        assert_eq!(ja[0].color_rgb, 0x00D400);
+        assert_eq!(ja[0].label, "広告・提供読み (スキップ)");
+        assert_eq!(ja[1].start, 0.0);
+        assert_eq!(ja[1].end, 10.0);
+        assert!(!ja[1].label.chars().any(char::is_control));
+        assert!(ja[1].label.len() <= 256);
+
+        let en = super::build_overlay_sponsor_segments(Language::En, true, false, &raw);
+        assert_eq!(en[0].label, "Ads & sponsored segments (Skip)");
+
+        // 256 件上限（途中に無効要素が混ざっても有効 256 件まで残る）
+        let mut many = vec![SponsorSegment {
+            category: "intro".to_string(),
+            start: 1.0,
+            end: 1.0,
+            action: "skip".to_string(),
+        }];
+        for i in 0..300 {
+            many.push(SponsorSegment {
+                category: "sponsor".to_string(),
+                start: i as f64,
+                end: (i + 1) as f64,
+                action: "skip".to_string(),
+            });
+        }
+        assert_eq!(
+            super::build_overlay_sponsor_segments(Language::Ja, true, false, &many).len(),
+            256
         );
     }
 }

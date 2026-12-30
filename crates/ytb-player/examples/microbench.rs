@@ -128,6 +128,8 @@ fn sample_control_bar_key(
         seek_fill_px: (width / 3) + (tick % 120),
         hover_preview_sec: Some(600 + u64::from(tick % 90)),
         hover_x_px: Some((width / 2) + (tick % 80)),
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 80,
         muted: false,
         lang: ytb_player::model::OverlayLang::Ja,

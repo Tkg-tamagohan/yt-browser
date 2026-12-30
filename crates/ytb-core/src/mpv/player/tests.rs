@@ -4359,11 +4359,19 @@ async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
             selected: false,
         },
     ];
+    let sponsor_segs = vec![super::OverlaySponsorSegment {
+        start: 12.5,
+        end: 34.0,
+        color_rgb: 0x00D400,
+        label: "スポンサー (スキップ)".to_string(),
+    }];
     let patch_ja = super::OverlayMetaUpdate {
         lang: Some("ja".to_string()),
         quality_options: Some(quality_opts.clone()),
         loop_mode: Some("all".to_string()),
         can_bookmark: Some(true),
+        sponsor_segments: Some(sponsor_segs.clone()),
+        can_chat_popout: Some(true),
     };
     merged.merge_from(&patch_ja);
     merged.merge_from(&empty);
@@ -4374,6 +4382,11 @@ async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
     );
     assert_eq!(merged.loop_mode.as_deref(), Some("all"));
     assert_eq!(merged.can_bookmark, Some(true));
+    assert_eq!(
+        merged.sponsor_segments.as_deref(),
+        Some(sponsor_segs.as_slice())
+    );
+    assert_eq!(merged.can_chat_popout, Some(true));
     assert_eq!(
         super::build_set_overlay_meta_command(&merged),
         Some(vec![
@@ -4386,6 +4399,10 @@ async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
                 ],
                 "loop_mode": "all",
                 "can_bookmark": true,
+                "sponsor_segments": [
+                    { "start": 12.5, "end": 34.0, "color_rgb": 0x00D400, "label": "スポンサー (スキップ)" }
+                ],
+                "can_chat_popout": true,
             })
         ])
     );
@@ -4402,6 +4419,11 @@ async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
     );
     assert_eq!(merged.loop_mode.as_deref(), Some("one"));
     assert_eq!(merged.can_bookmark, Some(true));
+    assert_eq!(
+        merged.sponsor_segments.as_deref(),
+        Some(sponsor_segs.as_slice())
+    );
+    assert_eq!(merged.can_chat_popout, Some(true));
     assert_eq!(
         super::respawn_overlay_meta_update(super::PlayerBackend::Mpv, &merged),
         None
@@ -4578,6 +4600,193 @@ async fn p3_ipc_01_player_action_parses_extended_actions_and_rejects_bad_format(
         AppEvent::PlayerWindowAction {
             instance_id,
             action: PlayerWindowAction::AddBookmark,
+        } if *instance_id == player_id
+    ));
+}
+
+/// P4-CORE-01: `OverlaySponsorSegment` の正規化等値性・非有限値/0長区間フィルタ・
+/// 24bit マスク・`can_chat_popout` 差分マージと `respawn` 再送を検証する。
+#[test]
+fn p4_core_01_overlay_sponsor_segments_sanitize_and_merge() {
+    let neg_zero = super::OverlaySponsorSegment {
+        start: -0.0,
+        end: 10.0,
+        color_rgb: 0x00FF00,
+        label: "Sponsor (Skip)".to_string(),
+    };
+    let pos_zero = super::OverlaySponsorSegment {
+        start: 0.0,
+        end: 10.0,
+        color_rgb: 0x00FF00,
+        label: "Sponsor (Skip)".to_string(),
+    };
+    assert_eq!(neg_zero, pos_zero);
+
+    let update = super::OverlayMetaUpdate {
+        sponsor_segments: Some(vec![
+            super::OverlaySponsorSegment {
+                start: -0.0,
+                end: 10.0,
+                color_rgb: 0xFF12_3456,
+                label: "Valid".to_string(),
+            },
+            super::OverlaySponsorSegment {
+                start: f64::NAN,
+                end: 10.0,
+                color_rgb: 0x00FF00,
+                label: "NaN".to_string(),
+            },
+            super::OverlaySponsorSegment {
+                start: 1.0,
+                end: f64::INFINITY,
+                color_rgb: 0x00FF00,
+                label: "Inf".to_string(),
+            },
+            super::OverlaySponsorSegment {
+                start: -0.1,
+                end: 5.0,
+                color_rgb: 0x00FF00,
+                label: "Neg".to_string(),
+            },
+            super::OverlaySponsorSegment {
+                start: 5.0,
+                end: 5.0,
+                color_rgb: 0x00FF00,
+                label: "ZeroLen".to_string(),
+            },
+            super::OverlaySponsorSegment {
+                start: 8.0,
+                end: 4.0,
+                color_rgb: 0x00FF00,
+                label: "Reversed".to_string(),
+            },
+        ]),
+        can_chat_popout: Some(false),
+        ..super::OverlayMetaUpdate::default()
+    };
+    assert!(!update.is_empty());
+    let cmd = super::build_set_overlay_meta_command(&update).expect("command");
+    assert_eq!(
+        cmd,
+        vec![
+            json!("set-overlay-meta"),
+            json!({
+                "sponsor_segments": [
+                    { "start": 0.0, "end": 10.0, "color_rgb": 0x12_3456, "label": "Valid" }
+                ],
+                "can_chat_popout": false,
+            })
+        ]
+    );
+    // -0.0 が +0.0 としてシリアライズされていることをビット表現で確認する。
+    let start_val = cmd[1]["sponsor_segments"][0]["start"].as_f64().unwrap();
+    assert_eq!(start_val.to_bits(), 0.0f64.to_bits());
+
+    let only_popout = super::OverlayMetaUpdate {
+        can_chat_popout: Some(true),
+        ..super::OverlayMetaUpdate::default()
+    };
+    assert!(!only_popout.is_empty());
+    let mut merged = update.clone();
+    merged.merge_from(&only_popout);
+    assert_eq!(merged.can_chat_popout, Some(true));
+    assert_eq!(merged.sponsor_segments, update.sponsor_segments);
+    assert_eq!(
+        super::respawn_overlay_meta_update(super::PlayerBackend::YtbPlayer, &merged),
+        Some(merged)
+    );
+
+    // 256 件上限（無効要素が上限枠を消費しないこと）・制御文字除去・空白のみ除外・UTF-8 安全な 256B 切り詰め
+    let mut mixed = vec![
+        super::OverlaySponsorSegment {
+            start: 0.0,
+            end: 5.0,
+            color_rgb: 0x00FF00,
+            label: "   \n\0\t  ".to_string(),
+        },
+        super::OverlaySponsorSegment {
+            start: 0.0,
+            end: 5.0,
+            color_rgb: 0x00FF00,
+            label: format!("  Sponsor\n\0 {}", "あ".repeat(100)),
+        },
+    ];
+    for i in 0..300 {
+        mixed.push(super::OverlaySponsorSegment {
+            start: i as f64,
+            end: (i + 1) as f64,
+            color_rgb: 0x00D400,
+            label: format!("Seg {i}"),
+        });
+    }
+    let sanitized_cmd = super::build_set_overlay_meta_command(&super::OverlayMetaUpdate {
+        sponsor_segments: Some(mixed),
+        ..super::OverlayMetaUpdate::default()
+    })
+    .expect("sanitized command");
+    let arr = sanitized_cmd[1]["sponsor_segments"].as_array().unwrap();
+    assert_eq!(arr.len(), 256);
+    let first_label = arr[0]["label"].as_str().unwrap();
+    assert!(!first_label.chars().any(char::is_control));
+    assert!(first_label.starts_with("Sponsor "));
+    assert!(first_label.len() <= 256);
+    assert_eq!(arr[255]["label"].as_str().unwrap(), "Seg 254");
+}
+
+/// P4-CORE-02: `player-action` の `chat-popout` 解析と `wake_host()` 非呼び出しを検証する。
+#[tokio::test]
+async fn p4_core_02_player_action_chat_popout_without_wake_host() {
+    use crate::ports::{AppEvent, EventSink, PlayerWindowAction};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        super::parse_player_action(&json!({ "event": "player-action", "action": "chat-popout" })),
+        Some(PlayerWindowAction::ChatPopout)
+    );
+
+    struct RecordingSink {
+        events: std::sync::Mutex<Vec<Arc<AppEvent>>>,
+        wakes: AtomicUsize,
+    }
+    impl EventSink for RecordingSink {
+        fn emit(&self, event: Arc<AppEvent>) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn wake_host(&self) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(4);
+    let sink = Arc::new(RecordingSink {
+        events: std::sync::Mutex::new(Vec::new()),
+        wakes: AtomicUsize::new(0),
+    });
+    let mut player = super::MpvPlayer::new_for_replay_test(1, "VID_P4_CHAT", 0.0, false).await;
+    Arc::get_mut(&mut player)
+        .expect("unique dummy player")
+        .events = sink.clone();
+    let player_id = player.instance_id();
+
+    let pump = tokio::spawn(super::event_pump_boxed(player, ev_rx));
+    ev_tx
+        .send(crate::mpv::IpcEvent::Event {
+            name: "player-action".to_string(),
+            data: json!({ "event": "player-action", "action": "chat-popout" }),
+        })
+        .await
+        .unwrap();
+    drop(ev_tx);
+    pump.await.unwrap();
+
+    assert_eq!(sink.wakes.load(Ordering::SeqCst), 0);
+    let captured = sink.events.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert!(matches!(
+        captured[0].as_ref(),
+        AppEvent::PlayerWindowAction {
+            instance_id,
+            action: PlayerWindowAction::ChatPopout,
         } if *instance_id == player_id
     ));
 }
