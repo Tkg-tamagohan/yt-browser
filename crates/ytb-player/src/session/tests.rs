@@ -8399,3 +8399,102 @@ fn ovm_audio_03_enum_thread_drops_sink_before_guard_and_respects_shutdown() {
     assert!(!link.overlay_snapshot().audio_devices_loading);
     assert_eq!(state_wakes.load(Ordering::Acquire), 0);
 }
+
+/// OVM-AUDIO-04: AudioEnumGuard::drop が overlay_snapshot ロック保持中に in_flight を
+/// 先行解放せず、loading=false 更新と同一ロック内で解放すること（後続列挙の上書き防止）、
+/// および停止済みリンクでの Drop が起床通知なしで in_flight のみ解除することを検証する。
+#[test]
+fn ovm_audio_04_guard_drop_releases_under_lock_and_respects_shutdown() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    // 1) ロック保持中に uncompleted ガードを Drop しても、ロック解放まで in_flight が維持されること。
+    let link = Arc::new(crate::window::WindowPlaybackLink::new());
+    let in_flight = Arc::new(AtomicBool::new(true));
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_loading = true;
+    });
+    let start_drop = Arc::new((Mutex::new(false), Condvar::new()));
+    let start_drop_bg = Arc::clone(&start_drop);
+    let drop_ready = Arc::new((Mutex::new(false), Condvar::new()));
+    let drop_ready_bg = Arc::clone(&drop_ready);
+    let guard = super::AudioEnumGuard {
+        in_flight: Arc::clone(&in_flight),
+        window_link: Arc::clone(&link),
+        completed: false,
+    };
+    let dropper = std::thread::spawn(move || {
+        {
+            let (lock, cv) = &*drop_ready_bg;
+            let mut ready = crate::sync::lock_or_recover(lock);
+            *ready = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*start_drop_bg;
+            let mut go = crate::sync::lock_or_recover(lock);
+            while !*go {
+                let (next, res) =
+                    crate::sync::wait_timeout_or_recover(cv, go, Duration::from_secs(5));
+                go = next;
+                assert!(!res.timed_out(), "timed out waiting for drop trigger");
+            }
+        }
+        drop(guard);
+    });
+
+    {
+        let (lock, cv) = &*drop_ready;
+        let mut ready = crate::sync::lock_or_recover(lock);
+        while !*ready {
+            let (next, res) =
+                crate::sync::wait_timeout_or_recover(cv, ready, Duration::from_secs(5));
+            ready = next;
+            assert!(!res.timed_out(), "timed out waiting for dropper thread");
+        }
+    }
+
+    let idle_cv = Condvar::new();
+    let idle_lock = Mutex::new(false);
+    link.update_overlay_snapshot_state_changed(|snap| {
+        {
+            let (lock, cv) = &*start_drop;
+            let mut go = crate::sync::lock_or_recover(lock);
+            *go = true;
+            cv.notify_all();
+        }
+        // 修正前の swap(false) 先行解放ならロック保持中に in_flight が false へ落ちる。
+        let g = crate::sync::lock_or_recover(&idle_lock);
+        let _ = crate::sync::wait_timeout_or_recover(&idle_cv, g, Duration::from_millis(50));
+        assert!(
+            in_flight.load(Ordering::Acquire),
+            "AudioEnumGuard::drop must not release in_flight before clearing audio_devices_loading"
+        );
+        assert!(snap.audio_devices_loading);
+    });
+
+    dropper.join().expect("dropper thread panicked");
+    assert!(!in_flight.load(Ordering::Acquire));
+    assert!(!link.overlay_snapshot().audio_devices_loading);
+
+    // 2) 停止済みリンクでの未完了ガード Drop は起床通知を発火せず in_flight のみ解除すること。
+    let link2 = Arc::new(crate::window::WindowPlaybackLink::new());
+    let in_flight2 = Arc::new(AtomicBool::new(true));
+    link2.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_loading = true;
+    });
+    let state_wakes = Arc::new(AtomicUsize::new(0));
+    let state_wakes_cb = Arc::clone(&state_wakes);
+    link2.set_state_wake_notify(Some(Arc::new(move || {
+        state_wakes_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+    link2.request_shutdown();
+    let guard2 = super::AudioEnumGuard {
+        in_flight: Arc::clone(&in_flight2),
+        window_link: Arc::clone(&link2),
+        completed: false,
+    };
+    drop(guard2);
+    assert!(!in_flight2.load(Ordering::Acquire));
+    assert_eq!(state_wakes.load(Ordering::Acquire), 0);
+}

@@ -235,14 +235,24 @@ impl AudioEnumGuard {
 
 impl Drop for AudioEnumGuard {
     fn drop(&mut self) {
-        if !self.completed
-            && self.in_flight.swap(false, Ordering::AcqRel)
-            && !self.window_link.is_shutdown()
-        {
+        if self.completed {
+            return;
+        }
+        if !self.window_link.is_shutdown() {
+            let in_flight = &self.in_flight;
+            let completed = &mut self.completed;
             self.window_link
                 .update_overlay_snapshot_state_changed(|snap| {
                     snap.audio_devices_loading = false;
+                    // finish_with と同様、後続スレッドが in_flight を再取得して
+                    // audio_devices_loading=true を設定した後に false で上書きしないよう、
+                    // 同一スナップショットロック内で in_flight を解放する。
+                    *completed = true;
+                    in_flight.store(false, Ordering::Release);
                 });
+        } else {
+            self.completed = true;
+            self.in_flight.store(false, Ordering::Release);
         }
     }
 }
