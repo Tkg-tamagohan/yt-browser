@@ -687,27 +687,10 @@ impl PlayerSession {
             self.adjust_volume_ticks(ticks);
             return;
         };
-        for step_idx in 0..steps {
-            if step_idx > 0 {
-                let mut core = crate::sync::lock_or_recover(&self.core);
-                if core.generation != start_generation || !core.pause || core.video.is_none() {
-                    if !core.pause {
-                        core.frame_step_wheel_accum = 0.0;
-                    }
-                    break;
-                }
-                let skip_forward_eof = direction > 0
-                    && core.eof_reached
-                    && core
-                        .video
-                        .as_ref()
-                        .is_some_and(|video| video.shared().queue_len() == 0);
-                if skip_forward_eof {
-                    core.frame_step_wheel_accum = 0.0;
-                    break;
-                }
-            }
-            let outcome = self.frame_step(direction, None);
+        for _ in 0..steps {
+            let Some(outcome) = self.frame_step_if_paused(direction, start_generation) else {
+                break;
+            };
             self.emit_events(outcome.events);
         }
     }

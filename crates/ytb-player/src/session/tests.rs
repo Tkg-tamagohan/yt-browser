@@ -7823,4 +7823,48 @@ fn p1_sess_03_paused_wheel_frame_steps_and_volume_fallback() {
         after_back < before_skip,
         "EOF with empty queue must still allow backward wheel frame step: before={before_skip}, after={after_back}"
     );
+
+    // 2h) frame_step_if_paused: 並行再開・世代更新・EOF 前進時は pause を true へ戻さず None を返す
+    let cur_gen = {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.pause = false;
+        core.eof_reached = false;
+        core.frame_step_wheel_accum = 0.6;
+        core.generation
+    };
+    assert!(sess.frame_step_if_paused(1, cur_gen).is_none());
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!(
+            !core.pause,
+            "frame_step_if_paused must not force-pause active playback"
+        );
+        assert_eq!(core.frame_step_wheel_accum, 0.0);
+    }
+
+    let stale_gen = cur_gen.wrapping_sub(1);
+    {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.pause = true;
+        core.frame_step_wheel_accum = 0.4;
+    }
+    assert!(sess.frame_step_if_paused(1, stale_gen).is_none());
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!(core.pause);
+        assert!((core.frame_step_wheel_accum - 0.4).abs() < 1e-9);
+    }
+    {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.pause = false;
+    }
+    assert!(sess.frame_step_if_paused(1, stale_gen).is_none());
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!(
+            !core.pause,
+            "frame_step_if_paused must not force-pause a newer generation"
+        );
+        assert_eq!(core.frame_step_wheel_accum, 0.0);
+    }
 }

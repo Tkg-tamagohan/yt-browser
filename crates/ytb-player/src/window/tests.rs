@@ -3668,6 +3668,32 @@ fn p1_win_01_mouse_wheel_ticks_coalescing_boundaries_and_sign_reversal() {
             WindowInputEvent::MouseWheelTicks(f64::MAX),
         ]
     );
+
+    // AdjustVolumeTicks 側も MouseWheelTicks を跨いで合算せず、0/非有限値無視とオーバーフロー防止を行う
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.0));
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(-2.0));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.0));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::AdjustVolumeTicks(1.0),
+            WindowInputEvent::MouseWheelTicks(-2.0),
+            WindowInputEvent::AdjustVolumeTicks(1.0),
+        ]
+    );
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(0.0));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::NAN));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::INFINITY));
+    assert!(link.drain_input_events().is_empty());
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::MAX));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::MAX));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::AdjustVolumeTicks(f64::MAX),
+            WindowInputEvent::AdjustVolumeTicks(f64::MAX),
+        ]
+    );
 }
 
 /// P1-WIN-02: ControlWidget::Screenshot のヒット判定とポップオーバー展開中クリック分類を検証する。

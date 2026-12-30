@@ -753,15 +753,24 @@ impl WindowPlaybackLink {
             let mut coalesced = false;
             match event {
                 WindowInputEvent::AdjustVolumeTicks(ticks) => {
+                    if !ticks.is_finite() || ticks == 0.0 {
+                        return;
+                    }
                     for queued in events.iter_mut().rev() {
                         match queued {
                             WindowInputEvent::AdjustVolumeTicks(pending) => {
-                                *pending += ticks;
-                                coalesced = true;
+                                if pending.is_finite() {
+                                    let sum = *pending + ticks;
+                                    if sum.is_finite() {
+                                        *pending = sum;
+                                        coalesced = true;
+                                    }
+                                }
                                 break;
                             }
-                            // 途中に絶対音量設定がある場合は因果順序を壊さないよう合算を打ち切る。
-                            WindowInputEvent::SetVolume(_) => break,
+                            // 途中に絶対音量設定や再生中音量変更になり得るホイール操作がある場合は因果順序を壊さないよう合算を打ち切る。
+                            WindowInputEvent::SetVolume(_)
+                            | WindowInputEvent::MouseWheelTicks(_) => break,
                             _ => {}
                         }
                     }

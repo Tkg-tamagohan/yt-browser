@@ -699,7 +699,7 @@ fn p1_ev_02_handle_core_event_player_window_action_screenshot(cx: &mut TestAppCo
 
     let (h, vcx) = TestShellHarness::build(cx, None, None);
     let inst = 200u32;
-    let vid = "dQw4w9WgXcQ";
+    let vid = "tw:vod:123456789";
     h.rt.block_on(h.players.insert_dummy_test_player(inst, vid));
 
     // 1) 未登録インスタンス ID では無視し、トーストを出さず保存先ディレクトリも作らない
@@ -727,8 +727,11 @@ fn p1_ev_02_handle_core_event_player_window_action_screenshot(cx: &mut TestAppCo
     // 2) カード登録済みのインスタンス ID では take_screenshot が起動される。
     //    管理表から外した直後なので new_for_replay_test の無応答 IPC 10s 待ちを避け、
     //    即座に NoSuchInstance の Danger トーストと保存先作成で委譲到達を確認する。
+    //    CI の windows ジョブは ytb-player.exe をビルドしないため、audio_devices_loaded = true で
+    //    upsert_player_state 起因の音声デバイス列挙警告トースト競合を抑止する。
     h.players.remove_test_player(inst);
     h.view.update(vcx, |view, cx| {
+        view.audio_devices_loaded = true;
         let state = PlayerState {
             instance_id: inst,
             video_id: vid.to_string(),
@@ -762,19 +765,24 @@ fn p1_ev_02_handle_core_event_player_window_action_screenshot(cx: &mut TestAppCo
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         vcx.run_until_parked();
-        let count = h
-            .view
-            .update(vcx, |view, cx| view.toast_overlay.read(cx).items().len());
-        if count > 0 {
+        let ready = h.view.update(vcx, |view, cx| {
+            let items = view.toast_overlay.read(cx).items();
+            screenshots_dir.exists()
+                && items
+                    .iter()
+                    .any(|item| item.kind == crate::components::toast::ToastKind::Danger)
+        });
+        if ready {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "active instance PlayerWindowAction::Screenshot should dispatch take_screenshot and emit a toast"
+            "active instance PlayerWindowAction::Screenshot should dispatch take_screenshot and emit a Danger toast"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
+    vcx.run_until_parked();
     assert!(screenshots_dir.exists());
     h.view.update(vcx, |view, cx| {
         let items = view.toast_overlay.read(cx).items();

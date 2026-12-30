@@ -133,6 +133,22 @@ fn screenshot_file_name_format() {
         super::screenshot_file_name("dQw4w9WgXcQ", "20260115143022"),
         "ytb-dQw4w9WgXcQ-20260115143022.png"
     );
+    assert_eq!(
+        super::screenshot_file_name("tw:live:shroud", "20260115143022"),
+        "ytb-tw_live_shroud-20260115143022.png"
+    );
+    assert_eq!(
+        super::screenshot_file_name("tw:vod:123456789", "20260115143022"),
+        "ytb-tw_vod_123456789-20260115143022.png"
+    );
+    assert_eq!(
+        super::screenshot_file_name("tw:clip:FunSlug-1", "20260115143022"),
+        "ytb-tw_clip_FunSlug-1-20260115143022.png"
+    );
+    assert_eq!(
+        super::screenshot_file_name("a<b>c:\"d/e\\f|g?h*i\nj", "20260115143022"),
+        "ytb-a_b_c__d_e_f_g_h_i_j-20260115143022.png"
+    );
 }
 
 /// 字幕トラックの抽出（FR-40、仕様決定 BP）。
