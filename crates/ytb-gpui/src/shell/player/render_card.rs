@@ -14,7 +14,6 @@ use crate::components::related_panel::{
 use crate::components::scrollbar::{wrap_scroll_size_full, ScrollTargetKey, ScrollbarSource};
 use crate::components::seek_bar::SEEK_BAR_TOTAL_HEIGHT_PX;
 use crate::components::select::{select_group, SelectOption};
-use crate::components::toast::ToastKind;
 use crate::components::tooltip::text_tooltip;
 use crate::components::video_context_menu::{ContextMenuSource, ContextMenuTrigger};
 use crate::components::virtual_list::virtual_list;
@@ -22,7 +21,7 @@ use crate::i18n::t;
 use crate::logic::ab::AbState;
 use crate::logic::feed::prefetch_window_for_visible;
 use crate::logic::format::{
-    link_copy_text, quality_label, sanitize_media_title_for_video, selected_audio_device_label,
+    quality_label, sanitize_media_title_for_video, selected_audio_device_label,
     selected_speed_preset, selected_sub_label, SPEED_PRESETS,
 };
 use crate::logic::player::{
@@ -30,7 +29,6 @@ use crate::logic::player::{
     resolve_bookmark_position_for_card, should_show_jump_to_live_button,
 };
 use crate::logic::queue::LoopMode;
-use crate::platform;
 
 use super::super::overlays::PlayDropdownKind;
 use super::super::{PlayerCardEntry, ShellView};
@@ -83,8 +81,6 @@ impl ShellView {
 
         let pause_next = !st.pause;
         let is_mpv = st.backend == PlayerBackend::Mpv;
-        let video_id_copy = st.video_id.clone();
-        let media_title_copy = st.media_title.clone();
 
         // 速度切替（セグメント選択）: ytb-player では再生窓側で操作するため mpv のみ表示する。
         let speed_row = is_mpv.then(|| {
@@ -119,38 +115,40 @@ impl ShellView {
         let (std_dd_max_w, audio_dd_max_w) =
             player_dropdown_max_widths(viewport_width, self.queue_store.panel_open);
 
-        let e_q_dd = cx.entity().clone();
-        let quality_group = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(format!("{}:", t(lang, "player.quality"))),
-            )
-            .child(dropdown_trigger_button(
-                SharedString::from(format!("p-{instance_id}-q-dd")),
-                quality_label(lang, &st.format),
-                open_dd == Some(PlayDropdownKind::Quality),
-                Some(std_dd_max_w),
-                theme,
-                move |x, y, win, cx| {
-                    e_q_dd.update(cx, |this, cx| {
-                        this.toggle_play_dropdown(
-                            instance_id,
-                            PlayDropdownKind::Quality,
-                            x,
-                            y,
-                            win,
-                            cx,
-                        );
-                    });
-                },
-            ));
+        let quality_group = is_mpv.then(|| {
+            let e_q_dd = cx.entity().clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(format!("{}:", t(lang, "player.quality"))),
+                )
+                .child(dropdown_trigger_button(
+                    SharedString::from(format!("p-{instance_id}-q-dd")),
+                    quality_label(lang, &st.format),
+                    open_dd == Some(PlayDropdownKind::Quality),
+                    Some(std_dd_max_w),
+                    theme,
+                    move |x, y, win, cx| {
+                        e_q_dd.update(cx, |this, cx| {
+                            this.toggle_play_dropdown(
+                                instance_id,
+                                PlayDropdownKind::Quality,
+                                x,
+                                y,
+                                win,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+        });
 
         let sub_group = is_mpv.then(|| {
             let e_sub_dd = cx.entity().clone();
@@ -247,20 +245,20 @@ impl ShellView {
                 )
         });
 
-        let selectors_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .min_w_0()
-            .child(quality_group)
-            .when_some(sub_group, |el, sub| el.child(sub))
-            .when_some(audio_group, |el, audio| el.child(audio));
+        let selectors_row = is_mpv.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .min_w_0()
+                .when_some(quality_group, |el, q| el.child(q))
+                .when_some(sub_group, |el, sub| el.child(sub))
+                .when_some(audio_group, |el, audio| el.child(audio))
+        });
 
         // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
-        let loop_mode = self.queue_store.loop_mode(instance_id);
         let carrying_queue = self.queue_store.queue_key_of_instance(instance_id);
-        let vid_for_bm = st.video_id.clone();
         let vid_for_chat = st.video_id.clone();
         let vid_for_popout = st.video_id.clone();
         let chat_open = self.is_chat_panel_open(instance_id, &st.video_id);
@@ -327,19 +325,24 @@ impl ShellView {
                     .tooltip(text_tooltip(t(lang, "player.ab.tooltip"), theme)),
                 )
             })
-            .child(button(
-                SharedString::from(format!("p-{instance_id}-bookmark")),
-                t(lang, "bookmark.add"),
-                ButtonVariant::Default,
-                crate::logic::player::is_bookmark_blocked_for_player(&st.video_id, st.is_live),
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    let state = this.cards.get(&instance_id).map(|entry| &entry.state);
-                    if let Some(position) = resolve_bookmark_position_for_card(state, &vid_for_bm) {
-                        this.add_bookmark(vid_for_bm.clone(), position, cx);
-                    }
-                }),
-            ))
+            .when(is_mpv, |el| {
+                let vid_for_bm = st.video_id.clone();
+                el.child(button(
+                    SharedString::from(format!("p-{instance_id}-bookmark")),
+                    t(lang, "bookmark.add"),
+                    ButtonVariant::Default,
+                    crate::logic::player::is_bookmark_blocked_for_player(&st.video_id, st.is_live),
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let state = this.cards.get(&instance_id).map(|entry| &entry.state);
+                        if let Some(position) =
+                            resolve_bookmark_position_for_card(state, &vid_for_bm)
+                        {
+                            this.add_bookmark(vid_for_bm.clone(), position, cx);
+                        }
+                    }),
+                ))
+            })
             .child(
                 button(
                     SharedString::from(format!("p-{instance_id}-related")),
@@ -433,23 +436,26 @@ impl ShellView {
             .items_center()
             .gap_1p5()
             .min_w_0()
-            .child(
-                button(
-                    SharedString::from(format!("p-{instance_id}-loop")),
-                    t(lang, loop_mode.label_key()),
-                    if loop_mode != LoopMode::None {
-                        ButtonVariant::Selected
-                    } else {
-                        ButtonVariant::Default
-                    },
-                    false,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.cycle_player_loop(instance_id, cx);
-                    }),
+            .when(is_mpv, |el| {
+                let loop_mode = self.queue_store.loop_mode(instance_id);
+                el.child(
+                    button(
+                        SharedString::from(format!("p-{instance_id}-loop")),
+                        t(lang, loop_mode.label_key()),
+                        if loop_mode != LoopMode::None {
+                            ButtonVariant::Selected
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.cycle_player_loop(instance_id, cx);
+                        }),
+                    )
+                    .tooltip(text_tooltip(t(lang, "player.loop.tooltip"), theme)),
                 )
-                .tooltip(text_tooltip(t(lang, "player.loop.tooltip"), theme)),
-            )
+            })
             .when(can_subscribe || is_subscribed || entry.subscribing, |el| {
                 let label = if entry.subscribing {
                     t(lang, "player.channel.subscribing")
@@ -657,18 +663,20 @@ impl ShellView {
                         )
                     }),
             )
-            // 再生設定とセレクタ
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border_row)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when_some(speed_row, |el, row| el.child(row))
-                    .child(selectors_row),
-            )
+            // 再生設定とセレクタ（ytb-player では再生窓側へ集約するため mpv のみ表示）
+            .when(is_mpv, |el| {
+                el.child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border_row)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when_some(speed_row, |el, row| el.child(row))
+                        .when_some(selectors_row, |el, row| el.child(row)),
+                )
+            })
             // ウィンドウと補助操作（前面化・スクショ・リンクコピー・概要欄・拡張アクション）
             .child(
                 div()
@@ -710,22 +718,18 @@ impl ShellView {
                                     }),
                                 ))
                             })
-                            .child(button(
-                                SharedString::from(format!("p-{instance_id}-copy")),
-                                t(lang, "player.copyLink"),
-                                ButtonVariant::Default,
-                                false,
-                                theme,
-                                cx.listener(move |this, _, _, cx| {
-                                    let text = link_copy_text(&video_id_copy, &media_title_copy);
-                                    platform::write_clipboard_text(cx, text);
-                                    this.push_toast(
-                                        t(this.lang, "player.copyLink.done").to_string(),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                }),
-                            ))
+                            .when(is_mpv, |el| {
+                                el.child(button(
+                                    SharedString::from(format!("p-{instance_id}-copy")),
+                                    t(lang, "player.copyLink"),
+                                    ButtonVariant::Default,
+                                    false,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_player_link(instance_id, cx);
+                                    }),
+                                ))
+                            })
                             .child(
                                 button(
                                     SharedString::from(format!("p-{instance_id}-desc")),

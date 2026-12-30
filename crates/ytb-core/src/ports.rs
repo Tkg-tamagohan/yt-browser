@@ -24,10 +24,18 @@ pub enum MediaTransportAction {
 }
 
 /// `ytb-player` 窓の UI 操作からホスト（`ytb-gpui`）へ委譲するアクション。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayerWindowAction {
     /// 現在フレームのスクリーンショット保存要求。
     Screenshot,
+    /// 指定した yt-dlp 画質式への切替要求。
+    SetQuality { format: String },
+    /// ループモードの巡回要求（なし → 全体 → 1 項目 → なし）。
+    CycleLoop,
+    /// タイトル付き視聴リンクのクリップボードコピー要求。
+    CopyLink,
+    /// 現在再生位置へのブックマーク追加要求。
+    AddBookmark,
 }
 
 /// アプリケーション全体で送受信する型付きイベント（CORE-OPT-10 / GPUI-POST-02）。

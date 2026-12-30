@@ -361,6 +361,7 @@ impl ShellView {
             self.enqueue_arm(target, cx);
         }
         self.sync_smtc_meta_for_active_cards(excluded_smtc_instance, cx);
+        self.sync_overlay_meta_for_active_cards(excluded_smtc_instance, cx);
     }
 
     /// 稼働中インスタンスの `(title, artist, can_next, can_previous)` を差分キャッシュ経由で

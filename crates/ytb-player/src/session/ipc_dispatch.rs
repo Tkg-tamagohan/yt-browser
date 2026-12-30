@@ -5,7 +5,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::model::{OverlayLang, StreamManifest, StreamSource, SubtitleStream};
+use crate::model::{
+    OverlayLang, OverlayLoopMode, OverlayQualityOption, StreamManifest, StreamSource,
+    SubtitleStream,
+};
 use crate::protocol::{CommandRequest, CommandResponse};
 use crate::window::WindowSmtcPatch;
 use crate::ytdl::{redact_manifest_error_text, validate_stream_manifest_security, YtdlDiagnostic};
@@ -434,19 +437,85 @@ impl PlayerSession {
         let Some(patch) = parse_set_overlay_meta(command) else {
             return outcome(CommandResponse::invalid_parameter(request_id));
         };
-        if let Some(lang) = patch.lang {
+        if !patch.is_empty() {
             self.window_link
                 .update_overlay_snapshot_state_changed(|snap| {
-                    snap.lang = lang;
+                    if let Some(lang) = patch.lang {
+                        snap.lang = lang;
+                    }
+                    if let Some(opts) = patch.quality_options {
+                        // 実変化があるときだけ rev を進め、他フィールド更新で開いている
+                        // Quality サブメニューの正当なクリックが stale 扱いになるのを防ぐ。
+                        if snap.quality_options != opts {
+                            snap.quality_options = opts;
+                            snap.quality_options_rev = snap.quality_options_rev.wrapping_add(1);
+                        }
+                    }
+                    if let Some(loop_mode) = patch.loop_mode {
+                        snap.loop_mode = loop_mode;
+                    }
+                    if let Some(can_bookmark) = patch.can_bookmark {
+                        snap.can_bookmark = can_bookmark;
+                    }
                 });
         }
         outcome(CommandResponse::success(None, request_id))
     }
 }
 
+const MAX_OVERLAY_QUALITY_OPTIONS: usize = 64;
+const MAX_OVERLAY_QUALITY_FORMAT_LEN: usize = 16 * 1024;
+const MAX_OVERLAY_QUALITY_LABEL_LEN: usize = 256;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct OverlayMetaPatch {
     pub(super) lang: Option<OverlayLang>,
+    pub(super) quality_options: Option<Vec<OverlayQualityOption>>,
+    pub(super) loop_mode: Option<OverlayLoopMode>,
+    pub(super) can_bookmark: Option<bool>,
+}
+
+impl OverlayMetaPatch {
+    fn is_empty(&self) -> bool {
+        self.lang.is_none()
+            && self.quality_options.is_none()
+            && self.loop_mode.is_none()
+            && self.can_bookmark.is_none()
+    }
+}
+
+fn parse_overlay_quality_options(value: &Value) -> Option<Vec<OverlayQualityOption>> {
+    let items = value.as_array()?;
+    if items.len() > MAX_OVERLAY_QUALITY_OPTIONS {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object()?;
+        let raw_format = obj.get("format")?.as_str()?;
+        let format = raw_format.trim();
+        if format.is_empty()
+            || format.len() > MAX_OVERLAY_QUALITY_FORMAT_LEN
+            || raw_format.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let raw_label = obj.get("label")?.as_str()?;
+        let label = raw_label.trim();
+        if label.is_empty()
+            || label.len() > MAX_OVERLAY_QUALITY_LABEL_LEN
+            || raw_label.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let selected = obj.get("selected")?.as_bool()?;
+        parsed.push(OverlayQualityOption {
+            format: format.to_string(),
+            label: label.to_string(),
+            selected,
+        });
+    }
+    Some(parsed)
 }
 
 pub(super) fn parse_set_overlay_meta(command: &[Value]) -> Option<OverlayMetaPatch> {
@@ -458,6 +527,16 @@ pub(super) fn parse_set_overlay_meta(command: &[Value]) -> Option<OverlayMetaPat
     if let Some(value) = payload.get("lang") {
         let lang = value.as_str().and_then(OverlayLang::parse)?;
         patch.lang = Some(lang);
+    }
+    if let Some(value) = payload.get("quality_options") {
+        patch.quality_options = Some(parse_overlay_quality_options(value)?);
+    }
+    if let Some(value) = payload.get("loop_mode") {
+        let loop_mode = value.as_str().and_then(OverlayLoopMode::parse)?;
+        patch.loop_mode = Some(loop_mode);
+    }
+    if let Some(value) = payload.get("can_bookmark") {
+        patch.can_bookmark = Some(value.as_bool()?);
     }
     Some(patch)
 }
@@ -609,28 +688,63 @@ mod tests {
     /// OVM-IPC-01: `set-overlay-meta` が既知キーを厳格検証し、未知キーを無視することを検証する。
     #[test]
     fn ovm_ipc_01_parse_set_overlay_meta_accepts_known_ignores_unknown_and_rejects_invalid() {
-        use super::{parse_set_overlay_meta, OverlayMetaPatch};
-        use crate::model::OverlayLang;
+        use super::{parse_set_overlay_meta, OverlayMetaPatch, MAX_OVERLAY_QUALITY_OPTIONS};
+        use crate::model::{OverlayLang, OverlayLoopMode, OverlayQualityOption};
 
         assert_eq!(
             parse_set_overlay_meta(&[json!("set-overlay-meta"), json!({ "lang": "ja" })]),
             Some(OverlayMetaPatch {
                 lang: Some(OverlayLang::Ja),
+                ..OverlayMetaPatch::default()
             })
         );
         assert_eq!(
             parse_set_overlay_meta(&[
                 json!("set-overlay-meta"),
-                json!({ "lang": " EN ", "future_key": [1, 2, 3] })
+                json!({
+                    "lang": " EN ",
+                    "quality_options": [
+                        { "format": " bv*+ba/b ", "label": " Best ", "selected": true, "extra": 1 },
+                        { "format": "bv*[height<=1080]+ba", "label": "1080p", "selected": false },
+                    ],
+                    "loop_mode": " ONE ",
+                    "can_bookmark": true,
+                    "future_key": [1, 2, 3],
+                })
             ]),
             Some(OverlayMetaPatch {
                 lang: Some(OverlayLang::En),
+                quality_options: Some(vec![
+                    OverlayQualityOption {
+                        format: "bv*+ba/b".to_string(),
+                        label: "Best".to_string(),
+                        selected: true,
+                    },
+                    OverlayQualityOption {
+                        format: "bv*[height<=1080]+ba".to_string(),
+                        label: "1080p".to_string(),
+                        selected: false,
+                    },
+                ]),
+                loop_mode: Some(OverlayLoopMode::One),
+                can_bookmark: Some(true),
             })
         );
         assert_eq!(
             parse_set_overlay_meta(&[json!("set-overlay-meta"), json!({ "unknown": true })]),
-            Some(OverlayMetaPatch { lang: None })
+            Some(OverlayMetaPatch::default())
         );
+        assert_eq!(
+            parse_set_overlay_meta(&[json!("set-overlay-meta"), json!({ "quality_options": [] })]),
+            Some(OverlayMetaPatch {
+                quality_options: Some(Vec::new()),
+                ..OverlayMetaPatch::default()
+            })
+        );
+        let too_many_opts: Vec<serde_json::Value> = (0..=MAX_OVERLAY_QUALITY_OPTIONS)
+            .map(|i| json!({ "format": format!("f{i}"), "label": format!("L{i}"), "selected": false }))
+            .collect();
+        let too_long_label = "x".repeat(super::MAX_OVERLAY_QUALITY_LABEL_LEN + 1);
         for invalid in [
             vec![json!("set-overlay-meta")],
             vec![json!("set-overlay-meta"), json!({}), json!("extra")],
@@ -639,6 +753,45 @@ mod tests {
             vec![json!("set-overlay-meta"), json!({ "lang": null })],
             vec![json!("set-overlay-meta"), json!({ "lang": "fr" })],
             vec![json!("set-overlay-meta"), json!({ "lang": "" })],
+            vec![json!("set-overlay-meta"), json!({ "loop_mode": "repeat" })],
+            vec![json!("set-overlay-meta"), json!({ "loop_mode": 1 })],
+            vec![json!("set-overlay-meta"), json!({ "can_bookmark": "yes" })],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": "invalid" }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": [{ "format": "", "label": "1080p", "selected": false }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": [{ "format": "bv*\n+ba", "label": "1080p", "selected": false }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": [{ "format": "bv*+ba", "label": "  ", "selected": false }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": [{ "format": "bv*+ba", "label": "1080p\t", "selected": false }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": [{ "format": "bv*+ba", "label": too_long_label, "selected": false }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": [{ "format": "bv*+ba", "label": "1080p" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": [{ "format": "bv*+ba", "label": "1080p", "selected": 1 }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "quality_options": too_many_opts }),
+            ],
         ] {
             assert!(
                 parse_set_overlay_meta(&invalid).is_none(),

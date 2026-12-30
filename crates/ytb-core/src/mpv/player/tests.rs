@@ -4347,23 +4347,68 @@ async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
     );
 
     let mut merged = super::OverlayMetaUpdate::default();
+    let quality_opts = vec![
+        super::OverlayQualityOption {
+            format: "bv*[height<=1080]+ba/b[height<=1080]".to_string(),
+            label: "1080p".to_string(),
+            selected: true,
+        },
+        super::OverlayQualityOption {
+            format: "bv*+ba/b".to_string(),
+            label: "最高".to_string(),
+            selected: false,
+        },
+    ];
     let patch_ja = super::OverlayMetaUpdate {
         lang: Some("ja".to_string()),
+        quality_options: Some(quality_opts.clone()),
+        loop_mode: Some("all".to_string()),
+        can_bookmark: Some(true),
     };
     merged.merge_from(&patch_ja);
     merged.merge_from(&empty);
     assert_eq!(merged.lang.as_deref(), Some("ja"));
     assert_eq!(
-        super::build_set_overlay_meta_command(&merged),
-        Some(vec![json!("set-overlay-meta"), json!({ "lang": "ja" })])
+        merged.quality_options.as_deref(),
+        Some(quality_opts.as_slice())
     );
+    assert_eq!(merged.loop_mode.as_deref(), Some("all"));
+    assert_eq!(merged.can_bookmark, Some(true));
+    assert_eq!(
+        super::build_set_overlay_meta_command(&merged),
+        Some(vec![
+            json!("set-overlay-meta"),
+            json!({
+                "lang": "ja",
+                "quality_options": [
+                    { "format": "bv*[height<=1080]+ba/b[height<=1080]", "label": "1080p", "selected": true },
+                    { "format": "bv*+ba/b", "label": "最高", "selected": false },
+                ],
+                "loop_mode": "all",
+                "can_bookmark": true,
+            })
+        ])
+    );
+    // 差分マージ時に未指定フィールドが保持されること
+    let patch_loop = super::OverlayMetaUpdate {
+        loop_mode: Some("one".to_string()),
+        ..super::OverlayMetaUpdate::default()
+    };
+    merged.merge_from(&patch_loop);
+    assert_eq!(merged.lang.as_deref(), Some("ja"));
+    assert_eq!(
+        merged.quality_options.as_deref(),
+        Some(quality_opts.as_slice())
+    );
+    assert_eq!(merged.loop_mode.as_deref(), Some("one"));
+    assert_eq!(merged.can_bookmark, Some(true));
     assert_eq!(
         super::respawn_overlay_meta_update(super::PlayerBackend::Mpv, &merged),
         None
     );
     assert_eq!(
         super::respawn_overlay_meta_update(super::PlayerBackend::YtbPlayer, &merged),
-        Some(patch_ja)
+        Some(merged.clone())
     );
 
     let (ytb_ipc, ytb_rx, ytb_received, ytb_push_tx, ytb_srv) =
@@ -4378,12 +4423,14 @@ async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
     .await;
     let patch_en = super::OverlayMetaUpdate {
         lang: Some("en".to_string()),
+        can_bookmark: Some(false),
+        ..super::OverlayMetaUpdate::default()
     };
     ytb_player.set_overlay_meta(&patch_en).await.expect("send");
     assert_eq!(*crate::util::lock(&ytb_player.last_overlay_meta), patch_en);
     assert_eq!(
         ytb_received.lock().expect("received").clone(),
-        vec![json!(["set-overlay-meta", { "lang": "en" }])]
+        vec![json!(["set-overlay-meta", { "lang": "en", "can_bookmark": false }])]
     );
     ytb_player.abort_pump().await;
     drop(ytb_push_tx);
@@ -4400,6 +4447,139 @@ async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
     mpv_player.abort_pump().await;
     drop(mpv_push_tx);
     mpv_srv.abort();
+}
+
+/// P3-IPC-01: `player-action` の Phase 3 追加 4 種（`set-quality` / `cycle-loop` /
+/// `copy-link` / `add-bookmark`）と不正 `format` 拒否・`wake_host()` 非呼び出しを検証する。
+#[tokio::test]
+async fn p3_ipc_01_player_action_parses_extended_actions_and_rejects_bad_format() {
+    use crate::ports::{AppEvent, EventSink, PlayerWindowAction};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        super::parse_player_action(&json!({
+            "event": "player-action",
+            "action": "set-quality",
+            "format": "  bv*[height<=1080]+ba/b  ",
+        })),
+        Some(PlayerWindowAction::SetQuality {
+            format: "bv*[height<=1080]+ba/b".to_string(),
+        })
+    );
+    assert_eq!(
+        super::parse_player_action(&json!({ "event": "player-action", "action": "cycle-loop" })),
+        Some(PlayerWindowAction::CycleLoop)
+    );
+    assert_eq!(
+        super::parse_player_action(&json!({ "event": "player-action", "action": "copy-link" })),
+        Some(PlayerWindowAction::CopyLink)
+    );
+    assert_eq!(
+        super::parse_player_action(&json!({ "event": "player-action", "action": "add-bookmark" })),
+        Some(PlayerWindowAction::AddBookmark)
+    );
+
+    let too_long = "a".repeat(crate::model::MAX_SETTING_VALUE_LEN + 1);
+    let max_ok = "a".repeat(crate::model::MAX_SETTING_VALUE_LEN);
+    assert_eq!(
+        super::parse_player_action(&json!({
+            "event": "player-action",
+            "action": "set-quality",
+            "format": max_ok,
+        })),
+        Some(PlayerWindowAction::SetQuality { format: max_ok })
+    );
+    for invalid in [
+        json!({ "event": "player-action", "action": "set-quality" }),
+        json!({ "event": "player-action", "action": "set-quality", "format": "" }),
+        json!({ "event": "player-action", "action": "set-quality", "format": "   " }),
+        json!({ "event": "player-action", "action": "set-quality", "format": 1080 }),
+        json!({ "event": "player-action", "action": "set-quality", "format": "bv*\n+ba" }),
+        json!({ "event": "player-action", "action": "set-quality", "format": "bv*+ba\r" }),
+        json!({ "event": "player-action", "action": "set-quality", "format": "bv*\0+ba" }),
+        json!({ "event": "player-action", "action": "set-quality", "format": too_long }),
+    ] {
+        assert_eq!(
+            super::parse_player_action(&invalid),
+            None,
+            "不正な set-quality ペイロードを拒否すること: {invalid}"
+        );
+    }
+
+    struct RecordingSink {
+        events: std::sync::Mutex<Vec<Arc<AppEvent>>>,
+        wakes: AtomicUsize,
+    }
+    impl EventSink for RecordingSink {
+        fn emit(&self, event: Arc<AppEvent>) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn wake_host(&self) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
+    let sink = Arc::new(RecordingSink {
+        events: std::sync::Mutex::new(Vec::new()),
+        wakes: AtomicUsize::new(0),
+    });
+    let mut player = super::MpvPlayer::new_for_replay_test(1, "VID_P3_ACT", 0.0, false).await;
+    Arc::get_mut(&mut player)
+        .expect("unique dummy player")
+        .events = sink.clone();
+    let player_id = player.instance_id();
+
+    let pump = tokio::spawn(super::event_pump_boxed(player, ev_rx));
+    for data in [
+        json!({ "event": "player-action", "action": "set-quality", "format": "bv*+ba/b" }),
+        json!({ "event": "player-action", "action": "set-quality", "format": "   " }),
+        json!({ "event": "player-action", "action": "cycle-loop" }),
+        json!({ "event": "player-action", "action": "copy-link" }),
+        json!({ "event": "player-action", "action": "add-bookmark" }),
+    ] {
+        ev_tx
+            .send(crate::mpv::IpcEvent::Event {
+                name: "player-action".to_string(),
+                data,
+            })
+            .await
+            .unwrap();
+    }
+    drop(ev_tx);
+    pump.await.unwrap();
+
+    assert_eq!(sink.wakes.load(Ordering::SeqCst), 0);
+    let captured = sink.events.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert!(matches!(
+        captured[0].as_ref(),
+        AppEvent::PlayerWindowAction {
+            instance_id,
+            action: PlayerWindowAction::SetQuality { format },
+        } if *instance_id == player_id && format == "bv*+ba/b"
+    ));
+    assert!(matches!(
+        captured[1].as_ref(),
+        AppEvent::PlayerWindowAction {
+            instance_id,
+            action: PlayerWindowAction::CycleLoop,
+        } if *instance_id == player_id
+    ));
+    assert!(matches!(
+        captured[2].as_ref(),
+        AppEvent::PlayerWindowAction {
+            instance_id,
+            action: PlayerWindowAction::CopyLink,
+        } if *instance_id == player_id
+    ));
+    assert!(matches!(
+        captured[3].as_ref(),
+        AppEvent::PlayerWindowAction {
+            instance_id,
+            action: PlayerWindowAction::AddBookmark,
+        } if *instance_id == player_id
+    ));
 }
 
 #[tokio::test]

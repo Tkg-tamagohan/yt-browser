@@ -250,6 +250,7 @@ impl ShellView {
                         custom_raw.as_deref(),
                         fmt_raw.as_deref(),
                     );
+                    view.sync_overlay_meta_for_active_cards(None, cx);
                     cx.notify();
                 }
             });

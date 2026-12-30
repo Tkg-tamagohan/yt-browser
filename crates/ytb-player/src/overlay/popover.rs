@@ -3,7 +3,10 @@
 
 use fontdue::Font;
 
-use crate::model::{OverlayAudioDevice, OverlayLang, OverlaySubTrack, SidSelection};
+use crate::model::{
+    OverlayAudioDevice, OverlayLang, OverlayLoopMode, OverlayQualityOption, OverlaySubTrack,
+    SidSelection,
+};
 use crate::subtitle::shared_system_font_for_overlay;
 
 use super::control_bar::{format_speed_label, format_timestamp_seconds, quantize_speed_centi};
@@ -33,6 +36,10 @@ pub struct PopoverData<'a> {
     pub audio_devices: &'a [OverlayAudioDevice],
     pub audio_devices_rev: u64,
     pub audio_devices_loading: bool,
+    pub quality_options: &'a [OverlayQualityOption],
+    pub quality_options_rev: u64,
+    pub loop_mode: OverlayLoopMode,
+    pub can_bookmark: bool,
     pub ab_loop_a: Option<f64>,
     pub ab_loop_b: Option<f64>,
 }
@@ -70,12 +77,35 @@ pub fn format_subtitle_track_label(track: &OverlaySubTrack) -> String {
 pub fn build_popover_item_ids(kind: PopoverKind, data: &PopoverData<'_>) -> Vec<PopoverItemId> {
     match kind {
         PopoverKind::SettingsRoot => {
-            let mut ids = Vec::with_capacity(if data.is_live { 3 } else { 4 });
+            let mut ids = Vec::with_capacity(8);
+            if !data.quality_options.is_empty() {
+                ids.push(PopoverItemId::OpenQuality);
+            }
             ids.push(PopoverItemId::OpenSpeed);
             ids.push(PopoverItemId::OpenSubtitle);
             ids.push(PopoverItemId::OpenAudioDevice);
+            ids.push(PopoverItemId::CycleLoop);
             if !data.is_live {
                 ids.push(PopoverItemId::CycleAbLoop);
+            }
+            ids.push(PopoverItemId::CopyLink);
+            if data.can_bookmark {
+                ids.push(PopoverItemId::AddBookmark);
+            }
+            ids
+        }
+        PopoverKind::Quality => {
+            if data.quality_options.is_empty() {
+                return Vec::new();
+            }
+            let opt_count = data.quality_options.len().min(u16::MAX as usize);
+            let mut ids = Vec::with_capacity(opt_count + 1);
+            ids.push(PopoverItemId::BackToSettings);
+            for idx in 0..opt_count {
+                ids.push(PopoverItemId::QualityOption {
+                    rev: data.quality_options_rev,
+                    index: idx as u16,
+                });
             }
             ids
         }
@@ -132,7 +162,7 @@ pub fn selected_popover_item(
             SidSelection::Auto => PopoverItemId::SubtitleAuto,
             SidSelection::Track(id) => PopoverItemId::SubtitleTrack(id),
         }),
-        PopoverKind::SettingsRoot | PopoverKind::AudioDevice => None,
+        PopoverKind::SettingsRoot | PopoverKind::Quality | PopoverKind::AudioDevice => None,
     }
 }
 
@@ -155,6 +185,17 @@ fn subtitle_summary_label(data: &PopoverData<'_>) -> String {
                 OverlayLang::Ja => format!("トラック {id}"),
                 OverlayLang::En => format!("Track {id}"),
             }),
+    }
+}
+
+fn format_loop_mode_label(lang: OverlayLang, mode: OverlayLoopMode) -> &'static str {
+    match (lang, mode) {
+        (OverlayLang::Ja, OverlayLoopMode::None) => "ループ: なし",
+        (OverlayLang::Ja, OverlayLoopMode::All) => "ループ: 全体",
+        (OverlayLang::Ja, OverlayLoopMode::One) => "ループ: 1 項目",
+        (OverlayLang::En, OverlayLoopMode::None) => "Loop: off",
+        (OverlayLang::En, OverlayLoopMode::All) => "Loop: all",
+        (OverlayLang::En, OverlayLoopMode::One) => "Loop: one",
     }
 }
 
@@ -253,6 +294,32 @@ pub fn build_popover_visual_key(
                 };
                 (text.to_string(), false, true, false)
             }
+            PopoverItemId::OpenQuality => {
+                let summary = data
+                    .quality_options
+                    .iter()
+                    .find(|opt| opt.selected)
+                    .map(|opt| opt.label.as_str());
+                let text = match (data.lang, summary) {
+                    (OverlayLang::Ja, Some(label)) => format!("画質 ({label})"),
+                    (OverlayLang::Ja, None) => "画質".to_string(),
+                    (OverlayLang::En, Some(label)) => format!("Quality ({label})"),
+                    (OverlayLang::En, None) => "Quality".to_string(),
+                };
+                (text, false, false, true)
+            }
+            PopoverItemId::QualityOption { index, .. } => {
+                let opt = data.quality_options.get(index as usize);
+                let text = match opt {
+                    Some(o) => o.label.clone(),
+                    None => match data.lang {
+                        OverlayLang::Ja => "不明な画質".to_string(),
+                        OverlayLang::En => "Unknown quality".to_string(),
+                    },
+                };
+                let is_sel = opt.is_some_and(|o| o.selected);
+                (text, is_sel, false, false)
+            }
             PopoverItemId::OpenSpeed => {
                 let speed = format_speed_label(data.speed_centi);
                 let text = match data.lang {
@@ -276,12 +343,32 @@ pub fn build_popover_visual_key(
                 };
                 (text.to_string(), false, false, true)
             }
+            PopoverItemId::CycleLoop => (
+                format_loop_mode_label(data.lang, data.loop_mode).to_string(),
+                data.loop_mode != OverlayLoopMode::None,
+                false,
+                false,
+            ),
             PopoverItemId::CycleAbLoop => (
                 format_ab_loop_label(data.lang, data.ab_loop_a, data.ab_loop_b),
                 data.ab_loop_a.is_some(),
                 false,
                 false,
             ),
+            PopoverItemId::CopyLink => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "リンクコピー",
+                    OverlayLang::En => "Copy link",
+                };
+                (text.to_string(), false, false, false)
+            }
+            PopoverItemId::AddBookmark => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "ブックマーク追加",
+                    OverlayLang::En => "Add bookmark",
+                };
+                (text.to_string(), false, false, false)
+            }
             PopoverItemId::Speed(centi) => (
                 format_speed_label(centi),
                 selected == Some(item.id),

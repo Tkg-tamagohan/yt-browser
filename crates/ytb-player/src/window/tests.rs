@@ -1524,6 +1524,10 @@ fn popover_scrollbar_right_strip_left_press_consumes_background_without_selectin
             audio_devices: &[],
             audio_devices_rev: 0,
             audio_devices_loading: false,
+            quality_options: &[],
+            quality_options_rev: 0,
+            loop_mode: crate::model::OverlayLoopMode::None,
+            can_bookmark: false,
             ab_loop_a: None,
             ab_loop_b: None,
         },
@@ -3928,27 +3932,28 @@ fn p2_win_004_popover_snapshot_update_resyncs_hovered_item() {
     app.last_scale_factor = 1.0;
     app.pending_resize = Some((640, 360));
 
-    // 1) VOD 歯車メニューを開き、「音声出力先」行中央に静止カーソルを置く
+    // 1) VOD 歯車メニューを開き、AudioDevice サブメニューへ遷移する
     app.toggle_settings_popover(size);
     assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
-    let snap0 = link.overlay_snapshot();
-    let root_layout = app
-        .current_popover_layout(size, &snap0, false)
-        .expect("SettingsRoot layout");
-    let open_audio_row = root_layout
-        .items
-        .iter()
-        .find(|row| row.id == PopoverItemId::OpenAudioDevice)
-        .expect("OpenAudioDevice row");
-    let stationary_cursor = (
-        open_audio_row.rect.x + open_audio_row.rect.width / 2.0,
-        open_audio_row.rect.y + open_audio_row.rect.height / 2.0,
-    );
-    app.last_cursor_logical = Some(stationary_cursor);
-
-    // 2) AudioDevice 遷移直後は空一覧 3 行のため、静止カーソル直下は AudioDeviceRefresh
     app.apply_popover_item_selection(PopoverItemId::OpenAudioDevice, size);
     assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+
+    // 2) 空一覧 3 行の AudioDeviceRefresh 行中央に静止カーソルを置く
+    //    （Phase 3 で SettingsRoot 行数が増えたため、AudioDevice 側の実レイアウト行を基準にする）
+    let snap0 = link.overlay_snapshot();
+    let audio_layout = app
+        .current_popover_layout(size, &snap0, false)
+        .expect("AudioDevice layout");
+    let refresh_row = audio_layout
+        .items
+        .iter()
+        .find(|row| row.id == PopoverItemId::AudioDeviceRefresh)
+        .expect("AudioDeviceRefresh row");
+    let stationary_cursor = (
+        refresh_row.rect.x + refresh_row.rect.width / 2.0,
+        refresh_row.rect.y + refresh_row.rect.height / 2.0,
+    );
+    app.last_cursor_logical = Some(stationary_cursor);
     app.refresh_hover_and_hide_deadline(size, 1.0, 640);
     assert_eq!(
         app.hovered_popover_item,
@@ -4112,4 +4117,106 @@ fn p2_win_005_snapshot_update_auto_close_requests_repaint_when_overlay_hides() {
     });
     app.sync_overlay_snapshot_revision(false);
     assert!(!app.force_repaint);
+}
+
+/// P3-WIN-01: Phase 3 歯車メニュー操作（OpenQuality 遷移・wheel_accum リセット、
+/// CycleLoop 維持、QualityOption / CopyLink / AddBookmark の完了閉鎖）を検証する。
+#[test]
+fn p3_win_01_quality_submenu_and_settings_root_actions() {
+    use crate::model::{OverlayLoopMode, OverlayQualityOption};
+    use crate::overlay::{PopoverItemId, PopoverKind};
+    use crate::window::link::WindowInputEvent;
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(120.0);
+        snap.is_live = false;
+        snap.quality_options = vec![
+            OverlayQualityOption {
+                format: "bv*[height<=1080]+ba".to_string(),
+                label: "1080p".to_string(),
+                selected: true,
+            },
+            OverlayQualityOption {
+                format: "bv*+ba/b".to_string(),
+                label: "Best".to_string(),
+                selected: false,
+            },
+        ];
+        snap.quality_options_rev = 7;
+        snap.loop_mode = OverlayLoopMode::None;
+        snap.can_bookmark = true;
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "p3-popover".to_string(), None);
+    let size = (640.0, 400.0);
+    app.last_scale_factor = 1.0;
+
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+
+    // OpenQuality: 遷移して閉じず、wheel_accum がリセットされる
+    app.popover_scroll_offset = 2;
+    app.popover_wheel_accum = 0.75;
+    app.apply_popover_item_selection(PopoverItemId::OpenQuality, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::Quality));
+    assert_eq!(app.popover_scroll_offset, 0);
+    assert_eq!(app.popover_wheel_accum, 0.0);
+
+    // QualityOption: SelectQuality 送出 + 完了閉鎖
+    app.apply_popover_item_selection(PopoverItemId::QualityOption { rev: 7, index: 1 }, size);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::SelectQuality { rev: 7, index: 1 }]
+    );
+
+    // CycleLoop: 閉じずに RequestCycleLoop を送出
+    app.toggle_settings_popover(size);
+    app.apply_popover_item_selection(PopoverItemId::CycleLoop, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::RequestCycleLoop]
+    );
+
+    // CopyLink: RequestCopyLink 送出 + 完了閉鎖
+    app.apply_popover_item_selection(PopoverItemId::CopyLink, size);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::RequestCopyLink]
+    );
+
+    // AddBookmark: RequestAddBookmark 送出 + 完了閉鎖
+    app.toggle_settings_popover(size);
+    app.apply_popover_item_selection(PopoverItemId::AddBookmark, size);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::RequestAddBookmark]
+    );
+
+    // Quality 展開中に quality_options が空へ変化すると自動閉鎖し、再描画を要求する
+    app.navigate_popover(PopoverKind::Quality, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::Quality));
+    app.pending_resize = Some((640, 400));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert!(app.overlay_visible);
+    app.ensure_overlay_visual_keys(640, 400);
+    app.last_drawn_overlay_visible = true;
+    app.last_drawn_overlay_keys_gen = Some(app.cached_overlay_keys_gen);
+    app.force_repaint = false;
+    app.last_seen_overlay_snapshot_revision = link.overlay_snapshot_revision();
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.quality_options.clear();
+        snap.quality_options_rev = snap.quality_options_rev.wrapping_add(1);
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.open_popover, None);
+    assert!(!app.overlay_visible);
+    assert!(app.force_repaint);
+
+    // quality_options が空のまま直接 Quality を開こうとしても開かない
+    app.navigate_popover(PopoverKind::Quality, size);
+    assert_eq!(app.open_popover, None);
 }

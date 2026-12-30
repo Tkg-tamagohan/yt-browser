@@ -154,6 +154,7 @@ pub enum ControlWidget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PopoverKind {
     SettingsRoot,
+    Quality,
     Speed,
     Subtitle,
     AudioDevice,
@@ -163,10 +164,15 @@ pub enum PopoverKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PopoverItemId {
     BackToSettings,
+    OpenQuality,
     OpenSpeed,
     OpenSubtitle,
     OpenAudioDevice,
+    CycleLoop,
     CycleAbLoop,
+    CopyLink,
+    AddBookmark,
+    QualityOption { rev: u64, index: u16 },
     Speed(u16),
     SubtitleNo,
     SubtitleAuto,
@@ -759,7 +765,9 @@ pub fn compute_popover_layout_for_status_badge(
     let preferred_w = match kind {
         PopoverKind::Speed => POPOVER_SPEED_WIDTH_LOGICAL,
         PopoverKind::Subtitle => POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL,
-        PopoverKind::SettingsRoot | PopoverKind::AudioDevice => POPOVER_SETTINGS_WIDTH_LOGICAL,
+        PopoverKind::SettingsRoot | PopoverKind::AudioDevice | PopoverKind::Quality => {
+            POPOVER_SETTINGS_WIDTH_LOGICAL
+        }
     };
     let popover_w = preferred_w.min(max_allowed_w);
     if popover_w < 40.0 {

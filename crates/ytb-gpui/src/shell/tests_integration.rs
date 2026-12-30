@@ -830,13 +830,18 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
         assert_eq!(view.audio_devices_req, 0);
         assert!(!view.audio_devices_loading);
 
-        // 2) 初回同期で YtbPlayer の言語（ja）がキャッシュ済みになっている
+        // 2) 初回同期で YtbPlayer の完全スナップショット（ja / 4 プリセット / none / true）がキャッシュ済みになっている
+        let expected_q_ja = super::player::build_overlay_quality_options(Language::Ja, "", None);
+        let expected_q_en = super::player::build_overlay_quality_options(Language::En, "", None);
         assert!(view
             .overlay_meta_sync
             .prepare_update(
                 ytb_id,
                 crate::logic::overlay_meta::OverlayMetaSnapshot {
                     lang: "ja".to_string(),
+                    quality_options: expected_q_ja,
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
                 },
             )
             .is_none());
@@ -873,6 +878,9 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
                 ytb_id,
                 crate::logic::overlay_meta::OverlayMetaSnapshot {
                     lang: "en".to_string(),
+                    quality_options: expected_q_en.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
                 },
             )
             .is_none());
@@ -892,6 +900,9 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
                 ytb_id,
                 crate::logic::overlay_meta::OverlayMetaSnapshot {
                     lang: "en".to_string(),
+                    quality_options: expected_q_en,
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
                 },
             )
             .is_none());
@@ -907,6 +918,423 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
     });
 
     vcx.run_until_parked();
+    h.shutdown(vcx);
+}
+
+/// SV-P3-01: Phase 3 差分同期接点（`SettingsChanged` の早期 `return true;` 2 分岐・
+/// `refresh_custom_quality_format`・`cycle_player_loop`）と
+/// `PlayerWindowAction` 4 種（未登録無視・`CycleLoop`・`CopyLink`・`AddBookmark` 可否）を検証する。
+#[gpui::test]
+fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAppContext) {
+    use ytb_core::ports::{AppEvent, PlayerWindowAction};
+
+    let (h, vcx) = TestShellHarness::build(cx, None, None);
+    let ytb_id = 401u32;
+    let live_id = 402u32;
+    let make_state = |instance_id: u32, video_id: &str, is_live: bool| PlayerState {
+        instance_id,
+        video_id: video_id.to_string(),
+        pause: false,
+        position: 42.0,
+        duration: if is_live { 0.0 } else { 120.0 },
+        fps: 30.0,
+        state: PlayStatus::Playing,
+        volume: 100.0,
+        mute: false,
+        speed: 1.0,
+        media_title: "Phase 3 Test".to_string(),
+        format: String::new(),
+        audio_device: "auto".to_string(),
+        sub_tracks: Vec::new().into(),
+        sid: "no".to_string(),
+        is_live,
+        backend: ytb_core::model::PlayerBackend::YtbPlayer,
+    };
+
+    h.view.update(vcx, |view, cx| {
+        view.audio_devices_loaded = true;
+        let _ = view.upsert_player_state(make_state(ytb_id, "jNQXAC9IVRw", false), cx);
+        let _ = view.upsert_player_state(make_state(live_id, "tw:live:shroud", true), cx);
+
+        // 1) SettingsChanged(SETTING_QUALITY_CUSTOM_FORMAT): 早期 return true 前に同期される
+        let custom1 = "bv*[height<=720]+ba";
+        let notify = view.handle_core_event(
+            &AppEvent::SettingsChanged(ytb_core::model::SettingChanged {
+                key: ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT.to_string(),
+                value: custom1.to_string(),
+            }),
+            cx,
+        );
+        assert!(notify);
+        let expected_c1 =
+            super::player::build_overlay_quality_options(Language::Ja, "", Some(custom1));
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_c1.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                },
+            )
+            .is_none());
+        // Twitch ライブは can_bookmark == false
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                live_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_c1,
+                    loop_mode: "none".to_string(),
+                    can_bookmark: false,
+                },
+            )
+            .is_none());
+
+        // 2) SettingsChanged(SETTING_QUALITY_FORMAT, カスタム値): 早期 return true 前に同期される
+        let custom2 = "bv*[height<=480]+ba";
+        let notify = view.handle_core_event(
+            &AppEvent::SettingsChanged(ytb_core::model::SettingChanged {
+                key: ytb_core::yt::SETTING_QUALITY_FORMAT.to_string(),
+                value: custom2.to_string(),
+            }),
+            cx,
+        );
+        assert!(notify);
+        let expected_c2 =
+            super::player::build_overlay_quality_options(Language::Ja, "", Some(custom2));
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_c2.clone(),
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                },
+            )
+            .is_none());
+
+        // 3) PlayerWindowAction::CycleLoop: 未登録は無視、稼働中は loop_mode 巡回 + 同期
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: 9999,
+                action: PlayerWindowAction::CycleLoop,
+            },
+            cx,
+        ));
+        assert_eq!(
+            view.queue_store.loop_mode(9999),
+            crate::logic::queue::LoopMode::None
+        );
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::CycleLoop,
+            },
+            cx,
+        ));
+        assert_eq!(
+            view.queue_store.loop_mode(ytb_id),
+            crate::logic::queue::LoopMode::All
+        );
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_c2.clone(),
+                    loop_mode: "all".to_string(),
+                    can_bookmark: true,
+                },
+            )
+            .is_none());
+
+        // 4) PlayerWindowAction::CopyLink: 未登録はトーストなし、稼働中は成功トースト送出
+        let initial_toasts = view.toast_overlay.read(cx).items().len();
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: 9999,
+                action: PlayerWindowAction::CopyLink,
+            },
+            cx,
+        ));
+        assert_eq!(view.toast_overlay.read(cx).items().len(), initial_toasts);
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::CopyLink,
+            },
+            cx,
+        ));
+        assert_eq!(
+            view.toast_overlay.read(cx).items().len(),
+            initial_toasts + 1
+        );
+    });
+
+    // enqueue_arm が未登録インスタンスの NoSuchInstance で on_arm_error へ落ちると
+    // loop_mode が None へ巻き戻り、overlay_meta_sync も "none" へ追従する。
+    let arm_err_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        let rolled_back = h.view.update(vcx, |view, _| {
+            view.queue_store.loop_mode(ytb_id) == crate::logic::queue::LoopMode::None
+        });
+        if rolled_back {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < arm_err_deadline,
+            "on_arm_error should roll back loop_mode to None for unregistered instance"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.view.update(vcx, |view, _| {
+        let expected_c2 = super::player::build_overlay_quality_options(
+            Language::Ja,
+            "",
+            Some("bv*[height<=480]+ba"),
+        );
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_c2,
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                },
+            )
+            .is_none());
+    });
+
+    // 5) refresh_custom_quality_format 完了時に overlay_meta_sync が更新される
+    let custom3 = "bv*[height<=360]+ba";
+    h.db.setting_set(ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT, custom3)
+        .expect("set custom quality");
+    h.view.update(vcx, |view, cx| {
+        view.refresh_custom_quality_format(cx);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        let synced = h.view.update(vcx, |view, _| {
+            view.custom_quality_format.as_deref() == Some(custom3)
+        });
+        if synced {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "refresh_custom_quality_format should complete"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.view.update(vcx, |view, _| {
+        let expected_c3 =
+            super::player::build_overlay_quality_options(Language::Ja, "", Some(custom3));
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                    quality_options: expected_c3,
+                    loop_mode: "none".to_string(),
+                    can_bookmark: true,
+                },
+            )
+            .is_none());
+    });
+
+    // 6) PlayerWindowAction::AddBookmark: Twitch ライブは防御で無視、YouTube は DB 保存
+    h.view.update(vcx, |view, cx| {
+        let toasts_before = view.toast_overlay.read(cx).items().len();
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: live_id,
+                action: PlayerWindowAction::AddBookmark,
+            },
+            cx,
+        ));
+        assert_eq!(view.toast_overlay.read(cx).items().len(), toasts_before);
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::AddBookmark,
+            },
+            cx,
+        ));
+    });
+    let bm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        let count =
+            h.db.bookmark_list()
+                .expect("bookmark list")
+                .iter()
+                .filter(|b| b.video_id == "jNQXAC9IVRw")
+                .count();
+        if count == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < bm_deadline,
+            "YouTube PlayerWindowAction::AddBookmark should persist bookmark"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h
+        .db
+        .bookmark_list()
+        .expect("twitch bookmark list")
+        .iter()
+        .all(|b| b.video_id != "tw:live:shroud"));
+
+    // 7) PlayerWindowAction::SetQuality: 未登録・不正 format は無視、登録済み正常値は PlayerAction::Quality 経路へ入る
+    h.view.update(vcx, |view, cx| {
+        let toasts_before = view.toast_overlay.read(cx).items().len();
+        let too_long = "a".repeat(ytb_core::model::MAX_SETTING_VALUE_LEN + 1);
+        for bad_fmt in ["", "   ", "bv*\n+ba", too_long.as_str()] {
+            assert!(!view.handle_core_event(
+                &AppEvent::PlayerWindowAction {
+                    instance_id: ytb_id,
+                    action: PlayerWindowAction::SetQuality {
+                        format: bad_fmt.to_string(),
+                    },
+                },
+                cx,
+            ));
+        }
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: 9999,
+                action: PlayerWindowAction::SetQuality {
+                    format: "bv*+ba/b".to_string(),
+                },
+            },
+            cx,
+        ));
+        assert_eq!(view.toast_overlay.read(cx).items().len(), toasts_before);
+    });
+    vcx.run_until_parked();
+    h.view.update(vcx, |view, cx| {
+        let danger_count = view
+            .toast_overlay
+            .read(cx)
+            .items()
+            .iter()
+            .filter(|item| item.kind == crate::components::toast::ToastKind::Danger)
+            .count();
+        assert_eq!(
+            danger_count, 0,
+            "unregistered or invalid SetQuality must not dispatch PlayerAction::Quality"
+        );
+        assert!(!view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::SetQuality {
+                    format: "bv*+ba/b".to_string(),
+                },
+            },
+            cx,
+        ));
+    });
+    let q_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        let toasted = h.view.update(vcx, |view, cx| {
+            view.toast_overlay
+                .read(cx)
+                .items()
+                .iter()
+                .any(|item| item.kind == crate::components::toast::ToastKind::Danger)
+        });
+        if toasted {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < q_deadline,
+            "active instance PlayerWindowAction::SetQuality should dispatch players.control(Quality)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 8) 連続更新はインスタンス別に直列化・マージされ、完了後は pending/in_flight が空になる
+    h.view.update(vcx, |view, cx| {
+        view.overlay_meta_pending.clear();
+        view.overlay_meta_in_flight.insert(ytb_id);
+        let _ = view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::CycleLoop,
+            },
+            cx,
+        );
+        let _ = view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::CycleLoop,
+            },
+            cx,
+        );
+        view.apply_language(Language::En, cx);
+        let merged = view
+            .overlay_meta_pending
+            .get(&ytb_id)
+            .expect("merged pending overlay meta");
+        assert_eq!(merged.loop_mode.as_deref(), Some("one"));
+        assert_eq!(merged.lang.as_deref(), Some("en"));
+        assert!(merged.quality_options.is_some());
+        view.overlay_meta_in_flight.remove(&ytb_id);
+        view.sync_overlay_meta_for_active_cards(None, cx);
+        let _ = view.handle_core_event(
+            &AppEvent::SettingsChanged(ytb_core::model::SettingChanged {
+                key: ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT.to_string(),
+                value: "bv*\n+ba".to_string(),
+            }),
+            cx,
+        );
+        let bad_free =
+            super::player::build_overlay_quality_options(Language::En, "", Some("bv*\n+ba"));
+        assert_eq!(bad_free.len(), crate::logic::format::QUALITY_PRESETS.len());
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "en".to_string(),
+                    quality_options: bad_free,
+                    loop_mode: "one".to_string(),
+                    can_bookmark: true,
+                },
+            )
+            .is_none());
+    });
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        let drained = h.view.update(vcx, |view, _| {
+            !view.overlay_meta_in_flight.contains(&ytb_id)
+                && !view.overlay_meta_pending.contains_key(&ytb_id)
+        });
+        if drained {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < drain_deadline,
+            "overlay_meta queue should drain completely"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
     h.shutdown(vcx);
 }
 

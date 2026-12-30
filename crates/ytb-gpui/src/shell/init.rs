@@ -645,6 +645,8 @@ impl ShellView {
             ab_in_flight: HashSet::new(),
             smtc_sync: crate::logic::smtc::SmtcMetaSyncCache::new(),
             overlay_meta_sync: crate::logic::overlay_meta::OverlayMetaSyncCache::new(),
+            overlay_meta_pending: HashMap::new(),
+            overlay_meta_in_flight: HashSet::new(),
             player_switch_in_flight: HashSet::new(),
             bookmarks: Vec::new(),
             bookmarks_req: 0,
@@ -856,6 +858,7 @@ impl ShellView {
         // 生存インスタンスの再送と終了済みエントリの破棄を兼ねて同期前に全消去する。
         self.smtc_sync.clear();
         self.overlay_meta_sync.clear();
+        self.overlay_meta_pending.clear();
         self.apply_queue_effects(q_fx, cx);
         for state in live {
             let _ = self.upsert_player_state(state, cx);

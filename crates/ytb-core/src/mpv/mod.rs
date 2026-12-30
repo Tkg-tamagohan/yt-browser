@@ -29,7 +29,7 @@ use ipc::{IpcError, IpcEvent, IpcPropData};
 pub(crate) use manager::RecordedPlayCall;
 pub use manager::{HistoryChannelHint, PlayerManager, VideoEndHook, VideoStartHook};
 pub(crate) use player::event_pump_boxed;
-pub use player::{FrameDropSnapshot, OverlayMetaUpdate, SmtcMetaUpdate};
+pub use player::{FrameDropSnapshot, OverlayMetaUpdate, OverlayQualityOption, SmtcMetaUpdate};
 pub use prefetch::PrefetchStatus;
 #[cfg(test)]
 pub(crate) use prefetch::{

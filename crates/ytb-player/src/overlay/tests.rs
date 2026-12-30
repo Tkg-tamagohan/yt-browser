@@ -581,6 +581,10 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
             audio_devices: &[],
             audio_devices_rev: 0,
             audio_devices_loading: false,
+            quality_options: &[],
+            quality_options_rev: 0,
+            loop_mode: crate::model::OverlayLoopMode::None,
+            can_bookmark: false,
             ab_loop_a: None,
             ab_loop_b: None,
         }
@@ -872,6 +876,10 @@ fn popover_scrollbar_strip_hit_test_separates_items_and_background() {
         audio_devices: &[],
         audio_devices_rev: 0,
         audio_devices_loading: false,
+        quality_options: &[],
+        quality_options_rev: 0,
+        loop_mode: crate::model::OverlayLoopMode::None,
+        can_bookmark: false,
         ab_loop_a: None,
         ab_loop_b: None,
     };
@@ -1653,6 +1661,10 @@ fn pill_geom_03_popover_heights_270_196_180_regression() {
             audio_devices: &[],
             audio_devices_rev: 0,
             audio_devices_loading: false,
+            quality_options: &[],
+            quality_options_rev: 0,
+            loop_mode: crate::model::OverlayLoopMode::None,
+            can_bookmark: false,
             ab_loop_a: None,
             ab_loop_b: None,
         },
@@ -2237,6 +2249,18 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
         name: "wasapi/dev1".to_string(),
         description: "Speakers (Test)".to_string(),
     }];
+    let qualities = vec![
+        crate::model::OverlayQualityOption {
+            format: "bv*[height<=1080]+ba".to_string(),
+            label: "1080p".to_string(),
+            selected: true,
+        },
+        crate::model::OverlayQualityOption {
+            format: "bv*+ba/b".to_string(),
+            label: "Best".to_string(),
+            selected: false,
+        },
+    ];
     let make_data =
         |lang: OverlayLang, is_live: bool, loading: bool, a: Option<f64>, b: Option<f64>| {
             PopoverData {
@@ -2249,6 +2273,10 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
                 audio_devices: &devices,
                 audio_devices_rev: 9,
                 audio_devices_loading: loading,
+                quality_options: &qualities,
+                quality_options_rev: 4,
+                loop_mode: crate::model::OverlayLoopMode::All,
+                can_bookmark: !is_live,
                 ab_loop_a: a,
                 ab_loop_b: b,
             }
@@ -2256,28 +2284,46 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
 
     let ctrl = compute_control_bar_layout((640.0, 400.0), false, false).expect("ctrl");
 
-    // VOD SettingsRoot: 4 項目（A-B 含む）、Live SettingsRoot: 3 項目（A-B 非表示）
+    // VOD SettingsRoot: 8 項目（画質・速度・字幕・音声・ループ・A-B・リンクコピー・ブックマーク）
     let vod_data = make_data(OverlayLang::Ja, false, false, Some(12.0), None);
     let vod_ids = build_popover_item_ids(PopoverKind::SettingsRoot, &vod_data);
     assert_eq!(
         vod_ids,
         vec![
+            PopoverItemId::OpenQuality,
             PopoverItemId::OpenSpeed,
             PopoverItemId::OpenSubtitle,
             PopoverItemId::OpenAudioDevice,
+            PopoverItemId::CycleLoop,
             PopoverItemId::CycleAbLoop,
+            PopoverItemId::CopyLink,
+            PopoverItemId::AddBookmark,
         ]
     );
+    // Live（can_bookmark=false）: 6 項目（A-B・ブックマーク非表示）
     let live_data = make_data(OverlayLang::En, true, false, None, None);
     let live_ids = build_popover_item_ids(PopoverKind::SettingsRoot, &live_data);
     assert_eq!(
         live_ids,
         vec![
+            PopoverItemId::OpenQuality,
             PopoverItemId::OpenSpeed,
             PopoverItemId::OpenSubtitle,
             PopoverItemId::OpenAudioDevice,
+            PopoverItemId::CycleLoop,
+            PopoverItemId::CopyLink,
         ]
     );
+    // quality_options が空のときは OpenQuality を非表示にし、Quality サブメニュー自体も空で返す
+    let empty_q_data = PopoverData {
+        quality_options: &[],
+        ..live_data
+    };
+    assert!(
+        !build_popover_item_ids(PopoverKind::SettingsRoot, &empty_q_data)
+            .contains(&PopoverItemId::OpenQuality)
+    );
+    assert!(build_popover_item_ids(PopoverKind::Quality, &empty_q_data).is_empty());
 
     let vod_layout = compute_popover_layout(
         PopoverKind::SettingsRoot,
@@ -2290,19 +2336,62 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
     let ja_root =
         build_popover_visual_key(&vod_layout, 640, 400, 1.0, &vod_data, None, None).expect("ja");
     assert!(ja_root.items[0].trailing_chevron);
-    assert_eq!(ja_root.items[0].label, "再生速度 (1.25x)");
-    assert_eq!(ja_root.items[1].label, "字幕 (トラック 3 (自動))");
-    assert_eq!(ja_root.items[2].label, "音声出力先");
-    assert_eq!(ja_root.items[3].label, "A-B リピート: B 点を設定 (00:12)");
-    assert!(ja_root.items[3].selected);
+    assert_eq!(ja_root.items[0].label, "画質 (1080p)");
+    assert!(ja_root.items[1].trailing_chevron);
+    assert_eq!(ja_root.items[1].label, "再生速度 (1.25x)");
+    assert_eq!(ja_root.items[2].label, "字幕 (トラック 3 (自動))");
+    assert_eq!(ja_root.items[3].label, "音声出力先");
+    assert_eq!(ja_root.items[4].label, "ループ: 全体");
+    assert!(ja_root.items[4].selected);
+    assert_eq!(ja_root.items[5].label, "A-B リピート: B 点を設定 (00:12)");
+    assert!(ja_root.items[5].selected);
+    assert_eq!(ja_root.items[6].label, "リンクコピー");
+    assert_eq!(ja_root.items[7].label, "ブックマーク追加");
 
     let en_data = make_data(OverlayLang::En, false, false, Some(10.0), Some(25.0));
     let en_root =
         build_popover_visual_key(&vod_layout, 640, 400, 1.0, &en_data, None, None).expect("en");
-    assert_eq!(en_root.items[0].label, "Speed (1.25x)");
-    assert_eq!(en_root.items[1].label, "Subtitles (Track 3 (Auto))");
-    assert_eq!(en_root.items[2].label, "Audio output");
-    assert_eq!(en_root.items[3].label, "A-B Loop: Clear (00:10-00:25)");
+    assert_eq!(en_root.items[0].label, "Quality (1080p)");
+    assert_eq!(en_root.items[1].label, "Speed (1.25x)");
+    assert_eq!(en_root.items[2].label, "Subtitles (Track 3 (Auto))");
+    assert_eq!(en_root.items[3].label, "Audio output");
+    assert_eq!(en_root.items[4].label, "Loop: all");
+    assert_eq!(en_root.items[5].label, "A-B Loop: Clear (00:10-00:25)");
+    assert_eq!(en_root.items[6].label, "Copy link");
+    assert_eq!(en_root.items[7].label, "Add bookmark");
+
+    // Quality サブメニュー: Back + rev 付き候補一覧
+    let q_ids = build_popover_item_ids(PopoverKind::Quality, &en_data);
+    assert_eq!(
+        q_ids,
+        vec![
+            PopoverItemId::BackToSettings,
+            PopoverItemId::QualityOption { rev: 4, index: 0 },
+            PopoverItemId::QualityOption { rev: 4, index: 1 },
+        ]
+    );
+    let q_layout = compute_popover_layout(PopoverKind::Quality, (640.0, 400.0), &ctrl, &q_ids, 0)
+        .expect("q layout");
+    let q_key =
+        build_popover_visual_key(&q_layout, 640, 400, 1.0, &en_data, None, None).expect("q key");
+    assert!(q_key.items[0].leading_back);
+    assert_eq!(q_key.items[1].label, "1080p");
+    assert!(q_key.items[1].selected);
+    assert_eq!(q_key.items[2].label, "Best");
+    assert!(!q_key.items[2].selected);
+    // 狭高ウィンドウ (480x270) では 8 件の SettingsRoot が 5 可視行 + スクロール可能になること
+    let ctrl_270 = compute_control_bar_layout((480.0, 270.0), false, false).expect("ctrl 270");
+    let vod_narrow = compute_popover_layout(
+        PopoverKind::SettingsRoot,
+        (480.0, 270.0),
+        &ctrl_270,
+        &vod_ids,
+        0,
+    )
+    .expect("vod narrow");
+    assert_eq!(vod_narrow.total_items, 8);
+    assert!(vod_narrow.visible_items < vod_narrow.total_items);
+    assert!(vod_narrow.max_scroll_offset > 0);
 
     // AudioDevice 階層: Back + Reload/Loading + Auto + 実デバイス
     let ad_loading = make_data(OverlayLang::En, false, true, None, None);

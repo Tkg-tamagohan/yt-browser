@@ -114,6 +114,9 @@ impl PlayerWindowApp {
             PopoverItemId::BackToSettings => {
                 self.navigate_popover(PopoverKind::SettingsRoot, win_size_logical);
             }
+            PopoverItemId::OpenQuality => {
+                self.navigate_popover(PopoverKind::Quality, win_size_logical);
+            }
             PopoverItemId::OpenSpeed => {
                 self.navigate_popover(PopoverKind::Speed, win_size_logical);
             }
@@ -138,10 +141,29 @@ impl PlayerWindowApp {
                         .push_input_event(WindowInputEvent::RefreshAudioDevices);
                 }
             }
+            PopoverItemId::CycleLoop => {
+                self.link
+                    .push_input_event(WindowInputEvent::RequestCycleLoop);
+            }
             PopoverItemId::CycleAbLoop => {
                 self.link.push_input_event(WindowInputEvent::CycleAbLoop);
             }
             // 3) 完了閉鎖
+            PopoverItemId::QualityOption { rev, index } => {
+                self.link
+                    .push_input_event(WindowInputEvent::SelectQuality { rev, index });
+                self.close_popover();
+            }
+            PopoverItemId::CopyLink => {
+                self.link
+                    .push_input_event(WindowInputEvent::RequestCopyLink);
+                self.close_popover();
+            }
+            PopoverItemId::AddBookmark => {
+                self.link
+                    .push_input_event(WindowInputEvent::RequestAddBookmark);
+                self.close_popover();
+            }
             PopoverItemId::Speed(centi) => {
                 self.link
                     .push_input_event(WindowInputEvent::SetSpeed(f64::from(centi) / 100.0));

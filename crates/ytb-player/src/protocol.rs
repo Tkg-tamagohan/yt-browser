@@ -97,6 +97,15 @@ pub fn player_action_event(action: &str) -> Value {
     })
 }
 
+/// 画質切替要求の `player-action` イベントを作る。
+pub fn player_action_set_quality_event(format: &str) -> Value {
+    serde_json::json!({
+        "event": "player-action",
+        "action": "set-quality",
+        "format": format,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
