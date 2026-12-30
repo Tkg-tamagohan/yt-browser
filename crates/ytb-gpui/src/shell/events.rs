@@ -344,12 +344,22 @@ impl ShellView {
                 // player://state より先に届いた場合でも欠落させないよう独立マップへ保持する
                 self.sponsor_segments
                     .insert(ev.instance_id, (ev.video_id.clone(), segments.clone()));
-                if let Some(entry) = self.cards.get(&ev.instance_id) {
+                let matched = if let Some(entry) = self.cards.get(&ev.instance_id) {
                     if entry.state.video_id == ev.video_id {
-                        entry.seek_bar.update(cx, |sb, cx| {
-                            sb.set_segments(segments, cx);
-                        });
+                        if let Some(sb) = &entry.seek_bar {
+                            sb.update(cx, |sb, cx| {
+                                sb.set_segments(segments, cx);
+                            });
+                        }
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if matched {
+                    self.sync_overlay_meta_for_instance(ev.instance_id, cx);
                 }
                 false
             }
@@ -441,6 +451,15 @@ impl ShellView {
                             {
                                 self.add_bookmark(vid, position, cx);
                             }
+                        }
+                    }
+                    PlayerWindowAction::ChatPopout => {
+                        let vid = self
+                            .cards
+                            .get(instance_id)
+                            .map(|entry| entry.state.video_id.clone());
+                        if let Some(vid) = vid {
+                            self.open_chat_popup(*instance_id, vid, cx);
                         }
                     }
                 }

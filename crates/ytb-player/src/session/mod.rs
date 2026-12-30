@@ -890,6 +890,22 @@ impl PlayerSession {
                         )]);
                     }
                 }
+                crate::window::WindowInputEvent::RequestChatPopout => {
+                    if self.window_link.overlay_snapshot().can_chat_popout {
+                        #[cfg(all(windows, not(test)))]
+                        // SAFETY: Win32 AllowSetForegroundWindow は現在プロセスから別プロセスへの
+                        // フォアグラウンド移行を許可するだけでポインタ参照やメモリ所有権を伴わない。
+                        unsafe {
+                            let _ =
+                                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                    windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                                );
+                        }
+                        self.emit_events(vec![SessionEvent::Broadcast(
+                            crate::protocol::player_action_event("chat-popout"),
+                        )]);
+                    }
+                }
                 crate::window::WindowInputEvent::CycleAbLoop => {
                     self.cycle_ab_loop_from_window_input();
                 }

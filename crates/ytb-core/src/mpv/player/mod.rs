@@ -27,7 +27,9 @@ use super::{IpcClient, DEFAULT_PIP_GEOMETRY};
 use super::{IpcEvent, PlayerBackend};
 #[cfg(test)]
 use commands::{build_set_overlay_meta_command, build_set_smtc_meta_command};
-pub use commands::{OverlayMetaUpdate, OverlayQualityOption, SmtcMetaUpdate};
+pub use commands::{
+    OverlayMetaUpdate, OverlayQualityOption, OverlaySponsorSegment, SmtcMetaUpdate,
+};
 pub(crate) use events::event_pump_boxed;
 #[cfg(test)]
 use events::{

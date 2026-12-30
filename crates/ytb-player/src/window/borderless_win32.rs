@@ -8,13 +8,12 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::ResizeDirection;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowLevel};
 
+use crate::overlay::{effective_overlay_scale, ResizeEdge};
 #[cfg(windows)]
 use crate::overlay::{
-    compute_control_bar_layout, hit_test_window_with_context, is_pos_in_window,
-    quantize_duration_sec, quantize_position_sec, seek_ratio_at_x, ControlWidget, HitTestContext,
-    HitZone,
+    hit_test_window_with_context, is_pos_in_window, quantize_duration_sec, quantize_position_sec,
+    ControlWidget, HitTestContext, HitZone,
 };
-use crate::overlay::{effective_overlay_scale, ResizeEdge};
 
 #[cfg(not(windows))]
 use super::geometry::should_clear_hover_after_geometry_change;
@@ -544,21 +543,14 @@ impl PlayerWindowApp {
             && !snap.is_live
             && hit == HitZone::ControlBarWidget(ControlWidget::SeekTrack)
         {
-            snap.duration
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .and_then(|dur| {
-                    compute_control_bar_layout(win_size_logical, false, has_hour)
-                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
-                        .map(|track| {
-                            let ratio = seek_ratio_at_x(track, pos_logical.0);
-                            let sec = quantize_position_sec(ratio * dur);
-                            let x_px = (pos_logical.0 * scale)
-                                .round()
-                                .clamp(0.0, f64::from(inner.width))
-                                as u32;
-                            (sec, x_px)
-                        })
-                })
+            super::overlay_sync::compute_hover_seek_preview(
+                win_size_logical,
+                has_hour,
+                snap.duration,
+                pos_logical.0,
+                scale,
+                inner.width,
+            )
         } else {
             None
         };

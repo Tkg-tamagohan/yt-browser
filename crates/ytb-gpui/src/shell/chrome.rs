@@ -67,11 +67,13 @@ impl ShellView {
         }
         let show = self.sponsor_show_segments;
         for entry in self.cards.values() {
-            let pos = entry.state.position;
-            let dur = entry.state.duration;
-            entry.seek_bar.update(cx, |sb, cx| {
-                sb.update_state(pos, dur, theme, show, cx);
-            });
+            if let Some(sb) = &entry.seek_bar {
+                let pos = entry.state.position;
+                let dur = entry.state.duration;
+                sb.update(cx, |sb, cx| {
+                    sb.update_state(pos, dur, theme, show, cx);
+                });
+            }
         }
         cx.notify();
     }
@@ -121,9 +123,11 @@ impl ShellView {
             });
         }
         for entry in self.cards.values() {
-            entry.seek_bar.update(cx, |sb, cx| {
-                sb.set_lang(lang, cx);
-            });
+            if let Some(sb) = &entry.seek_bar {
+                sb.update(cx, |sb, cx| {
+                    sb.set_lang(lang, cx);
+                });
+            }
         }
         self.sync_overlay_meta_for_active_cards(None, cx);
         cx.notify();
@@ -133,12 +137,15 @@ impl ShellView {
         self.sponsor_show_segments = show;
         let theme = self.theme;
         for entry in self.cards.values() {
-            let pos = entry.state.position;
-            let dur = entry.state.duration;
-            entry.seek_bar.update(cx, |sb, cx| {
-                sb.update_state(pos, dur, theme, show, cx);
-            });
+            if let Some(sb) = &entry.seek_bar {
+                let pos = entry.state.position;
+                let dur = entry.state.duration;
+                sb.update(cx, |sb, cx| {
+                    sb.update_state(pos, dur, theme, show, cx);
+                });
+            }
         }
+        self.sync_overlay_meta_for_active_cards(None, cx);
         cx.notify();
     }
 

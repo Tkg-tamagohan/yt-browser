@@ -227,7 +227,7 @@ enum CachedDescLine {
 
 struct PlayerCardEntry {
     state: PlayerState,
-    seek_bar: Entity<SeekBar>,
+    seek_bar: Option<Entity<SeekBar>>,
     channel: Option<PlayingChannel>,
     channel_video_id: String,
     channel_req: u64,

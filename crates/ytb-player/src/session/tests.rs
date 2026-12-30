@@ -8653,4 +8653,59 @@ fn p3_ses_01_overlay_meta_rev_and_player_action_broadcast() {
     link.push_input_event(WindowInputEvent::RequestAddBookmark);
     session.process_window_input_events();
     assert!(rx.try_recv().is_err());
+
+    // P4-SES-01: set-overlay-meta で sponsor_segments と can_chat_popout を更新でき、
+    // RequestChatPopout は can_chat_popout == true のときのみ chat-popout を送出する。
+    let rev_before_sponsor = link.overlay_snapshot_revision();
+    assert_eq!(
+        run(json!(["set-overlay-meta", {
+            "sponsor_segments": [
+                { "start": 5.0, "end": 18.0, "color_rgb": 0x00D400, "label": "スポンサー (スキップ)" }
+            ],
+            "can_chat_popout": false,
+        }]))
+        .response
+        .error,
+        "success"
+    );
+    assert!(link.overlay_snapshot_revision() > rev_before_sponsor);
+    assert_eq!(link.overlay_snapshot().sponsor_segments.len(), 1);
+    assert!(!link.overlay_snapshot().can_chat_popout);
+
+    // can_chat_popout == false のときは送出しない
+    link.push_input_event(WindowInputEvent::RequestChatPopout);
+    session.process_window_input_events();
+    assert!(rx.try_recv().is_err());
+
+    // can_chat_popout == true へ切替後は chat-popout を送出する
+    assert_eq!(
+        run(json!(["set-overlay-meta", { "can_chat_popout": true }]))
+            .response
+            .error,
+        "success"
+    );
+    link.push_input_event(WindowInputEvent::RequestChatPopout);
+    session.process_window_input_events();
+    assert_eq!(
+        rx.try_recv().ok().and_then(|ev| match ev {
+            SessionEvent::Broadcast(v) => Some(v),
+            _ => None,
+        }),
+        Some(json!({ "event": "player-action", "action": "chat-popout" }))
+    );
+
+    // 不正な sponsor_segments は invalid parameter を返し既存スナップショットを変えない
+    assert_eq!(
+        run(json!(["set-overlay-meta", {
+            "sponsor_segments": [{ "start": 10.0, "end": 5.0, "color_rgb": 0, "label": "bad" }]
+        }]))
+        .response
+        .error,
+        "invalid parameter"
+    );
+    assert_eq!(link.overlay_snapshot().sponsor_segments.len(), 1);
+
+    // loadfile / load-manifest の内部停止リセット（画質切替含む）では sponsor_segments を消さない
+    let _ = session.stop_current_playback_for_load_and_start("reload-quality", true);
+    assert_eq!(link.overlay_snapshot().sponsor_segments.len(), 1);
 }

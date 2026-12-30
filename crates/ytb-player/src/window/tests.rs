@@ -1132,7 +1132,11 @@ fn seek_release_dedup_pending_preview_and_cursor_left_while_pressed() {
     app.pressed_button = Some(TitleBarButton::Close);
     app.hovered_button = Some(TitleBarButton::Close);
     app.hovered_control = Some(ControlWidget::Mute);
-    app.hover_seek_preview = Some((10, 100));
+    app.hover_seek_preview = Some(super::overlay_sync::HoverSeekPreview {
+        preview_ms: 10_000,
+        x_px: 100,
+        rel_x_px: Some(0),
+    });
     app.handle_cursor_left();
     assert_eq!(app.last_cursor_logical, None);
     assert_eq!(app.hovered_button, None);
@@ -1528,6 +1532,7 @@ fn popover_scrollbar_right_strip_left_press_consumes_background_without_selectin
             quality_options_rev: 0,
             loop_mode: crate::model::OverlayLoopMode::None,
             can_bookmark: false,
+            can_chat_popout: false,
             ab_loop_a: None,
             ab_loop_b: None,
         },
@@ -2552,6 +2557,8 @@ fn status_badge_02_link_bridge_flags_and_single_static_raster() {
         seek_fill_px: 32,
         hover_preview_sec: None,
         hover_x_px: None,
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 100,
         muted: false,
         lang: crate::model::OverlayLang::Ja,
@@ -4219,4 +4226,286 @@ fn p3_win_01_quality_submenu_and_settings_root_actions() {
     // quality_options が空のまま直接 Quality を開こうとしても開かない
     app.navigate_popover(PopoverKind::Quality, size);
     assert_eq!(app.open_popover, None);
+
+    // P4-WIN-01: オーバーレイ非表示時の sponsor_segments 更新で request_redraw が増えないこと（M5 = 0.0）
+    app.overlay_visible = false;
+    app.test_redraw_request_count = 0;
+    app.last_drawn_overlay_visible = false;
+    app.last_drawn_overlay_keys_gen = Some(app.cached_overlay_keys_gen);
+    app.last_seen_overlay_snapshot_revision = link.overlay_snapshot_revision();
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.sponsor_segments = vec![crate::model::OverlaySponsorSegment {
+            start: 10.0,
+            end: 30.0,
+            color_rgb: 0x00D400,
+            label: "Sponsor (Skip)".to_string(),
+        }];
+        snap.can_chat_popout = true;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.test_redraw_request_count, 0);
+
+    // P4-WIN-02: ChatPopout クリックで RequestChatPopout 送出 + 完了閉鎖
+    app.toggle_settings_popover(size);
+    app.apply_popover_item_selection(PopoverItemId::ChatPopout, size);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::RequestChatPopout]
+    );
+
+    // P4-WIN-03: SettingsRoot 開口中の can_chat_popout: true -> false 変化時の再検証
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    app.pending_resize = Some((640, 400));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    app.ensure_overlay_visual_keys(640, 400);
+    assert!(app
+        .cached_overlay_keys
+        .popover
+        .as_ref()
+        .is_some_and(|p| p.items.iter().any(|i| i.id == PopoverItemId::ChatPopout)));
+    app.last_drawn_overlay_visible = true;
+    app.last_drawn_overlay_keys_gen = Some(app.cached_overlay_keys_gen);
+    app.force_repaint = false;
+    app.last_seen_overlay_snapshot_revision = link.overlay_snapshot_revision();
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.can_chat_popout = false;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    app.ensure_overlay_visual_keys(640, 400);
+    assert!(app
+        .cached_overlay_keys
+        .popover
+        .as_ref()
+        .is_some_and(|p| p.items.iter().all(|i| i.id != PopoverItemId::ChatPopout)));
+    assert!(app.force_repaint);
+}
+
+/// P4-WIN-04: 非整数 DPI（125%/150%）での視覚帯ホバー判定一致、秒境界 `10.9999 -> 10` の
+/// ラベル非誤ヒット、および同一 `x_px` 内 `preview_ms` 変化時のラベル追従を検証する。
+#[test]
+fn p4_win_04_fractional_dpi_hover_band_and_second_boundary() {
+    use crate::model::OverlaySponsorSegment;
+    use crate::overlay::{
+        compute_control_bar_layout, quantize_sponsor_bands_with_indices, ControlWidget,
+    };
+
+    // 1) 非整数 track_x_px (15.25 px @ scale=1.25) 上での左端・中間帯の丸めズレ回帰防止
+    let track = crate::overlay::LogicalRect {
+        x: 12.2,
+        y: 0.0,
+        width: 80.0,
+        height: 16.0,
+    };
+    let scale = 1.25;
+    let track_w_px = track.width * scale; // 100.0
+    let segs = vec![
+        OverlaySponsorSegment {
+            start: 0.5,
+            end: 0.501,
+            color_rgb: 0x00D400,
+            label: "Edge".to_string(),
+        },
+        OverlaySponsorSegment {
+            start: 10.0,
+            end: 10.001,
+            color_rgb: 0x0080FF,
+            label: "Mid".to_string(),
+        },
+    ];
+    let bands = quantize_sponsor_bands_with_indices(&segs, Some(100.0), track_w_px, scale);
+    assert_eq!(bands[0].0.start_px, 0);
+    assert_eq!(bands[1].0.start_px, 10);
+
+    // 物理座標 15.30 px（帯 [15.25, 18.25) 内）: round(15.30)=15 だが rel_x=0.05 -> rel_x_px=Some(0) でヒット
+    let edge_preview = super::overlay_sync::HoverSeekPreview::from_track_pos(
+        track,
+        0.05,
+        15.30 / scale,
+        scale,
+        200,
+    );
+    assert_eq!(edge_preview.x_px, 15);
+    assert_eq!(edge_preview.rel_x_px, Some(0));
+    assert_eq!(
+        crate::overlay::resolve_hover_sponsor_label(
+            &segs,
+            &bands,
+            edge_preview.preview_sec_f64(),
+            edge_preview.rel_x_px,
+        ),
+        Some("Edge".to_string())
+    );
+
+    // 物理座標 25.30 px（帯 [25.25, 28.25) 内）: round(25.30)=25 だが rel_x=10.05 -> rel_x_px=Some(10) でヒット
+    let mid_preview = super::overlay_sync::HoverSeekPreview::from_track_pos(
+        track,
+        10.05,
+        25.30 / scale,
+        scale,
+        200,
+    );
+    assert_eq!(mid_preview.x_px, 25);
+    assert_eq!(mid_preview.rel_x_px, Some(10));
+    assert_eq!(
+        crate::overlay::resolve_hover_sponsor_label(
+            &segs,
+            &bands,
+            mid_preview.preview_sec_f64(),
+            mid_preview.rel_x_px,
+        ),
+        Some("Mid".to_string())
+    );
+
+    // 帯外（track_x_px = 15.75, 帯 [25.75, 28.75), 物理 25.60 -> round=26 でも rel_x=-0.15/9.85 で非ヒット）
+    let track_hi = crate::overlay::LogicalRect {
+        x: 12.6,
+        y: 0.0,
+        width: 80.0,
+        height: 16.0,
+    };
+    let miss_preview = super::overlay_sync::HoverSeekPreview::from_track_pos(
+        track_hi,
+        9.85,
+        25.60 / scale,
+        scale,
+        200,
+    );
+    assert_eq!(miss_preview.x_px, 26);
+    assert_eq!(miss_preview.rel_x_px, Some(9));
+    assert_eq!(
+        crate::overlay::resolve_hover_sponsor_label(
+            &segs,
+            &bands,
+            miss_preview.preview_sec_f64(),
+            miss_preview.rel_x_px,
+        ),
+        None
+    );
+
+    // 2) 秒境界 10.9999 -> preview_sec=10 / preview_sec_f64=10.999（区間 [11.0, 20.0] を誤ヒットしない）
+    let sponsor_seg = OverlaySponsorSegment {
+        start: 11.0,
+        end: 20.0,
+        color_rgb: 0x00D400,
+        label: "Sponsor".to_string(),
+    };
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(100.0);
+        snap.is_live = false;
+        snap.sponsor_segments = vec![sponsor_seg.clone()];
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "p4-win-04".to_string(), None);
+    app.last_scale_factor = 1.0;
+    app.pending_resize = Some((640, 360));
+    app.overlay_visible = true;
+    let ctrl_track = compute_control_bar_layout((640.0, 360.0), false, false)
+        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
+        .expect("track");
+    let ctrl_bands = quantize_sponsor_bands_with_indices(
+        std::slice::from_ref(&sponsor_seg),
+        Some(100.0),
+        ctrl_track.width,
+        1.0,
+    );
+    let band_start = ctrl_bands[0].0.start_px;
+    assert!(band_start > 0);
+    // 視覚帯直前（rel_x_px = band_start - 1）に固定し、時刻判定のみで境界と同一 x_px 更新を検証する
+    let outside_band_x = ctrl_track.x + f64::from(band_start - 1) + 0.2;
+    let before_boundary = super::overlay_sync::HoverSeekPreview::from_track_pos(
+        ctrl_track,
+        10.9999,
+        outside_band_x,
+        1.0,
+        640,
+    );
+    assert_eq!(before_boundary.preview_sec(), 10);
+    assert_eq!(before_boundary.preview_sec_f64(), 10.999);
+    assert_eq!(before_boundary.rel_x_px, Some(band_start - 1));
+    app.hover_seek_preview = Some(before_boundary);
+    app.ensure_overlay_visual_keys(640, 360);
+    let bar_before = app.cached_overlay_keys.control_bar.as_ref().unwrap();
+    assert_eq!(bar_before.hover_preview_sec, Some(10));
+    assert_eq!(bar_before.hover_sponsor_label, None);
+
+    // 同一 x_px・同一 rel_x_px のまま preview_ms のみ区間内（11.5s）へ進んだ場合もラベルが追従更新されること
+    app.hover_seek_preview = Some(super::overlay_sync::HoverSeekPreview::from_track_pos(
+        ctrl_track,
+        11.5,
+        outside_band_x,
+        1.0,
+        640,
+    ));
+    assert_eq!(app.hover_seek_preview.unwrap().x_px, before_boundary.x_px);
+    assert_eq!(
+        app.hover_seek_preview.unwrap().rel_x_px,
+        before_boundary.rel_x_px
+    );
+    app.ensure_overlay_visual_keys(640, 360);
+    let bar_after = app.cached_overlay_keys.control_bar.as_ref().unwrap();
+    assert_eq!(bar_after.hover_preview_sec, Some(11));
+    assert_eq!(bar_after.hover_sponsor_label.as_deref(), Some("Sponsor"));
+}
+
+/// P4-WIN-05: 狭高ウィンドウ (480x270) で SettingsRoot を末尾までスクロール中に
+/// `can_chat_popout` が `true -> false` へ変化したとき、オフセットがクランプされ項目が整合すること。
+#[test]
+fn p4_win_05_settings_root_scroll_clamps_when_chat_popout_disappears() {
+    use crate::model::OverlayQualityOption;
+    use crate::overlay::{PopoverItemId, PopoverKind};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(120.0);
+        snap.is_live = false;
+        snap.can_bookmark = true;
+        snap.can_chat_popout = true;
+        snap.quality_options = vec![OverlayQualityOption {
+            format: "best".to_string(),
+            label: "Best".to_string(),
+            selected: true,
+        }];
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "p4-win-05".to_string(), None);
+    let size = (480.0, 270.0);
+    app.last_scale_factor = 1.0;
+    app.pending_resize = Some((480, 270));
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    // 9 項目中 5 行表示 → 末尾オフセットは 4
+    app.popover_scroll_offset = 4;
+    app.refresh_hover_and_hide_deadline(size, 1.0, 480);
+    app.ensure_overlay_visual_keys(480, 270);
+    let pop_before = app.cached_overlay_keys.popover.as_ref().unwrap();
+    assert_eq!(pop_before.items.len(), 5);
+    assert_eq!(
+        pop_before.items.last().unwrap().id,
+        PopoverItemId::ChatPopout
+    );
+
+    app.last_drawn_overlay_visible = true;
+    app.last_drawn_overlay_keys_gen = Some(app.cached_overlay_keys_gen);
+    app.force_repaint = false;
+    app.last_seen_overlay_snapshot_revision = link.overlay_snapshot_revision();
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.can_chat_popout = false;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.popover_scroll_offset, 3);
+    assert!(app.force_repaint);
+
+    app.ensure_overlay_visual_keys(480, 270);
+    let pop_after = app.cached_overlay_keys.popover.as_ref().unwrap();
+    assert_eq!(pop_after.items.len(), 5);
+    assert!(pop_after
+        .items
+        .iter()
+        .all(|i| i.id != PopoverItemId::ChatPopout));
+    assert_eq!(
+        pop_after.items.last().unwrap().id,
+        PopoverItemId::AddBookmark
+    );
 }

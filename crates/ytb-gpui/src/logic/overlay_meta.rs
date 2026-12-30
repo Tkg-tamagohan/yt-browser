@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use ytb_core::mpv::{OverlayMetaUpdate, OverlayQualityOption};
+use ytb_core::mpv::{OverlayMetaUpdate, OverlayQualityOption, OverlaySponsorSegment};
 
 /// `instance_id` ごとのオーバーレイ送信済みスナップショット。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub struct OverlayMetaSnapshot {
     pub quality_options: Vec<OverlayQualityOption>,
     pub loop_mode: String,
     pub can_bookmark: bool,
+    pub sponsor_segments: Vec<OverlaySponsorSegment>,
+    pub can_chat_popout: bool,
 }
 
 impl OverlayMetaSnapshot {
@@ -27,6 +29,8 @@ impl OverlayMetaSnapshot {
             quality_options: Some(self.quality_options),
             loop_mode: Some(self.loop_mode),
             can_bookmark: Some(self.can_bookmark),
+            sponsor_segments: Some(self.sponsor_segments),
+            can_chat_popout: Some(self.can_chat_popout),
         }
     }
 
@@ -43,6 +47,12 @@ impl OverlayMetaSnapshot {
         }
         if self.can_bookmark != prev.can_bookmark {
             update.can_bookmark = Some(self.can_bookmark);
+        }
+        if self.sponsor_segments != prev.sponsor_segments {
+            update.sponsor_segments = Some(self.sponsor_segments.clone());
+        }
+        if self.can_chat_popout != prev.can_chat_popout {
+            update.can_chat_popout = Some(self.can_chat_popout);
         }
         (!update.is_empty()).then_some(update)
     }
@@ -101,16 +111,20 @@ mod tests {
         quality_options: Vec<OverlayQualityOption>,
         loop_mode: &str,
         can_bookmark: bool,
+        sponsor_segments: Vec<OverlaySponsorSegment>,
+        can_chat_popout: bool,
     ) -> OverlayMetaSnapshot {
         OverlayMetaSnapshot {
             lang: lang.to_string(),
             quality_options,
             loop_mode: loop_mode.to_string(),
             can_bookmark,
+            sponsor_segments,
+            can_chat_popout,
         }
     }
 
-    /// OVM-01: 初回送信・重複抑止・変化エッジ差分送信・remove/clear 再送を検証する。
+    /// OVM-01 / P4-OVM-01: 初回送信・重複抑止・変化エッジ差分送信・空配列クリア・remove/clear 再送を検証する。
     #[test]
     fn overlay_meta_cache_emits_initial_suppresses_duplicates_and_resends_after_clear() {
         let mut cache = OverlayMetaSyncCache::new();
@@ -124,7 +138,13 @@ mod tests {
             label: "Best".to_string(),
             selected: true,
         }];
-        let s1 = sample_snap("ja", q1.clone(), "none", true);
+        let seg1 = vec![OverlaySponsorSegment {
+            start: 10.0,
+            end: 25.0,
+            color_rgb: 0x00D400,
+            label: "スポンサー (スキップ)".to_string(),
+        }];
+        let s1 = sample_snap("ja", q1.clone(), "none", true, seg1.clone(), true);
         assert_eq!(
             cache.prepare_update(1, s1.clone()),
             Some(OverlayMetaUpdate {
@@ -132,13 +152,18 @@ mod tests {
                 quality_options: Some(q1.clone()),
                 loop_mode: Some("none".to_string()),
                 can_bookmark: Some(true),
+                sponsor_segments: Some(seg1.clone()),
+                can_chat_popout: Some(true),
             })
         );
         // 同値更新は IPC 送信不要（M5 維持）
         assert_eq!(cache.prepare_update(1, s1), None);
         // 言語切替エッジで差分送信（未変化フィールドは None で省略）
         assert_eq!(
-            cache.prepare_update(1, sample_snap("en", q1.clone(), "none", true)),
+            cache.prepare_update(
+                1,
+                sample_snap("en", q1.clone(), "none", true, seg1.clone(), true)
+            ),
             Some(OverlayMetaUpdate {
                 lang: Some("en".to_string()),
                 ..OverlayMetaUpdate::default()
@@ -146,7 +171,10 @@ mod tests {
         );
         // ループモード変更エッジのみ差分送信
         assert_eq!(
-            cache.prepare_update(1, sample_snap("en", q1.clone(), "all", true)),
+            cache.prepare_update(
+                1,
+                sample_snap("en", q1.clone(), "all", true, seg1.clone(), true)
+            ),
             Some(OverlayMetaUpdate {
                 loop_mode: Some("all".to_string()),
                 ..OverlayMetaUpdate::default()
@@ -154,7 +182,10 @@ mod tests {
         );
         // 画質候補変更エッジのみ差分送信
         assert_eq!(
-            cache.prepare_update(1, sample_snap("en", q2.clone(), "all", true)),
+            cache.prepare_update(
+                1,
+                sample_snap("en", q2.clone(), "all", true, seg1.clone(), true)
+            ),
             Some(OverlayMetaUpdate {
                 quality_options: Some(q2.clone()),
                 ..OverlayMetaUpdate::default()
@@ -162,14 +193,39 @@ mod tests {
         );
         // ブックマーク可否変更エッジのみ差分送信
         assert_eq!(
-            cache.prepare_update(1, sample_snap("en", q2.clone(), "all", false)),
+            cache.prepare_update(
+                1,
+                sample_snap("en", q2.clone(), "all", false, seg1.clone(), true)
+            ),
             Some(OverlayMetaUpdate {
                 can_bookmark: Some(false),
                 ..OverlayMetaUpdate::default()
             })
         );
+        // SponsorBlock 区間クリアエッジのみ差分送信
+        assert_eq!(
+            cache.prepare_update(
+                1,
+                sample_snap("en", q2.clone(), "all", false, Vec::new(), true)
+            ),
+            Some(OverlayMetaUpdate {
+                sponsor_segments: Some(Vec::new()),
+                ..OverlayMetaUpdate::default()
+            })
+        );
+        // can_chat_popout 変更エッジのみ差分送信
+        assert_eq!(
+            cache.prepare_update(
+                1,
+                sample_snap("en", q2.clone(), "all", false, Vec::new(), false)
+            ),
+            Some(OverlayMetaUpdate {
+                can_chat_popout: Some(false),
+                ..OverlayMetaUpdate::default()
+            })
+        );
         // 別インスタンスは独立管理
-        let s2 = sample_snap("en", q2.clone(), "none", true);
+        let s2 = sample_snap("en", q2.clone(), "none", true, seg1.clone(), false);
         assert_eq!(
             cache.prepare_update(2, s2.clone()),
             Some(OverlayMetaUpdate {
@@ -177,18 +233,25 @@ mod tests {
                 quality_options: Some(q2.clone()),
                 loop_mode: Some("none".to_string()),
                 can_bookmark: Some(true),
+                sponsor_segments: Some(seg1.clone()),
+                can_chat_popout: Some(false),
             })
         );
         // remove したインスタンスのみ再送対象へ戻る
         assert!(cache.remove(1));
         assert!(!cache.remove(999));
         assert_eq!(
-            cache.prepare_update(1, sample_snap("en", q2.clone(), "all", false)),
+            cache.prepare_update(
+                1,
+                sample_snap("en", q2.clone(), "all", false, Vec::new(), false)
+            ),
             Some(OverlayMetaUpdate {
                 lang: Some("en".to_string()),
                 quality_options: Some(q2.clone()),
                 loop_mode: Some("all".to_string()),
                 can_bookmark: Some(false),
+                sponsor_segments: Some(Vec::new()),
+                can_chat_popout: Some(false),
             })
         );
         assert_eq!(cache.prepare_update(2, s2.clone()), None);
@@ -201,6 +264,8 @@ mod tests {
                 quality_options: Some(q2),
                 loop_mode: Some("none".to_string()),
                 can_bookmark: Some(true),
+                sponsor_segments: Some(seg1),
+                can_chat_popout: Some(false),
             })
         );
     }

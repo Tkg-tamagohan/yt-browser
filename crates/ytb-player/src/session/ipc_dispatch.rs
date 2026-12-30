@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::model::{
-    OverlayLang, OverlayLoopMode, OverlayQualityOption, StreamManifest, StreamSource,
-    SubtitleStream,
+    OverlayLang, OverlayLoopMode, OverlayQualityOption, OverlaySponsorSegment, StreamManifest,
+    StreamSource, SubtitleStream,
 };
 use crate::protocol::{CommandRequest, CommandResponse};
 use crate::window::WindowSmtcPatch;
@@ -457,6 +457,12 @@ impl PlayerSession {
                     if let Some(can_bookmark) = patch.can_bookmark {
                         snap.can_bookmark = can_bookmark;
                     }
+                    if let Some(sponsor_segments) = patch.sponsor_segments {
+                        snap.sponsor_segments = sponsor_segments;
+                    }
+                    if let Some(can_chat_popout) = patch.can_chat_popout {
+                        snap.can_chat_popout = can_chat_popout;
+                    }
                 });
         }
         outcome(CommandResponse::success(None, request_id))
@@ -466,6 +472,8 @@ impl PlayerSession {
 const MAX_OVERLAY_QUALITY_OPTIONS: usize = 64;
 const MAX_OVERLAY_QUALITY_FORMAT_LEN: usize = 16 * 1024;
 const MAX_OVERLAY_QUALITY_LABEL_LEN: usize = 256;
+const MAX_OVERLAY_SPONSOR_SEGMENTS: usize = 256;
+const MAX_OVERLAY_SPONSOR_LABEL_LEN: usize = 256;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct OverlayMetaPatch {
@@ -473,6 +481,8 @@ pub(super) struct OverlayMetaPatch {
     pub(super) quality_options: Option<Vec<OverlayQualityOption>>,
     pub(super) loop_mode: Option<OverlayLoopMode>,
     pub(super) can_bookmark: Option<bool>,
+    pub(super) sponsor_segments: Option<Vec<OverlaySponsorSegment>>,
+    pub(super) can_chat_popout: Option<bool>,
 }
 
 impl OverlayMetaPatch {
@@ -481,7 +491,44 @@ impl OverlayMetaPatch {
             && self.quality_options.is_none()
             && self.loop_mode.is_none()
             && self.can_bookmark.is_none()
+            && self.sponsor_segments.is_none()
+            && self.can_chat_popout.is_none()
     }
+}
+
+fn parse_overlay_sponsor_segments(value: &Value) -> Option<Vec<OverlaySponsorSegment>> {
+    let items = value.as_array()?;
+    if items.len() > MAX_OVERLAY_SPONSOR_SEGMENTS {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object()?;
+        let start = obj.get("start")?.as_f64()?;
+        let end = obj.get("end")?.as_f64()?;
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+            return None;
+        }
+        let color_u64 = obj.get("color_rgb")?.as_u64()?;
+        if color_u64 > 0x00FF_FFFF {
+            return None;
+        }
+        let raw_label = obj.get("label")?.as_str()?;
+        let label = raw_label.trim();
+        if label.is_empty()
+            || label.len() > MAX_OVERLAY_SPONSOR_LABEL_LEN
+            || raw_label.chars().any(char::is_control)
+        {
+            return None;
+        }
+        parsed.push(OverlaySponsorSegment {
+            start: if start == 0.0 { 0.0 } else { start },
+            end,
+            color_rgb: color_u64 as u32,
+            label: label.to_string(),
+        });
+    }
+    Some(parsed)
 }
 
 fn parse_overlay_quality_options(value: &Value) -> Option<Vec<OverlayQualityOption>> {
@@ -537,6 +584,12 @@ pub(super) fn parse_set_overlay_meta(command: &[Value]) -> Option<OverlayMetaPat
     }
     if let Some(value) = payload.get("can_bookmark") {
         patch.can_bookmark = Some(value.as_bool()?);
+    }
+    if let Some(value) = payload.get("sponsor_segments") {
+        patch.sponsor_segments = Some(parse_overlay_sponsor_segments(value)?);
+    }
+    if let Some(value) = payload.get("can_chat_popout") {
+        patch.can_chat_popout = Some(value.as_bool()?);
     }
     Some(patch)
 }
@@ -728,6 +781,8 @@ mod tests {
                 ]),
                 loop_mode: Some(OverlayLoopMode::One),
                 can_bookmark: Some(true),
+                sponsor_segments: None,
+                can_chat_popout: None,
             })
         );
         assert_eq!(
@@ -791,6 +846,166 @@ mod tests {
             vec![
                 json!("set-overlay-meta"),
                 json!({ "quality_options": too_many_opts }),
+            ],
+        ] {
+            assert!(
+                parse_set_overlay_meta(&invalid).is_none(),
+                "invalid set-overlay-meta should be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    /// P4-IPC-01: `set-overlay-meta` の `sponsor_segments`（256件境界・不正値拒否・`-0.0`正規化）
+    /// および `can_chat_popout`（非bool拒否）を検証する。
+    #[test]
+    fn p4_ipc_01_parse_set_overlay_meta_sponsor_segments_and_chat_popout() {
+        use super::{
+            parse_set_overlay_meta, OverlayMetaPatch, MAX_OVERLAY_SPONSOR_LABEL_LEN,
+            MAX_OVERLAY_SPONSOR_SEGMENTS,
+        };
+        use crate::model::OverlaySponsorSegment;
+
+        assert_eq!(
+            parse_set_overlay_meta(&[
+                json!("set-overlay-meta"),
+                json!({
+                    "sponsor_segments": [
+                        { "start": -0.0, "end": 12.5, "color_rgb": 0x00D400, "label": " スポンサー (スキップ) " }
+                    ],
+                    "can_chat_popout": true,
+                })
+            ]),
+            Some(OverlayMetaPatch {
+                sponsor_segments: Some(vec![OverlaySponsorSegment {
+                    start: 0.0,
+                    end: 12.5,
+                    color_rgb: 0x00D400,
+                    label: "スポンサー (スキップ)".to_string(),
+                }]),
+                can_chat_popout: Some(true),
+                ..OverlayMetaPatch::default()
+            })
+        );
+        // -0.0 が +0.0 に正規化されていること
+        let parsed = parse_set_overlay_meta(&[
+            json!("set-overlay-meta"),
+            json!({
+                "sponsor_segments": [
+                    { "start": -0.0, "end": 1.0, "color_rgb": 0, "label": "A" }
+                ]
+            }),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.sponsor_segments.unwrap()[0].start.to_bits(),
+            0.0f64.to_bits()
+        );
+
+        // 256 件ちょうど・空配列・256B ラベルちょうどは受理
+        let exact_max_segs: Vec<serde_json::Value> = (0..MAX_OVERLAY_SPONSOR_SEGMENTS)
+            .map(|i| {
+                json!({
+                    "start": i as f64,
+                    "end": (i + 1) as f64,
+                    "color_rgb": 0x00FF_FFFFu32,
+                    "label": "S",
+                })
+            })
+            .collect();
+        assert_eq!(
+            parse_set_overlay_meta(&[
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": exact_max_segs })
+            ])
+            .unwrap()
+            .sponsor_segments
+            .unwrap()
+            .len(),
+            MAX_OVERLAY_SPONSOR_SEGMENTS
+        );
+        let max_label = "a".repeat(MAX_OVERLAY_SPONSOR_LABEL_LEN);
+        assert!(parse_set_overlay_meta(&[
+            json!("set-overlay-meta"),
+            json!({ "sponsor_segments": [{ "start": 0.0, "end": 1.0, "color_rgb": 0, "label": max_label }] })
+        ])
+        .is_some());
+        assert_eq!(
+            parse_set_overlay_meta(&[json!("set-overlay-meta"), json!({ "sponsor_segments": [] })]),
+            Some(OverlayMetaPatch {
+                sponsor_segments: Some(Vec::new()),
+                ..OverlayMetaPatch::default()
+            })
+        );
+
+        let too_many_segs: Vec<serde_json::Value> = (0..=MAX_OVERLAY_SPONSOR_SEGMENTS)
+            .map(|i| json!({ "start": i as f64, "end": (i + 1) as f64, "color_rgb": 0, "label": "S" }))
+            .collect();
+        let too_long_label = "x".repeat(MAX_OVERLAY_SPONSOR_LABEL_LEN + 1);
+        for invalid in [
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "can_chat_popout": "true" }),
+            ],
+            vec![json!("set-overlay-meta"), json!({ "can_chat_popout": 1 })],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "can_chat_popout": null }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": "bad" }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": too_many_segs }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": null, "end": 2.0, "color_rgb": 0, "label": "A" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": -0.1, "end": 2.0, "color_rgb": 0, "label": "A" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 2.0, "end": 2.0, "color_rgb": 0, "label": "A" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 3.0, "end": 2.0, "color_rgb": 0, "label": "A" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": 0x0100_0000u32, "label": "A" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": -1, "label": "A" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": 0, "label": "" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": 0, "label": "   " }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": 0, "label": "A\nB" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": 0, "label": "A\0B" }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": 0, "label": too_long_label }] }),
+            ],
+            vec![
+                json!("set-overlay-meta"),
+                json!({ "sponsor_segments": [{ "start": 0.0, "end": 2.0, "color_rgb": 0 }] }),
             ],
         ] {
             assert!(

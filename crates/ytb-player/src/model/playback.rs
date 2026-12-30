@@ -44,6 +44,43 @@ pub struct OverlayQualityOption {
     pub selected: bool,
 }
 
+/// 窓オーバーレイ描画用の解決済み SponsorBlock 区間情報（Issue #747）。
+#[derive(Debug, Clone)]
+pub struct OverlaySponsorSegment {
+    pub start: f64,
+    pub end: f64,
+    pub color_rgb: u32,
+    pub label: String,
+}
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl PartialEq for OverlaySponsorSegment {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_f64_bits(self.start) == canonical_f64_bits(other.start)
+            && canonical_f64_bits(self.end) == canonical_f64_bits(other.end)
+            && self.color_rgb == other.color_rgb
+            && self.label == other.label
+    }
+}
+
+impl Eq for OverlaySponsorSegment {}
+
+impl std::hash::Hash for OverlaySponsorSegment {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        canonical_f64_bits(self.start).hash(state);
+        canonical_f64_bits(self.end).hash(state);
+        self.color_rgb.hash(state);
+        self.label.hash(state);
+    }
+}
+
 /// 窓オーバーレイ表示用のループモード。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum OverlayLoopMode {

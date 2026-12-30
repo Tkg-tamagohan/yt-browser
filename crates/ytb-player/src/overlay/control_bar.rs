@@ -2,7 +2,7 @@
 
 use fontdue::Font;
 
-use crate::model::{OverlayLang, PlaybackStatusBadge};
+use crate::model::{OverlayLang, OverlaySponsorSegment, PlaybackStatusBadge};
 use crate::subtitle::shared_system_font_for_overlay;
 
 use super::layout::{
@@ -13,7 +13,7 @@ use super::layout::{
 use super::raster::{
     draw_camera_icon, draw_circle_sdf, draw_fullscreen_icon, draw_gear_icon, draw_pause_icon,
     draw_play_icon, draw_rounded_rect_sdf, draw_text_in_box, draw_volume_icon, measure_text_width,
-    TextAlign,
+    truncate_title_with_ellipsis, TextAlign,
 };
 use super::RenderedOverlay;
 
@@ -147,6 +147,14 @@ pub(super) fn resolve_status_badge_label(
     resolve_status_badge_label_with(badge, lang, |ch| font.lookup_glyph_index(ch) != 0)
 }
 
+/// 下部シークバー上に描画する量子化済み SponsorBlock 区間帯 1 本（Issue #747）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ControlBarSponsorBand {
+    pub start_px: u32,
+    pub width_px: u32,
+    pub color_rgb: u32,
+}
+
 /// 下部コントロールバー描画内容の一意キー（量子化済み）。
 /// 生の `f64` を持たず、視覚的に変化したときのみ CPU ラスタライズと GPU 転送を行う。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +171,8 @@ pub struct ControlBarVisualKey {
     pub seek_fill_px: u32,
     pub hover_preview_sec: Option<u64>,
     pub hover_x_px: Option<u32>,
+    pub sponsor_bands: Vec<ControlBarSponsorBand>,
+    pub hover_sponsor_label: Option<String>,
     pub volume_percent: u16,
     pub muted: bool,
     pub open_popover: Option<PopoverKind>,
@@ -171,6 +181,98 @@ pub struct ControlBarVisualKey {
     pub pressed_widget: Option<ControlWidget>,
     pub seeking: bool,
     pub status_badge: PlaybackStatusBadge,
+}
+
+/// SponsorBlock 区間をシークバーの物理ピクセル幅へ量子化し、元スライスのインデックスと組で返す。
+pub fn quantize_sponsor_bands_with_indices(
+    segments: &[OverlaySponsorSegment],
+    duration: Option<f64>,
+    track_width_px: f64,
+    scale: f64,
+) -> Vec<(ControlBarSponsorBand, usize)> {
+    let Some(dur) = duration.filter(|d| d.is_finite() && *d > 0.0) else {
+        return Vec::new();
+    };
+    if !track_width_px.is_finite() || track_width_px <= 0.0 {
+        return Vec::new();
+    }
+    let track_w_u32 = track_width_px.floor() as u32;
+    if track_w_u32 == 0 {
+        return Vec::new();
+    }
+    let effective_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let min_w = (2.0 * effective_scale).round().max(2.0) as u32;
+    let clamped_min_w = min_w.min(track_w_u32);
+    let mut bands = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.iter().enumerate() {
+        if !seg.start.is_finite() || !seg.end.is_finite() {
+            continue;
+        }
+        let s = seg.start.clamp(0.0, dur);
+        let e = seg.end.clamp(0.0, dur);
+        if e <= s {
+            continue;
+        }
+        let mut start_px = ((s / dur) * f64::from(track_w_u32))
+            .floor()
+            .clamp(0.0, f64::from(track_w_u32)) as u32;
+        let end_px = ((e / dur) * f64::from(track_w_u32))
+            .ceil()
+            .clamp(0.0, f64::from(track_w_u32)) as u32;
+        let raw_w = end_px.saturating_sub(start_px);
+        let width_px = raw_w.max(clamped_min_w).min(track_w_u32);
+        if start_px + width_px > track_w_u32 {
+            start_px = track_w_u32.saturating_sub(width_px);
+        }
+        if width_px == 0 {
+            continue;
+        }
+        bands.push((
+            ControlBarSponsorBand {
+                start_px,
+                width_px,
+                color_rgb: seg.color_rgb & 0x00FF_FFFF,
+            },
+            idx,
+        ));
+    }
+    bands
+}
+
+/// ホバー時刻または最小幅拡大された視覚帯にヒットする SponsorBlock ラベルを返す。
+/// 正確な時刻一致（`seg.start <= t && t <= seg.end`）を優先し、未一致時はトラック左端からの
+/// 物理ピクセル相対位置（`floor((pos_x_logical - track.x) * scale)`）で視覚帯ヒットへフォールバックする。
+pub fn resolve_hover_sponsor_label(
+    segments: &[OverlaySponsorSegment],
+    indexed_bands: &[(ControlBarSponsorBand, usize)],
+    preview_sec_f64: f64,
+    hover_rel_x_px: Option<u32>,
+) -> Option<String> {
+    if preview_sec_f64.is_finite() {
+        if let Some(seg) = segments.iter().find(|seg| {
+            seg.start.is_finite()
+                && seg.end.is_finite()
+                && seg.start < seg.end
+                && seg.start <= preview_sec_f64
+                && preview_sec_f64 <= seg.end
+        }) {
+            return Some(seg.label.clone());
+        }
+    }
+    let rel_x = hover_rel_x_px?;
+    for &(band, seg_idx) in indexed_bands {
+        let band_end = band.start_px.saturating_add(band.width_px);
+        if rel_x >= band.start_px && rel_x < band_end {
+            if let Some(seg) = segments.get(seg_idx) {
+                return Some(seg.label.clone());
+            }
+        }
+    }
+    None
 }
 
 /// 経過秒数を 1 秒単位へ量子化する。
@@ -1083,6 +1185,19 @@ fn rasterize_control_bar_dynamic(
                 [239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.96],
             );
         }
+        // SponsorBlock 区間色帯（赤進捗バーの上、白つまみの下）
+        for band in &key.sponsor_bands {
+            let bx = tx + band.start_px as f32;
+            let bw = (band.width_px as f32).min((tx + tw - bx).max(0.0));
+            if bw <= 0.0 {
+                continue;
+            }
+            let r = (bw * 0.5).min(rail_r);
+            let cr = ((band.color_rgb >> 16) & 0xFF) as f32 / 255.0;
+            let cg = ((band.color_rgb >> 8) & 0xFF) as f32 / 255.0;
+            let cb = (band.color_rgb & 0xFF) as f32 / 255.0;
+            draw_rounded_rect_sdf(buf, w, h, bx, rail_y, bw, rail_h, r, [cr, cg, cb, 0.95]);
+        }
         if key.duration_sec.is_some() {
             let thumb_r = if active_seek {
                 (5.5 * s).max(4.0)
@@ -1104,11 +1219,17 @@ fn rasterize_control_bar_dynamic(
             (key.hover_preview_sec, key.hover_x_px, font)
         {
             let geom = seek_hover_pill_geometry_for_key(key, badge_headroom_px, ty_in_bar, th);
-            let label = format_timestamp_seconds(preview_sec);
+            let raw_label = match key.hover_sponsor_label.as_deref() {
+                Some(lbl) => format!("{} · {}", format_timestamp_seconds(preview_sec), lbl),
+                None => format_timestamp_seconds(preview_sec),
+            };
             let font_size = (10.5 * s).clamp(9.0, 24.0);
-            let label_w = measure_text_width(font, &label, font_size);
             let pad_x = (5.0 * s).max(3.0);
-            let pill_w = (label_w + pad_x * 2.0).min(w as f32);
+            let max_pill_w = (w as f32 - 4.0).max(0.0);
+            let max_text_w = (max_pill_w - pad_x * 2.0).max(0.0);
+            let label = truncate_title_with_ellipsis(font, &raw_label, font_size, max_text_w);
+            let label_w = measure_text_width(font, &label, font_size);
+            let pill_w = (label_w + pad_x * 2.0).min(max_pill_w);
             let pill_h = geom.pill_h;
             let pill_x =
                 (hover_x_px as f32 - pill_w * 0.5).clamp(2.0, (w as f32 - pill_w - 2.0).max(2.0));
@@ -1131,9 +1252,9 @@ fn rasterize_control_bar_dynamic(
                 font,
                 &label,
                 font_size,
-                pill_x,
+                pill_x + pad_x,
                 pill_y,
-                pill_w,
+                (pill_w - pad_x * 2.0).max(0.0),
                 pill_h,
                 TextAlign::Center,
                 [245.0 / 255.0, 245.0 / 255.0, 250.0 / 255.0, 0.98],
@@ -1184,6 +1305,8 @@ mod tests {
             seek_fill_px: 20,
             hover_preview_sec: Some(30),
             hover_x_px: Some(80),
+            sponsor_bands: Vec::new(),
+            hover_sponsor_label: None,
             is_live: false,
             paused: false,
             muted: false,
@@ -1257,6 +1380,8 @@ mod tests {
             seek_fill_px: 0,
             hover_preview_sec: None,
             hover_x_px: None,
+            sponsor_bands: Vec::new(),
+            hover_sponsor_label: None,
             is_live: true,
             paused: false,
             muted: false,

@@ -383,6 +383,8 @@ fn control_bar_quantization_coordinates_and_cache_reuse() {
         seek_fill_px: 120,
         hover_preview_sec: None,
         hover_x_px: None,
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 80,
         muted: false,
         lang: crate::model::OverlayLang::Ja,
@@ -585,6 +587,7 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
             quality_options_rev: 0,
             loop_mode: crate::model::OverlayLoopMode::None,
             can_bookmark: false,
+            can_chat_popout: false,
             ab_loop_a: None,
             ab_loop_b: None,
         }
@@ -807,6 +810,8 @@ fn p2_ovl_003_fractional_dpi_scale_out_of_preset_speed_and_subtitle_icon_separat
         seek_fill_px: 120,
         hover_preview_sec: None,
         hover_x_px: None,
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 100,
         muted: false,
         open_popover: None,
@@ -880,6 +885,7 @@ fn popover_scrollbar_strip_hit_test_separates_items_and_background() {
         quality_options_rev: 0,
         loop_mode: crate::model::OverlayLoopMode::None,
         can_bookmark: false,
+        can_chat_popout: false,
         ab_loop_a: None,
         ab_loop_b: None,
     };
@@ -1149,6 +1155,8 @@ fn make_4k_control_key() -> ControlBarVisualKey {
         seek_fill_px: 720,
         hover_preview_sec: None,
         hover_x_px: None,
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 80,
         muted: false,
         lang: crate::model::OverlayLang::Ja,
@@ -1355,6 +1363,8 @@ fn w2a7_control_bar_59_59_to_1_00_00_transition_rebuilds_static_and_matches_cold
             seek_fill_px: 0,
             hover_preview_sec: None,
             hover_x_px: None,
+            sponsor_bands: Vec::new(),
+            hover_sponsor_label: None,
             volume_percent: 100,
             muted: false,
             lang: crate::model::OverlayLang::Ja,
@@ -1433,6 +1443,8 @@ fn w2a7_hover_time_pill_clear_leaves_zero_afterimage() {
             seek_fill_px: w / 5,
             hover_preview_sec: None,
             hover_x_px: None,
+            sponsor_bands: Vec::new(),
+            hover_sponsor_label: None,
             volume_percent: 75,
             muted: false,
             lang: crate::model::OverlayLang::Ja,
@@ -1572,6 +1584,8 @@ fn pill_geom_02_static_rgba_unchanged_transparent_headroom_zero_afterimage() {
             seek_fill_px: w / 3,
             hover_preview_sec: None,
             hover_x_px: None,
+            sponsor_bands: Vec::new(),
+            hover_sponsor_label: None,
             volume_percent: 80,
             muted: false,
             lang: crate::model::OverlayLang::Ja,
@@ -1665,6 +1679,7 @@ fn pill_geom_03_popover_heights_270_196_180_regression() {
             quality_options_rev: 0,
             loop_mode: crate::model::OverlayLoopMode::None,
             can_bookmark: false,
+            can_chat_popout: false,
             ab_loop_a: None,
             ab_loop_b: None,
         },
@@ -1787,6 +1802,8 @@ fn ovl_contrast_01_white_background_wcag_aa_and_badge_colors() {
             seek_fill_px: 0,
             hover_preview_sec: None,
             hover_x_px: None,
+            sponsor_bands: Vec::new(),
+            hover_sponsor_label: None,
             volume_percent: 100,
             muted: false,
             lang: crate::model::OverlayLang::Ja,
@@ -2017,6 +2034,8 @@ fn status_badge_narrow_live_170px_avoids_jump_to_live_overlap() {
         seek_fill_px: 0,
         hover_preview_sec: None,
         hover_x_px: None,
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 100,
         muted: false,
         lang: crate::model::OverlayLang::Ja,
@@ -2066,6 +2085,8 @@ fn status_badge_narrow_live_170px_avoids_jump_to_live_overlap() {
         seek_fill_px: 60,
         hover_preview_sec: Some(60),
         hover_x_px: Some(180),
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 100,
         muted: false,
         lang: crate::model::OverlayLang::Ja,
@@ -2277,6 +2298,7 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
                 quality_options_rev: 4,
                 loop_mode: crate::model::OverlayLoopMode::All,
                 can_bookmark: !is_live,
+                can_chat_popout: true,
                 ab_loop_a: a,
                 ab_loop_b: b,
             }
@@ -2284,7 +2306,7 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
 
     let ctrl = compute_control_bar_layout((640.0, 400.0), false, false).expect("ctrl");
 
-    // VOD SettingsRoot: 8 項目（画質・速度・字幕・音声・ループ・A-B・リンクコピー・ブックマーク）
+    // VOD SettingsRoot（can_chat_popout=true）: 9 項目（画質・速度・字幕・音声・ループ・A-B・リンクコピー・ブックマーク・チャットをポップアウト）
     let vod_data = make_data(OverlayLang::Ja, false, false, Some(12.0), None);
     let vod_ids = build_popover_item_ids(PopoverKind::SettingsRoot, &vod_data);
     assert_eq!(
@@ -2298,9 +2320,23 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
             PopoverItemId::CycleAbLoop,
             PopoverItemId::CopyLink,
             PopoverItemId::AddBookmark,
+            PopoverItemId::ChatPopout,
         ]
     );
-    // Live（can_bookmark=false）: 6 項目（A-B・ブックマーク非表示）
+    // can_chat_popout=false のときは VOD 8 項目
+    let vod_no_chat = PopoverData {
+        can_chat_popout: false,
+        ..vod_data
+    };
+    assert_eq!(
+        build_popover_item_ids(PopoverKind::SettingsRoot, &vod_no_chat).len(),
+        8
+    );
+    assert!(
+        !build_popover_item_ids(PopoverKind::SettingsRoot, &vod_no_chat)
+            .contains(&PopoverItemId::ChatPopout)
+    );
+    // Live（can_bookmark=false, can_chat_popout=true）: 7 項目
     let live_data = make_data(OverlayLang::En, true, false, None, None);
     let live_ids = build_popover_item_ids(PopoverKind::SettingsRoot, &live_data);
     assert_eq!(
@@ -2312,7 +2348,17 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
             PopoverItemId::OpenAudioDevice,
             PopoverItemId::CycleLoop,
             PopoverItemId::CopyLink,
+            PopoverItemId::ChatPopout,
         ]
+    );
+    // Live（can_bookmark=false, can_chat_popout=false）: 6 項目
+    let live_no_chat = PopoverData {
+        can_chat_popout: false,
+        ..live_data
+    };
+    assert_eq!(
+        build_popover_item_ids(PopoverKind::SettingsRoot, &live_no_chat).len(),
+        6
     );
     // quality_options が空のときは OpenQuality を非表示にし、Quality サブメニュー自体も空で返す
     let empty_q_data = PopoverData {
@@ -2324,6 +2370,20 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
             .contains(&PopoverItemId::OpenQuality)
     );
     assert!(build_popover_item_ids(PopoverKind::Quality, &empty_q_data).is_empty());
+
+    // 640x360 標準ウィンドウでは VOD 9 項目がスクロールなしで全表示されること
+    let ctrl_360 = compute_control_bar_layout((640.0, 360.0), false, false).expect("ctrl 360");
+    let vod_layout_360 = compute_popover_layout(
+        PopoverKind::SettingsRoot,
+        (640.0, 360.0),
+        &ctrl_360,
+        &vod_ids,
+        0,
+    )
+    .expect("vod layout 360");
+    assert_eq!(vod_layout_360.total_items, 9);
+    assert_eq!(vod_layout_360.visible_items, 9);
+    assert_eq!(vod_layout_360.max_scroll_offset, 0);
 
     let vod_layout = compute_popover_layout(
         PopoverKind::SettingsRoot,
@@ -2347,6 +2407,7 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
     assert!(ja_root.items[5].selected);
     assert_eq!(ja_root.items[6].label, "リンクコピー");
     assert_eq!(ja_root.items[7].label, "ブックマーク追加");
+    assert_eq!(ja_root.items[8].label, "チャットをポップアウト");
 
     let en_data = make_data(OverlayLang::En, false, false, Some(10.0), Some(25.0));
     let en_root =
@@ -2359,6 +2420,7 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
     assert_eq!(en_root.items[5].label, "A-B Loop: Clear (00:10-00:25)");
     assert_eq!(en_root.items[6].label, "Copy link");
     assert_eq!(en_root.items[7].label, "Add bookmark");
+    assert_eq!(en_root.items[8].label, "Pop out chat");
 
     // Quality サブメニュー: Back + rev 付き候補一覧
     let q_ids = build_popover_item_ids(PopoverKind::Quality, &en_data);
@@ -2379,7 +2441,7 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
     assert!(q_key.items[1].selected);
     assert_eq!(q_key.items[2].label, "Best");
     assert!(!q_key.items[2].selected);
-    // 狭高ウィンドウ (480x270) では 8 件の SettingsRoot が 5 可視行 + スクロール可能になること
+    // 狭高ウィンドウ (480x270) では 9 件の SettingsRoot が 5 可視行 + スクロール可能になること
     let ctrl_270 = compute_control_bar_layout((480.0, 270.0), false, false).expect("ctrl 270");
     let vod_narrow = compute_popover_layout(
         PopoverKind::SettingsRoot,
@@ -2389,9 +2451,9 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
         0,
     )
     .expect("vod narrow");
-    assert_eq!(vod_narrow.total_items, 8);
-    assert!(vod_narrow.visible_items < vod_narrow.total_items);
-    assert!(vod_narrow.max_scroll_offset > 0);
+    assert_eq!(vod_narrow.total_items, 9);
+    assert_eq!(vod_narrow.visible_items, 5);
+    assert_eq!(vod_narrow.max_scroll_offset, 4);
 
     // AudioDevice 階層: Back + Reload/Loading + Auto + 実デバイス
     let ad_loading = make_data(OverlayLang::En, false, true, None, None);
@@ -2454,6 +2516,8 @@ fn ovm_ui_02_control_bar_static_cache_lang_invalidation_and_popover_nav_reuse() 
         seek_fill_px: 0,
         hover_preview_sec: None,
         hover_x_px: None,
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
         volume_percent: 100,
         muted: false,
         open_popover: None,
@@ -2490,4 +2554,223 @@ fn ovm_ui_02_control_bar_static_cache_lang_invalidation_and_popover_nav_reuse() 
     };
     cache.ensure_rendered(speed_key).expect("speed submenu");
     assert_eq!(cache.static_rasterize_count(), 3);
+}
+
+/// P4-OV-01: SponsorBlock 区間帯量子化（最小幅・DPI 100%〜200%・右端非はみ出し）・
+/// ホバーラベル優先順位（時刻一致優先→視覚帯フォールバック）・Z順ピクセル検証・
+/// 200px 狭幅ツールチップ省略・静的層再ラスタライズ 0 回を検証する。
+#[test]
+fn p4_ov_01_sponsor_bands_quantize_z_order_tooltip_and_static_cache_reuse() {
+    use crate::model::{OverlayLang, OverlaySponsorSegment, PlaybackStatusBadge};
+
+    let segs = vec![
+        OverlaySponsorSegment {
+            start: 0.0,
+            end: 0.1,
+            color_rgb: 0x00D400,
+            label: "スポンサー (スキップ)".to_string(),
+        },
+        OverlaySponsorSegment {
+            start: 99.9,
+            end: 100.0,
+            color_rgb: 0x0080FF,
+            label: "アウトロ (手動)".to_string(),
+        },
+        OverlaySponsorSegment {
+            start: 20.0,
+            end: 60.0,
+            color_rgb: 0xFF00_FF00, // 上位 8bit マスク確認
+            label: "Sponsor (Skip)".to_string(),
+        },
+    ];
+    for scale in [1.0_f64, 1.25, 1.5, 2.0] {
+        let track_w = 180.7 * scale;
+        let track_w_floor = track_w.floor() as u32;
+        let indexed = quantize_sponsor_bands_with_indices(&segs, Some(100.0), track_w, scale);
+        assert_eq!(indexed.len(), 3);
+        let min_w = (2.0 * scale).round().max(2.0) as u32;
+        for (band, _) in &indexed {
+            assert!(band.width_px >= min_w);
+            assert!(band.start_px + band.width_px <= track_w_floor);
+            assert!(band.color_rgb <= 0x00FF_FFFF);
+        }
+        assert_eq!(indexed[2].0.color_rgb, 0x0000FF00);
+    }
+
+    // ホバーラベル優先順位: 正確な時刻一致が視覚帯フォールバックより優先される
+    let indexed = quantize_sponsor_bands_with_indices(&segs, Some(100.0), 100.0, 1.0);
+    assert_eq!(
+        resolve_hover_sponsor_label(&segs, &indexed, 0.05, Some(50)),
+        Some("スポンサー (スキップ)".to_string())
+    );
+    // 最小幅拡大された先頭帯（[0, 2) px）内、時刻は区間外 (1.5s) のときは視覚帯ヒットへフォールバック
+    assert_eq!(
+        resolve_hover_sponsor_label(&segs, &indexed, 1.5, Some(1)),
+        Some("スポンサー (スキップ)".to_string())
+    );
+    // 帯からも時刻からも外れたら None
+    assert_eq!(
+        resolve_hover_sponsor_label(&segs, &indexed, 10.0, Some(8)),
+        None
+    );
+    assert_eq!(
+        resolve_hover_sponsor_label(&segs, &indexed, 10.0, None),
+        None
+    );
+
+    // Z順ピクセル検証: 赤進捗バー上・白つまみ下、かつ帯変更で静的層再ラスタライズ 0 回
+    let mut cache = ControlBarOverlayCache::new();
+    let w = 640u32;
+    let h = 360u32;
+    let bar_h = control_bar_height_px(1.0, h);
+    let ctrl = compute_control_bar_layout((640.0, 360.0), false, false).expect("ctrl");
+    let track = ctrl.seek_track_rect.expect("track");
+    let base_key = ControlBarVisualKey {
+        surface_width: w,
+        surface_height: h,
+        bar_height_px: bar_h,
+        scale_milli: 1000,
+        lang: OverlayLang::Ja,
+        paused: false,
+        is_live: false,
+        position_sec: 50,
+        duration_sec: Some(100),
+        seek_fill_px: (track.width * 0.5).round() as u32,
+        hover_preview_sec: None,
+        hover_x_px: None,
+        sponsor_bands: Vec::new(),
+        hover_sponsor_label: None,
+        volume_percent: 100,
+        muted: false,
+        open_popover: None,
+        fullscreen: false,
+        hovered_widget: None,
+        pressed_widget: None,
+        seeking: false,
+        status_badge: PlaybackStatusBadge::None,
+    };
+    let plain_rgba = cache
+        .ensure_rendered(base_key.clone())
+        .expect("plain")
+        .rgba
+        .to_vec();
+    assert_eq!(cache.static_rasterize_count(), 1);
+
+    // 中央 (つまみ上) を覆う緑帯 (#00FF00) と、左側の赤進捗上を覆う青帯 (#0080FF)
+    let blue_band = ControlBarSponsorBand {
+        start_px: 10,
+        width_px: 40,
+        color_rgb: 0x0000FF,
+    };
+    let green_band = ControlBarSponsorBand {
+        start_px: base_key.seek_fill_px.saturating_sub(10),
+        width_px: 20,
+        color_rgb: 0x00FF00,
+    };
+    let band_key = ControlBarVisualKey {
+        sponsor_bands: vec![blue_band, green_band],
+        ..base_key.clone()
+    };
+    let with_bands = cache.ensure_rendered(band_key).expect("with bands");
+    let rail_center_y = (track.y - ctrl.bar_rect.y + track.height * 0.5).round() as usize;
+    let blue_x = track.x.round() as usize + 25;
+    let blue_px = &with_bands.rgba[(rail_center_y * w as usize + blue_x) * 4..][..3];
+    assert!(
+        blue_px[2] > blue_px[0],
+        "青帯が赤進捗バーの上に描画されること: {blue_px:?}"
+    );
+    let thumb_x = track.x.round() as usize + base_key.seek_fill_px as usize;
+    let thumb_px = &with_bands.rgba[(rail_center_y * w as usize + thumb_x) * 4..][..3];
+    assert!(
+        thumb_px[0] > 200 && thumb_px[1] > 200 && thumb_px[2] > 200,
+        "白つまみが緑帯の上に描画されること: {thumb_px:?}"
+    );
+    assert_eq!(
+        cache.static_rasterize_count(),
+        1,
+        "SponsorBlock 帯の追加で静的ベース層を再ラスタライズしないこと"
+    );
+
+    // 帯解除で静的層再構築なしに元画素へ完全復帰すること
+    let restored = cache.ensure_rendered(base_key).expect("restored");
+    assert_eq!(restored.rgba, plain_rgba.as_slice());
+    assert_eq!(cache.static_rasterize_count(), 1);
+
+    // 200px 狭幅（100%/150%/200% DPI）で長いツールチップラベルが左右端へはみ出さず、
+    // AboveBar バッジ領域へも侵入しないこと
+    for (w, h, scale_milli) in [
+        (200u32, 200u32, 1000u32),
+        (300, 300, 1500),
+        (400, 400, 2000),
+        (200, 200, 1500),
+        (200, 200, 2000),
+    ] {
+        let scale = f64::from(scale_milli) / 1000.0;
+        let narrow_bar_h = control_bar_height_px(scale, h);
+        let badge_h = control_bar_badge_headroom_px(scale, h, narrow_bar_h);
+        let seek_h = control_bar_headroom_px(scale, h.saturating_sub(badge_h), narrow_bar_h);
+        let head_h = badge_h + seek_h;
+        let base_narrow_key = ControlBarVisualKey {
+            surface_width: w,
+            surface_height: h,
+            bar_height_px: narrow_bar_h,
+            scale_milli,
+            lang: OverlayLang::Ja,
+            paused: false,
+            is_live: false,
+            position_sec: 30,
+            duration_sec: Some(120),
+            seek_fill_px: 30,
+            hover_preview_sec: None,
+            hover_x_px: None,
+            sponsor_bands: vec![ControlBarSponsorBand {
+                start_px: 10,
+                width_px: 30,
+                color_rgb: 0x00D400,
+            }],
+            hover_sponsor_label: None,
+            volume_percent: 100,
+            muted: false,
+            open_popover: None,
+            fullscreen: false,
+            hovered_widget: None,
+            pressed_widget: None,
+            seeking: false,
+            status_badge: PlaybackStatusBadge::Buffering,
+        };
+        let badge_only_rgba = cache
+            .ensure_rendered(base_narrow_key.clone())
+            .expect("badge only")
+            .rgba[..badge_h as usize * w as usize * 4]
+            .to_vec();
+        let narrow_key = ControlBarVisualKey {
+            hover_preview_sec: Some(83),
+            hover_x_px: Some(w.saturating_sub(10)),
+            hover_sponsor_label: Some(
+                "非常に長い SponsorBlock カテゴリ説明と動作ラベル文字列 (自動スキップ)".to_string(),
+            ),
+            hovered_widget: Some(ControlWidget::SeekTrack),
+            ..base_narrow_key
+        };
+        let narrow_rendered = cache.ensure_rendered(narrow_key).expect("narrow tooltip");
+        assert_eq!(
+            &narrow_rendered.rgba[..badge_h as usize * w as usize * 4],
+            badge_only_rgba.as_slice(),
+            "ホバーピルが AboveBar バッジ領域へ侵入しないこと (w={w}, scale={scale})"
+        );
+        // ヘッドルーム領域の左右端ピクセルにはツールチップが食い込まないこと
+        for y in 0..head_h as usize {
+            let row = y * w as usize * 4;
+            assert_eq!(
+                narrow_rendered.rgba[row + 3],
+                0,
+                "左端 x=0 非はみ出し (w={w}, scale={scale})"
+            );
+            assert_eq!(
+                narrow_rendered.rgba[row + (w as usize - 1) * 4 + 3],
+                0,
+                "右端 x=w-1 非はみ出し (w={w}, scale={scale})"
+            );
+        }
+    }
 }

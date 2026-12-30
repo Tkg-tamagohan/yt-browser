@@ -16,6 +16,7 @@ use super::super::geometry::{
     cursor_icon_for_hit, sanitize_scale, OVERLAY_AUTO_HIDE_DELAY, SEEK_DRAG_THROTTLE_INTERVAL,
 };
 use super::super::link::WindowInputEvent;
+use super::super::overlay_sync::{compute_hover_seek_preview, HoverSeekPreview};
 use super::super::PlayerWindowApp;
 use super::popover::accumulate_popover_wheel_scroll;
 
@@ -136,11 +137,13 @@ impl PlayerWindowApp {
                         let ratio = seek_ratio_at_x(track, pos_logical.0);
                         let target = (ratio * dur).clamp(0.0, dur);
                         *preview_seconds = target;
-                        let x_px = (pos_logical.0 * scale)
-                            .round()
-                            .clamp(0.0, f64::from(inner.width))
-                            as u32;
-                        self.hover_seek_preview = Some((quantize_position_sec(target), x_px));
+                        self.hover_seek_preview = Some(HoverSeekPreview::from_track_pos(
+                            track,
+                            target,
+                            pos_logical.0,
+                            scale,
+                            inner.width,
+                        ));
                         let interval_ok = last_emitted_at.is_none_or(|t| {
                             now.saturating_duration_since(t) >= SEEK_DRAG_THROTTLE_INTERVAL
                         });
@@ -229,21 +232,14 @@ impl PlayerWindowApp {
             && !snap.is_live
             && hit == HitZone::ControlBarWidget(ControlWidget::SeekTrack)
         {
-            snap.duration
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .and_then(|dur| {
-                    compute_control_bar_layout(win_size_logical, false, has_hour)
-                        .and_then(|l| l.widget_rect(ControlWidget::SeekTrack))
-                        .map(|track| {
-                            let ratio = seek_ratio_at_x(track, pos_logical.0);
-                            let sec = quantize_position_sec(ratio * dur);
-                            let x_px = (pos_logical.0 * scale)
-                                .round()
-                                .clamp(0.0, f64::from(inner.width))
-                                as u32;
-                            (sec, x_px)
-                        })
-                })
+            compute_hover_seek_preview(
+                win_size_logical,
+                has_hour,
+                snap.duration,
+                pos_logical.0,
+                scale,
+                inner.width,
+            )
         } else {
             None
         };

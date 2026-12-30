@@ -94,6 +94,7 @@ pub const POPOVER_SPEED_WIDTH_LOGICAL: f64 = 112.0;
 pub const POPOVER_SETTINGS_WIDTH_LOGICAL: f64 = 220.0;
 pub const POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL: f64 = 220.0;
 pub const POPOVER_MAX_VISIBLE_ITEMS: usize = 8;
+pub const POPOVER_SETTINGS_ROOT_MAX_VISIBLE_ITEMS: usize = 9;
 pub const POPOVER_MIN_VISIBLE_ITEMS: usize = 3;
 pub const POPOVER_SCROLLBAR_WIDTH_LOGICAL: f64 = 4.0;
 pub const POPOVER_SCROLLBAR_MARGIN_LOGICAL: f64 = 4.0;
@@ -172,6 +173,7 @@ pub enum PopoverItemId {
     CycleAbLoop,
     CopyLink,
     AddBookmark,
+    ChatPopout,
     QualityOption { rev: u64, index: u16 },
     Speed(u16),
     SubtitleNo,
@@ -806,9 +808,12 @@ pub fn compute_popover_layout_for_status_badge(
     }
 
     let total_items = item_ids.len();
-    let visible_items = total_items
-        .min(POPOVER_MAX_VISIBLE_ITEMS)
-        .min(max_rows_by_height);
+    let max_visible_items = if kind == PopoverKind::SettingsRoot {
+        POPOVER_SETTINGS_ROOT_MAX_VISIBLE_ITEMS
+    } else {
+        POPOVER_MAX_VISIBLE_ITEMS
+    };
+    let visible_items = total_items.min(max_visible_items).min(max_rows_by_height);
     if visible_items == 0 {
         return None;
     }

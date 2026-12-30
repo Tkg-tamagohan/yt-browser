@@ -106,7 +106,35 @@ pub struct OverlayQualityOption {
     pub selected: bool,
 }
 
-/// `ytb-player` 向け `set-overlay-meta` IPC コマンドの差分更新ペイロード（Issue #741 Phase 2 / 3）。
+/// `set-overlay-meta` で `ytb-player` へ渡す解決済み SponsorBlock 区間 1 件（Issue #747）。
+#[derive(Debug, Clone)]
+pub struct OverlaySponsorSegment {
+    pub start: f64,
+    pub end: f64,
+    pub color_rgb: u32,
+    pub label: String,
+}
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl PartialEq for OverlaySponsorSegment {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_f64_bits(self.start) == canonical_f64_bits(other.start)
+            && canonical_f64_bits(self.end) == canonical_f64_bits(other.end)
+            && self.color_rgb == other.color_rgb
+            && self.label == other.label
+    }
+}
+
+impl Eq for OverlaySponsorSegment {}
+
+/// `ytb-player` 向け `set-overlay-meta` IPC コマンドの差分更新ペイロード（Issue #741 Phase 2 / 3 / #747）。
 ///
 /// `None` のフィールドは送信対象から省略する。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -115,6 +143,8 @@ pub struct OverlayMetaUpdate {
     pub quality_options: Option<Vec<OverlayQualityOption>>,
     pub loop_mode: Option<String>,
     pub can_bookmark: Option<bool>,
+    pub sponsor_segments: Option<Vec<OverlaySponsorSegment>>,
+    pub can_chat_popout: Option<bool>,
 }
 
 impl OverlayMetaUpdate {
@@ -124,6 +154,8 @@ impl OverlayMetaUpdate {
             && self.quality_options.is_none()
             && self.loop_mode.is_none()
             && self.can_bookmark.is_none()
+            && self.sponsor_segments.is_none()
+            && self.can_chat_popout.is_none()
     }
 
     /// 既存スナップショットへ差分パッチを上書き反映する（`respawn` 再反映・直列化マージ用）。
@@ -140,11 +172,37 @@ impl OverlayMetaUpdate {
         if let Some(can_bookmark) = patch.can_bookmark {
             self.can_bookmark = Some(can_bookmark);
         }
+        if let Some(ref sponsor_segments) = patch.sponsor_segments {
+            self.sponsor_segments = Some(sponsor_segments.clone());
+        }
+        if let Some(can_chat_popout) = patch.can_chat_popout {
+            self.can_chat_popout = Some(can_chat_popout);
+        }
     }
 }
 
 /// `["set-overlay-meta", {...}]` IPC コマンド配列を組み立てる。
 /// 全フィールドが未指定のときは送信不要として `None` を返す。
+const MAX_OVERLAY_SPONSOR_SEGMENTS: usize = 256;
+const MAX_OVERLAY_SPONSOR_LABEL_LEN: usize = 256;
+
+fn sanitize_overlay_sponsor_label(raw_label: &str) -> Option<String> {
+    let filtered: String = raw_label.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = filtered.trim();
+    let mut bytes = 0usize;
+    let mut label = String::new();
+    for ch in trimmed.chars() {
+        let len = ch.len_utf8();
+        if bytes + len > MAX_OVERLAY_SPONSOR_LABEL_LEN {
+            break;
+        }
+        label.push(ch);
+        bytes += len;
+    }
+    let label = label.trim().to_string();
+    (!label.is_empty()).then_some(label)
+}
+
 pub(super) fn build_set_overlay_meta_command(
     update: &OverlayMetaUpdate,
 ) -> Option<Vec<serde_json::Value>> {
@@ -176,6 +234,36 @@ pub(super) fn build_set_overlay_meta_command(
     }
     if let Some(can_bookmark) = update.can_bookmark {
         payload.insert("can_bookmark".to_string(), json!(can_bookmark));
+    }
+    if let Some(ref segments) = update.sponsor_segments {
+        let serialized = segments
+            .iter()
+            .filter_map(|seg| {
+                if !seg.start.is_finite()
+                    || !seg.end.is_finite()
+                    || seg.start < 0.0
+                    || seg.end <= seg.start
+                {
+                    return None;
+                }
+                let label = sanitize_overlay_sponsor_label(&seg.label)?;
+                let start = if seg.start == 0.0 { 0.0 } else { seg.start };
+                Some(json!({
+                    "start": start,
+                    "end": seg.end,
+                    "color_rgb": seg.color_rgb & 0x00FF_FFFF,
+                    "label": label,
+                }))
+            })
+            .take(MAX_OVERLAY_SPONSOR_SEGMENTS)
+            .collect();
+        payload.insert(
+            "sponsor_segments".to_string(),
+            serde_json::Value::Array(serialized),
+        );
+    }
+    if let Some(can_chat_popout) = update.can_chat_popout {
+        payload.insert("can_chat_popout".to_string(), json!(can_chat_popout));
     }
     Some(vec![
         json!("set-overlay-meta"),

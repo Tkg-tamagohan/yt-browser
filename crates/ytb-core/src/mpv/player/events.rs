@@ -244,6 +244,7 @@ pub(super) fn parse_player_action(data: &serde_json::Value) -> Option<PlayerWind
         Some("cycle-loop") => Some(PlayerWindowAction::CycleLoop),
         Some("copy-link") => Some(PlayerWindowAction::CopyLink),
         Some("add-bookmark") => Some(PlayerWindowAction::AddBookmark),
+        Some("chat-popout") => Some(PlayerWindowAction::ChatPopout),
         _ => None,
     }
 }
