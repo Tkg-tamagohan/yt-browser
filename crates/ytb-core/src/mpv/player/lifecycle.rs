@@ -1,5 +1,7 @@
 //! `MpvPlayer` のライフサイクル管理（起動・初期監視登録・自動再起動・終了回収）。
-use super::commands::{build_set_smtc_meta_command, SmtcMetaUpdate};
+use super::commands::{
+    build_set_overlay_meta_command, build_set_smtc_meta_command, OverlayMetaUpdate, SmtcMetaUpdate,
+};
 use super::guarded_state::GuardedPlayerState;
 use super::state::{
     clone_ipc_error, ArmedQueue, FullscreenTrackState, LoadRetryState, SponsorState,
@@ -109,6 +111,18 @@ pub(super) fn respawn_smtc_meta_update(
     Some(restore)
 }
 
+/// 自動再起動（`respawn`）後に `ytb-player` へ再反映する `OverlayMetaUpdate` を構築する。
+/// 外部 `mpv` 時および一度もメタ情報を保持していない場合は `None`。
+pub(super) fn respawn_overlay_meta_update(
+    backend: PlayerBackend,
+    last_meta: &OverlayMetaUpdate,
+) -> Option<OverlayMetaUpdate> {
+    if backend != PlayerBackend::YtbPlayer || last_meta.is_empty() {
+        return None;
+    }
+    Some(last_meta.clone())
+}
+
 impl MpvPlayer {
     /// mpv を起動し、IPC ソケットに接続してプロパティ監視とファイルロードを行う。
     /// イベントポンプ（IPC イベント→状態変換）は player 内部が所有し、
@@ -188,6 +202,7 @@ impl MpvPlayer {
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
+            last_overlay_meta: Mutex::new(OverlayMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {
@@ -521,6 +536,17 @@ impl MpvPlayer {
         if let Some(cmd) = smtc_restore.as_ref().and_then(build_set_smtc_meta_command) {
             let _ = self.ipc.read().await.command(cmd).await;
         }
+        // `ytb-player` 再起動後に最新のオーバーレイメタ情報（表示言語等）を再反映する。
+        let overlay_restore = {
+            let last_meta = lock(&self.last_overlay_meta).clone();
+            respawn_overlay_meta_update(opts.backend, &last_meta)
+        };
+        if let Some(cmd) = overlay_restore
+            .as_ref()
+            .and_then(build_set_overlay_meta_command)
+        {
+            let _ = self.ipc.read().await.command(cmd).await;
+        }
         Ok(())
     }
 
@@ -683,6 +709,7 @@ impl MpvPlayer {
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
+            last_overlay_meta: Mutex::new(OverlayMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {
@@ -854,6 +881,7 @@ impl MpvPlayer {
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
+            last_overlay_meta: Mutex::new(OverlayMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {
@@ -1002,6 +1030,7 @@ impl MpvPlayer {
             ytdl_signal_tx,
             ytdl_verbose_enabled: AtomicBool::new(false),
             last_smtc_meta: Mutex::new(SmtcMetaUpdate::default()),
+            last_overlay_meta: Mutex::new(OverlayMetaUpdate::default()),
             load_gen: AtomicU64::new(0),
             respawn_op: tokio::sync::Mutex::new(()),
             state: GuardedPlayerState::new(PlayerState {

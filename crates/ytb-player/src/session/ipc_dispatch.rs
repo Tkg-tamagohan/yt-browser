@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::model::{StreamManifest, StreamSource, SubtitleStream};
+use crate::model::{OverlayLang, StreamManifest, StreamSource, SubtitleStream};
 use crate::protocol::{CommandRequest, CommandResponse};
 use crate::window::WindowSmtcPatch;
 use crate::ytdl::{redact_manifest_error_text, validate_stream_manifest_security, YtdlDiagnostic};
@@ -232,6 +232,7 @@ impl PlayerSession {
             "frame-back-step" => self.frame_step(-1, request_id),
             "jump-to-live" => self.jump_to_live(request_id),
             "set-smtc-meta" => self.handle_set_smtc_meta(&request.command, request_id),
+            "set-overlay-meta" => self.handle_set_overlay_meta(&request.command, request_id),
             "script-message" => {
                 let Some(message) = request.command.get(1).and_then(Value::as_str) else {
                     return outcome(CommandResponse::invalid_parameter(request_id));
@@ -424,6 +425,41 @@ impl PlayerSession {
         self.window_link.update_smtc_state(patch);
         outcome(CommandResponse::success(None, request_id))
     }
+
+    fn handle_set_overlay_meta(
+        &self,
+        command: &[Value],
+        request_id: Option<u64>,
+    ) -> CommandOutcome {
+        let Some(patch) = parse_set_overlay_meta(command) else {
+            return outcome(CommandResponse::invalid_parameter(request_id));
+        };
+        if let Some(lang) = patch.lang {
+            self.window_link
+                .update_overlay_snapshot_state_changed(|snap| {
+                    snap.lang = lang;
+                });
+        }
+        outcome(CommandResponse::success(None, request_id))
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct OverlayMetaPatch {
+    pub(super) lang: Option<OverlayLang>,
+}
+
+pub(super) fn parse_set_overlay_meta(command: &[Value]) -> Option<OverlayMetaPatch> {
+    if command.len() != 2 {
+        return None;
+    }
+    let payload = command.get(1)?.as_object()?;
+    let mut patch = OverlayMetaPatch::default();
+    if let Some(value) = payload.get("lang") {
+        let lang = value.as_str().and_then(OverlayLang::parse)?;
+        patch.lang = Some(lang);
+    }
+    Some(patch)
 }
 
 fn normalize_optional_smtc_text(value: &str) -> Option<String> {
@@ -566,6 +602,47 @@ mod tests {
             assert!(
                 parse_set_smtc_meta(&invalid).is_none(),
                 "invalid command should be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    /// OVM-IPC-01: `set-overlay-meta` が既知キーを厳格検証し、未知キーを無視することを検証する。
+    #[test]
+    fn ovm_ipc_01_parse_set_overlay_meta_accepts_known_ignores_unknown_and_rejects_invalid() {
+        use super::{parse_set_overlay_meta, OverlayMetaPatch};
+        use crate::model::OverlayLang;
+
+        assert_eq!(
+            parse_set_overlay_meta(&[json!("set-overlay-meta"), json!({ "lang": "ja" })]),
+            Some(OverlayMetaPatch {
+                lang: Some(OverlayLang::Ja),
+            })
+        );
+        assert_eq!(
+            parse_set_overlay_meta(&[
+                json!("set-overlay-meta"),
+                json!({ "lang": " EN ", "future_key": [1, 2, 3] })
+            ]),
+            Some(OverlayMetaPatch {
+                lang: Some(OverlayLang::En),
+            })
+        );
+        assert_eq!(
+            parse_set_overlay_meta(&[json!("set-overlay-meta"), json!({ "unknown": true })]),
+            Some(OverlayMetaPatch { lang: None })
+        );
+        for invalid in [
+            vec![json!("set-overlay-meta")],
+            vec![json!("set-overlay-meta"), json!({}), json!("extra")],
+            vec![json!("set-overlay-meta"), json!("not-object")],
+            vec![json!("set-overlay-meta"), json!({ "lang": 123 })],
+            vec![json!("set-overlay-meta"), json!({ "lang": null })],
+            vec![json!("set-overlay-meta"), json!({ "lang": "fr" })],
+            vec![json!("set-overlay-meta"), json!({ "lang": "" })],
+        ] {
+            assert!(
+                parse_set_overlay_meta(&invalid).is_none(),
+                "invalid set-overlay-meta should be rejected: {invalid:?}"
             );
         }
     }

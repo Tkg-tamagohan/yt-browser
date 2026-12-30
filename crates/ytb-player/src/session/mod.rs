@@ -201,6 +201,62 @@ impl ActiveStreamFailure {
     }
 }
 
+/// `ytb-player` 向けの音声出力デバイス列挙を 1 本に制限し、パニック・起動失敗・終了時も
+/// `audio_enum_in_flight` と `audio_devices_loading` を確実に解除する RAII ガード。
+struct AudioEnumGuard {
+    in_flight: Arc<AtomicBool>,
+    window_link: Arc<WindowPlaybackLink>,
+    completed: bool,
+}
+
+impl AudioEnumGuard {
+    fn finish_with(&mut self, devices: Vec<crate::model::OverlayAudioDevice>) {
+        if !self.window_link.is_shutdown() {
+            let in_flight = &self.in_flight;
+            let completed = &mut self.completed;
+            self.window_link
+                .update_overlay_snapshot_state_changed(|snap| {
+                    snap.audio_devices = devices;
+                    snap.audio_devices_rev = snap.audio_devices_rev.wrapping_add(1);
+                    snap.audio_devices_loaded = true;
+                    snap.audio_devices_loading = false;
+                    // 後続の別スレッドが `in_flight` を再取得した後に `Drop` が
+                    // そのフラグや `audio_devices_loading` を上書きしないよう、
+                    // `in_flight` 解放と同一ロック内で完了済みを記録する。
+                    *completed = true;
+                    in_flight.store(false, Ordering::Release);
+                });
+        } else {
+            self.completed = true;
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for AudioEnumGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if !self.window_link.is_shutdown() {
+            let in_flight = &self.in_flight;
+            let completed = &mut self.completed;
+            self.window_link
+                .update_overlay_snapshot_state_changed(|snap| {
+                    snap.audio_devices_loading = false;
+                    // finish_with と同様、後続スレッドが in_flight を再取得して
+                    // audio_devices_loading=true を設定した後に false で上書きしないよう、
+                    // 同一スナップショットロック内で in_flight を解放する。
+                    *completed = true;
+                    in_flight.store(false, Ordering::Release);
+                });
+        } else {
+            self.completed = true;
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// 再生状態、observer 登録、非同期 loadfile を束ねる最小セッション。
 pub struct PlayerSession {
     core: Mutex<SessionCore>,
@@ -214,6 +270,7 @@ pub struct PlayerSession {
     screenshot_operation: Mutex<()>,
     offscreen_renderer: Mutex<Option<GpuYuvRenderer>>,
     input_worker_started: AtomicBool,
+    audio_enum_in_flight: Arc<AtomicBool>,
     state_notify: Arc<Notify>,
     next_client_id: AtomicU64,
     ytdl_options: YtdlOptions,
@@ -324,6 +381,7 @@ impl PlayerSession {
             screenshot_operation: Mutex::new(()),
             offscreen_renderer: Mutex::new(None),
             input_worker_started: AtomicBool::new(false),
+            audio_enum_in_flight: Arc::new(AtomicBool::new(false)),
             state_notify,
             next_client_id: AtomicU64::new(1),
             ytdl_options,
@@ -356,6 +414,9 @@ impl PlayerSession {
         let speed = core.speed;
         let is_live = core.is_live;
         let sid = core.sid;
+        let audio_device = core.audio_device.clone();
+        let ab_loop_a = core.ab_loop_a;
+        let ab_loop_b = core.ab_loop_b;
         self.window_link.update_overlay_snapshot(|snap| {
             snap.pause = pause;
             snap.duration = duration;
@@ -365,6 +426,9 @@ impl PlayerSession {
             snap.is_live = is_live;
             snap.sid = sid;
             snap.sub_tracks = tracks;
+            snap.audio_device = audio_device;
+            snap.ab_loop_a = ab_loop_a;
+            snap.ab_loop_b = ab_loop_b;
         });
     }
 
@@ -767,8 +831,140 @@ impl PlayerSession {
                     let outcome = self.set_property("sid", properties::sid_json(sid), None);
                     self.emit_events(outcome.events);
                 }
+                crate::window::WindowInputEvent::RefreshAudioDevices => {
+                    self.spawn_audio_device_enumeration();
+                }
+                crate::window::WindowInputEvent::SelectAudioDeviceAuto => {
+                    let outcome =
+                        self.set_property("audio-device", serde_json::json!("auto"), None);
+                    self.emit_events(outcome.events);
+                }
+                crate::window::WindowInputEvent::SelectAudioDevice { rev, index } => {
+                    let target_name = {
+                        let snap = self.window_link.overlay_snapshot();
+                        if snap.audio_devices_rev != rev {
+                            None
+                        } else {
+                            snap.audio_devices
+                                .get(index as usize)
+                                .map(|dev| dev.name.clone())
+                        }
+                    };
+                    if let Some(name) = target_name {
+                        let outcome =
+                            self.set_property("audio-device", serde_json::json!(name), None);
+                        self.emit_events(outcome.events);
+                    }
+                }
+                crate::window::WindowInputEvent::CycleAbLoop => {
+                    self.cycle_ab_loop_from_window_input();
+                }
             }
         }
+    }
+
+    fn spawn_audio_device_enumeration(&self) {
+        if self.window_link.is_shutdown() {
+            return;
+        }
+        if self
+            .audio_enum_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = AudioEnumGuard {
+            in_flight: Arc::clone(&self.audio_enum_in_flight),
+            window_link: Arc::clone(&self.window_link),
+            completed: false,
+        };
+        // CAS 成功直後に停止フラグを再確認し、停止競合時の loading 更新と後発スレッド起動を防ぐ。
+        // 早期 return 時は guard の Drop が in_flight のみを解除する。
+        if self.window_link.is_shutdown() {
+            return;
+        }
+        self.window_link
+            .update_overlay_snapshot_state_changed(|snap| {
+                snap.audio_devices_loading = true;
+            });
+        let sink = Arc::clone(&self.sink);
+        if let Err(error) = std::thread::Builder::new()
+            .name("ytb-audio-enum".to_string())
+            .spawn(move || {
+                // 正常完了・パニック巻き戻しのいずれでも所有資源（sink）が
+                // 通知ガード（guard）より先に解放される順序を保証する。
+                let mut guard = guard;
+                let sink = sink;
+                let devices = sink
+                    .list_output_devices()
+                    .into_iter()
+                    .map(|(name, description)| crate::model::OverlayAudioDevice {
+                        name,
+                        description,
+                    })
+                    .collect();
+                drop(sink);
+                guard.finish_with(devices);
+            })
+        {
+            tracing::warn!(%error, "音声出力デバイス列挙スレッド起動に失敗");
+        }
+    }
+
+    fn cycle_ab_loop_from_window_input(&self) {
+        let mut core = crate::sync::lock_or_recover(&self.core);
+        if core.is_live || (core.playback.is_none() && core.video.is_none()) {
+            return;
+        }
+        let raw_pos = core
+            .playback
+            .as_ref()
+            .map(|playback| playback.position_seconds())
+            .unwrap_or_else(|| fallback_position(&core));
+        if !raw_pos.is_finite() {
+            return;
+        }
+        let pos = clamp_media_position(raw_pos.max(0.0), core.duration);
+        let updated = match (core.ab_loop_a, core.ab_loop_b) {
+            (None, _) => {
+                core.ab_loop_a = Some(pos);
+                core.ab_loop_b = None;
+                true
+            }
+            (Some(a), None) => {
+                if (pos - a).abs() < 1e-3 {
+                    false
+                } else if pos > a {
+                    core.ab_loop_b = Some(pos);
+                    true
+                } else {
+                    core.ab_loop_a = Some(pos);
+                    core.ab_loop_b = Some(a);
+                    true
+                }
+            }
+            (Some(_), Some(_)) => {
+                core.ab_loop_a = None;
+                core.ab_loop_b = None;
+                true
+            }
+        };
+        if !updated {
+            return;
+        }
+        self.sync_window_overlay_snapshot_locked(&core);
+        let next_a = core.ab_loop_a;
+        let next_b = core.ab_loop_b;
+        drop(core);
+        self.notify_state_change();
+        let ab_json = |v: Option<f64>| match v {
+            Some(sec) => serde_json::json!(sec),
+            None => serde_json::Value::String("no".to_string()),
+        };
+        let mut events = self.observer_events(ObservableProperty::AbLoopA, ab_json(next_a));
+        events.extend(self.observer_events(ObservableProperty::AbLoopB, ab_json(next_b)));
+        self.emit_events(events);
     }
 
     pub(crate) fn notify_state_change(&self) {

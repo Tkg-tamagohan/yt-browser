@@ -105,4 +105,8 @@ impl AudioSink for DeferredAudioSink {
             sink.release_idle_stream();
         }
     }
+
+    fn list_output_devices(&self) -> Vec<(String, String)> {
+        self.inner().list_output_devices()
+    }
 }

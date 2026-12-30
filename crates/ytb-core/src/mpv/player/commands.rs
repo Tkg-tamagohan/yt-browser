@@ -98,6 +98,47 @@ pub(super) fn build_set_smtc_meta_command(
     ])
 }
 
+/// `ytb-player` 向け `set-overlay-meta` IPC コマンドの差分更新ペイロード（Issue #741 Phase 2）。
+///
+/// `None` のフィールドは送信対象から省略する。Phase 3 で画質候補・ループ状態・
+/// ブックマーク可否を同一構造体へ拡張する。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverlayMetaUpdate {
+    pub lang: Option<String>,
+}
+
+impl OverlayMetaUpdate {
+    /// 全フィールドが未指定なら `true` を返す。
+    pub fn is_empty(&self) -> bool {
+        self.lang.is_none()
+    }
+
+    /// 既存スナップショットへ差分パッチを上書き反映する（`respawn` 再反映用）。
+    pub(super) fn merge_from(&mut self, patch: &Self) {
+        if let Some(ref lang) = patch.lang {
+            self.lang = Some(lang.clone());
+        }
+    }
+}
+
+/// `["set-overlay-meta", {...}]` IPC コマンド配列を組み立てる。
+/// 全フィールドが未指定のときは送信不要として `None` を返す。
+pub(super) fn build_set_overlay_meta_command(
+    update: &OverlayMetaUpdate,
+) -> Option<Vec<serde_json::Value>> {
+    if update.is_empty() {
+        return None;
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(ref lang) = update.lang {
+        payload.insert("lang".to_string(), json!(lang));
+    }
+    Some(vec![
+        json!("set-overlay-meta"),
+        serde_json::Value::Object(payload),
+    ])
+}
+
 impl MpvPlayer {
     /// `ytb-player` / 外部 `mpv` 双方で共通の `set_property` IPC を送信する。
     async fn set_property_ipc(
@@ -477,6 +518,23 @@ impl MpvPlayer {
             lock(&self.spawn_opts).smtc_enabled = enabled;
         }
         let Some(cmd) = build_set_smtc_meta_command(update) else {
+            return Ok(());
+        };
+        self.ipc.read().await.command(cmd).await?;
+        Ok(())
+    }
+
+    /// 同梱 `ytb-player` へ `set-overlay-meta` IPC を送信する（外部 `mpv` 時は no-op）。
+    /// `respawn` 時に最新状態を再反映できるよう、IPC 送信前に内部スナップショットを更新する。
+    pub(crate) async fn set_overlay_meta(
+        &self,
+        update: &OverlayMetaUpdate,
+    ) -> Result<(), MpvError> {
+        if self.backend != PlayerBackend::YtbPlayer {
+            return Ok(());
+        }
+        lock(&self.last_overlay_meta).merge_from(update);
+        let Some(cmd) = build_set_overlay_meta_command(update) else {
             return Ok(());
         };
         self.ipc.read().await.command(cmd).await?;

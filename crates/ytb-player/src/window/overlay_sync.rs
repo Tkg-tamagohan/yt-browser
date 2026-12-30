@@ -1,16 +1,19 @@
 use std::time::Instant;
 
-use crate::model::{PlaybackStatusBadge, SidSelection};
+use winit::window::CursorIcon;
+
+use crate::model::PlaybackStatusBadge;
 use crate::overlay::{
     build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
     compute_popover_layout_for_status_badge, control_bar_height_px, effective_overlay_scale,
     hit_test_window_with_context, is_pos_in_window, quantize_duration_sec, quantize_position_sec,
     quantize_scale_milli, quantize_seek_fill_px, quantize_speed_centi, quantize_volume_percent,
     seek_ratio_at_x, title_bar_height_px, ControlBarVisualKey, ControlWidget, HitTestContext,
-    HitZone, OverlayFrameVisualKeys, PopoverItemId, PopoverKind, TitleBarButton, TitleBarVisualKey,
+    HitZone, OverlayFrameVisualKeys, PopoverData, PopoverItemId, PopoverKind, TitleBarButton,
+    TitleBarVisualKey,
 };
 
-use super::geometry::{sanitize_scale, OVERLAY_AUTO_HIDE_DELAY};
+use super::geometry::{cursor_icon_for_hit, sanitize_scale, OVERLAY_AUTO_HIDE_DELAY};
 use super::input::ActiveControlDrag;
 use super::link::{WindowControlFlags, WindowOverlaySnapshot};
 use super::should_hide_os_cursor;
@@ -138,7 +141,7 @@ impl super::PlayerWindowApp {
 
     /// ウィンドウ幅高の変化やトラック更新後にポップオーバーの維持可否を検証する。
     /// アンカーボタン非表示または最小表示高さ（3 行）未満になったときは自動閉鎖し、
-    /// 閉鎖後の自動非表示タイマーを再評価する。
+    /// 維持時・閉鎖時ともホバー状態・自動非表示タイマー・OS カーソル形状を再評価する。
     pub(super) fn validate_open_popover_for_size(
         &mut self,
         win_size_logical: (f64, f64),
@@ -158,8 +161,14 @@ impl super::PlayerWindowApp {
             }
             None => {
                 self.close_popover();
-                self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
             }
+        }
+        let hit = self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
+        if let Some(window) = self.window.as_ref() {
+            window.set_cursor(match hit {
+                Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                _ => CursorIcon::Default,
+            });
         }
     }
 
@@ -428,6 +437,7 @@ impl super::PlayerWindowApp {
                 surface_height,
                 bar_height_px: bottom_height_px,
                 scale_milli,
+                lang: snap.lang,
                 paused: snap.pause,
                 is_live: snap.is_live,
                 position_sec,
@@ -437,8 +447,6 @@ impl super::PlayerWindowApp {
                 hover_x_px,
                 volume_percent: quantize_volume_percent(snap.volume),
                 muted: snap.mute,
-                speed_centi: quantize_speed_centi(snap.speed),
-                subtitle_active: snap.sid != SidSelection::No,
                 open_popover: self.open_popover,
                 fullscreen: flags.fullscreen,
                 hovered_widget: self.hovered_control,
@@ -456,7 +464,20 @@ impl super::PlayerWindowApp {
         let popover = if self.overlay_visible {
             self.open_popover.and_then(|kind| {
                 let ctrl = control_layout.as_ref()?;
-                let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
+                let data = PopoverData {
+                    lang: snap.lang,
+                    is_live: snap.is_live,
+                    speed_centi: quantize_speed_centi(snap.speed),
+                    sid: snap.sid,
+                    sub_tracks: &snap.sub_tracks,
+                    audio_device: &snap.audio_device,
+                    audio_devices: &snap.audio_devices,
+                    audio_devices_rev: snap.audio_devices_rev,
+                    audio_devices_loading: snap.audio_devices_loading,
+                    ab_loop_a: snap.ab_loop_a,
+                    ab_loop_b: snap.ab_loop_b,
+                };
+                let item_ids = build_popover_item_ids(kind, &data);
                 let layout = compute_popover_layout_for_status_badge(
                     kind,
                     (logical_w, logical_h),
@@ -470,9 +491,7 @@ impl super::PlayerWindowApp {
                     surface_width,
                     surface_height,
                     scale,
-                    quantize_speed_centi(snap.speed),
-                    snap.sid,
-                    &snap.sub_tracks,
+                    &data,
                     self.hovered_popover_item,
                     self.pressed_popover_item,
                 )

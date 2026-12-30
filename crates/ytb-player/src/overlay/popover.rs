@@ -1,57 +1,113 @@
-//! 再生速度・字幕トラック選択ポップオーバーの視覚キー構築、RGBA8 ラスタライズ、および差分キャッシュ。
+//! 単一 `Popover` 階層メニュー（設定ルート・再生速度・字幕・音声出力先）の
+//! 視覚キー構築、RGBA8 ラスタライズ、および差分キャッシュ。
 
 use fontdue::Font;
 
-use crate::model::{OverlaySubTrack, SidSelection};
+use crate::model::{OverlayAudioDevice, OverlayLang, OverlaySubTrack, SidSelection};
 use crate::subtitle::shared_system_font_for_overlay;
 
-use super::control_bar::{format_speed_label, quantize_speed_centi};
+use super::control_bar::{format_speed_label, format_timestamp_seconds, quantize_speed_centi};
 use super::layout::{
     effective_overlay_scale, quantize_scale_milli, PopoverItemId, PopoverKind, PopoverLayout,
     POPOVER_PADDING_Y_LOGICAL, POPOVER_ROW_HEIGHT_LOGICAL, POPOVER_SCROLLBAR_MARGIN_LOGICAL,
     POPOVER_SCROLLBAR_TEXT_GAP_LOGICAL, POPOVER_SCROLLBAR_WIDTH_LOGICAL,
 };
 use super::raster::{
-    draw_checkmark_icon, draw_rounded_rect_sdf, draw_text_in_box, truncate_title_with_ellipsis,
-    TextAlign,
+    draw_checkmark_icon, draw_chevron_icon, draw_rounded_rect_sdf, draw_text_in_box,
+    truncate_title_with_ellipsis, TextAlign,
 };
 use super::RenderedOverlay;
 
 /// 再生速度ポップオーバーのプリセット一覧（`ytb-gpui` の速度一覧と一致）。
 pub const SPEED_PRESETS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
-/// 字幕トラックの表示ラベルを生成する（自動生成字幕は `(自動)` を付与して区別する）。
-pub fn format_subtitle_track_label(track: &OverlaySubTrack) -> String {
-    let lang = track.language.trim();
-    if lang.is_empty() {
+/// `overlay` 層から `window::WindowOverlaySnapshot` を逆参照せずにメニュー構築するための借用ビュー。
+#[derive(Debug, Clone, Copy)]
+pub struct PopoverData<'a> {
+    pub lang: OverlayLang,
+    pub is_live: bool,
+    pub speed_centi: u16,
+    pub sid: SidSelection,
+    pub sub_tracks: &'a [OverlaySubTrack],
+    pub audio_device: &'a str,
+    pub audio_devices: &'a [OverlayAudioDevice],
+    pub audio_devices_rev: u64,
+    pub audio_devices_loading: bool,
+    pub ab_loop_a: Option<f64>,
+    pub ab_loop_b: Option<f64>,
+}
+
+/// 字幕トラックの表示ラベルを表示言語に応じて生成する。
+pub fn format_subtitle_track_label_for_lang(track: &OverlaySubTrack, lang: OverlayLang) -> String {
+    let raw_lang = track.language.trim();
+    let auto_suffix = match lang {
+        OverlayLang::Ja => " (自動)",
+        OverlayLang::En => " (Auto)",
+    };
+    if raw_lang.is_empty() {
+        let base = match lang {
+            OverlayLang::Ja => format!("トラック {}", track.id),
+            OverlayLang::En => format!("Track {}", track.id),
+        };
         if track.automatic {
-            format!("トラック {} (自動)", track.id)
+            format!("{base}{auto_suffix}")
         } else {
-            format!("トラック {}", track.id)
+            base
         }
     } else if track.automatic {
-        format!("{lang} (自動)")
+        format!("{raw_lang}{auto_suffix}")
     } else {
-        lang.to_string()
+        raw_lang.to_string()
     }
 }
 
-/// ポップオーバー種別と字幕トラック一覧から全アイテム ID 一覧を構築する。
-pub fn build_popover_item_ids(
-    kind: PopoverKind,
-    sub_tracks: &[OverlaySubTrack],
-) -> Vec<PopoverItemId> {
+/// 字幕トラックの表示ラベルを生成する（既定は日本語表記）。
+pub fn format_subtitle_track_label(track: &OverlaySubTrack) -> String {
+    format_subtitle_track_label_for_lang(track, OverlayLang::Ja)
+}
+
+/// ポップオーバー種別と現在の再生メタ情報から全アイテム ID 一覧を構築する。
+pub fn build_popover_item_ids(kind: PopoverKind, data: &PopoverData<'_>) -> Vec<PopoverItemId> {
     match kind {
-        PopoverKind::Speed => SPEED_PRESETS
-            .iter()
-            .map(|&s| PopoverItemId::Speed(quantize_speed_centi(s)))
-            .collect(),
+        PopoverKind::SettingsRoot => {
+            let mut ids = Vec::with_capacity(if data.is_live { 3 } else { 4 });
+            ids.push(PopoverItemId::OpenSpeed);
+            ids.push(PopoverItemId::OpenSubtitle);
+            ids.push(PopoverItemId::OpenAudioDevice);
+            if !data.is_live {
+                ids.push(PopoverItemId::CycleAbLoop);
+            }
+            ids
+        }
+        PopoverKind::Speed => {
+            let mut ids = Vec::with_capacity(SPEED_PRESETS.len() + 1);
+            ids.push(PopoverItemId::BackToSettings);
+            for &s in SPEED_PRESETS {
+                ids.push(PopoverItemId::Speed(quantize_speed_centi(s)));
+            }
+            ids
+        }
         PopoverKind::Subtitle => {
-            let mut ids = Vec::with_capacity(sub_tracks.len() + 2);
+            let mut ids = Vec::with_capacity(data.sub_tracks.len() + 3);
+            ids.push(PopoverItemId::BackToSettings);
             ids.push(PopoverItemId::SubtitleNo);
             ids.push(PopoverItemId::SubtitleAuto);
-            for track in sub_tracks {
+            for track in data.sub_tracks {
                 ids.push(PopoverItemId::SubtitleTrack(track.id));
+            }
+            ids
+        }
+        PopoverKind::AudioDevice => {
+            let dev_count = data.audio_devices.len().min(u16::MAX as usize);
+            let mut ids = Vec::with_capacity(dev_count + 3);
+            ids.push(PopoverItemId::BackToSettings);
+            ids.push(PopoverItemId::AudioDeviceRefresh);
+            ids.push(PopoverItemId::AudioDeviceAuto);
+            for idx in 0..dev_count {
+                ids.push(PopoverItemId::AudioDevice {
+                    rev: data.audio_devices_rev,
+                    index: idx as u16,
+                });
             }
             ids
         }
@@ -76,6 +132,57 @@ pub fn selected_popover_item(
             SidSelection::Auto => PopoverItemId::SubtitleAuto,
             SidSelection::Track(id) => PopoverItemId::SubtitleTrack(id),
         }),
+        PopoverKind::SettingsRoot | PopoverKind::AudioDevice => None,
+    }
+}
+
+fn subtitle_summary_label(data: &PopoverData<'_>) -> String {
+    match data.sid {
+        SidSelection::No => match data.lang {
+            OverlayLang::Ja => "なし".to_string(),
+            OverlayLang::En => "Off".to_string(),
+        },
+        SidSelection::Auto => match data.lang {
+            OverlayLang::Ja => "自動".to_string(),
+            OverlayLang::En => "Auto".to_string(),
+        },
+        SidSelection::Track(id) => data
+            .sub_tracks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| format_subtitle_track_label_for_lang(t, data.lang))
+            .unwrap_or_else(|| match data.lang {
+                OverlayLang::Ja => format!("トラック {id}"),
+                OverlayLang::En => format!("Track {id}"),
+            }),
+    }
+}
+
+fn format_ab_loop_label(
+    lang: OverlayLang,
+    ab_loop_a: Option<f64>,
+    ab_loop_b: Option<f64>,
+) -> String {
+    match (ab_loop_a, ab_loop_b) {
+        (None, _) => match lang {
+            OverlayLang::Ja => "A-B リピート: A 点を設定".to_string(),
+            OverlayLang::En => "A-B Loop: Set A".to_string(),
+        },
+        (Some(a), None) => {
+            let ts = format_timestamp_seconds(a.max(0.0).floor() as u64);
+            match lang {
+                OverlayLang::Ja => format!("A-B リピート: B 点を設定 ({ts})"),
+                OverlayLang::En => format!("A-B Loop: Set B ({ts})"),
+            }
+        }
+        (Some(a), Some(b)) => {
+            let ts_a = format_timestamp_seconds(a.max(0.0).floor() as u64);
+            let ts_b = format_timestamp_seconds(b.max(0.0).floor() as u64);
+            match lang {
+                OverlayLang::Ja => format!("A-B リピート: 解除 ({ts_a}-{ts_b})"),
+                OverlayLang::En => format!("A-B Loop: Clear ({ts_a}-{ts_b})"),
+            }
+        }
     }
 }
 
@@ -85,6 +192,8 @@ pub struct PopoverVisibleItem {
     pub id: PopoverItemId,
     pub label: String,
     pub selected: bool,
+    pub leading_back: bool,
+    pub trailing_chevron: bool,
 }
 
 /// ポップオーバー描画内容の一意キー（可視行のみを保持して比較コストを有界化する）。
@@ -110,9 +219,7 @@ pub fn build_popover_visual_key(
     surface_width: u32,
     surface_height: u32,
     scale: f64,
-    speed_centi: u16,
-    sid: SidSelection,
-    sub_tracks: &[OverlaySubTrack],
+    data: &PopoverData<'_>,
     hovered_item: Option<PopoverItemId>,
     pressed_item: Option<PopoverItemId>,
 ) -> Option<PopoverVisualKey> {
@@ -135,23 +242,115 @@ pub fn build_popover_visual_key(
         return None;
     }
 
-    let selected = selected_popover_item(layout.kind, speed_centi, sid);
+    let selected = selected_popover_item(layout.kind, data.speed_centi, data.sid);
     let mut visible_items = Vec::with_capacity(layout.items.len());
     for item in &layout.items {
-        let label = match item.id {
-            PopoverItemId::Speed(centi) => format_speed_label(centi),
-            PopoverItemId::SubtitleNo => "なし".to_string(),
-            PopoverItemId::SubtitleAuto => "自動".to_string(),
-            PopoverItemId::SubtitleTrack(id) => sub_tracks
-                .iter()
-                .find(|t| t.id == id)
-                .map(format_subtitle_track_label)
-                .unwrap_or_else(|| format!("トラック {id}")),
+        let (label, item_selected, leading_back, trailing_chevron) = match item.id {
+            PopoverItemId::BackToSettings => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "戻る",
+                    OverlayLang::En => "Back",
+                };
+                (text.to_string(), false, true, false)
+            }
+            PopoverItemId::OpenSpeed => {
+                let speed = format_speed_label(data.speed_centi);
+                let text = match data.lang {
+                    OverlayLang::Ja => format!("再生速度 ({speed})"),
+                    OverlayLang::En => format!("Speed ({speed})"),
+                };
+                (text, false, false, true)
+            }
+            PopoverItemId::OpenSubtitle => {
+                let summary = subtitle_summary_label(data);
+                let text = match data.lang {
+                    OverlayLang::Ja => format!("字幕 ({summary})"),
+                    OverlayLang::En => format!("Subtitles ({summary})"),
+                };
+                (text, false, false, true)
+            }
+            PopoverItemId::OpenAudioDevice => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "音声出力先",
+                    OverlayLang::En => "Audio output",
+                };
+                (text.to_string(), false, false, true)
+            }
+            PopoverItemId::CycleAbLoop => (
+                format_ab_loop_label(data.lang, data.ab_loop_a, data.ab_loop_b),
+                data.ab_loop_a.is_some(),
+                false,
+                false,
+            ),
+            PopoverItemId::Speed(centi) => (
+                format_speed_label(centi),
+                selected == Some(item.id),
+                false,
+                false,
+            ),
+            PopoverItemId::SubtitleNo => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "なし",
+                    OverlayLang::En => "Off",
+                };
+                (text.to_string(), selected == Some(item.id), false, false)
+            }
+            PopoverItemId::SubtitleAuto => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "自動",
+                    OverlayLang::En => "Auto",
+                };
+                (text.to_string(), selected == Some(item.id), false, false)
+            }
+            PopoverItemId::SubtitleTrack(id) => {
+                let text = data
+                    .sub_tracks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| format_subtitle_track_label_for_lang(t, data.lang))
+                    .unwrap_or_else(|| match data.lang {
+                        OverlayLang::Ja => format!("トラック {id}"),
+                        OverlayLang::En => format!("Track {id}"),
+                    });
+                (text, selected == Some(item.id), false, false)
+            }
+            PopoverItemId::AudioDeviceRefresh => {
+                let text = match (data.lang, data.audio_devices_loading) {
+                    (OverlayLang::Ja, true) => "読み込み中...",
+                    (OverlayLang::Ja, false) => "再読み込み",
+                    (OverlayLang::En, true) => "Loading...",
+                    (OverlayLang::En, false) => "Reload",
+                };
+                (text.to_string(), false, false, false)
+            }
+            PopoverItemId::AudioDeviceAuto => {
+                let text = match data.lang {
+                    OverlayLang::Ja => "自動 (既定)",
+                    OverlayLang::En => "Auto (default)",
+                };
+                let is_sel = data.audio_device.is_empty() || data.audio_device == "auto";
+                (text.to_string(), is_sel, false, false)
+            }
+            PopoverItemId::AudioDevice { index, .. } => {
+                let dev = data.audio_devices.get(index as usize);
+                let text = match dev {
+                    Some(d) if !d.description.trim().is_empty() => d.description.clone(),
+                    Some(d) => d.name.clone(),
+                    None => match data.lang {
+                        OverlayLang::Ja => "不明なデバイス".to_string(),
+                        OverlayLang::En => "Unknown device".to_string(),
+                    },
+                };
+                let is_sel = dev.is_some_and(|d| d.name == data.audio_device);
+                (text, is_sel, false, false)
+            }
         };
         visible_items.push(PopoverVisibleItem {
             id: item.id,
             label,
-            selected: selected == Some(item.id),
+            selected: item_selected,
+            leading_back,
+            trailing_chevron,
         });
     }
 
@@ -378,7 +577,22 @@ fn rasterize_popover(buf: &mut [u8], key: &PopoverVisualKey, font: Option<&Font>
             );
         }
 
-        if item.selected {
+        if item.leading_back {
+            draw_chevron_icon(
+                buf,
+                w,
+                h,
+                row_x + 11.0 * s,
+                row_y + row_h * 0.5,
+                s,
+                true,
+                if hovered || pressed {
+                    [1.0, 1.0, 1.0, 0.98]
+                } else {
+                    [228.0 / 255.0, 228.0 / 255.0, 236.0 / 255.0, 0.92]
+                },
+            );
+        } else if item.selected {
             draw_checkmark_icon(
                 buf,
                 w,
@@ -390,9 +604,27 @@ fn rasterize_popover(buf: &mut [u8], key: &PopoverVisualKey, font: Option<&Font>
             );
         }
 
+        let chevron_reserve = if item.trailing_chevron { 16.0 * s } else { 0.0 };
+        if item.trailing_chevron {
+            draw_chevron_icon(
+                buf,
+                w,
+                h,
+                content_right - 9.0 * s,
+                row_y + row_h * 0.5,
+                s,
+                false,
+                if hovered || pressed {
+                    [1.0, 1.0, 1.0, 0.98]
+                } else {
+                    [200.0 / 255.0, 200.0 / 255.0, 212.0 / 255.0, 0.85]
+                },
+            );
+        }
+
         if let Some(font) = font {
             let text_x = row_x + 22.0 * s;
-            let text_w = (content_right - text_x - 6.0 * s).max(0.0);
+            let text_w = (content_right - chevron_reserve - text_x - 6.0 * s).max(0.0);
             if text_w > 0.0 {
                 let display = truncate_title_with_ellipsis(font, &item.label, font_size, text_w);
                 let text_color = if item.selected || hovered || pressed {

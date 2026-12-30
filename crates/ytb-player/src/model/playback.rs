@@ -10,6 +10,32 @@ pub enum SidSelection {
     Track(u64),
 }
 
+/// 窓オーバーレイ UI の表示言語。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OverlayLang {
+    #[default]
+    Ja,
+    En,
+}
+
+impl OverlayLang {
+    /// IPC で受け取る言語コードを厳格に解釈する（未知値・不正値は `None`）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ja" => Some(Self::Ja),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+}
+
+/// 窓オーバーレイ描画用の軽量音声出力デバイス情報。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OverlayAudioDevice {
+    pub name: String,
+    pub description: String,
+}
+
 /// 窓オーバーレイ描画用の軽量字幕トラック情報。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OverlaySubTrack {

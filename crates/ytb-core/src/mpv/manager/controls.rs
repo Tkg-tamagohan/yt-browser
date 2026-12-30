@@ -1,6 +1,8 @@
 //! 稼働中プレイヤーへの操作委譲・状態購読・先読み再評価・SMTC 更新。
 
-use super::super::player::{screenshot_file_name, FrameDropSnapshot, MpvPlayer, SmtcMetaUpdate};
+use super::super::player::{
+    screenshot_file_name, FrameDropSnapshot, MpvPlayer, OverlayMetaUpdate, SmtcMetaUpdate,
+};
 use super::super::prefetch::PrefetchStatus;
 use super::super::MpvError;
 use super::PlayerManager;
@@ -160,6 +162,21 @@ impl PlayerManager {
         }
         .ok_or(MpvError::NoSuchInstance(instance_id))?;
         player.set_smtc_meta(&update).await
+    }
+
+    /// 指定インスタンスの同梱 `ytb-player` へ `set-overlay-meta` を送信する（Issue #741 Phase 2）。
+    /// 外部 `mpv` バックエンドでは何もせず `Ok(())` を返す。
+    pub async fn set_overlay_meta(
+        &self,
+        instance_id: u32,
+        update: OverlayMetaUpdate,
+    ) -> Result<(), MpvError> {
+        let player = {
+            let players = lock(&self.players);
+            players.get(&instance_id).map(|e| e.player.clone())
+        }
+        .ok_or(MpvError::NoSuchInstance(instance_id))?;
+        player.set_overlay_meta(&update).await
     }
 
     /// `player.smtc` 設定の変更を稼働中の全 `ytb-player` インスタンスへ即時反映する（Issue #514）。

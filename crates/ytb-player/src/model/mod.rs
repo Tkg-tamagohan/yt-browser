@@ -31,6 +31,7 @@ pub use media::{
 };
 pub use playback::{
     due_frame_tolerance, select_due_frame, select_forward_step_frame, AvSyncLogRateLimiter,
-    DueFrameSelection, FrameCache, OverlaySubTrack, PlaybackControl, SidSelection,
-    VideoLagLogEvent, VideoLagLogTracker, AV_SYNC_LOG_INTERVAL, VIDEO_LAG_LOG_THRESHOLD_SECONDS,
+    DueFrameSelection, FrameCache, OverlayAudioDevice, OverlayLang, OverlaySubTrack,
+    PlaybackControl, SidSelection, VideoLagLogEvent, VideoLagLogTracker, AV_SYNC_LOG_INTERVAL,
+    VIDEO_LAG_LOG_THRESHOLD_SECONDS,
 };

@@ -644,6 +644,7 @@ impl ShellView {
             ab_store: AbStore::new(),
             ab_in_flight: HashSet::new(),
             smtc_sync: crate::logic::smtc::SmtcMetaSyncCache::new(),
+            overlay_meta_sync: crate::logic::overlay_meta::OverlayMetaSyncCache::new(),
             player_switch_in_flight: HashSet::new(),
             bookmarks: Vec::new(),
             bookmarks_req: 0,
@@ -854,10 +855,12 @@ impl ShellView {
         // 遅延で PlayerEnded / PlayerClosed / PlayerRestarted が欠落し得るため、
         // 生存インスタンスの再送と終了済みエントリの破棄を兼ねて同期前に全消去する。
         self.smtc_sync.clear();
+        self.overlay_meta_sync.clear();
         self.apply_queue_effects(q_fx, cx);
         for state in live {
             let _ = self.upsert_player_state(state, cx);
         }
+        self.sync_overlay_meta_for_active_cards(None, cx);
         self.refresh_resume_hint_now(cx);
         self.refresh_live_waits(cx);
         self.refresh_bookmarks(cx);

@@ -1178,7 +1178,7 @@ fn p2_win_001_popover_auto_hide_suppression_rearm_and_wait_recovery() {
     app.last_cursor_logical = Some((320.0, 180.0)); // VideoCanvas
 
     // 1) ポップオーバー展開中は自動非表示タイマーを抑止し ControlFlow::Wait を維持する
-    app.toggle_popover(PopoverKind::Speed, size);
+    app.navigate_popover(PopoverKind::Speed, size);
     assert_eq!(app.open_popover, Some(PopoverKind::Speed));
     app.refresh_hover_and_hide_deadline(size, 1.0, 640);
     assert!(app.overlay_visible);
@@ -1190,13 +1190,13 @@ fn p2_win_001_popover_auto_hide_suppression_rearm_and_wait_recovery() {
 
     // 2) 別種ポップオーバー切替でスクロール位置が 0 へリセットされる
     app.popover_scroll_offset = 2;
-    app.toggle_popover(PopoverKind::Subtitle, size);
+    app.navigate_popover(PopoverKind::Subtitle, size);
     assert_eq!(app.open_popover, Some(PopoverKind::Subtitle));
     assert_eq!(app.popover_scroll_offset, 0);
 
     // 3) 項目選択で WindowInputEvent::SetSid が送出され、閉鎖後に VideoCanvas 上なら
     //    自動非表示タイマーが再設定され、期限到達後に ControlFlow::Wait へ復帰する
-    app.apply_popover_item_selection(PopoverItemId::SubtitleTrack(7));
+    app.apply_popover_item_selection(PopoverItemId::SubtitleTrack(7), size);
     assert_eq!(app.open_popover, None);
     assert_eq!(
         link.drain_input_events(),
@@ -1219,8 +1219,8 @@ fn p2_win_001_popover_auto_hide_suppression_rearm_and_wait_recovery() {
     assert_eq!(expired.schedule, WindowWakeSchedule::Wait);
 
     // 4) 速度項目選択で SetSpeed が送出される
-    app.toggle_popover(PopoverKind::Speed, size);
-    app.apply_popover_item_selection(PopoverItemId::Speed(150));
+    app.navigate_popover(PopoverKind::Speed, size);
+    app.apply_popover_item_selection(PopoverItemId::Speed(150), size);
     assert_eq!(
         link.drain_input_events(),
         vec![WindowInputEvent::SetSpeed(1.5)]
@@ -1228,14 +1228,14 @@ fn p2_win_001_popover_auto_hide_suppression_rearm_and_wait_recovery() {
 
     // 5) ポップオーバー外クリック閉鎖: VideoCanvas 上なら自動非表示タイマー再設定、
     //    ControlBarBackground 上ならタイマー抑止維持
-    app.toggle_popover(PopoverKind::Speed, size);
+    app.navigate_popover(PopoverKind::Speed, size);
     app.last_cursor_logical = Some((300.0, 180.0)); // VideoCanvas
     let outside_video = app.dismiss_popover_outside_click(size, 1.0, 640);
     assert_eq!(app.open_popover, None);
     assert_eq!(outside_video, Some(HitZone::VideoCanvas));
     assert!(app.overlay_hide_deadline.is_some());
 
-    app.toggle_popover(PopoverKind::Speed, size);
+    app.navigate_popover(PopoverKind::Speed, size);
     app.last_cursor_logical = Some((320.0, 340.0)); // ControlBarBackground
     let outside_bar = app.dismiss_popover_outside_click(size, 1.0, 640);
     assert_eq!(app.open_popover, None);
@@ -1295,7 +1295,7 @@ fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
     let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
     let size = (640.0, 400.0);
     app.overlay_visible = true;
-    app.toggle_popover(PopoverKind::Subtitle, size);
+    app.navigate_popover(PopoverKind::Subtitle, size);
     assert_eq!(app.open_popover, Some(PopoverKind::Subtitle));
 
     // 展開中かつポップオーバー内カーソル位置でのホイールはスクロールへ消費され、音量調整へ漏れない
@@ -1346,21 +1346,21 @@ fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
         vec![WindowInputEvent::MouseWheelTicks(1.0)]
     );
 
-    // 狭幅 (< 280 px) リサイズでアンカーボタン非表示 -> 自動閉鎖 & 自動非表示タイマー再評価
-    app.validate_open_popover_for_size((240.0, 360.0), 1.0, 240);
+    // 極狭幅 (< 116 px) リサイズで歯車アンカーボタン非表示 -> 自動閉鎖 & 自動非表示タイマー再評価
+    app.validate_open_popover_for_size((110.0, 360.0), 1.0, 110);
     assert_eq!(app.open_popover, None);
     assert_eq!(app.popover_scroll_offset, 0);
     assert_eq!(app.popover_wheel_accum, 0.0);
     assert!(app.overlay_hide_deadline.is_some());
-    assert!(app.build_overlay_visual_keys(240, 360).popover.is_none());
+    assert!(app.build_overlay_visual_keys(110, 360).popover.is_none());
 
     // 狭高 (180 px, 3 行未満) では開けない・リサイズで自動閉鎖される
-    app.toggle_popover(PopoverKind::Subtitle, size);
+    app.navigate_popover(PopoverKind::Subtitle, size);
     assert_eq!(app.open_popover, Some(PopoverKind::Subtitle));
     app.validate_open_popover_for_size((480.0, 180.0), 1.0, 480);
     assert_eq!(app.open_popover, None);
 
-    app.toggle_popover(PopoverKind::Speed, (480.0, 180.0));
+    app.navigate_popover(PopoverKind::Speed, (480.0, 180.0));
     assert_eq!(
         app.open_popover, None,
         "極小高 (180 px) ではポップオーバーが開いたまま残らないこと"
@@ -1397,15 +1397,9 @@ fn p2_win_003_popover_resize_passthrough_scale_factor_and_pending_resize_validat
     );
     assert_eq!(
         classify_left_press_while_popover_open(HitZone::ControlBarWidget(
-            ControlWidget::SpeedButton
+            ControlWidget::SettingsButton
         )),
-        PopoverLeftPressDecision::PressAnchor(ControlWidget::SpeedButton)
-    );
-    assert_eq!(
-        classify_left_press_while_popover_open(HitZone::ControlBarWidget(
-            ControlWidget::SubtitleButton
-        )),
-        PopoverLeftPressDecision::PressAnchor(ControlWidget::SubtitleButton)
+        PopoverLeftPressDecision::PressAnchor(ControlWidget::SettingsButton)
     );
     for outside in [
         HitZone::VideoCanvas,
@@ -1428,7 +1422,7 @@ fn p2_win_003_popover_resize_passthrough_scale_factor_and_pending_resize_validat
     app.last_scale_factor = 1.0;
     app.pending_resize = Some((480, 360));
     app.last_cursor_logical = Some((120.0, 90.0)); // VideoCanvas
-    app.toggle_popover(PopoverKind::Speed, (480.0, 360.0));
+    app.navigate_popover(PopoverKind::Speed, (480.0, 360.0));
     assert_eq!(app.open_popover, Some(PopoverKind::Speed));
     assert_eq!(app.effective_overlay_pixel_dimensions(), Some((480, 360)));
 
@@ -1518,7 +1512,22 @@ fn popover_scrollbar_right_strip_left_press_consumes_background_without_selectin
             automatic: false,
         })
         .collect();
-    let sub_ids = crate::overlay::build_popover_item_ids(PopoverKind::Subtitle, &tracks);
+    let sub_ids = crate::overlay::build_popover_item_ids(
+        PopoverKind::Subtitle,
+        &crate::overlay::PopoverData {
+            lang: crate::model::OverlayLang::Ja,
+            is_live: false,
+            speed_centi: 100,
+            sid: crate::model::SidSelection::No,
+            sub_tracks: &tracks,
+            audio_device: "auto",
+            audio_devices: &[],
+            audio_devices_rev: 0,
+            audio_devices_loading: false,
+            ab_loop_a: None,
+            ab_loop_b: None,
+        },
+    );
     let pop =
         crate::overlay::compute_popover_layout(PopoverKind::Subtitle, win, &ctrl, &sub_ids, 0)
             .expect("popover");
@@ -1542,10 +1551,13 @@ fn popover_scrollbar_right_strip_left_press_consumes_background_without_selectin
     );
 
     let item_hit = crate::overlay::hit_test_window_with_context((pop.rect.x + 12.0, row0_y), &ctx);
-    assert_eq!(item_hit, HitZone::PopoverItem(PopoverItemId::SubtitleNo));
+    assert_eq!(
+        item_hit,
+        HitZone::PopoverItem(PopoverItemId::BackToSettings)
+    );
     assert_eq!(
         classify_left_press_while_popover_open(item_hit),
-        PopoverLeftPressDecision::PressItem(PopoverItemId::SubtitleNo)
+        PopoverLeftPressDecision::PressItem(PopoverItemId::BackToSettings)
     );
 }
 
@@ -2538,8 +2550,7 @@ fn status_badge_02_link_bridge_flags_and_single_static_raster() {
         hover_x_px: None,
         volume_percent: 100,
         muted: false,
-        speed_centi: 100,
-        subtitle_active: false,
+        lang: crate::model::OverlayLang::Ja,
         open_popover: None,
         fullscreen: false,
         hovered_widget: None,
@@ -2820,16 +2831,20 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
         .current_popover_layout((360.0, 196.0), &snap, false)
         .is_none());
 
-    // 6) 400x216 論理 px でバッファ待ち（AboveBar）表示中に、横方向に離れた再生速度メニューが
-    //    通常位置のまま Some(...) で開き、2D AABB でバッジ矩形と非交差であること。
-    let speed_size = (400.0, 216.0);
+    // 6) UI-B（右側 92px）では 400x216 は StaticRow2 へ改善し、380x216 で AboveBar 表示中に
+    //    横方向に離れた再生速度メニューが通常位置のまま Some(...) で開き 2D AABB 非交差であること。
+    let wide_400_ctrl = compute_control_bar_layout((400.0, 216.0), false, false).expect("400x216");
+    let wide_400_badge = compute_status_badge_placement(&wide_400_ctrl).expect("400x216 badge");
+    assert_eq!(wide_400_badge.slot, StatusBadgeSlot::StaticRow2);
+
+    let speed_size = (380.0, 216.0);
     app.open_popover = Some(PopoverKind::Speed);
-    let speed_ctrl = compute_control_bar_layout(speed_size, false, false).expect("400x216 ctrl");
-    let speed_badge = compute_status_badge_placement(&speed_ctrl).expect("400x216 badge");
+    let speed_ctrl = compute_control_bar_layout(speed_size, false, false).expect("380x216 ctrl");
+    let speed_badge = compute_status_badge_placement(&speed_ctrl).expect("380x216 badge");
     assert_eq!(speed_badge.slot, StatusBadgeSlot::AboveBar);
     let speed_pop = app
         .current_popover_layout(speed_size, &snap, false)
-        .expect("400x216 speed popover must stay open");
+        .expect("380x216 speed popover must stay open");
     assert!(
         (speed_pop.rect.bottom() - (speed_ctrl.bar_rect.y - 6.0)).abs() < 1e-6,
         "横方向に非交差な再生速度メニューは不要な縦オフセットを受けないこと"
@@ -2843,7 +2858,7 @@ fn status_badge_narrow_popover_avoids_above_bar_badge_overlap() {
         "再生速度メニュー ({:?}) と AboveBar バッジ ({:?}) が 2D AABB で交差してはならない",
         speed_pop.rect, speed_badge.rect
     );
-    let speed_keys = app.build_overlay_visual_keys(400, 216);
+    let speed_keys = app.build_overlay_visual_keys(380, 216);
     assert_eq!(
         speed_keys.popover.expect("speed popover key").y_px,
         speed_pop.rect.y.round() as i32
@@ -3726,4 +3741,375 @@ fn p1_win_02_screenshot_widget_hit_test_and_action_dispatch() {
         classify_left_press_while_popover_open(hit),
         PopoverLeftPressDecision::DismissOutside
     );
+}
+
+/// OVM-WAKE-01: update_overlay_snapshot_state_changed が notify_wake を発火せず
+/// state_wake_notify のみを呼び、同値更新ではどちらも呼ばないこと（M5 保護）。
+#[test]
+fn ovm_wake_01_state_changed_avoids_wake_repaint_and_handles_dedup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let state_wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_cb = Arc::clone(&wake_count);
+    let state_cb = Arc::clone(&state_wake_count);
+    link.set_wake_notify(Some(Arc::new(move || {
+        wake_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+    link.set_state_wake_notify(Some(Arc::new(move || {
+        state_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    let rev0 = link.overlay_snapshot_revision();
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.lang = crate::model::OverlayLang::Ja;
+    });
+    assert_eq!(link.overlay_snapshot_revision(), rev0);
+    assert_eq!(wake_count.load(Ordering::Acquire), 0);
+    assert_eq!(state_wake_count.load(Ordering::Acquire), 0);
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.lang = crate::model::OverlayLang::En;
+    });
+    assert_eq!(link.overlay_snapshot_revision(), rev0 + 1);
+    assert_eq!(wake_count.load(Ordering::Acquire), 0);
+    assert_eq!(state_wake_count.load(Ordering::Acquire), 1);
+
+    // 同値再送は起床ゼロ
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.lang = crate::model::OverlayLang::En;
+    });
+    assert_eq!(link.overlay_snapshot_revision(), rev0 + 1);
+    assert_eq!(wake_count.load(Ordering::Acquire), 0);
+    assert_eq!(state_wake_count.load(Ordering::Acquire), 1);
+}
+
+/// OVM-NAV-01: 歯車単一 Popover の遷移/維持/完了閉鎖の 3 分岐とホイール端数リセットを検証する。
+#[test]
+fn ovm_nav_01_settings_popover_three_way_branches_and_wheel_accum_reset() {
+    use crate::overlay::{PopoverItemId, PopoverKind};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "nav-test".to_string(), None);
+    let size = (640.0, 400.0);
+    app.overlay_visible = true;
+
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+
+    // 1) 階層遷移: 開いたまま scroll / wheel_accum / hover / press をリセット
+    app.popover_scroll_offset = 2;
+    app.popover_wheel_accum = -0.75;
+    app.hovered_popover_item = Some(PopoverItemId::OpenAudioDevice);
+    app.pressed_popover_item = Some(PopoverItemId::OpenAudioDevice);
+    app.apply_popover_item_selection(PopoverItemId::OpenAudioDevice, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    assert_eq!(app.popover_scroll_offset, 0);
+    assert_eq!(app.popover_wheel_accum, 0.0);
+    assert_eq!(app.hovered_popover_item, None);
+    assert_eq!(app.pressed_popover_item, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::RefreshAudioDevices]
+    );
+
+    // 2) 維持アクション: loading 中は再読み込み重複抑止、非 loading 時は送出して維持
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_loading = true;
+    });
+    app.apply_popover_item_selection(PopoverItemId::AudioDeviceRefresh, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    assert!(link.drain_input_events().is_empty());
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_loading = false;
+        snap.audio_devices_loaded = true;
+    });
+    app.apply_popover_item_selection(PopoverItemId::AudioDeviceRefresh, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::RefreshAudioDevices]
+    );
+
+    app.apply_popover_item_selection(PopoverItemId::BackToSettings, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    app.apply_popover_item_selection(PopoverItemId::CycleAbLoop, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::CycleAbLoop]
+    );
+
+    // 3) 完了閉鎖: AudioDeviceAuto / AudioDevice { rev, index }
+    app.apply_popover_item_selection(PopoverItemId::OpenAudioDevice, size);
+    assert!(
+        link.drain_input_events().is_empty(),
+        "loaded 済みなら自動再列挙しないこと"
+    );
+    app.apply_popover_item_selection(PopoverItemId::AudioDevice { rev: 5, index: 2 }, size);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::SelectAudioDevice { rev: 5, index: 2 }]
+    );
+
+    app.toggle_settings_popover(size);
+    app.apply_popover_item_selection(PopoverItemId::AudioDeviceAuto, size);
+    assert_eq!(app.open_popover, None);
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::SelectAudioDeviceAuto]
+    );
+
+    // サブメニュー表示中でも歯車クリックで即閉鎖
+    app.navigate_popover(PopoverKind::Speed, size);
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, None);
+}
+
+/// OVM-WAKE-02: オーバーレイ非表示中における lang 変更は、状態バッジなしでは視覚キー世代を進めず、
+/// 状態バッジ表示中には ControlBarVisualKey.lang を更新して世代を進めることを検証する。
+#[test]
+fn ovm_wake_02_lang_change_while_overlay_hidden_updates_keys_only_when_status_badge_active() {
+    use crate::model::{OverlayLang, PlaybackStatusBadge};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "lang-badge".to_string(), None);
+    app.overlay_visible = false;
+    app.last_scale_factor = 1.0;
+
+    // 1) 状態バッジなし + オーバーレイ非表示では lang 変化でも control_bar は None で世代不変
+    app.ensure_overlay_visual_keys(640, 360);
+    let gen0 = app.cached_overlay_keys_gen;
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.lang = OverlayLang::En;
+    });
+    app.ensure_overlay_visual_keys(640, 360);
+    assert_eq!(app.cached_overlay_keys_gen, gen0);
+    assert!(app.cached_overlay_keys.control_bar.is_none());
+
+    // 2) 状態バッジ表示中（Buffering）+ オーバーレイ非表示では lang 変化をキー反映して世代を進める
+    app.displayed_status_badge = PlaybackStatusBadge::Buffering;
+    app.ensure_overlay_visual_keys(640, 360);
+    assert_eq!(
+        app.cached_overlay_keys.control_bar.as_ref().map(|k| k.lang),
+        Some(OverlayLang::En)
+    );
+    let gen_en = app.cached_overlay_keys_gen;
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.lang = OverlayLang::Ja;
+    });
+    app.ensure_overlay_visual_keys(640, 360);
+    assert_eq!(
+        app.cached_overlay_keys.control_bar.as_ref().map(|k| k.lang),
+        Some(OverlayLang::Ja)
+    );
+    assert_ne!(app.cached_overlay_keys_gen, gen_en);
+}
+
+/// P2-WIN-004: ポップオーバー開口中のスナップショット更新（音声出力先の非同期列挙完了・再読み込み・減少・スクロール縮小）で
+/// `sync_overlay_snapshot_revision` → `validate_open_popover_for_size` が
+/// 静止カーソル下の `hovered_popover_item` と再描画要求を追従・解除することを検証する。
+#[test]
+fn p2_win_004_popover_snapshot_update_resyncs_hovered_item() {
+    use crate::model::OverlayAudioDevice;
+    use crate::overlay::{PopoverItemId, PopoverKind};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(60.0);
+        snap.is_live = false;
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "popover-hover-sync".to_string(), None);
+    let size = (640.0, 360.0);
+    app.last_scale_factor = 1.0;
+    app.pending_resize = Some((640, 360));
+
+    // 1) VOD 歯車メニューを開き、「音声出力先」行中央に静止カーソルを置く
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    let snap0 = link.overlay_snapshot();
+    let root_layout = app
+        .current_popover_layout(size, &snap0, false)
+        .expect("SettingsRoot layout");
+    let open_audio_row = root_layout
+        .items
+        .iter()
+        .find(|row| row.id == PopoverItemId::OpenAudioDevice)
+        .expect("OpenAudioDevice row");
+    let stationary_cursor = (
+        open_audio_row.rect.x + open_audio_row.rect.width / 2.0,
+        open_audio_row.rect.y + open_audio_row.rect.height / 2.0,
+    );
+    app.last_cursor_logical = Some(stationary_cursor);
+
+    // 2) AudioDevice 遷移直後は空一覧 3 行のため、静止カーソル直下は AudioDeviceRefresh
+    app.apply_popover_item_selection(PopoverItemId::OpenAudioDevice, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::AudioDeviceRefresh)
+    );
+    app.ensure_overlay_visual_keys(640, 360);
+    app.last_drawn_overlay_visible = true;
+    app.last_drawn_overlay_keys_gen = Some(app.cached_overlay_keys_gen);
+    app.force_repaint = false;
+    app.last_seen_overlay_snapshot_revision = link.overlay_snapshot_revision();
+
+    // 3) 非同期列挙完了で実デバイス 2 件が追加され上方向へ拡張 -> 静止カーソル下は index 0 へ追従し再描画を要求する
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices = vec![
+            OverlayAudioDevice {
+                name: "dev-0".to_string(),
+                description: "Speaker 0".to_string(),
+            },
+            OverlayAudioDevice {
+                name: "dev-1".to_string(),
+                description: "Headset 1".to_string(),
+            },
+        ];
+        snap.audio_devices_rev = 1;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::AudioDevice { rev: 1, index: 0 })
+    );
+    assert!(app.force_repaint);
+
+    // 4) 再読み込み完了で rev のみ更新 -> 同じ静止カーソル位置で新 rev の項目へ追従する
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_rev = 2;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::AudioDevice { rev: 2, index: 0 })
+    );
+
+    // 5) 5 行構成の最上段（BackToSettings）へカーソルを移した状態でデバイス消失により 3 行へ縮小
+    //    -> ポップオーバー上端がカーソルより下へ退くため hovered_popover_item が解除される
+    let snap5 = link.overlay_snapshot();
+    let expanded_layout = app
+        .current_popover_layout(size, &snap5, false)
+        .expect("expanded AudioDevice layout");
+    let back_row = expanded_layout
+        .items
+        .iter()
+        .find(|row| row.id == PopoverItemId::BackToSettings)
+        .expect("BackToSettings row");
+    app.last_cursor_logical = Some((
+        back_row.rect.x + back_row.rect.width / 2.0,
+        back_row.rect.y + back_row.rect.height / 2.0,
+    ));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::BackToSettings)
+    );
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices.clear();
+        snap.audio_devices_rev = 3;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    assert_eq!(app.hovered_popover_item, None);
+    assert_eq!(app.hovered_button, None);
+    assert_eq!(app.hovered_control, None);
+
+    // 6) スクロール済みの多件数一覧から 2 件へ縮小した際は popover_scroll_offset がクランプされ
+    //    静止カーソル下の行へ hovered_popover_item が追従する
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices = (0..12)
+            .map(|i| OverlayAudioDevice {
+                name: format!("dev-{i}"),
+                description: format!("Device {i}"),
+            })
+            .collect();
+        snap.audio_devices_rev = 4;
+    });
+    app.popover_scroll_offset = 4;
+    app.sync_overlay_snapshot_revision(false);
+    let snap6 = link.overlay_snapshot();
+    let scrolled_layout = app
+        .current_popover_layout(size, &snap6, false)
+        .expect("scrolled AudioDevice layout");
+    assert!(scrolled_layout.scroll_offset > 0);
+    let scrolled_bottom_row = scrolled_layout.items.last().expect("scrolled bottom row");
+    app.last_cursor_logical = Some((
+        scrolled_bottom_row.rect.x + scrolled_bottom_row.rect.width / 2.0,
+        scrolled_bottom_row.rect.y + scrolled_bottom_row.rect.height / 2.0,
+    ));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert_eq!(app.hovered_popover_item, Some(scrolled_bottom_row.id));
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices.truncate(2);
+        snap.audio_devices_rev = 5;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.popover_scroll_offset, 0);
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::AudioDevice { rev: 5, index: 1 })
+    );
+}
+
+/// P2-WIN-005: カーソル窓外でポップオーバーが開いている最中にスナップショット更新経由で自動閉鎖し
+/// `overlay_visible` が `true -> false` へ遷移した場合も、再描画要求（`force_repaint`）が発行されること。
+/// また、元々非表示かつ状態バッジなしでは再描画要求を発行しないことも確認する。
+#[test]
+fn p2_win_005_snapshot_update_auto_close_requests_repaint_when_overlay_hides() {
+    use crate::overlay::PopoverKind;
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(60.0);
+        snap.is_live = false;
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "popover-autoclose".to_string(), None);
+    let size = (640.0, 360.0);
+    app.last_scale_factor = 1.0;
+    app.pending_resize = Some((640, 360));
+
+    // カーソル窓外でもポップオーバー開口中は overlay_visible = true
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    app.last_cursor_logical = None;
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert!(app.overlay_visible);
+
+    app.ensure_overlay_visual_keys(640, 360);
+    app.last_drawn_overlay_visible = true;
+    app.last_drawn_overlay_keys_gen = Some(app.cached_overlay_keys_gen);
+    app.last_seen_overlay_snapshot_revision = link.overlay_snapshot_revision();
+    app.force_repaint = false;
+
+    // 3 行未満の高さへ変化した状態でスナップショット更新 -> 自動閉鎖で overlay_visible = false でも再描画要求される
+    app.pending_resize = Some((480, 180));
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_rev = 1;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.open_popover, None);
+    assert!(!app.overlay_visible);
+    assert_eq!(app.hovered_popover_item, None);
+    assert!(
+        app.force_repaint,
+        "overlay_visible が true -> false へ遷移したときは残留防止のため再描画を要求すること"
+    );
+
+    // 非表示かつ状態バッジなしのスナップショット更新では再描画を要求しない
+    app.force_repaint = false;
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_rev = 2;
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert!(!app.force_repaint);
 }

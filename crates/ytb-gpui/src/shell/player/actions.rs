@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gpui::{Context, SharedString};
-use ytb_core::model::{PlayerAction, PlayingChannel};
+use ytb_core::model::{PlayerAction, PlayerBackend, PlayingChannel};
 use ytb_core::workflow;
 
 use crate::components::toast::{ToastAction, ToastKind};
@@ -22,20 +22,31 @@ fn should_record_format_override(card_exists: bool) -> bool {
 }
 
 impl ShellView {
+    /// 設定変更やインポート後に音声デバイス一覧キャッシュを破棄し、
+    /// 稼働中の `mpv` カードがあるときだけ即時再取得する。
+    pub(in crate::shell) fn reset_audio_devices_for_active_mpv(&mut self, cx: &mut Context<Self>) {
+        let has_mpv_card = self
+            .cards
+            .values()
+            .any(|entry| entry.state.backend == PlayerBackend::Mpv);
+        self.audio_devices.clear();
+        self.audio_devices_loaded = false;
+        if has_mpv_card {
+            self.refresh_audio_devices(cx);
+        } else {
+            self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
+            self.audio_devices_loading = false;
+        }
+    }
+
     pub(in crate::shell) fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
         self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
         let req = self.audio_devices_req;
         self.audio_devices_loading = true;
-        let backend = ytb_core::mpv::player_backend(
-            self.db
-                .setting_get(ytb_core::mpv::SETTING_PLAYER_BACKEND)
-                .ok()
-                .flatten(),
-        );
         let rt = self.rt_handle.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { ytb_core::mpv::list_audio_devices_for(backend).await })
+                .spawn(async move { ytb_core::mpv::list_audio_devices().await })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.audio_devices_req != req {
@@ -49,7 +60,7 @@ impl ShellView {
                     }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
-                        tracing::warn!(%backend, error = %msg, "音声出力デバイス一覧の取得に失敗");
+                        tracing::warn!(backend = "mpv", error = %msg, "音声出力デバイス一覧の取得に失敗");
                         if e.is_backend_startup_error() {
                             view.push_toast_with_action(
                                 t_fmt(view.lang, "player.audioDevice.failed", &[("message", &msg)]),
@@ -132,6 +143,7 @@ impl ShellView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.cards.remove(&instance_id);
+                view.overlay_meta_sync.remove(instance_id);
                 view.cancel_autoscroll(cx);
                 view.format_overrides.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);

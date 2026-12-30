@@ -4334,6 +4334,74 @@ fn respawn_smtc_meta_update_syncs_latest_enabled_only_for_ytb_player() {
     );
 }
 
+/// OVM-CORE-01: OverlayMetaUpdate の is_empty / merge_from / build_set_overlay_meta_command /
+/// respawn_overlay_meta_update / Mpv no-op を検証する。
+#[tokio::test]
+async fn ovm_core_01_overlay_meta_build_merge_respawn_and_backend_guard() {
+    let empty = super::OverlayMetaUpdate::default();
+    assert!(empty.is_empty());
+    assert_eq!(super::build_set_overlay_meta_command(&empty), None);
+    assert_eq!(
+        super::respawn_overlay_meta_update(super::PlayerBackend::YtbPlayer, &empty),
+        None
+    );
+
+    let mut merged = super::OverlayMetaUpdate::default();
+    let patch_ja = super::OverlayMetaUpdate {
+        lang: Some("ja".to_string()),
+    };
+    merged.merge_from(&patch_ja);
+    merged.merge_from(&empty);
+    assert_eq!(merged.lang.as_deref(), Some("ja"));
+    assert_eq!(
+        super::build_set_overlay_meta_command(&merged),
+        Some(vec![json!("set-overlay-meta"), json!({ "lang": "ja" })])
+    );
+    assert_eq!(
+        super::respawn_overlay_meta_update(super::PlayerBackend::Mpv, &merged),
+        None
+    );
+    assert_eq!(
+        super::respawn_overlay_meta_update(super::PlayerBackend::YtbPlayer, &merged),
+        Some(patch_ja)
+    );
+
+    let (ytb_ipc, ytb_rx, ytb_received, ytb_push_tx, ytb_srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let ytb_player = super::MpvPlayer::new_for_ipc_test(
+        super::PlayerBackend::YtbPlayer,
+        ytb_ipc,
+        ytb_rx,
+        None,
+        None,
+    )
+    .await;
+    let patch_en = super::OverlayMetaUpdate {
+        lang: Some("en".to_string()),
+    };
+    ytb_player.set_overlay_meta(&patch_en).await.expect("send");
+    assert_eq!(*crate::util::lock(&ytb_player.last_overlay_meta), patch_en);
+    assert_eq!(
+        ytb_received.lock().expect("received").clone(),
+        vec![json!(["set-overlay-meta", { "lang": "en" }])]
+    );
+    ytb_player.abort_pump().await;
+    drop(ytb_push_tx);
+    ytb_srv.abort();
+
+    let (mpv_ipc, mpv_rx, mpv_received, mpv_push_tx, mpv_srv) =
+        spawn_mock_ipc_worker(MockManifestBehavior::Succeed).await;
+    let mpv_player =
+        super::MpvPlayer::new_for_ipc_test(super::PlayerBackend::Mpv, mpv_ipc, mpv_rx, None, None)
+            .await;
+    mpv_player.set_overlay_meta(&patch_en).await.expect("noop");
+    assert!(crate::util::lock(&mpv_player.last_overlay_meta).is_empty());
+    assert!(mpv_received.lock().expect("received").is_empty());
+    mpv_player.abort_pump().await;
+    drop(mpv_push_tx);
+    mpv_srv.abort();
+}
+
 #[tokio::test]
 async fn set_smtc_meta_sends_for_ytb_player_updates_state_and_is_noop_for_mpv() {
     let (ytb_ipc, ytb_rx, ytb_received, ytb_push_tx, ytb_srv) =

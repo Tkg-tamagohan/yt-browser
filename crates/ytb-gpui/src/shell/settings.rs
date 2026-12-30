@@ -679,9 +679,7 @@ impl ShellView {
                 }
                 if backend_committed {
                     view.refresh_deps_status(cx);
-                    view.audio_devices.clear();
-                    view.audio_devices_loaded = false;
-                    view.refresh_audio_devices(cx);
+                    view.reset_audio_devices_for_active_mpv(cx);
                 }
 
                 // push_toast は active_tab == Settings 中に即時 cx.notify() するため、先に遷移を確定させる

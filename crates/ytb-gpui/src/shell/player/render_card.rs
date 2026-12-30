@@ -187,63 +187,65 @@ impl ShellView {
                 ))
         });
 
-        let current_audio = if st.audio_device.is_empty() {
-            "auto"
-        } else {
-            st.audio_device.as_str()
-        };
-        let e_audio_dd = cx.entity().clone();
-        let audio_group = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(format!("{}:", t(lang, "player.audioDevice"))),
-            )
-            .child(dropdown_trigger_button(
-                SharedString::from(format!("p-{instance_id}-adev-dd")),
-                selected_audio_device_label(lang, current_audio, &self.audio_devices),
-                open_dd == Some(PlayDropdownKind::AudioDevice),
-                Some(audio_dd_max_w),
-                theme,
-                move |x, y, win, cx| {
-                    e_audio_dd.update(cx, |this, cx| {
-                        this.toggle_play_dropdown(
-                            instance_id,
-                            PlayDropdownKind::AudioDevice,
-                            x,
-                            y,
-                            win,
-                            cx,
-                        );
-                    });
-                },
-            ))
-            .child(
-                button(
-                    SharedString::from(format!("p-{instance_id}-adev-refresh")),
-                    if self.audio_devices_loading {
-                        t(lang, "player.audioDevice.loading")
-                    } else {
-                        t(lang, "player.audioDevice.refresh")
-                    },
-                    ButtonVariant::Ghost,
-                    self.audio_devices_loading,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.refresh_audio_devices(cx);
-                    }),
+        let audio_group = is_mpv.then(|| {
+            let current_audio = if st.audio_device.is_empty() {
+                "auto"
+            } else {
+                st.audio_device.as_str()
+            };
+            let e_audio_dd = cx.entity().clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child(format!("{}:", t(lang, "player.audioDevice"))),
                 )
-                .tooltip(text_tooltip(
-                    t(lang, "player.audioDevice.refresh.tooltip"),
+                .child(dropdown_trigger_button(
+                    SharedString::from(format!("p-{instance_id}-adev-dd")),
+                    selected_audio_device_label(lang, current_audio, &self.audio_devices),
+                    open_dd == Some(PlayDropdownKind::AudioDevice),
+                    Some(audio_dd_max_w),
                     theme,
-                )),
-            );
+                    move |x, y, win, cx| {
+                        e_audio_dd.update(cx, |this, cx| {
+                            this.toggle_play_dropdown(
+                                instance_id,
+                                PlayDropdownKind::AudioDevice,
+                                x,
+                                y,
+                                win,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+                .child(
+                    button(
+                        SharedString::from(format!("p-{instance_id}-adev-refresh")),
+                        if self.audio_devices_loading {
+                            t(lang, "player.audioDevice.loading")
+                        } else {
+                            t(lang, "player.audioDevice.refresh")
+                        },
+                        ButtonVariant::Ghost,
+                        self.audio_devices_loading,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.refresh_audio_devices(cx);
+                        }),
+                    )
+                    .tooltip(text_tooltip(
+                        t(lang, "player.audioDevice.refresh.tooltip"),
+                        theme,
+                    )),
+                )
+        });
 
         let selectors_row = div()
             .flex()
@@ -253,14 +255,11 @@ impl ShellView {
             .min_w_0()
             .child(quality_group)
             .when_some(sub_group, |el, sub| el.child(sub))
-            .child(audio_group);
+            .when_some(audio_group, |el, audio| el.child(audio));
 
         // プレイヤーカード拡張ボタン群（キュー・ループ・A-B・ブックマーク・関連動画・ライブチャット）
         let loop_mode = self.queue_store.loop_mode(instance_id);
-        let ab_state = self.ab_store.state_for(instance_id, &st.video_id);
-        let ab_busy = self.ab_in_flight.contains(&instance_id);
         let carrying_queue = self.queue_store.queue_key_of_instance(instance_id);
-        let vid_for_ab = st.video_id.clone();
         let vid_for_bm = st.video_id.clone();
         let vid_for_chat = st.video_id.clone();
         let vid_for_popout = st.video_id.clone();
@@ -306,23 +305,28 @@ impl ShellView {
                 )
                 .tooltip(text_tooltip(t(lang, "player.queue.tooltip"), theme)),
             )
-            .child(
-                button(
-                    SharedString::from(format!("p-{instance_id}-ab")),
-                    t(lang, ab_state.label_key()),
-                    if ab_state != AbState::Off {
-                        ButtonVariant::Selected
-                    } else {
-                        ButtonVariant::Default
-                    },
-                    ab_busy,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.cycle_player_ab(instance_id, vid_for_ab.clone(), cx);
-                    }),
+            .when(is_mpv, |el| {
+                let ab_state = self.ab_store.state_for(instance_id, &st.video_id);
+                let ab_busy = self.ab_in_flight.contains(&instance_id);
+                let vid_for_ab = st.video_id.clone();
+                el.child(
+                    button(
+                        SharedString::from(format!("p-{instance_id}-ab")),
+                        t(lang, ab_state.label_key()),
+                        if ab_state != AbState::Off {
+                            ButtonVariant::Selected
+                        } else {
+                            ButtonVariant::Default
+                        },
+                        ab_busy,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.cycle_player_ab(instance_id, vid_for_ab.clone(), cx);
+                        }),
+                    )
+                    .tooltip(text_tooltip(t(lang, "player.ab.tooltip"), theme)),
                 )
-                .tooltip(text_tooltip(t(lang, "player.ab.tooltip"), theme)),
-            )
+            })
             .child(button(
                 SharedString::from(format!("p-{instance_id}-bookmark")),
                 t(lang, "bookmark.add"),

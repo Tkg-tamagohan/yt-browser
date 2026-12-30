@@ -85,6 +85,12 @@ pub trait AudioSink: Send + Sync {
     /// 連続遷移向けに温存している未バインドの出力ストリームがあれば解放する。
     /// 無メディア停止（`fail_load` / `quit` / 破棄）でデバイスを拘束し続けないために呼ぶ。
     fn release_idle_stream(&self) {}
+
+    /// 利用可能な音声出力デバイス `(name, description)` を列挙する。
+    /// `NullAudioSink` 等の非実機シンクは空ベクタを返し、OS オーディオへ触れない。
+    fn list_output_devices(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// 音声出力シンクの再生ハンドル。
@@ -141,17 +147,26 @@ pub fn select_audio_sink_deferred() -> Arc<dyn AudioSink> {
     deferred::DeferredAudioSink::spawn()
 }
 
-/// mpv `--audio-device=help` 互換の列挙文字列を返す。
-pub fn audio_device_help() -> String {
-    let mut output =
-        String::from("List of detected audio devices:\n  'auto' (Autoselect device)\n");
+/// CPAL 経由で利用可能な音声出力デバイス `(name, description)` を列挙する。
+pub(crate) fn enumerate_cpal_output_devices() -> Vec<(String, String)> {
+    let mut devices_out = Vec::new();
     let host = cpal::default_host();
     if let Ok(devices) = host.output_devices() {
         for device in devices {
             let name = output_device_name(&device);
             let description = output_device_description(&device);
-            output.push_str(&format!("  '{name}' ({description})\n"));
+            devices_out.push((name, description));
         }
+    }
+    devices_out
+}
+
+/// mpv `--audio-device=help` 互換の列挙文字列を返す。
+pub fn audio_device_help() -> String {
+    let mut output =
+        String::from("List of detected audio devices:\n  'auto' (Autoselect device)\n");
+    for (name, description) in enumerate_cpal_output_devices() {
+        output.push_str(&format!("  '{name}' ({description})\n"));
     }
     output
 }

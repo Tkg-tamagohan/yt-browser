@@ -64,10 +64,6 @@ pub const CONTROL_BAR_PADDING_X_LOGICAL: f64 = 12.0;
 pub const CONTROL_BUTTON_WIDTH_LOGICAL: f64 = 28.0;
 /// 下部コントロールバーの前後スキップボタン（`-5s` / `+5s`）論理幅（px）。
 pub const SKIP_BUTTON_WIDTH_LOGICAL: f64 = 32.0;
-/// 下部コントロールバーの再生速度ボタン論理幅（px）。
-pub const SPEED_BUTTON_WIDTH_LOGICAL: f64 = 40.0;
-/// 下部コントロールバーの字幕ボタン論理幅（px）。
-pub const SUBTITLE_BUTTON_WIDTH_LOGICAL: f64 = 30.0;
 /// 下部コントロールバーのボタン間論理間隔（px）。
 pub const CONTROL_BUTTON_GAP_LOGICAL: f64 = 4.0;
 /// 音量スライダートラックの論理幅（px）。
@@ -95,6 +91,7 @@ pub const POPOVER_PADDING_Y_LOGICAL: f64 = 4.0;
 pub const POPOVER_GAP_ABOVE_BAR_LOGICAL: f64 = 6.0;
 pub const POPOVER_GAP_BELOW_TITLE_LOGICAL: f64 = 4.0;
 pub const POPOVER_SPEED_WIDTH_LOGICAL: f64 = 112.0;
+pub const POPOVER_SETTINGS_WIDTH_LOGICAL: f64 = 220.0;
 pub const POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL: f64 = 220.0;
 pub const POPOVER_MAX_VISIBLE_ITEMS: usize = 8;
 pub const POPOVER_MIN_VISIBLE_ITEMS: usize = 3;
@@ -149,25 +146,34 @@ pub enum ControlWidget {
     VolumeTrack,
     JumpToLive,
     Screenshot,
-    SpeedButton,
-    SubtitleButton,
+    SettingsButton,
     Fullscreen,
 }
 
-/// ポップオーバー種別（Phase 2 でメニュー描画・操作を接続）。
+/// 単一 `Popover` 階層メニューの種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PopoverKind {
+    SettingsRoot,
     Speed,
     Subtitle,
+    AudioDevice,
 }
 
-/// ポップオーバー内アイテム識別子（Phase 2 向け予約）。
+/// ポップオーバー内アイテム識別子。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PopoverItemId {
+    BackToSettings,
+    OpenSpeed,
+    OpenSubtitle,
+    OpenAudioDevice,
+    CycleAbLoop,
     Speed(u16),
     SubtitleNo,
     SubtitleAuto,
     SubtitleTrack(u64),
+    AudioDeviceRefresh,
+    AudioDeviceAuto,
+    AudioDevice { rev: u64, index: u16 },
 }
 
 /// ウィンドウ内の 6 段階ヒットテスト結果。
@@ -553,8 +559,9 @@ pub fn compute_control_bar_layout(
         });
     }
 
-    // 2) 下段右側グループ: スクショ（>= 200 px）・速度ボタン・字幕ボタン（>= 280 px）・フルスクリーン
-    let mut right_widgets: Vec<ControlWidgetLayout> = Vec::with_capacity(4);
+    // 2) 下段右側グループ (UI-B): スクショ・設定（歯車）・フルスクリーン = 合計 92px
+    //    W >= 200px で全 3 ボタン表示、W < 200px は Fullscreen 優先で段階縮退する。
+    let mut right_widgets: Vec<ControlWidgetLayout> = Vec::with_capacity(3);
     let mut right_cursor = inner_right;
     let can_show_fullscreen =
         inner_width >= CONTROL_BUTTON_WIDTH_LOGICAL * 2.0 + CONTROL_BUTTON_GAP_LOGICAL;
@@ -570,29 +577,19 @@ pub fn compute_control_bar_layout(
             },
         });
     }
-    if is_narrow && can_show_fullscreen {
-        let sub_x = right_cursor - CONTROL_BUTTON_GAP_LOGICAL - SUBTITLE_BUTTON_WIDTH_LOGICAL;
-        let speed_x = sub_x - CONTROL_BUTTON_GAP_LOGICAL - SPEED_BUTTON_WIDTH_LOGICAL;
-        if speed_x >= inner_left + CONTROL_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL {
+    if can_show_fullscreen {
+        let settings_x = right_cursor - CONTROL_BUTTON_GAP_LOGICAL - CONTROL_BUTTON_WIDTH_LOGICAL;
+        if settings_x >= inner_left + CONTROL_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL {
             right_widgets.push(ControlWidgetLayout {
-                widget: ControlWidget::SubtitleButton,
+                widget: ControlWidget::SettingsButton,
                 rect: LogicalRect {
-                    x: sub_x,
+                    x: settings_x,
                     y: row2_y,
-                    width: SUBTITLE_BUTTON_WIDTH_LOGICAL,
+                    width: CONTROL_BUTTON_WIDTH_LOGICAL,
                     height: row2_h,
                 },
             });
-            right_widgets.push(ControlWidgetLayout {
-                widget: ControlWidget::SpeedButton,
-                rect: LogicalRect {
-                    x: speed_x,
-                    y: row2_y,
-                    width: SPEED_BUTTON_WIDTH_LOGICAL,
-                    height: row2_h,
-                },
-            });
-            right_cursor = speed_x;
+            right_cursor = settings_x;
         }
     }
     if is_small && can_show_fullscreen {
@@ -713,7 +710,7 @@ pub fn compute_control_bar_layout(
 
 /// ポップオーバー（再生速度 / 字幕トラック）の配置・可視件数・スクロール範囲を計算する。
 ///
-/// - アンカーボタン（`SpeedButton` / `SubtitleButton`）直上に下部バー上端から 6 px 空けて配置する。
+/// - アンカーボタン（`SettingsButton`）直上に下部バー上端から 6 px 空けて配置する。
 /// - 左右は Zone 1 リサイズ帯（`8 px`）の内側へクランプし、上端は `TITLE_BAR_HEIGHT_LOGICAL + 4 px` を下回らない。
 /// - 最大可視件数は 8 件。ウィンドウ高さが狭い場合は利用可能高さから 3〜8 件へ動的縮小し、
 ///   3 件すら収まらない極小高またはアンカーボタン非表示時は `None` を返す（自動閉鎖トリガ）。
@@ -754,11 +751,7 @@ pub fn compute_popover_layout_for_status_badge(
         return None;
     }
 
-    let anchor_widget = match kind {
-        PopoverKind::Speed => ControlWidget::SpeedButton,
-        PopoverKind::Subtitle => ControlWidget::SubtitleButton,
-    };
-    let anchor = control_layout.widget_rect(anchor_widget)?;
+    let anchor = control_layout.widget_rect(ControlWidget::SettingsButton)?;
 
     // 縦オフセットは横位置・幅と独立に決まるため先に横方向を確定し、
     // `AboveBar` バッジと横交差するときのみ縦オフセットを適用して不要な縮退・閉鎖を防ぐ。
@@ -766,6 +759,7 @@ pub fn compute_popover_layout_for_status_badge(
     let preferred_w = match kind {
         PopoverKind::Speed => POPOVER_SPEED_WIDTH_LOGICAL,
         PopoverKind::Subtitle => POPOVER_SUBTITLE_MAX_WIDTH_LOGICAL,
+        PopoverKind::SettingsRoot | PopoverKind::AudioDevice => POPOVER_SETTINGS_WIDTH_LOGICAL,
     };
     let popover_w = preferred_w.min(max_allowed_w);
     if popover_w < 40.0 {
@@ -1106,8 +1100,7 @@ pub fn compute_status_badge_placement(layout: &ControlBarLayout) -> Option<Statu
         }
         match item.widget {
             ControlWidget::Screenshot
-            | ControlWidget::SpeedButton
-            | ControlWidget::SubtitleButton
+            | ControlWidget::SettingsButton
             | ControlWidget::Fullscreen => {
                 right_start = right_start.min(item.rect.x);
             }
