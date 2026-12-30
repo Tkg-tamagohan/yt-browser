@@ -434,6 +434,8 @@ pub struct ShellView {
     ab_in_flight: HashSet<u32>,
     smtc_sync: crate::logic::smtc::SmtcMetaSyncCache,
     overlay_meta_sync: crate::logic::overlay_meta::OverlayMetaSyncCache,
+    overlay_meta_pending: HashMap<u32, ytb_core::mpv::OverlayMetaUpdate>,
+    overlay_meta_in_flight: HashSet<u32>,
     player_switch_in_flight: HashSet<u32>,
 
     bookmarks: Vec<VideoBookmark>,

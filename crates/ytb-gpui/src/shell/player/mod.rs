@@ -417,9 +417,28 @@ impl ShellView {
         let Some(update) = self.overlay_meta_sync.prepare_update(instance_id, snapshot) else {
             return;
         };
+        self.overlay_meta_pending
+            .entry(instance_id)
+            .or_default()
+            .merge_from(&update);
+        self.pump_overlay_meta_queue(instance_id, cx);
+    }
+
+    /// インスタンス別に `set-overlay-meta` 送信を直列化し、差分更新の順序逆転を防ぐ。
+    fn pump_overlay_meta_queue(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        if self.overlay_meta_in_flight.contains(&instance_id) {
+            return;
+        }
+        let Some(update) = self.overlay_meta_pending.remove(&instance_id) else {
+            return;
+        };
+        if update.is_empty() {
+            return;
+        }
+        self.overlay_meta_in_flight.insert(instance_id);
         let players = Arc::clone(&self.players);
         let rt = self.rt_handle.clone();
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |this, cx| {
             let _ = rt
                 .spawn(async move {
                     if let Err(e) = players.set_overlay_meta(instance_id, update).await {
@@ -427,6 +446,14 @@ impl ShellView {
                     }
                 })
                 .await;
+            let _ = this.update(cx, |view, cx| {
+                view.overlay_meta_in_flight.remove(&instance_id);
+                if view.cards.contains_key(&instance_id) {
+                    view.pump_overlay_meta_queue(instance_id, cx);
+                } else {
+                    view.overlay_meta_pending.remove(&instance_id);
+                }
+            });
         })
         .detach();
     }
@@ -487,36 +514,54 @@ pub(in crate::shell) fn overlay_loop_mode_str(mode: crate::logic::queue::LoopMod
     }
 }
 
+/// `set-overlay-meta` および `player-action("set-quality")` の境界規約に合わせて
+/// 画質式を正規化・検証する（トリム後非空・`MAX_SETTING_VALUE_LEN` 以下・制御文字なし）。
+pub(in crate::shell) fn normalize_overlay_quality_format(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > ytb_core::model::MAX_SETTING_VALUE_LEN
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// 稼働中 `ytb-player` へ渡す解決済み画質一覧を組み立てる。
 /// 未設定時の「カスタム画質を設定...」誘導は視聴中のフォーカス奪取を避けるため省略し、
 /// `custom_quality_format` 設定時または現行 `current_format` がプリセット外のときのみカスタム項目を含める。
+/// 制御文字混入や上限長超過の式は `set-overlay-meta` 全体拒否を防ぐため除外する。
 pub(in crate::shell) fn build_overlay_quality_options(
     lang: crate::i18n::Language,
     current_format: &str,
     custom_quality_format: Option<&str>,
 ) -> Vec<ytb_core::mpv::OverlayQualityOption> {
     let presets = crate::logic::format::QUALITY_PRESETS;
+    let trimmed_current = current_format.trim();
     let mut options = Vec::with_capacity(presets.len() + 1);
     for preset in presets {
         options.push(ytb_core::mpv::OverlayQualityOption {
             format: preset.format.to_string(),
             label: crate::i18n::t(lang, preset.label_key).to_string(),
-            selected: current_format == preset.format,
+            selected: trimmed_current == preset.format,
         });
     }
-    let trimmed_current = current_format.trim();
     let is_custom_active =
         !trimmed_current.is_empty() && !presets.iter().any(|p| p.format == trimmed_current);
     let custom_fmt = custom_quality_format
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter(|s| !presets.iter().any(|p| p.format == *s))
-        .or_else(|| is_custom_active.then_some(trimmed_current));
+        .and_then(normalize_overlay_quality_format)
+        .filter(|s| !presets.iter().any(|p| p.format == s.as_str()))
+        .or_else(|| {
+            is_custom_active
+                .then(|| normalize_overlay_quality_format(current_format))
+                .flatten()
+        });
     if let Some(fmt) = custom_fmt {
+        let selected = is_custom_active && trimmed_current == fmt;
         options.push(ytb_core::mpv::OverlayQualityOption {
-            format: fmt.to_string(),
+            format: fmt,
             label: crate::i18n::t(lang, "settings.quality.custom").to_string(),
-            selected: is_custom_active && trimmed_current == fmt,
+            selected,
         });
     }
     options
@@ -707,7 +752,40 @@ mod tests {
         assert_eq!(opts.last().unwrap().format, active_custom);
         assert!(opts.iter().all(|o| !o.selected));
 
-        // 6) LoopMode 文字列マッピング
+        // 6) 現行プリセット値に前後空白があっても該当プリセットが選択状態になる
+        let padded_preset = format!("  {p3}  ");
+        let opts =
+            super::build_overlay_quality_options(crate::i18n::Language::Ja, &padded_preset, None);
+        assert_eq!(opts.len(), presets.len());
+        assert!(opts[3].selected);
+
+        // 7) 制御文字や上限超過のカスタム値は set-overlay-meta 全体拒否を防ぐため除外する
+        let too_long = "a".repeat(ytb_core::model::MAX_SETTING_VALUE_LEN + 1);
+        assert_eq!(
+            super::build_overlay_quality_options(crate::i18n::Language::Ja, p0, Some("bv*\n+ba"))
+                .len(),
+            presets.len()
+        );
+        assert_eq!(
+            super::build_overlay_quality_options(crate::i18n::Language::Ja, p0, Some(&too_long))
+                .len(),
+            presets.len()
+        );
+        assert_eq!(
+            super::build_overlay_quality_options(crate::i18n::Language::Ja, "bv*\t+ba", None).len(),
+            presets.len()
+        );
+        // 設定値が不正でも現行カスタム値が正常なら現行値へフォールバックする
+        let opts = super::build_overlay_quality_options(
+            crate::i18n::Language::Ja,
+            active_custom,
+            Some("bv*\n+ba"),
+        );
+        assert_eq!(opts.len(), presets.len() + 1);
+        assert_eq!(opts.last().unwrap().format, active_custom);
+        assert!(opts.last().unwrap().selected);
+
+        // 8) LoopMode 文字列マッピング
         assert_eq!(
             super::overlay_loop_mode_str(crate::logic::queue::LoopMode::None),
             "none"

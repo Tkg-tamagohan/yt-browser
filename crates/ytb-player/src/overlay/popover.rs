@@ -95,6 +95,9 @@ pub fn build_popover_item_ids(kind: PopoverKind, data: &PopoverData<'_>) -> Vec<
             ids
         }
         PopoverKind::Quality => {
+            if data.quality_options.is_empty() {
+                return Vec::new();
+            }
             let opt_count = data.quality_options.len().min(u16::MAX as usize);
             let mut ids = Vec::with_capacity(opt_count + 1);
             ids.push(PopoverItemId::BackToSettings);

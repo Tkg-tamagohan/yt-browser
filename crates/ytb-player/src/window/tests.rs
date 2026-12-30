@@ -4195,4 +4195,28 @@ fn p3_win_01_quality_submenu_and_settings_root_actions() {
         link.drain_input_events(),
         vec![WindowInputEvent::RequestAddBookmark]
     );
+
+    // Quality 展開中に quality_options が空へ変化すると自動閉鎖し、再描画を要求する
+    app.navigate_popover(PopoverKind::Quality, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::Quality));
+    app.pending_resize = Some((640, 400));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert!(app.overlay_visible);
+    app.ensure_overlay_visual_keys(640, 400);
+    app.last_drawn_overlay_visible = true;
+    app.last_drawn_overlay_keys_gen = Some(app.cached_overlay_keys_gen);
+    app.force_repaint = false;
+    app.last_seen_overlay_snapshot_revision = link.overlay_snapshot_revision();
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.quality_options.clear();
+        snap.quality_options_rev = snap.quality_options_rev.wrapping_add(1);
+    });
+    app.sync_overlay_snapshot_revision(false);
+    assert_eq!(app.open_popover, None);
+    assert!(!app.overlay_visible);
+    assert!(app.force_repaint);
+
+    // quality_options が空のまま直接 Quality を開こうとしても開かない
+    app.navigate_popover(PopoverKind::Quality, size);
+    assert_eq!(app.open_popover, None);
 }

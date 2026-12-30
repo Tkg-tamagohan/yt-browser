@@ -159,6 +159,7 @@ impl ShellView {
             let _ = this.update(cx, |view, cx| {
                 view.cards.remove(&instance_id);
                 view.overlay_meta_sync.remove(instance_id);
+                view.overlay_meta_pending.remove(&instance_id);
                 view.cancel_autoscroll(cx);
                 view.format_overrides.remove(&instance_id);
                 view.sponsor_segments.remove(&instance_id);

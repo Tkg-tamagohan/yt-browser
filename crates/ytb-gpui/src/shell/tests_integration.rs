@@ -1198,9 +1198,21 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
         .iter()
         .all(|b| b.video_id != "tw:live:shroud"));
 
-    // 7) PlayerWindowAction::SetQuality: 未登録は無視、登録済みは PlayerAction::Quality 経路へ入る
+    // 7) PlayerWindowAction::SetQuality: 未登録・不正 format は無視、登録済み正常値は PlayerAction::Quality 経路へ入る
     h.view.update(vcx, |view, cx| {
         let toasts_before = view.toast_overlay.read(cx).items().len();
+        let too_long = "a".repeat(ytb_core::model::MAX_SETTING_VALUE_LEN + 1);
+        for bad_fmt in ["", "   ", "bv*\n+ba", too_long.as_str()] {
+            assert!(!view.handle_core_event(
+                &AppEvent::PlayerWindowAction {
+                    instance_id: ytb_id,
+                    action: PlayerWindowAction::SetQuality {
+                        format: bad_fmt.to_string(),
+                    },
+                },
+                cx,
+            ));
+        }
         assert!(!view.handle_core_event(
             &AppEvent::PlayerWindowAction {
                 instance_id: 9999,
@@ -1211,6 +1223,20 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
             cx,
         ));
         assert_eq!(view.toast_overlay.read(cx).items().len(), toasts_before);
+    });
+    vcx.run_until_parked();
+    h.view.update(vcx, |view, cx| {
+        let danger_count = view
+            .toast_overlay
+            .read(cx)
+            .items()
+            .iter()
+            .filter(|item| item.kind == crate::components::toast::ToastKind::Danger)
+            .count();
+        assert_eq!(
+            danger_count, 0,
+            "unregistered or invalid SetQuality must not dispatch PlayerAction::Quality"
+        );
         assert!(!view.handle_core_event(
             &AppEvent::PlayerWindowAction {
                 instance_id: ytb_id,
@@ -1237,6 +1263,74 @@ fn sv_p3_01_overlay_meta_sync_triggers_and_player_window_actions(cx: &mut TestAp
         assert!(
             std::time::Instant::now() < q_deadline,
             "active instance PlayerWindowAction::SetQuality should dispatch players.control(Quality)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 8) 連続更新はインスタンス別に直列化・マージされ、完了後は pending/in_flight が空になる
+    h.view.update(vcx, |view, cx| {
+        view.overlay_meta_pending.clear();
+        view.overlay_meta_in_flight.insert(ytb_id);
+        let _ = view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::CycleLoop,
+            },
+            cx,
+        );
+        let _ = view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: ytb_id,
+                action: PlayerWindowAction::CycleLoop,
+            },
+            cx,
+        );
+        view.apply_language(Language::En, cx);
+        let merged = view
+            .overlay_meta_pending
+            .get(&ytb_id)
+            .expect("merged pending overlay meta");
+        assert_eq!(merged.loop_mode.as_deref(), Some("one"));
+        assert_eq!(merged.lang.as_deref(), Some("en"));
+        assert!(merged.quality_options.is_some());
+        view.overlay_meta_in_flight.remove(&ytb_id);
+        view.sync_overlay_meta_for_active_cards(None, cx);
+        let _ = view.handle_core_event(
+            &AppEvent::SettingsChanged(ytb_core::model::SettingChanged {
+                key: ytb_core::yt::SETTING_QUALITY_CUSTOM_FORMAT.to_string(),
+                value: "bv*\n+ba".to_string(),
+            }),
+            cx,
+        );
+        let bad_free =
+            super::player::build_overlay_quality_options(Language::En, "", Some("bv*\n+ba"));
+        assert_eq!(bad_free.len(), crate::logic::format::QUALITY_PRESETS.len());
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "en".to_string(),
+                    quality_options: bad_free,
+                    loop_mode: "one".to_string(),
+                    can_bookmark: true,
+                },
+            )
+            .is_none());
+    });
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        let drained = h.view.update(vcx, |view, _| {
+            !view.overlay_meta_in_flight.contains(&ytb_id)
+                && !view.overlay_meta_pending.contains_key(&ytb_id)
+        });
+        if drained {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < drain_deadline,
+            "overlay_meta queue should drain completely"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

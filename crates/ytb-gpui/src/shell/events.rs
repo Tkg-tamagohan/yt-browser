@@ -187,6 +187,7 @@ impl ShellView {
                 self.smtc_sync.remove(ev.instance_id);
                 if ev.closed {
                     self.overlay_meta_sync.remove(ev.instance_id);
+                    self.overlay_meta_pending.remove(&ev.instance_id);
                     self.cleanup_chat_panel(ev.instance_id, Some(&ev.video_id), cx);
                     self.cards.remove(&ev.instance_id);
                     self.cancel_autoscroll(cx);
@@ -213,6 +214,7 @@ impl ShellView {
                 self.apply_queue_effects_inner(q_fx, Some(instance_id), cx);
                 self.smtc_sync.remove(instance_id);
                 self.overlay_meta_sync.remove(instance_id);
+                self.overlay_meta_pending.remove(&instance_id);
                 self.cleanup_chat_panel(instance_id, None, cx);
                 self.cards.remove(&instance_id);
                 self.cancel_autoscroll(cx);
@@ -232,6 +234,7 @@ impl ShellView {
                 self.ab_store.drop_instance(*instance_id);
                 self.smtc_sync.remove(*instance_id);
                 self.overlay_meta_sync.remove(*instance_id);
+                self.overlay_meta_pending.remove(instance_id);
                 let id_str = instance_id.to_string();
                 let msg = if let Some(attempt) = attempt {
                     let attempt_str = attempt.to_string();
@@ -406,13 +409,15 @@ impl ShellView {
                     }
                     PlayerWindowAction::SetQuality { format } => {
                         if self.cards.contains_key(instance_id) {
-                            self.send_player_action(
-                                *instance_id,
-                                ytb_core::model::PlayerAction::Quality {
-                                    format: format.clone(),
-                                },
-                                cx,
-                            );
+                            if let Some(normalized) =
+                                super::player::normalize_overlay_quality_format(format)
+                            {
+                                self.send_player_action(
+                                    *instance_id,
+                                    ytb_core::model::PlayerAction::Quality { format: normalized },
+                                    cx,
+                                );
+                            }
                         }
                     }
                     PlayerWindowAction::CycleLoop => {

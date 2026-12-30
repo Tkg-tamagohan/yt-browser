@@ -126,8 +126,8 @@ impl OverlayMetaUpdate {
             && self.can_bookmark.is_none()
     }
 
-    /// 既存スナップショットへ差分パッチを上書き反映する（`respawn` 再反映用）。
-    pub(super) fn merge_from(&mut self, patch: &Self) {
+    /// 既存スナップショットへ差分パッチを上書き反映する（`respawn` 再反映・直列化マージ用）。
+    pub fn merge_from(&mut self, patch: &Self) {
         if let Some(ref lang) = patch.lang {
             self.lang = Some(lang.clone());
         }

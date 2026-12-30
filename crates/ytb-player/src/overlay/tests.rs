@@ -2314,7 +2314,7 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
             PopoverItemId::CopyLink,
         ]
     );
-    // quality_options が空のときは OpenQuality を非表示にして空サブメニューを回避
+    // quality_options が空のときは OpenQuality を非表示にし、Quality サブメニュー自体も空で返す
     let empty_q_data = PopoverData {
         quality_options: &[],
         ..live_data
@@ -2323,6 +2323,7 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
         !build_popover_item_ids(PopoverKind::SettingsRoot, &empty_q_data)
             .contains(&PopoverItemId::OpenQuality)
     );
+    assert!(build_popover_item_ids(PopoverKind::Quality, &empty_q_data).is_empty());
 
     let vod_layout = compute_popover_layout(
         PopoverKind::SettingsRoot,
