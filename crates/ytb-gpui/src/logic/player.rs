@@ -25,6 +25,7 @@ pub fn player_state_unchanged(prev: &PlayerState, next: &PlayerState) -> bool {
         && (Arc::ptr_eq(&prev.sub_tracks, &next.sub_tracks) || prev.sub_tracks == next.sub_tracks)
         && prev.sid == next.sid
         && prev.is_live == next.is_live
+        && prev.backend == next.backend
 }
 
 /// プレイヤーカード本体の描画項目（動画 ID・再生状態・タイトル・音量・速度・画質/字幕/音声先・ライブ判定等）が
@@ -44,6 +45,7 @@ pub fn player_card_display_changed(prev: &PlayerState, next: &PlayerState) -> bo
         || (!Arc::ptr_eq(&prev.sub_tracks, &next.sub_tracks) && prev.sub_tracks != next.sub_tracks)
         || prev.sid != next.sid
         || prev.is_live != next.is_live
+        || prev.backend != next.backend
 }
 
 /// プレイヤーカード周辺パネル（チャンネル・概要欄・関連動画・ライブチャット）のガード判定結果。
@@ -183,6 +185,7 @@ mod tests {
             sub_tracks: Arc::from([]),
             sid: "no".to_string(),
             is_live,
+            backend: ytb_core::model::PlayerBackend::YtbPlayer,
         }
     }
 
@@ -575,5 +578,17 @@ mod tests {
         // 既に開いているパネル／ポップアップがある場合は閉じ操作・前面化のため非活性化しない
         assert!(!is_chat_button_disabled("tw:vod:123456789", true));
         assert!(!is_chat_button_disabled("tw:clip:FunSlug-1", true));
+    }
+
+    #[test]
+    fn p1_gpui_01_backend_change_detected_by_state_helpers() {
+        let mut a = sample_player_state(false, PlayStatus::Playing);
+        a.backend = ytb_core::model::PlayerBackend::YtbPlayer;
+        let mut b = a.clone();
+        b.backend = ytb_core::model::PlayerBackend::Mpv;
+        assert!(player_state_unchanged(&a, &a));
+        assert!(!player_card_display_changed(&a, &a));
+        assert!(!player_state_unchanged(&a, &b));
+        assert!(player_card_display_changed(&a, &b));
     }
 }

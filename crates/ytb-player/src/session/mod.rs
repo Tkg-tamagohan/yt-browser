@@ -174,6 +174,8 @@ struct SessionCore {
     demuxer_max_bytes: Option<u64>,
     demuxer_max_back_bytes: Option<u64>,
     wheel_volume_delta: f64,
+    frame_step_wheel_accum: f64,
+    frame_step_wheel_generation: u64,
 }
 
 /// 再生中ストリームから検出したエラーの集約情報。
@@ -309,6 +311,8 @@ impl PlayerSession {
                 demuxer_max_bytes: None,
                 demuxer_max_back_bytes: None,
                 wheel_volume_delta: 5.0,
+                frame_step_wheel_accum: 0.0,
+                frame_step_wheel_generation: 0,
             }),
             event_tx,
             shutdown_tx,
@@ -591,6 +595,7 @@ impl PlayerSession {
                         .window_link
                         .set_session_paused_for_cache_no_wake(cache_paused);
                     if !pause {
+                        core.frame_step_wheel_accum = 0.0;
                         if let Some(video) = core.video.as_ref() {
                             let video_shared = video.shared();
                             video_shared.set_frame_cache_enabled(false);
@@ -638,17 +643,74 @@ impl PlayerSession {
         self.emit_events(events);
     }
 
+    fn reset_frame_step_wheel_accum(&self) {
+        let mut core = crate::sync::lock_or_recover(&self.core);
+        core.frame_step_wheel_accum = 0.0;
+    }
+
+    fn handle_mouse_wheel_ticks(&self, ticks: f64) {
+        if !ticks.is_finite() || ticks == 0.0 {
+            return;
+        }
+        let step_plan = {
+            let mut core = crate::sync::lock_or_recover(&self.core);
+            if !(core.pause && core.video.is_some()) {
+                if core.frame_step_wheel_accum != 0.0 {
+                    core.frame_step_wheel_accum = 0.0;
+                }
+                None
+            } else {
+                if core.frame_step_wheel_generation != core.generation {
+                    core.frame_step_wheel_generation = core.generation;
+                    core.frame_step_wheel_accum = 0.0;
+                }
+                let (direction, steps) =
+                    accumulate_wheel_frame_steps(&mut core.frame_step_wheel_accum, ticks);
+                if steps == 0 {
+                    return;
+                }
+                // EOF 到達済みかつキューが空のときは前進コマ送りのみスキップし、後退は許可する。
+                let skip_forward_eof = direction > 0
+                    && core.eof_reached
+                    && core
+                        .video
+                        .as_ref()
+                        .is_some_and(|video| video.shared().queue_len() == 0);
+                if skip_forward_eof {
+                    core.frame_step_wheel_accum = 0.0;
+                    return;
+                }
+                Some((core.generation, direction, steps))
+            }
+        };
+        let Some((start_generation, direction, steps)) = step_plan else {
+            self.adjust_volume_ticks(ticks);
+            return;
+        };
+        for _ in 0..steps {
+            let Some(outcome) = self.frame_step_if_paused(direction, start_generation) else {
+                break;
+            };
+            self.emit_events(outcome.events);
+        }
+    }
+
     fn process_window_input_events(self: &Arc<Self>) {
         for event in self.window_link.drain_input_events() {
             match event {
                 crate::window::WindowInputEvent::AdjustVolumeTicks(ticks) => {
                     self.adjust_volume_ticks(ticks);
                 }
+                crate::window::WindowInputEvent::MouseWheelTicks(ticks) => {
+                    self.handle_mouse_wheel_ticks(ticks);
+                }
                 crate::window::WindowInputEvent::SilentFrameStep => {
+                    self.reset_frame_step_wheel_accum();
                     let outcome = self.frame_step(1, None);
                     self.emit_events(outcome.events);
                 }
                 crate::window::WindowInputEvent::SilentFrameBackStep => {
+                    self.reset_frame_step_wheel_accum();
                     let outcome = self.frame_step(-1, None);
                     self.emit_events(outcome.events);
                 }
@@ -672,15 +734,23 @@ impl PlayerSession {
                         crate::protocol::smtc_action_event("previous"),
                     )]);
                 }
+                crate::window::WindowInputEvent::RequestScreenshot => {
+                    self.emit_events(vec![SessionEvent::Broadcast(
+                        crate::protocol::player_action_event("screenshot"),
+                    )]);
+                }
                 crate::window::WindowInputEvent::JumpToLive => {
+                    self.reset_frame_step_wheel_accum();
                     let outcome = self.jump_to_live(None);
                     self.emit_events(outcome.events);
                 }
                 crate::window::WindowInputEvent::SeekAbsolute(seconds) => {
+                    self.reset_frame_step_wheel_accum();
                     let outcome = self.seek_to(seconds, None);
                     self.emit_events(outcome.events);
                 }
                 crate::window::WindowInputEvent::SeekRelative(delta) => {
+                    self.reset_frame_step_wheel_accum();
                     self.seek_relative_from_window_input(delta);
                 }
                 crate::window::WindowInputEvent::SetVolume(volume) => {
@@ -722,6 +792,28 @@ impl Drop for PlayerSession {
         self.join_previous_teardown();
         self.sink.release_idle_stream();
     }
+}
+
+const MAX_WHEEL_FRAME_STEPS_PER_TICK: usize = 4;
+
+/// 一時停止中マウスホイールの端数ティックを蓄積し、`(direction, steps)` を返す。
+/// 方向反転時は旧端数を破棄し、1 回のドレイン上限は `MAX_WHEEL_FRAME_STEPS_PER_TICK` に制限する。
+pub(super) fn accumulate_wheel_frame_steps(accum: &mut f64, ticks: f64) -> (i32, usize) {
+    if !ticks.is_finite() || ticks == 0.0 {
+        return (0, 0);
+    }
+    if *accum != 0.0 && accum.signum() != ticks.signum() {
+        *accum = 0.0;
+    }
+    *accum += ticks;
+    let whole = accum.trunc();
+    if whole == 0.0 {
+        return (0, 0);
+    }
+    *accum -= whole;
+    let direction = if whole > 0.0 { 1 } else { -1 };
+    let steps = (whole.abs() as usize).min(MAX_WHEEL_FRAME_STEPS_PER_TICK);
+    (direction, steps)
 }
 
 fn video_eof_reached(core: &SessionCore) -> bool {

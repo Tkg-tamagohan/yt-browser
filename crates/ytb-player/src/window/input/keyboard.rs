@@ -54,6 +54,10 @@ pub(in crate::window) fn resolve_player_key_action(
                 Some(WindowKeyAction::InputEvent(WindowInputEvent::TogglePause))
             } else if text.eq_ignore_ascii_case("m") {
                 Some(WindowKeyAction::InputEvent(WindowInputEvent::ToggleMute))
+            } else if text.eq_ignore_ascii_case("s") {
+                Some(WindowKeyAction::InputEvent(
+                    WindowInputEvent::RequestScreenshot,
+                ))
             } else if text.eq_ignore_ascii_case("f") {
                 Some(WindowKeyAction::ToggleFullscreen)
             } else {

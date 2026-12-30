@@ -374,6 +374,7 @@ impl PlayerSession {
                     core.last_time_pos_emitted_at = None;
                     transitioned_to_paused = became_paused;
                     if !pause {
+                        core.frame_step_wheel_accum = 0.0;
                         if let Some(video) = core.video.as_ref() {
                             let video_shared = video.shared();
                             video_shared.set_frame_cache_enabled(false);

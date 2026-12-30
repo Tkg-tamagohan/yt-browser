@@ -5,7 +5,7 @@ use crate::model::{PlayStatus, PlayerAction};
 use crate::mpv::error_diag::{self, PlaybackErrorKind, YtdlErrorBuffer, END_MARKER_WAIT};
 use crate::mpv::player_args::video_aspect_of;
 use crate::mpv::IpcEvent;
-use crate::ports::{emit_event, AppEvent, MediaTransportAction};
+use crate::ports::{emit_event, AppEvent, MediaTransportAction, PlayerWindowAction};
 use crate::util::lock;
 use std::future::Future;
 use std::pin::Pin;
@@ -179,6 +179,18 @@ pub(super) async fn event_pump(player: Arc<MpvPlayer>, mut rx: mpsc::Receiver<Ip
                         );
                     }
                 }
+                "player-action" => {
+                    if let Some(action) = parse_player_action(&data) {
+                        // 通常操作はブロードキャスト経由で ShellView へ届くため wake_host() を呼ばない。
+                        emit_event(
+                            player.events.as_ref(),
+                            AppEvent::PlayerWindowAction {
+                                instance_id: player.instance_id(),
+                                action,
+                            },
+                        );
+                    }
+                }
                 _ => {}
             },
             IpcEvent::Disconnected => {
@@ -207,6 +219,15 @@ pub(super) fn parse_smtc_action(data: &serde_json::Value) -> Option<MediaTranspo
     match data.get("action").and_then(serde_json::Value::as_str) {
         Some("next") => Some(MediaTransportAction::Next),
         Some("previous") => Some(MediaTransportAction::Previous),
+        _ => None,
+    }
+}
+
+/// `player-action` IPC イベントペイロードを `PlayerWindowAction` へ変換する。
+/// 未知の `action` 値や文字列以外の値は `None` を返して無視する。
+pub(super) fn parse_player_action(data: &serde_json::Value) -> Option<PlayerWindowAction> {
+    match data.get("action").and_then(serde_json::Value::as_str) {
+        Some("screenshot") => Some(PlayerWindowAction::Screenshot),
         _ => None,
     }
 }

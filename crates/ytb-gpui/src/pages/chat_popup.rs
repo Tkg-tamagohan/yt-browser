@@ -578,7 +578,7 @@ impl ChatPopupView {
                     cx.notify();
                 }
             }
-            AppEvent::PlayerMediaAction { .. } => {}
+            AppEvent::PlayerMediaAction { .. } | AppEvent::PlayerWindowAction { .. } => {}
             AppEvent::SettingsChanged(ev) => {
                 if self.prefs.apply_setting_changed(&ev.key, &ev.value) {
                     self.prefs_gen = self.prefs_gen.wrapping_add(1);
@@ -949,7 +949,7 @@ impl ChatPopupEventFilter {
                     false
                 }
             }
-            AppEvent::PlayerMediaAction { .. } => false,
+            AppEvent::PlayerMediaAction { .. } | AppEvent::PlayerWindowAction { .. } => false,
             AppEvent::ChatStatus(st) => st.video_id.as_deref() == Some(self.my_video_id.as_str()),
             AppEvent::ChatReset(rst) => rst.video_id == self.my_video_id,
             AppEvent::ChatMessage(evs) => evs.iter().any(|e| e.video_id == self.my_video_id),
@@ -996,6 +996,7 @@ mod tests {
             sub_tracks: Arc::from([]),
             sid: "no".to_string(),
             is_live: false,
+            backend: ytb_core::model::PlayerBackend::YtbPlayer,
         })
     }
 
@@ -1134,5 +1135,9 @@ mod tests {
                 video_id: None,
             }))
         );
+        assert!(!filter.should_forward(&AppEvent::PlayerWindowAction {
+            instance_id: 7,
+            action: ytb_core::ports::PlayerWindowAction::Screenshot,
+        }));
     }
 }

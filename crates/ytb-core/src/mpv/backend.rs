@@ -7,8 +7,9 @@
 
 use super::MpvError;
 use std::ffi::OsStr;
-use std::fmt;
 use std::path::{Path, PathBuf};
+
+pub use crate::model::PlayerBackend;
 
 /// 設定キー: 再生バックエンド（`"ytb-player"` 既定 / `"mpv"`）。
 pub const SETTING_PLAYER_BACKEND: &str = "player.backend";
@@ -22,38 +23,6 @@ pub const ENV_YTB_PLAYER_PATH: &str = "YTB_PLAYER_PATH";
 const YTB_PLAYER_BIN: &str = "ytb-player.exe";
 #[cfg(not(windows))]
 const YTB_PLAYER_BIN: &str = "ytb-player";
-
-/// 再生ワーカーのバックエンド種別。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PlayerBackend {
-    Mpv,
-    #[default]
-    YtbPlayer,
-}
-
-impl PlayerBackend {
-    /// 設定保存値としての正規文字列表現。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mpv => "mpv",
-            Self::YtbPlayer => "ytb-player",
-        }
-    }
-
-    /// 診断ログのファイル名プレフィックス（`mpv-` / `ytb-player-`）。
-    pub(crate) fn log_prefix(self) -> &'static str {
-        match self {
-            Self::Mpv => "mpv-",
-            Self::YtbPlayer => "ytb-player-",
-        }
-    }
-}
-
-impl fmt::Display for PlayerBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// `player.backend` の受理値判定（設定保存・インポート検証用）。
 pub fn is_valid_player_backend(value: &str) -> bool {

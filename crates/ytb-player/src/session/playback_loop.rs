@@ -755,9 +755,48 @@ impl PlayerSession {
     /// 無音コマ送り。一時停止へ移行し、1 フレーム分期間だけ前後へ移動する。
     /// 逆方向はまずフレームキャッシュを引き、命中しなければシークによる GOP 遡及再デコードへ退避する。
     pub(super) fn frame_step(&self, direction: i32, request_id: Option<u64>) -> CommandOutcome {
+        self.frame_step_inner(direction, request_id, None)
+            .expect("ガードなしの frame_step は常に Some を返す")
+    }
+
+    /// マウスホイール由来のコマ送り。`playback_operation -> core` のロック順序で
+    /// 世代一致・一時停止中・映像あり・EOF 前進不可を再検証し、不成立時は
+    /// `core.pause` を書き換えずに `None` を返して中断する。
+    pub(super) fn frame_step_if_paused(
+        &self,
+        direction: i32,
+        expected_generation: u64,
+    ) -> Option<CommandOutcome> {
+        self.frame_step_inner(direction, None, Some(expected_generation))
+    }
+
+    fn frame_step_inner(
+        &self,
+        direction: i32,
+        request_id: Option<u64>,
+        expected_paused_generation: Option<u64>,
+    ) -> Option<CommandOutcome> {
         let _operation = crate::sync::lock_or_recover(&self.playback_operation);
         let (playback, video, duration, is_live, was_paused, generation, core_speed) = {
-            let core = crate::sync::lock_or_recover(&self.core);
+            let mut core = crate::sync::lock_or_recover(&self.core);
+            if let Some(expected_generation) = expected_paused_generation {
+                let skip_forward_eof = direction > 0
+                    && core.eof_reached
+                    && core
+                        .video
+                        .as_ref()
+                        .is_some_and(|video| video.shared().queue_len() == 0);
+                if core.generation != expected_generation
+                    || !core.pause
+                    || core.video.is_none()
+                    || skip_forward_eof
+                {
+                    if !core.pause || (core.generation == expected_generation && skip_forward_eof) {
+                        core.frame_step_wheel_accum = 0.0;
+                    }
+                    return None;
+                }
+            }
             (
                 core.playback.clone(),
                 core.video.clone(),
@@ -769,7 +808,7 @@ impl PlayerSession {
             )
         };
         let Some(video) = video else {
-            return outcome(CommandResponse::success(None, request_id));
+            return Some(outcome(CommandResponse::success(None, request_id)));
         };
         let interval = video.shared().params().frame_interval();
         let current_speed = playback
@@ -896,11 +935,11 @@ impl PlayerSession {
                     ));
                     video.shared().present_step_frame(frame);
                     self.notify_state_change();
-                    return CommandOutcome {
+                    return Some(CommandOutcome {
                         response: CommandResponse::success(None, request_id),
                         events,
                         shutdown: false,
-                    };
+                    });
                 }
             }
         }
@@ -927,11 +966,11 @@ impl PlayerSession {
             }
         }
         self.notify_state_change();
-        CommandOutcome {
+        Some(CommandOutcome {
             response: seek_outcome.response,
             events,
             shutdown: false,
-        }
+        })
     }
 
     /// A-B ループ発火時のシーク。ロック取得後に世代・pause・ループ設定を

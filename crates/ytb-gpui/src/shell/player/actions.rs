@@ -145,7 +145,7 @@ impl ShellView {
         .detach();
     }
 
-    pub(super) fn take_screenshot(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn take_screenshot(&mut self, instance_id: u32, cx: &mut Context<Self>) {
         let players = Arc::clone(&self.players);
         let db = self.db.clone();
         let dir = self.paths.data_dir.join("screenshots");

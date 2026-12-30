@@ -1337,13 +1337,13 @@ fn p2_win_002_popover_wheel_scroll_consumption_and_resize_auto_close() {
     assert_eq!(app.popover_scroll_offset, 2);
     assert!(link.drain_input_events().is_empty());
 
-    // ポップオーバー外の映像領域上では既存の音量調整ホイールが維持される
+    // ポップオーバー外の映像領域上ではホイールが MouseWheelTicks として送出される
     app.last_cursor_logical = Some((40.0, 180.0));
     app.handle_mouse_wheel_at_size(MouseScrollDelta::LineDelta(0.0, 1.0), Some(size));
     assert_eq!(app.popover_scroll_offset, 2);
     assert_eq!(
         link.drain_input_events(),
-        vec![WindowInputEvent::AdjustVolumeTicks(1.0)]
+        vec![WindowInputEvent::MouseWheelTicks(1.0)]
     );
 
     // 狭幅 (< 280 px) リサイズでアンカーボタン非表示 -> 自動閉鎖 & 自動非表示タイマー再評価
@@ -3596,4 +3596,134 @@ fn pr12_fullscreen_from_maximized_clears_pre_fullscreen_pos_and_exit_consumes_it
         None
     );
     assert_eq!(pre_fullscreen_pos, None);
+}
+
+/// P1-WIN-01: `MouseWheelTicks` の同方向コアレス、境界イベント跨ぎ禁止、
+/// 逆符号合算禁止、および NaN/0/Inf 無視を検証する。
+#[test]
+fn p1_win_01_mouse_wheel_ticks_coalescing_boundaries_and_sign_reversal() {
+    let link = WindowPlaybackLink::new();
+
+    // 同方向は合算される
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(0.4));
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(0.6));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::MouseWheelTicks(1.0)]
+    );
+
+    // 逆符号は合算しない（SessionCore 側で端数リセットを効かせるため順序保持）
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(0.6));
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(-0.4));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::MouseWheelTicks(0.6),
+            WindowInputEvent::MouseWheelTicks(-0.4),
+        ]
+    );
+
+    // 0.0 / NaN / Inf は積まない
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(0.0));
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(f64::NAN));
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(f64::INFINITY));
+    assert!(link.drain_input_events().is_empty());
+
+    // 境界イベントを跨いで合算しない
+    for barrier in [
+        WindowInputEvent::TogglePause,
+        WindowInputEvent::MediaPlay,
+        WindowInputEvent::MediaPause,
+        WindowInputEvent::MediaStop,
+        WindowInputEvent::SilentFrameStep,
+        WindowInputEvent::SilentFrameBackStep,
+        WindowInputEvent::RequestScreenshot,
+        WindowInputEvent::JumpToLive,
+        WindowInputEvent::AdjustVolumeTicks(1.0),
+        WindowInputEvent::SetVolume(50.0),
+        WindowInputEvent::SeekAbsolute(10.0),
+        WindowInputEvent::SeekRelative(5.0),
+    ] {
+        link.push_input_event(WindowInputEvent::MouseWheelTicks(1.0));
+        link.push_input_event(barrier);
+        link.push_input_event(WindowInputEvent::MouseWheelTicks(2.0));
+        assert_eq!(
+            link.drain_input_events(),
+            vec![
+                WindowInputEvent::MouseWheelTicks(1.0),
+                barrier,
+                WindowInputEvent::MouseWheelTicks(2.0),
+            ],
+            "barrier {barrier:?} must prevent MouseWheelTicks coalescing"
+        );
+    }
+
+    // 有限同士の加算がオーバーフローして INFINITY に化ける場合は合算せず順序を保持する
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(f64::MAX));
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(f64::MAX));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::MouseWheelTicks(f64::MAX),
+            WindowInputEvent::MouseWheelTicks(f64::MAX),
+        ]
+    );
+
+    // AdjustVolumeTicks 側も MouseWheelTicks を跨いで合算せず、0/非有限値無視とオーバーフロー防止を行う
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.0));
+    link.push_input_event(WindowInputEvent::MouseWheelTicks(-2.0));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(1.0));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::AdjustVolumeTicks(1.0),
+            WindowInputEvent::MouseWheelTicks(-2.0),
+            WindowInputEvent::AdjustVolumeTicks(1.0),
+        ]
+    );
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(0.0));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::NAN));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::INFINITY));
+    assert!(link.drain_input_events().is_empty());
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::MAX));
+    link.push_input_event(WindowInputEvent::AdjustVolumeTicks(f64::MAX));
+    assert_eq!(
+        link.drain_input_events(),
+        vec![
+            WindowInputEvent::AdjustVolumeTicks(f64::MAX),
+            WindowInputEvent::AdjustVolumeTicks(f64::MAX),
+        ]
+    );
+}
+
+/// P1-WIN-02: ControlWidget::Screenshot のヒット判定とポップオーバー展開中クリック分類を検証する。
+/// （実 winit Window のマウス押下・解放イベントはヘッドレス環境で発火しないため別途手動確認。）
+#[test]
+fn p1_win_02_screenshot_widget_hit_test_and_action_dispatch() {
+    let size = (480.0, 270.0);
+    let layout = compute_control_bar_layout(size, false, false).expect("layout");
+    let shot_rect = layout
+        .widget_rect(ControlWidget::Screenshot)
+        .expect("screenshot rect");
+
+    let hit = hit_test_window_with_context(
+        (
+            shot_rect.x + shot_rect.width * 0.5,
+            shot_rect.y + shot_rect.height * 0.5,
+        ),
+        &HitTestContext {
+            window_size_logical: size,
+            overlay_visible: true,
+            fullscreen: false,
+            maximized: false,
+            is_live: false,
+            has_hour: false,
+            popover: None,
+        },
+    );
+    assert_eq!(hit, HitZone::ControlBarWidget(ControlWidget::Screenshot));
+    assert_eq!(
+        classify_left_press_while_popover_open(hit),
+        PopoverLeftPressDecision::DismissOutside
+    );
 }

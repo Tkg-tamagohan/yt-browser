@@ -417,8 +417,17 @@ pub(crate) fn split_extra_args(input: &str) -> Vec<String> {
 
 /// スクリーンショットの保存ファイル名（FR-38、仕様決定 BN）。
 /// `ytb-<videoId>-<yyyymmddHHMMSS>.png`。
+/// Windows ファイル名禁止文字（`<>:"/\|?*`）および制御文字は `_` へ置換する。
 pub(crate) fn screenshot_file_name(video_id: &str, timestamp: &str) -> String {
-    format!("ytb-{video_id}-{timestamp}.png")
+    let sanitized: String = video_id
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    format!("ytb-{sanitized}-{timestamp}.png")
 }
 
 /// `video-params` プロパティから表示アスペクト比を取る（FR-19）。

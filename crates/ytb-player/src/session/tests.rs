@@ -7480,3 +7480,391 @@ fn wave2a_build_manifest_resolved_event_enforces_vod_security_and_size() {
     assert_eq!(first["event"], "manifest-resolved");
     assert_eq!(second["event"], "file-loaded");
 }
+
+/// P1-SESS-01: `accumulate_wheel_frame_steps` の端数蓄積・方向反転破棄・
+/// 上限クランプ（4）・非有限値/0.0 無視を検証する。
+#[test]
+fn p1_sess_01_accumulate_wheel_frame_steps_edge_cases() {
+    let mut accum = 0.0;
+    assert_eq!(super::accumulate_wheel_frame_steps(&mut accum, 0.4), (0, 0));
+    assert_eq!(super::accumulate_wheel_frame_steps(&mut accum, 0.4), (0, 0));
+    assert_eq!(super::accumulate_wheel_frame_steps(&mut accum, 0.4), (1, 1));
+    assert!(
+        (accum - 0.2).abs() < 1e-9,
+        "remainder 0.2 should be kept, got {accum}"
+    );
+
+    // 方向反転で旧端数 (+0.2) を破棄してから新しい端数 (-0.4) を積む
+    assert_eq!(
+        super::accumulate_wheel_frame_steps(&mut accum, -0.4),
+        (0, 0)
+    );
+    assert!(
+        (accum - (-0.4)).abs() < 1e-9,
+        "reversal should drop positive remainder, got {accum}"
+    );
+    assert_eq!(
+        super::accumulate_wheel_frame_steps(&mut accum, -0.8),
+        (-1, 1)
+    );
+    assert!((accum - (-0.2)).abs() < 1e-9);
+
+    // 1 ドレイン上限 = 4（余剰ステップは持ち越さない）
+    accum = 0.0;
+    assert_eq!(
+        super::accumulate_wheel_frame_steps(&mut accum, 10.0),
+        (1, 4)
+    );
+    assert_eq!(accum, 0.0);
+    assert_eq!(
+        super::accumulate_wheel_frame_steps(&mut accum, -7.5),
+        (-1, 4)
+    );
+    assert!((accum - (-0.5)).abs() < 1e-9);
+
+    // 0.0 / NaN / Inf は蓄積を壊さず (0, 0) を返す
+    assert_eq!(super::accumulate_wheel_frame_steps(&mut accum, 0.0), (0, 0));
+    assert_eq!(
+        super::accumulate_wheel_frame_steps(&mut accum, f64::NAN),
+        (0, 0)
+    );
+    assert_eq!(
+        super::accumulate_wheel_frame_steps(&mut accum, f64::INFINITY),
+        (0, 0)
+    );
+    assert!((accum - (-0.5)).abs() < 1e-9);
+}
+
+/// P1-SESS-02: `WindowInputEvent::RequestScreenshot` が `player-action` Broadcast を送出すること。
+#[test]
+fn p1_sess_02_request_screenshot_broadcasts_player_action() {
+    let session = session();
+    let mut rx = session.subscribe();
+    session
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::RequestScreenshot);
+    session.process_window_input_events();
+
+    match rx.try_recv().expect("screenshot broadcast event") {
+        SessionEvent::Broadcast(val) => assert_eq!(
+            val,
+            serde_json::json!({ "event": "player-action", "action": "screenshot" })
+        ),
+        other => panic!("expected Broadcast player-action, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+/// P1-SESS-03: 一時停止中マウスホイールコマ送り、再生中・映像未ロード時・`↑`/`↓` キーの音量調整、
+/// 世代不一致・再開時の蓄積リセット、および EOF 前進スキップ/後退許可を検証する。
+#[test]
+fn p1_sess_03_paused_wheel_frame_steps_and_volume_fallback() {
+    // 1) 映像未ロードかつ一時停止中でも MouseWheelTicks は音量調整へフォールバックする
+    let unloaded = session();
+    {
+        let mut core = crate::sync::lock_or_recover(&unloaded.core);
+        core.pause = true;
+        core.volume = 50.0;
+    }
+    unloaded
+        .window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(1.0));
+    unloaded.process_window_input_events();
+    assert_eq!(
+        unloaded.property_value("volume"),
+        Some(serde_json::json!(55.0))
+    );
+
+    // 2) 映像ありのケース
+    let _decode_lock = FFMPEG_DECODE_TEST_LOCK.lock().unwrap();
+    let (_temp, sess) = session_with_sar_video();
+    let initial_vol = sess
+        .property_value("volume")
+        .and_then(|v| v.as_f64())
+        .expect("volume");
+
+    // 2a) 再生中の MouseWheelTicks は音量を変更し一時停止しない
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(-1.0));
+    sess.process_window_input_events();
+    assert_eq!(sess.property_value("pause"), Some(Value::Bool(false)));
+    let vol_after_play_wheel = sess
+        .property_value("volume")
+        .and_then(|v| v.as_f64())
+        .expect("volume");
+    assert_eq!(vol_after_play_wheel, initial_vol - 5.0);
+
+    // 2b) 一時停止直後の MouseWheelTicks は前進コマ送りになり音量は変わらない
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::TogglePause);
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(1.0));
+    sess.process_window_input_events();
+    assert_eq!(sess.property_value("pause"), Some(Value::Bool(true)));
+    assert_eq!(
+        sess.property_value("volume").and_then(|v| v.as_f64()),
+        Some(vol_after_play_wheel)
+    );
+    let forward = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .expect("time-pos after forward step");
+    assert!(
+        forward > 0.0,
+        "paused wheel up should step forward: {forward}"
+    );
+
+    // 2c) 一時停止中の下ホイールは後退コマ送りになり音量は変わらない
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(-1.0));
+    sess.process_window_input_events();
+    let backward = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .expect("time-pos after backward step");
+    assert!(
+        backward < forward,
+        "paused wheel down should step back: forward={forward}, backward={backward}"
+    );
+    assert_eq!(
+        sess.property_value("volume").and_then(|v| v.as_f64()),
+        Some(vol_after_play_wheel)
+    );
+
+    // 2d) 一時停止中でも AdjustVolumeTicks (↑/↓ キー) は引き続き音量調整する
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::AdjustVolumeTicks(1.0));
+    sess.process_window_input_events();
+    assert_eq!(
+        sess.property_value("volume").and_then(|v| v.as_f64()),
+        Some(vol_after_play_wheel + 5.0)
+    );
+
+    // 2e) 世代不一致で蓄積がリセットされること
+    {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.frame_step_wheel_accum = 0.8;
+        core.frame_step_wheel_generation = core.generation.wrapping_sub(1);
+    }
+    let pos_before_gen = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(0.4));
+    sess.process_window_input_events();
+    let pos_after_gen = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    assert_eq!(
+        pos_after_gen, pos_before_gen,
+        "stale accum from previous generation must be cleared before accumulating 0.4"
+    );
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!((core.frame_step_wheel_accum - 0.4).abs() < 1e-9);
+        assert_eq!(core.frame_step_wheel_generation, core.generation);
+    }
+
+    // 2f) 再開時（窓入力および IPC set_property）に蓄積がリセットされること
+    sess.apply_pause_from_window_input(Some(false));
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert_eq!(core.frame_step_wheel_accum, 0.0);
+    }
+    let _ = sess.set_property("pause", Value::Bool(true), None);
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(0.6));
+    sess.process_window_input_events();
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!((core.frame_step_wheel_accum - 0.6).abs() < 1e-9);
+    }
+    let _ = sess.set_property("pause", Value::Bool(false), None);
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert_eq!(
+            core.frame_step_wheel_accum, 0.0,
+            "IPC set_property(pause=false) must clear wheel frame-step accumulator"
+        );
+    }
+
+    // 2f-2) シーク・コマ送り・ライブ復帰の各窓入力境界でも蓄積がリセットされること
+    let _ = sess.set_property("pause", Value::Bool(true), None);
+    for boundary in [
+        crate::window::WindowInputEvent::SilentFrameStep,
+        crate::window::WindowInputEvent::SilentFrameBackStep,
+        crate::window::WindowInputEvent::JumpToLive,
+        crate::window::WindowInputEvent::SeekAbsolute(0.2),
+        crate::window::WindowInputEvent::SeekRelative(0.1),
+    ] {
+        {
+            let mut core = crate::sync::lock_or_recover(&sess.core);
+            core.pause = true;
+            core.eof_reached = false;
+            core.frame_step_wheel_accum = 0.6;
+        }
+        sess.window_link().push_input_event(boundary);
+        sess.process_window_input_events();
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert_eq!(
+            core.frame_step_wheel_accum, 0.0,
+            "boundary {boundary:?} must clear wheel frame-step accumulator"
+        );
+    }
+
+    // 2f-3) [MouseWheelTicks(1.0), RequestScreenshot, MouseWheelTicks(1.0)] の因果順を保って処理すること
+    {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.pause = true;
+        core.eof_reached = false;
+        core.frame_step_wheel_accum = 0.0;
+    }
+    let _ = sess.observe_property(42, 1, "time-pos", None);
+    let mut rx_order = sess.subscribe();
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(1.0));
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::RequestScreenshot);
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(1.0));
+    sess.process_window_input_events();
+    let mut shot_idx = None;
+    let mut time_pos_indices = Vec::new();
+    let mut idx = 0usize;
+    while let Ok(ev) = rx_order.try_recv() {
+        match ev {
+            SessionEvent::Broadcast(val) if val["event"] == "player-action" => {
+                shot_idx = Some(idx);
+            }
+            SessionEvent::Targeted { value, .. }
+                if value["event"] == "property-change" && value["name"] == "time-pos" =>
+            {
+                time_pos_indices.push(idx);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    let shot_idx = shot_idx.expect("player-action broadcast expected");
+    assert!(
+        time_pos_indices.iter().any(|&i| i < shot_idx)
+            && time_pos_indices.iter().any(|&i| i > shot_idx),
+        "expected player-action between frame steps: shot_idx={shot_idx}, time_pos_indices={time_pos_indices:?}"
+    );
+    let _ = sess.unobserve_property(42, 1, None);
+
+    // 2g) EOF 到達済みかつキュー空のとき前進スキップ、後退許可
+    sess.apply_pause_from_window_input(Some(true));
+    let video_shared = {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        core.video.as_ref().unwrap().shared().clone()
+    };
+    let eof_pos = sess
+        .property_value("duration")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    let pos_at_eof = (eof_pos - 0.05).max(0.1);
+    let _ = sess.seek_to(pos_at_eof, None);
+    let eof_deadline = Instant::now() + Duration::from_secs(4);
+    while !video_shared.is_eof() {
+        assert!(Instant::now() < eof_deadline, "wait for decoder EOF");
+        video_shared.clear_queue_keep_cache();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.eof_reached = true;
+        core.pause = true;
+        video_shared.clear_queue_keep_cache();
+    }
+    assert_eq!(video_shared.queue_len(), 0);
+    let before_skip = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(1.0));
+    sess.process_window_input_events();
+    let after_skip = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    assert_eq!(
+        after_skip, before_skip,
+        "EOF with empty queue must skip forward wheel frame step"
+    );
+
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(4.5));
+    sess.process_window_input_events();
+    let after_burst_skip = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    assert_eq!(
+        after_burst_skip, before_skip,
+        "EOF with empty queue must skip multi-step forward wheel burst"
+    );
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert_eq!(core.frame_step_wheel_accum, 0.0);
+    }
+
+    sess.window_link()
+        .push_input_event(crate::window::WindowInputEvent::MouseWheelTicks(-1.0));
+    sess.process_window_input_events();
+    let after_back = sess
+        .property_value("time-pos")
+        .and_then(|v| v.as_f64())
+        .unwrap();
+    assert!(
+        after_back < before_skip,
+        "EOF with empty queue must still allow backward wheel frame step: before={before_skip}, after={after_back}"
+    );
+
+    // 2h) frame_step_if_paused: 並行再開・世代更新・EOF 前進時は pause を true へ戻さず None を返す
+    let cur_gen = {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.pause = false;
+        core.eof_reached = false;
+        core.frame_step_wheel_accum = 0.6;
+        core.generation
+    };
+    assert!(sess.frame_step_if_paused(1, cur_gen).is_none());
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!(
+            !core.pause,
+            "frame_step_if_paused must not force-pause active playback"
+        );
+        assert_eq!(core.frame_step_wheel_accum, 0.0);
+    }
+
+    let stale_gen = cur_gen.wrapping_sub(1);
+    {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.pause = true;
+        core.frame_step_wheel_accum = 0.4;
+    }
+    assert!(sess.frame_step_if_paused(1, stale_gen).is_none());
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!(core.pause);
+        assert!((core.frame_step_wheel_accum - 0.4).abs() < 1e-9);
+    }
+    {
+        let mut core = crate::sync::lock_or_recover(&sess.core);
+        core.pause = false;
+    }
+    assert!(sess.frame_step_if_paused(1, stale_gen).is_none());
+    {
+        let core = crate::sync::lock_or_recover(&sess.core);
+        assert!(
+            !core.pause,
+            "frame_step_if_paused must not force-pause a newer generation"
+        );
+        assert_eq!(core.frame_step_wheel_accum, 0.0);
+    }
+}

@@ -1,5 +1,6 @@
 //! UI とやり取りする共通型。
 
+use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,39 @@ pub enum PlayStatus {
     Ended,
 }
 
+/// 再生ワーカーのバックエンド種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlayerBackend {
+    Mpv,
+    #[default]
+    YtbPlayer,
+}
+
+impl PlayerBackend {
+    /// 設定保存値としての正規文字列表現。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mpv => "mpv",
+            Self::YtbPlayer => "ytb-player",
+        }
+    }
+
+    /// 診断ログのファイル名プレフィックス（`mpv-` / `ytb-player-`）。
+    pub(crate) fn log_prefix(self) -> &'static str {
+        match self {
+            Self::Mpv => "mpv-",
+            Self::YtbPlayer => "ytb-player-",
+        }
+    }
+}
+
+impl fmt::Display for PlayerBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// mpv インスタンスの現在状態。`player://state` イベントのペイロード（設計書 §3.2）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +126,9 @@ pub struct PlayerState {
     /// 現在再生中のストリームがライブ配信のとき true。
     #[serde(default)]
     pub is_live: bool,
+    /// 稼働中インスタンスの再生バックエンド（設定値ではなく実際の起動種別）。
+    #[serde(default)]
+    pub backend: PlayerBackend,
 }
 
 /// 字幕トラック 1 件分（FR-40、仕様決定 BP）。

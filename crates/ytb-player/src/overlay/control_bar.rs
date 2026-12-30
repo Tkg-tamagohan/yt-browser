@@ -11,8 +11,9 @@ use super::layout::{
     MAX_VOLUME_PERCENT,
 };
 use super::raster::{
-    draw_circle_sdf, draw_fullscreen_icon, draw_pause_icon, draw_play_icon, draw_rounded_rect_sdf,
-    draw_subtitle_icon, draw_text_in_box, draw_volume_icon, measure_text_width, TextAlign,
+    draw_camera_icon, draw_circle_sdf, draw_fullscreen_icon, draw_pause_icon, draw_play_icon,
+    draw_rounded_rect_sdf, draw_subtitle_icon, draw_text_in_box, draw_volume_icon,
+    measure_text_width, TextAlign,
 };
 use super::RenderedOverlay;
 
@@ -623,7 +624,10 @@ fn rasterize_control_bar_static(
                     );
                 }
             }
-            ControlWidget::PlayPause | ControlWidget::Mute | ControlWidget::Fullscreen => {
+            ControlWidget::PlayPause
+            | ControlWidget::Mute
+            | ControlWidget::Screenshot
+            | ControlWidget::Fullscreen => {
                 if pressed {
                     draw_rounded_rect_sdf(
                         buf,
@@ -676,6 +680,9 @@ fn rasterize_control_bar_static(
                             key.volume_percent,
                             icon_color,
                         );
+                    }
+                    ControlWidget::Screenshot => {
+                        draw_camera_icon(buf, w, h, cx, cy, s, icon_color);
                     }
                     ControlWidget::Fullscreen => {
                         draw_fullscreen_icon(buf, w, h, cx, cy, s, key.fullscreen, icon_color);

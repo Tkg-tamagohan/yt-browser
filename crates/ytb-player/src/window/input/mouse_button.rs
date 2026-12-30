@@ -228,6 +228,7 @@ impl PlayerWindowApp {
                             ControlWidget::PlayPause
                             | ControlWidget::Mute
                             | ControlWidget::JumpToLive
+                            | ControlWidget::Screenshot
                             | ControlWidget::Fullscreen
                             | ControlWidget::SkipBack
                             | ControlWidget::SkipForward
@@ -510,6 +511,10 @@ impl PlayerWindowApp {
                             }
                             ControlWidget::SubtitleButton => {
                                 self.toggle_popover(PopoverKind::Subtitle, win_size_logical);
+                            }
+                            ControlWidget::Screenshot => {
+                                self.link
+                                    .push_input_event(WindowInputEvent::RequestScreenshot);
                             }
                             ControlWidget::Fullscreen => {
                                 let next = !self.link.window_control_state().fullscreen;
