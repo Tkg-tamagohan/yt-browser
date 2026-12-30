@@ -479,3 +479,45 @@ fn parse_twitch_channel_ref_accepts_about_and_videos_only_for_channel_ref() {
     assert!(parse_twitch_url("https://www.twitch.tv/shroud/about").is_none());
     assert!(parse_twitch_url("https://www.twitch.tv/shroud/videos").is_none());
 }
+
+/// P1-MODEL-01: PlayerBackend の kebab-case serde 往復と PlayerState.backend 既定値互換性。
+#[test]
+fn p1_model_01_player_backend_serde_and_state_default() {
+    assert_eq!(
+        serde_json::to_string(&PlayerBackend::Mpv).unwrap(),
+        r#""mpv""#
+    );
+    assert_eq!(
+        serde_json::to_string(&PlayerBackend::YtbPlayer).unwrap(),
+        r#""ytb-player""#
+    );
+    assert_eq!(
+        serde_json::from_str::<PlayerBackend>(r#""mpv""#).unwrap(),
+        PlayerBackend::Mpv
+    );
+    assert_eq!(
+        serde_json::from_str::<PlayerBackend>(r#""ytb-player""#).unwrap(),
+        PlayerBackend::YtbPlayer
+    );
+    assert_eq!(PlayerBackend::Mpv.log_prefix(), "mpv-");
+    assert_eq!(PlayerBackend::YtbPlayer.log_prefix(), "ytb-player-");
+
+    let legacy_json = serde_json::json!({
+        "instanceId": 1,
+        "videoId": "dQw4w9WgXcQ",
+        "pause": false,
+        "position": 10.0,
+        "duration": 120.0,
+        "fps": 30.0,
+        "state": "playing",
+        "volume": 80.0,
+        "speed": 1.0,
+        "mediaTitle": "test",
+        "format": "best",
+        "audioDevice": "auto",
+        "subTracks": [],
+        "sid": "no"
+    });
+    let st: PlayerState = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(st.backend, PlayerBackend::YtbPlayer);
+}

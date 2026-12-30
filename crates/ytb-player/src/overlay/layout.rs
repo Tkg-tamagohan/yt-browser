@@ -148,6 +148,7 @@ pub enum ControlWidget {
     Mute,
     VolumeTrack,
     JumpToLive,
+    Screenshot,
     SpeedButton,
     SubtitleButton,
     Fullscreen,
@@ -552,8 +553,8 @@ pub fn compute_control_bar_layout(
         });
     }
 
-    // 2) 下段右側グループ: 速度ボタン・字幕ボタン（>= 280 px）・フルスクリーン
-    let mut right_widgets: Vec<ControlWidgetLayout> = Vec::with_capacity(3);
+    // 2) 下段右側グループ: スクショ（>= 200 px）・速度ボタン・字幕ボタン（>= 280 px）・フルスクリーン
+    let mut right_widgets: Vec<ControlWidgetLayout> = Vec::with_capacity(4);
     let mut right_cursor = inner_right;
     let can_show_fullscreen =
         inner_width >= CONTROL_BUTTON_WIDTH_LOGICAL * 2.0 + CONTROL_BUTTON_GAP_LOGICAL;
@@ -592,6 +593,21 @@ pub fn compute_control_bar_layout(
                 },
             });
             right_cursor = speed_x;
+        }
+    }
+    if is_small && can_show_fullscreen {
+        let shot_x = right_cursor - CONTROL_BUTTON_GAP_LOGICAL - CONTROL_BUTTON_WIDTH_LOGICAL;
+        if shot_x >= inner_left + CONTROL_BUTTON_WIDTH_LOGICAL + CONTROL_BUTTON_GAP_LOGICAL {
+            right_widgets.push(ControlWidgetLayout {
+                widget: ControlWidget::Screenshot,
+                rect: LogicalRect {
+                    x: shot_x,
+                    y: row2_y,
+                    width: CONTROL_BUTTON_WIDTH_LOGICAL,
+                    height: row2_h,
+                },
+            });
+            right_cursor = shot_x;
         }
     }
     right_widgets.reverse();
@@ -1089,7 +1105,8 @@ pub fn compute_status_badge_placement(layout: &ControlBarLayout) -> Option<Statu
             continue;
         }
         match item.widget {
-            ControlWidget::SpeedButton
+            ControlWidget::Screenshot
+            | ControlWidget::SpeedButton
             | ControlWidget::SubtitleButton
             | ControlWidget::Fullscreen => {
                 right_start = right_start.min(item.rect.x);

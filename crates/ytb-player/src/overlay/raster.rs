@@ -1187,6 +1187,51 @@ pub(super) fn draw_subtitle_icon(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_camera_icon(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    color: [f32; 4],
+) {
+    // カメラ本体輪郭 + 上部台形ファインダー突起 + 中央レンズ。
+    // draw_segment_sdf の太さ引数は半径（half_thickness）のため既存アイコンと同等の 0.7 * s（最小 0.6）を使う。
+    let cx = cx.round();
+    let cy = cy.round();
+    let thick = (0.7 * s).max(0.6);
+
+    let body_w = (14.0 * s).max(10.0);
+    let body_h = (9.5 * s).max(7.0);
+    let x0 = cx - body_w * 0.5;
+    let x1 = cx + body_w * 0.5;
+    let y0 = cy - body_h * 0.5 + 1.0 * s;
+    let y1 = y0 + body_h;
+
+    draw_segment_sdf(buf, w, h, x0, y1, x1, y1, thick, color);
+    draw_segment_sdf(buf, w, h, x0, y0, x0, y1, thick, color);
+    draw_segment_sdf(buf, w, h, x1, y0, x1, y1, thick, color);
+
+    let hump_w_top = (4.6 * s).max(3.0);
+    let hump_w_base = (7.2 * s).max(5.0);
+    let hump_y = y0 - (2.2 * s).max(1.5);
+    let bl = cx - hump_w_base * 0.5;
+    let br = cx + hump_w_base * 0.5;
+    let tl = cx - hump_w_top * 0.5;
+    let tr = cx + hump_w_top * 0.5;
+
+    draw_segment_sdf(buf, w, h, x0, y0, bl, y0, thick, color);
+    draw_segment_sdf(buf, w, h, bl, y0, tl, hump_y, thick, color);
+    draw_segment_sdf(buf, w, h, tl, hump_y, tr, hump_y, thick, color);
+    draw_segment_sdf(buf, w, h, tr, hump_y, br, y0, thick, color);
+    draw_segment_sdf(buf, w, h, br, y0, x1, y0, thick, color);
+
+    let lens_cy = (y0 + y1) * 0.5;
+    draw_circle_sdf(buf, w, h, cx, lens_cy, (2.2 * s).max(1.5), color);
+}
+
 pub(super) fn draw_checkmark_icon(
     buf: &mut [u8],
     w: usize,

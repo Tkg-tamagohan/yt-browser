@@ -2029,3 +2029,164 @@ fn status_badge_narrow_live_170px_avoids_jump_to_live_overlap() {
         64 + control_bar_badge_headroom_px(1.0, 360, 64) + control_bar_headroom_px(1.0, 360, 64)
     );
 }
+
+/// P1-OVL-01: ControlWidget::Screenshot の各幅レイアウト（180/200/280/360/480, VOD/Live）、
+/// 状態バッジ右側分類、および draw_camera_icon の画素ラスタライズ検証。
+#[test]
+fn p1_ovl_01_screenshot_layout_badge_classification_and_camera_icon() {
+    use super::raster::draw_camera_icon;
+
+    // 180px / 199px (< 200): Screenshot 非表示
+    for w in [180.0, 199.0] {
+        let tiny = compute_control_bar_layout((w, 270.0), false, false).expect("tiny");
+        assert!(
+            tiny.widget_rect(ControlWidget::Screenshot).is_none(),
+            "w={w}: Screenshot must be hidden below 200px"
+        );
+        assert!(tiny.widget_rect(ControlWidget::Fullscreen).is_some());
+    }
+
+    // 200px / 279px (200..280, VOD/Live): 右側 [Screenshot, Fullscreen] = 60px
+    for (w, is_live) in [(200.0, false), (200.0, true), (279.0, false), (279.0, true)] {
+        let small = compute_control_bar_layout((w, 270.0), is_live, false).expect("small");
+        let s_shot = small
+            .widget_rect(ControlWidget::Screenshot)
+            .expect("small screenshot");
+        let s_fs = small
+            .widget_rect(ControlWidget::Fullscreen)
+            .expect("small fullscreen");
+        assert_eq!((s_fs.right() - s_shot.x).round() as i32, 60);
+        assert!(small.widget_rect(ControlWidget::SpeedButton).is_none());
+        assert!(small.widget_rect(ControlWidget::SubtitleButton).is_none());
+        for (i, a) in small.widgets.iter().enumerate() {
+            assert!(a.rect.x >= RESIZE_SIDE_BOTTOM_LOGICAL);
+            assert!(a.rect.right() <= w - RESIZE_SIDE_BOTTOM_LOGICAL);
+            for b in &small.widgets[i + 1..] {
+                let overlap_x = a.rect.x < b.rect.right() && b.rect.x < a.rect.right();
+                let overlap_y = a.rect.y < b.rect.bottom() && b.rect.y < a.rect.bottom();
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "w={w} is_live={is_live}: overlap between {:?} and {:?}",
+                    a.widget,
+                    b.widget
+                );
+            }
+        }
+    }
+
+    // 280/360/480px (>= 280): 右側 [Screenshot, Speed, Subtitle, Fullscreen] = 138px（左要素欠落なし）
+    for (w, is_live) in [
+        (280.0, false),
+        (280.0, true),
+        (360.0, false),
+        (360.0, true),
+        (480.0, false),
+        (480.0, true),
+    ] {
+        let layout = compute_control_bar_layout((w, 270.0), is_live, true).expect("layout");
+        let shot = layout
+            .widget_rect(ControlWidget::Screenshot)
+            .expect("screenshot present");
+        let spd = layout
+            .widget_rect(ControlWidget::SpeedButton)
+            .expect("speed present");
+        let sub = layout
+            .widget_rect(ControlWidget::SubtitleButton)
+            .expect("subtitle present");
+        let fs = layout
+            .widget_rect(ControlWidget::Fullscreen)
+            .expect("fullscreen present");
+        assert!(shot.right() < spd.x && spd.right() < sub.x && sub.right() < fs.x);
+        assert_eq!((fs.right() - shot.x).round() as i32, 138);
+        assert!(
+            layout.volume_label_rect.is_some(),
+            "w={w} is_live={is_live}: volume label must remain"
+        );
+        if w >= 360.0 {
+            assert!(layout.widget_rect(ControlWidget::VolumeTrack).is_some());
+        }
+        if w >= 480.0 && !is_live {
+            assert!(layout.widget_rect(ControlWidget::SkipBack).is_some());
+            assert!(layout.widget_rect(ControlWidget::SkipForward).is_some());
+        }
+        // 全ウィジェット非重複・リサイズ帯内側
+        for (i, a) in layout.widgets.iter().enumerate() {
+            assert!(a.rect.x >= RESIZE_SIDE_BOTTOM_LOGICAL);
+            assert!(a.rect.right() <= w - RESIZE_SIDE_BOTTOM_LOGICAL);
+            for b in &layout.widgets[i + 1..] {
+                let overlap_x = a.rect.x < b.rect.right() && b.rect.x < a.rect.right();
+                let overlap_y = a.rect.y < b.rect.bottom() && b.rect.y < a.rect.bottom();
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "w={w} is_live={is_live}: overlap between {:?} and {:?}",
+                    a.widget,
+                    b.widget
+                );
+            }
+        }
+    }
+
+    // 状態バッジ右側分類: W=480 は空き 68px (< 94px) のため AboveBar、W=640 は StaticRow2。
+    let l480 = compute_control_bar_layout((480.0, 270.0), false, true).expect("480");
+    let b480 = compute_status_badge_placement(&l480).expect("badge 480");
+    assert_eq!(b480.slot, StatusBadgeSlot::AboveBar);
+    let l640 = compute_control_bar_layout((640.0, 270.0), false, true).expect("640");
+    let b640 = compute_status_badge_placement(&l640).expect("badge 640");
+    assert_eq!(b640.slot, StatusBadgeSlot::StaticRow2);
+    let shot640 = l640
+        .widget_rect(ControlWidget::Screenshot)
+        .expect("shot 640");
+    assert!(
+        b640.rect.right() <= shot640.x,
+        "StaticRow2 badge must not overlap Screenshot"
+    );
+
+    // draw_camera_icon: 1x / 1.5x でボタン矩形内に左右対称の非ゼロ画素が描かれ、範囲外に漏れないこと。
+    for (bw, bh, s) in [(28usize, 26usize, 1.0f32), (42usize, 39usize, 1.5f32)] {
+        let mut buf = vec![0u8; bw * bh * 4];
+        draw_camera_icon(
+            &mut buf,
+            bw,
+            bh,
+            bw as f32 * 0.5,
+            bh as f32 * 0.5,
+            s,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        let mut min_x = bw;
+        let mut max_x = 0usize;
+        let mut min_y = bh;
+        let mut max_y = 0usize;
+        let mut painted = 0usize;
+        for y in 0..bh {
+            for x in 0..bw {
+                let a = buf[(y * bw + x) * 4 + 3];
+                if a > 0 {
+                    painted += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(painted > 20, "scale={s}: camera icon should paint pixels");
+        assert!(
+            min_x >= 1 && max_x < bw - 1 && min_y >= 1 && max_y < bh - 1,
+            "scale={s}: icon should stay inside button bounds: x={min_x}..={max_x}, y={min_y}..={max_y}"
+        );
+        // 左右対称性チェック（中央列を基準）
+        let mut asym = 0usize;
+        for y in 0..bh {
+            for x in 0..bw {
+                let mx = bw - 1 - x;
+                let a0 = buf[(y * bw + x) * 4 + 3] as i32;
+                let a1 = buf[(y * bw + mx) * 4 + 3] as i32;
+                if (a0 - a1).abs() > 8 {
+                    asym += 1;
+                }
+            }
+        }
+        assert_eq!(asym, 0, "scale={s}: camera icon should be symmetric");
+    }
+}

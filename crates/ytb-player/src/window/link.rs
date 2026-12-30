@@ -213,6 +213,7 @@ impl Default for WindowOverlaySnapshot {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WindowInputEvent {
     AdjustVolumeTicks(f64),
+    MouseWheelTicks(f64),
     SilentFrameStep,
     SilentFrameBackStep,
     TogglePause,
@@ -221,6 +222,7 @@ pub enum WindowInputEvent {
     MediaStop,
     MediaNext,
     MediaPrevious,
+    RequestScreenshot,
     JumpToLive,
     SeekAbsolute(f64),
     SeekRelative(f64),
@@ -760,6 +762,41 @@ impl WindowPlaybackLink {
                             }
                             // 途中に絶対音量設定がある場合は因果順序を壊さないよう合算を打ち切る。
                             WindowInputEvent::SetVolume(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                WindowInputEvent::MouseWheelTicks(ticks) => {
+                    if !ticks.is_finite() || ticks == 0.0 {
+                        return;
+                    }
+                    for queued in events.iter_mut().rev() {
+                        match queued {
+                            WindowInputEvent::MouseWheelTicks(pending) => {
+                                if pending.is_finite()
+                                    && (*pending == 0.0 || pending.signum() == ticks.signum())
+                                {
+                                    let sum = *pending + ticks;
+                                    if sum.is_finite() {
+                                        *pending = sum;
+                                        coalesced = true;
+                                    }
+                                }
+                                break;
+                            }
+                            // 一時停止・再生・音量・シーク・スクショの境界を跨ぐとホイール解釈（コマ送り/音量）や因果順序が崩れるため打ち切る。
+                            WindowInputEvent::TogglePause
+                            | WindowInputEvent::MediaPlay
+                            | WindowInputEvent::MediaPause
+                            | WindowInputEvent::MediaStop
+                            | WindowInputEvent::SilentFrameStep
+                            | WindowInputEvent::SilentFrameBackStep
+                            | WindowInputEvent::RequestScreenshot
+                            | WindowInputEvent::JumpToLive
+                            | WindowInputEvent::AdjustVolumeTicks(_)
+                            | WindowInputEvent::SetVolume(_)
+                            | WindowInputEvent::SeekAbsolute(_)
+                            | WindowInputEvent::SeekRelative(_) => break,
                             _ => {}
                         }
                     }

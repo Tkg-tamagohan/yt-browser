@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui::{Context, SharedString};
 use ytb_core::deep_link::OpenUrlItem;
-use ytb_core::ports::{emit_event, AppEvent};
+use ytb_core::ports::{emit_event, AppEvent, PlayerWindowAction};
 use ytb_core::sponsor::SETTING_SHOW_SEGMENTS;
 use ytb_core::util::setting_off_disabled;
 use ytb_core::workflow;
@@ -35,11 +35,11 @@ use super::{NavTab, ShellView};
 
 /// イベントバッチの `AppEvent::PlayerState` 連続更新を順序厳守で畳み込む（`GPUI-OPT-13` / `GPUI-NEW-03` / `CORE-OPT-10`）。
 ///
-/// `ports.rs` の全 20 バリアントを網羅分類し、同一 `instance_id` かつ同一 `video_id` であり、
-/// 間に当該 `instance_id` の境界イベント 7 種（`PlayerEnded`・`PlayerClosed`・
-/// `PlayerRestarted`・`PlayerMediaAction`・`ChatOpenPanel`・`SponsorSegments`・
-/// `SponsorSkipped`）やグローバル境界イベント 3 種（`OpenUrl`・`SettingsChanged`・
-/// `ChatReset`）を跨がない連続更新のみ最新ペイロードへ畳み込む。
+/// `ports.rs` の全 21 バリアントを網羅分類し、同一 `instance_id` かつ同一 `video_id` であり、
+/// 間に当該 `instance_id` の境界イベント 8 種（`PlayerEnded`・`PlayerClosed`・
+/// `PlayerRestarted`・`PlayerMediaAction`・`PlayerWindowAction`・`ChatOpenPanel`・
+/// `SponsorSegments`・`SponsorSkipped`）やグローバル境界イベント 3 種（`OpenUrl`・
+/// `SettingsChanged`・`ChatReset`）を跨がない連続更新のみ最新ペイロードへ畳み込む。
 /// 非境界イベント 9 種（`LiveWaitChanged`・`LiveWaitStatus`・`LibraryPlaylistsChanged`・
 /// `FeedNewItems`・`FeedStatus`・`FeedKindUpdated`・`FeedReadUpdated`・`ChatMessage`・
 /// `ChatStatus`）はスロットを無効化せず、順序のみ保持して通過させる。
@@ -74,6 +74,7 @@ pub(super) fn coalesce_event_batch(batch: Vec<Arc<AppEvent>>) -> Vec<Arc<AppEven
             AppEvent::PlayerClosed { instance_id }
             | AppEvent::PlayerRestarted { instance_id, .. }
             | AppEvent::PlayerMediaAction { instance_id, .. }
+            | AppEvent::PlayerWindowAction { instance_id, .. }
             | AppEvent::ChatOpenPanel { instance_id, .. } => {
                 active_state_slots.remove(instance_id);
                 out.push(ev);
@@ -390,6 +391,19 @@ impl ShellView {
                 self.handle_player_media_action(*instance_id, *action, cx);
                 false
             }
+            AppEvent::PlayerWindowAction {
+                instance_id,
+                action,
+            } => {
+                match action {
+                    PlayerWindowAction::Screenshot => {
+                        if self.cards.contains_key(instance_id) {
+                            self.take_screenshot(*instance_id, cx);
+                        }
+                    }
+                }
+                false
+            }
             AppEvent::SettingsChanged(ev) => {
                 if ev.key == SETTING_SHOW_SEGMENTS {
                     self.sponsor_show_segments_req = self.sponsor_show_segments_req.wrapping_add(1);
@@ -643,6 +657,7 @@ mod tests {
             sub_tracks: Arc::from([]),
             sid: "no".to_string(),
             is_live: false,
+            backend: ytb_core::model::PlayerBackend::YtbPlayer,
         }))
     }
 
@@ -1076,5 +1091,31 @@ mod tests {
         assert!(Arc::ptr_eq(&out[6], &reset));
         assert!(Arc::ptr_eq(&out[7], &s1_d));
         assert!(Arc::ptr_eq(&out[8], &s2_d));
+    }
+
+    /// P1-EV-01: `PlayerWindowAction` が対象インスタンスの連続 `PlayerState` 更新境界になること。
+    #[test]
+    fn p1_ev_01_player_window_action_splits_same_instance_only() {
+        let s1_a = state_ev(1, "vidA", 1.0);
+        let s2_a = state_ev(2, "vidB", 10.0);
+        let shot = Arc::new(AppEvent::PlayerWindowAction {
+            instance_id: 1,
+            action: ytb_core::ports::PlayerWindowAction::Screenshot,
+        });
+        let s1_b = state_ev(1, "vidA", 2.0);
+        let s2_b = state_ev(2, "vidB", 11.0);
+
+        let out = coalesce_event_batch(vec![
+            Arc::clone(&s1_a),
+            s2_a,
+            Arc::clone(&shot),
+            Arc::clone(&s1_b),
+            Arc::clone(&s2_b),
+        ]);
+        assert_eq!(out.len(), 4);
+        assert!(Arc::ptr_eq(&out[0], &s1_a));
+        assert!(Arc::ptr_eq(&out[1], &s2_b));
+        assert!(Arc::ptr_eq(&out[2], &shot));
+        assert!(Arc::ptr_eq(&out[3], &s1_b));
     }
 }

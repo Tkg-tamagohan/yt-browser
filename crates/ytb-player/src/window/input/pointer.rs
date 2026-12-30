@@ -350,7 +350,7 @@ impl PlayerWindowApp {
         }
         if ticks != 0.0 {
             self.link
-                .push_input_event(WindowInputEvent::AdjustVolumeTicks(ticks));
+                .push_input_event(WindowInputEvent::MouseWheelTicks(ticks));
         }
     }
 

@@ -1004,6 +1004,7 @@ fn respawn_restore_properties_includes_fullscreen_only_when_active() {
         sub_tracks: Arc::from([]),
         sid: "auto".to_string(),
         is_live: false,
+        backend: crate::model::PlayerBackend::YtbPlayer,
     };
 
     let mut st = super::FullscreenTrackState {
@@ -2235,6 +2236,7 @@ fn issue_428_respawn_restore_properties_and_sid_arg_restore_all_valid_sids() {
         sub_tracks: Arc::from([]),
         sid: sid.to_string(),
         is_live: false,
+        backend: crate::model::PlayerBackend::YtbPlayer,
     };
 
     let props_no = super::respawn_restore_properties(&base_snap("no"), false);
@@ -4161,6 +4163,90 @@ fn parse_smtc_action_maps_next_previous_and_ignores_unknown() {
             "未知・不正ペイロードは無視すること: {invalid}"
         );
     }
+}
+
+/// P1-IPC-01: `player-action` の `"screenshot"` 変換と未知・不正値の無視、および
+/// `event_pump` が `wake_host()` を呼ばずに `PlayerWindowAction::Screenshot` を送出すること。
+#[tokio::test]
+async fn p1_ipc_01_player_action_parses_screenshot_and_emits_without_wake_host() {
+    use crate::ports::{AppEvent, EventSink, PlayerWindowAction};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        super::parse_player_action(&json!({ "event": "player-action", "action": "screenshot" })),
+        Some(PlayerWindowAction::Screenshot)
+    );
+    for invalid in [
+        json!({ "event": "player-action", "action": "Screenshot" }),
+        json!({ "event": "player-action", "action": "unknown" }),
+        json!({ "event": "player-action", "action": "" }),
+        json!({ "event": "player-action", "action": 42 }),
+        json!({ "event": "player-action" }),
+    ] {
+        assert_eq!(
+            super::parse_player_action(&invalid),
+            None,
+            "未知・不正ペイロードは無視すること: {invalid}"
+        );
+    }
+
+    struct RecordingSink {
+        events: std::sync::Mutex<Vec<Arc<AppEvent>>>,
+        wakes: AtomicUsize,
+    }
+    impl EventSink for RecordingSink {
+        fn emit(&self, event: Arc<AppEvent>) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn wake_host(&self) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(8);
+    let sink = Arc::new(RecordingSink {
+        events: std::sync::Mutex::new(Vec::new()),
+        wakes: AtomicUsize::new(0),
+    });
+    let mut player = super::MpvPlayer::new_for_replay_test(1, "VID_P1_ACT", 0.0, false).await;
+    // event_pump 起動前（単独所有状態）に Arc::get_mut で events を差し替える。
+    let player_mut = Arc::get_mut(&mut player).expect("unique dummy player");
+    player_mut.events = sink.clone();
+    let player_id = player.instance_id();
+
+    let pump = tokio::spawn(super::event_pump_boxed(player, ev_rx));
+    ev_tx
+        .send(crate::mpv::IpcEvent::Event {
+            name: "player-action".to_string(),
+            data: json!({ "event": "player-action", "action": "screenshot" }),
+        })
+        .await
+        .unwrap();
+    ev_tx
+        .send(crate::mpv::IpcEvent::Event {
+            name: "player-action".to_string(),
+            data: json!({ "event": "player-action", "action": "invalid" }),
+        })
+        .await
+        .unwrap();
+    drop(ev_tx);
+    pump.await.unwrap();
+
+    assert_eq!(
+        sink.wakes.load(Ordering::SeqCst),
+        0,
+        "player-action 配送時は wake_host() を呼ばないこと"
+    );
+    let captured = sink.events.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert!(matches!(
+        captured[0].as_ref(),
+        AppEvent::PlayerWindowAction {
+            instance_id,
+            action: PlayerWindowAction::Screenshot,
+        } if *instance_id == player_id
+    ));
+    assert_eq!(captured[0].event_name(), "player://window_action");
 }
 
 #[test]

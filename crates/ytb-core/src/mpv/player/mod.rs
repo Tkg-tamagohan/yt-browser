@@ -31,8 +31,8 @@ pub use commands::SmtcMetaUpdate;
 pub(crate) use events::event_pump_boxed;
 #[cfg(test)]
 use events::{
-    execute_sponsor_skip, parse_smtc_action, should_retry_load_error, wait_for_load_error_snapshot,
-    SponsorSkipOutcome,
+    execute_sponsor_skip, parse_player_action, parse_smtc_action, should_retry_load_error,
+    wait_for_load_error_snapshot, SponsorSkipOutcome,
 };
 #[cfg(test)]
 use lifecycle::{

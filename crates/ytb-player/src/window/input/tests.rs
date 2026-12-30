@@ -343,3 +343,54 @@ fn ux_b_03_escape_prefers_closing_popover_over_exiting_fullscreen() {
         ]
     );
 }
+
+/// P1-KEY-01: 無修飾 `s`/`S` が `RequestScreenshot` へ解決され、修飾キー押下時は拒否されること。
+#[test]
+fn p1_key_01_screenshot_key_s_requires_no_modifiers() {
+    for ch in ["s", "S"] {
+        assert_eq!(
+            resolve_player_key_action(
+                &Key::Character(ch.into()),
+                ModifiersState::empty(),
+                false,
+                false,
+                false,
+                Some(120.0),
+            ),
+            Some(WindowKeyAction::InputEvent(
+                WindowInputEvent::RequestScreenshot
+            )),
+            "unmodified {ch} should request screenshot"
+        );
+        for mods in [
+            ModifiersState::CONTROL,
+            ModifiersState::SHIFT,
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
+        ] {
+            assert_eq!(
+                resolve_player_key_action(
+                    &Key::Character(ch.into()),
+                    mods,
+                    false,
+                    false,
+                    false,
+                    Some(120.0),
+                ),
+                None,
+                "modified {ch} ({mods:?}) must be ignored"
+            );
+        }
+    }
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "test".to_string(), None);
+    app.apply_player_key_action(
+        WindowKeyAction::InputEvent(WindowInputEvent::RequestScreenshot),
+        false,
+    );
+    assert_eq!(
+        link.drain_input_events(),
+        vec![WindowInputEvent::RequestScreenshot]
+    );
+}

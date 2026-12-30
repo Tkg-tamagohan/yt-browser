@@ -89,6 +89,14 @@ pub fn smtc_action_event(action: &str) -> Value {
     })
 }
 
+/// 再生窓 UI からホストへ委譲するアクションイベントを作る。
+pub fn player_action_event(action: &str) -> Value {
+    serde_json::json!({
+        "event": "player-action",
+        "action": action,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +126,14 @@ mod tests {
         assert_eq!(
             smtc_action_event("previous"),
             serde_json::json!({ "event": "smtc-action", "action": "previous" })
+        );
+    }
+
+    #[test]
+    fn player_action_event_serializes_expected_payload() {
+        assert_eq!(
+            player_action_event("screenshot"),
+            serde_json::json!({ "event": "player-action", "action": "screenshot" })
         );
     }
 }

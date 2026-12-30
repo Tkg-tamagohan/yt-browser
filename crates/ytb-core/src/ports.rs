@@ -23,6 +23,13 @@ pub enum MediaTransportAction {
     Previous,
 }
 
+/// `ytb-player` 窓の UI 操作からホスト（`ytb-gpui`）へ委譲するアクション。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerWindowAction {
+    /// 現在フレームのスクリーンショット保存要求。
+    Screenshot,
+}
+
 /// アプリケーション全体で送受信する型付きイベント（CORE-OPT-10 / GPUI-POST-02）。
 #[derive(Debug, Clone)]
 pub enum AppEvent {
@@ -44,6 +51,11 @@ pub enum AppEvent {
     PlayerMediaAction {
         instance_id: u32,
         action: MediaTransportAction,
+    },
+    /// `player://window_action`: 再生窓 UI からホスト（GPUI）へ委譲する操作要求。
+    PlayerWindowAction {
+        instance_id: u32,
+        action: PlayerWindowAction,
     },
     /// `livewait://changed`: ライブ待機一覧の変更。
     LiveWaitChanged(LiveWaitChanged),
@@ -85,6 +97,7 @@ impl AppEvent {
             Self::PlayerClosed { .. } => "player://closed",
             Self::PlayerRestarted { .. } => "player://restarted",
             Self::PlayerMediaAction { .. } => "player://media_action",
+            Self::PlayerWindowAction { .. } => "player://window_action",
             Self::LiveWaitChanged(_) => "livewait://changed",
             Self::LiveWaitStatus(_) => "livewait://status",
             Self::LibraryPlaylistsChanged(_) => "library://playlists_changed",

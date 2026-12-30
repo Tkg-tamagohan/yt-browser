@@ -535,6 +535,7 @@ fn sv_guard_01_media_panel_guards_for_twitch_vod_clip_and_invalid_id(cx: &mut Te
                 sub_tracks: Vec::new().into(),
                 sid: "no".to_string(),
                 is_live: false,
+                backend: ytb_core::model::PlayerBackend::YtbPlayer,
             };
             let _ = view.upsert_player_state(state, cx);
             let entry = view.cards.get(&inst).expect("card created");
@@ -607,6 +608,7 @@ fn sv_guard_01_media_panel_guards_for_twitch_vod_clip_and_invalid_id(cx: &mut Te
                 sub_tracks: Vec::new().into(),
                 sid: "no".to_string(),
                 is_live: false,
+                backend: ytb_core::model::PlayerBackend::YtbPlayer,
             };
             let _ = view.upsert_player_state(switch_state, cx);
             let entry = view.cards.get(&inst).unwrap();
@@ -685,6 +687,100 @@ fn sv_guard_01_media_panel_guards_for_twitch_vod_clip_and_invalid_id(cx: &mut Te
             }
         });
     }
+
+    h.shutdown(vcx);
+}
+
+/// P1-EV-02: `ShellView::handle_core_event` が `PlayerWindowAction::Screenshot` を
+/// 存在しない `instance_id` では無視し、稼働中カードでは `take_screenshot` へ委譲すること。
+#[gpui::test]
+fn p1_ev_02_handle_core_event_player_window_action_screenshot(cx: &mut TestAppContext) {
+    use ytb_core::ports::{AppEvent, PlayerWindowAction};
+
+    let (h, vcx) = TestShellHarness::build(cx, None, None);
+    let inst = 200u32;
+    let vid = "dQw4w9WgXcQ";
+    h.rt.block_on(h.players.insert_dummy_test_player(inst, vid));
+
+    // 1) 未登録インスタンス ID では無視し、トーストを出さず保存先ディレクトリも作らない
+    let screenshots_dir = h
+        .view
+        .read_with(vcx, |view, _| view.paths.data_dir.join("screenshots"));
+    h.view.update(vcx, |view, cx| {
+        let initial_toasts = view.toast_overlay.read(cx).items().len();
+        let notify = view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: 9999,
+                action: PlayerWindowAction::Screenshot,
+            },
+            cx,
+        );
+        assert!(!notify);
+        assert_eq!(view.toast_overlay.read(cx).items().len(), initial_toasts);
+    });
+    vcx.run_until_parked();
+    h.view.update(vcx, |view, cx| {
+        assert_eq!(view.toast_overlay.read(cx).items().len(), 0);
+    });
+    assert!(!screenshots_dir.exists());
+
+    // 2) カード登録済みのインスタンス ID では take_screenshot が起動される。
+    //    管理表から外した直後なので new_for_replay_test の無応答 IPC 10s 待ちを避け、
+    //    即座に NoSuchInstance の Danger トーストと保存先作成で委譲到達を確認する。
+    h.players.remove_test_player(inst);
+    h.view.update(vcx, |view, cx| {
+        let state = PlayerState {
+            instance_id: inst,
+            video_id: vid.to_string(),
+            pause: false,
+            position: 0.0,
+            duration: 60.0,
+            fps: 30.0,
+            state: PlayStatus::Playing,
+            volume: 100.0,
+            mute: false,
+            speed: 1.0,
+            media_title: String::new(),
+            format: String::new(),
+            audio_device: "auto".to_string(),
+            sub_tracks: Vec::new().into(),
+            sid: "no".to_string(),
+            is_live: false,
+            backend: ytb_core::model::PlayerBackend::YtbPlayer,
+        };
+        let _ = view.upsert_player_state(state, cx);
+        let notify = view.handle_core_event(
+            &AppEvent::PlayerWindowAction {
+                instance_id: inst,
+                action: PlayerWindowAction::Screenshot,
+            },
+            cx,
+        );
+        assert!(!notify);
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        let count = h
+            .view
+            .update(vcx, |view, cx| view.toast_overlay.read(cx).items().len());
+        if count > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "active instance PlayerWindowAction::Screenshot should dispatch take_screenshot and emit a toast"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert!(screenshots_dir.exists());
+    h.view.update(vcx, |view, cx| {
+        let items = view.toast_overlay.read(cx).items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, crate::components::toast::ToastKind::Danger);
+    });
 
     h.shutdown(vcx);
 }

@@ -52,6 +52,7 @@ async fn p2a_06_emitter_state_pause_flush_and_dirty_wake() {
         sub_tracks: Arc::from([]),
         sid: "auto".to_string(),
         is_live: false,
+        backend: crate::model::PlayerBackend::YtbPlayer,
     };
 
     let t0 = Instant::now();
@@ -154,6 +155,7 @@ async fn p2a_08_eof_kept_pause_flush_preserves_completed_flag() {
         sub_tracks: Arc::from([]),
         sid: "auto".to_string(),
         is_live: false,
+        backend: crate::model::PlayerBackend::YtbPlayer,
     };
 
     // 1. Ended 経路での完了保存
@@ -305,6 +307,7 @@ async fn persist_snapshot_async_serializes_progress_and_completed_flag() {
         sub_tracks: Arc::from([]),
         sid: "no".to_string(),
         is_live: false,
+        backend: crate::model::PlayerBackend::YtbPlayer,
     };
     persist_snapshot_async(&db, &snap, false).await;
     let h1 = db.history_get("vid_async_01").unwrap().unwrap();
@@ -657,6 +660,7 @@ fn persist_snapshot_treats_twitch_live_and_live_vod_as_position_zero_uncompleted
         sub_tracks: Arc::from([]),
         sid: "no".to_string(),
         is_live: true,
+        backend: crate::model::PlayerBackend::YtbPlayer,
     };
     emitter::persist_snapshot(&db, &live_snap, true);
     let row = db.history_get("tw:live:shroud").unwrap().unwrap();
