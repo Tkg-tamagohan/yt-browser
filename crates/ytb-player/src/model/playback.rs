@@ -36,6 +36,35 @@ pub struct OverlayAudioDevice {
     pub description: String,
 }
 
+/// 窓オーバーレイ描画用の解決済み画質プリセット情報。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OverlayQualityOption {
+    pub format: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// 窓オーバーレイ表示用のループモード。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OverlayLoopMode {
+    #[default]
+    None,
+    All,
+    One,
+}
+
+impl OverlayLoopMode {
+    /// IPC で受け取るループモード識別子を厳格に解釈する（未知値・不正値は `None`）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "all" => Some(Self::All),
+            "one" => Some(Self::One),
+            _ => None,
+        }
+    }
+}
+
 /// 窓オーバーレイ描画用の軽量字幕トラック情報。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OverlaySubTrack {

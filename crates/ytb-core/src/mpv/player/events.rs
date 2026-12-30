@@ -224,10 +224,26 @@ pub(super) fn parse_smtc_action(data: &serde_json::Value) -> Option<MediaTranspo
 }
 
 /// `player-action` IPC イベントペイロードを `PlayerWindowAction` へ変換する。
-/// 未知の `action` 値や文字列以外の値は `None` を返して無視する。
+/// 未知の `action` 値や文字列以外・不正ペイロードは `None` を返して無視する。
 pub(super) fn parse_player_action(data: &serde_json::Value) -> Option<PlayerWindowAction> {
     match data.get("action").and_then(serde_json::Value::as_str) {
         Some("screenshot") => Some(PlayerWindowAction::Screenshot),
+        Some("set-quality") => {
+            let raw = data.get("format").and_then(serde_json::Value::as_str)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > crate::model::MAX_SETTING_VALUE_LEN
+                || raw.chars().any(char::is_control)
+            {
+                return None;
+            }
+            Some(PlayerWindowAction::SetQuality {
+                format: trimmed.to_string(),
+            })
+        }
+        Some("cycle-loop") => Some(PlayerWindowAction::CycleLoop),
+        Some("copy-link") => Some(PlayerWindowAction::CopyLink),
+        Some("add-bookmark") => Some(PlayerWindowAction::AddBookmark),
         _ => None,
     }
 }

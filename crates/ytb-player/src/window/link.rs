@@ -198,6 +198,10 @@ pub struct WindowOverlaySnapshot {
     pub audio_devices_rev: u64,
     pub audio_devices_loaded: bool,
     pub audio_devices_loading: bool,
+    pub quality_options: Vec<crate::model::OverlayQualityOption>,
+    pub quality_options_rev: u64,
+    pub loop_mode: crate::model::OverlayLoopMode,
+    pub can_bookmark: bool,
     pub ab_loop_a: Option<f64>,
     pub ab_loop_b: Option<f64>,
 }
@@ -219,6 +223,10 @@ impl Default for WindowOverlaySnapshot {
             audio_devices_rev: 0,
             audio_devices_loaded: false,
             audio_devices_loading: false,
+            quality_options: Vec::new(),
+            quality_options_rev: 0,
+            loop_mode: crate::model::OverlayLoopMode::None,
+            can_bookmark: false,
             ab_loop_a: None,
             ab_loop_b: None,
         }
@@ -249,6 +257,10 @@ pub enum WindowInputEvent {
     RefreshAudioDevices,
     SelectAudioDeviceAuto,
     SelectAudioDevice { rev: u64, index: u16 },
+    SelectQuality { rev: u64, index: u16 },
+    RequestCycleLoop,
+    RequestCopyLink,
+    RequestAddBookmark,
     CycleAbLoop,
 }
 

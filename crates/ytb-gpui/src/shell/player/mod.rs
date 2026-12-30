@@ -385,7 +385,8 @@ impl ShellView {
         })
     }
 
-    /// 稼働中 `ytb-player` インスタンスの表示言語を差分キャッシュ経由で `set-overlay-meta` へ同期する。
+    /// 稼働中 `ytb-player` インスタンスのオーバーレイメタ情報（言語・画質候補・ループ状態・
+    /// ブックマーク可否）を差分キャッシュ経由で `set-overlay-meta` へ同期する。
     pub(in crate::shell) fn sync_overlay_meta_for_instance(
         &mut self,
         instance_id: u32,
@@ -397,8 +398,21 @@ impl ShellView {
         if entry.state.backend != ytb_core::model::PlayerBackend::YtbPlayer {
             return;
         }
+        let quality_options = build_overlay_quality_options(
+            self.lang,
+            &entry.state.format,
+            self.custom_quality_format.as_deref(),
+        );
+        let loop_mode = overlay_loop_mode_str(self.queue_store.loop_mode(instance_id)).to_string();
+        let can_bookmark = !crate::logic::player::is_bookmark_blocked_for_player(
+            &entry.state.video_id,
+            entry.state.is_live,
+        );
         let snapshot = crate::logic::overlay_meta::OverlayMetaSnapshot {
             lang: self.lang.as_str().to_string(),
+            quality_options,
+            loop_mode,
+            can_bookmark,
         };
         let Some(update) = self.overlay_meta_sync.prepare_update(instance_id, snapshot) else {
             return;
@@ -463,6 +477,49 @@ impl ShellView {
             cx,
         );
     }
+}
+
+pub(in crate::shell) fn overlay_loop_mode_str(mode: crate::logic::queue::LoopMode) -> &'static str {
+    match mode {
+        crate::logic::queue::LoopMode::None => "none",
+        crate::logic::queue::LoopMode::All => "all",
+        crate::logic::queue::LoopMode::One => "one",
+    }
+}
+
+/// 稼働中 `ytb-player` へ渡す解決済み画質一覧を組み立てる。
+/// 未設定時の「カスタム画質を設定...」誘導は視聴中のフォーカス奪取を避けるため省略し、
+/// `custom_quality_format` 設定時または現行 `current_format` がプリセット外のときのみカスタム項目を含める。
+pub(in crate::shell) fn build_overlay_quality_options(
+    lang: crate::i18n::Language,
+    current_format: &str,
+    custom_quality_format: Option<&str>,
+) -> Vec<ytb_core::mpv::OverlayQualityOption> {
+    let presets = crate::logic::format::QUALITY_PRESETS;
+    let mut options = Vec::with_capacity(presets.len() + 1);
+    for preset in presets {
+        options.push(ytb_core::mpv::OverlayQualityOption {
+            format: preset.format.to_string(),
+            label: crate::i18n::t(lang, preset.label_key).to_string(),
+            selected: current_format == preset.format,
+        });
+    }
+    let trimmed_current = current_format.trim();
+    let is_custom_active =
+        !trimmed_current.is_empty() && !presets.iter().any(|p| p.format == trimmed_current);
+    let custom_fmt = custom_quality_format
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| !presets.iter().any(|p| p.format == *s))
+        .or_else(|| is_custom_active.then_some(trimmed_current));
+    if let Some(fmt) = custom_fmt {
+        options.push(ytb_core::mpv::OverlayQualityOption {
+            format: fmt.to_string(),
+            label: crate::i18n::t(lang, "settings.quality.custom").to_string(),
+            selected: is_custom_active && trimmed_current == fmt,
+        });
+    }
+    options
 }
 
 #[cfg(test)]
@@ -595,5 +652,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// OVM-QUAL-01: `build_overlay_quality_options` が未設定時のカスタム項目省略、
+    /// 設定済みカスタム・プリセット外現行値・プリセット重複排除・選択状態を正しく解決する。
+    #[test]
+    fn ovm_qual_01_build_overlay_quality_options_handles_presets_and_custom() {
+        let presets = crate::logic::format::QUALITY_PRESETS;
+        let p0 = presets[0].format;
+        let p3 = presets[3].format;
+        let custom_label_ja = crate::i18n::t(crate::i18n::Language::Ja, "settings.quality.custom");
+        let custom_label_en = crate::i18n::t(crate::i18n::Language::En, "settings.quality.custom");
+
+        // 1) カスタム未設定 + プリセット選択中 → 4 件のみ（設定誘導なし）
+        let opts = super::build_overlay_quality_options(crate::i18n::Language::Ja, p0, None);
+        assert_eq!(opts.len(), presets.len());
+        assert!(opts[0].selected);
+        assert!(opts[1..].iter().all(|o| !o.selected));
+
+        // 2) カスタム未設定 + 現行値がプリセット外カスタム式 → 5 件（カスタムが選択状態）
+        let active_custom = "bv*[height<=720]+ba";
+        let opts =
+            super::build_overlay_quality_options(crate::i18n::Language::Ja, active_custom, None);
+        assert_eq!(opts.len(), presets.len() + 1);
+        assert_eq!(opts.last().unwrap().format, active_custom);
+        assert_eq!(opts.last().unwrap().label, custom_label_ja);
+        assert!(opts.last().unwrap().selected);
+        assert!(opts[..presets.len()].iter().all(|o| !o.selected));
+
+        // 3) カスタム設定済み + プリセット選択中 → 5 件（カスタムは未選択、EN ラベル）
+        let opts = super::build_overlay_quality_options(
+            crate::i18n::Language::En,
+            p3,
+            Some(active_custom),
+        );
+        assert_eq!(opts.len(), presets.len() + 1);
+        assert!(opts[3].selected);
+        assert_eq!(opts.last().unwrap().format, active_custom);
+        assert_eq!(opts.last().unwrap().label, custom_label_en);
+        assert!(!opts.last().unwrap().selected);
+
+        // 4) カスタム設定値が既存プリセットと重複 → 重複行を作らず 4 件のみ
+        let opts = super::build_overlay_quality_options(crate::i18n::Language::Ja, p3, Some(p3));
+        assert_eq!(opts.len(), presets.len());
+        assert!(opts[3].selected);
+
+        // 5) カスタム設定値(A) と現行値(B)が異なる場合 → A に誤チェックを付けない
+        let opts = super::build_overlay_quality_options(
+            crate::i18n::Language::Ja,
+            "bv*[height<=480]+ba",
+            Some(active_custom),
+        );
+        assert_eq!(opts.len(), presets.len() + 1);
+        assert_eq!(opts.last().unwrap().format, active_custom);
+        assert!(opts.iter().all(|o| !o.selected));
+
+        // 6) LoopMode 文字列マッピング
+        assert_eq!(
+            super::overlay_loop_mode_str(crate::logic::queue::LoopMode::None),
+            "none"
+        );
+        assert_eq!(
+            super::overlay_loop_mode_str(crate::logic::queue::LoopMode::All),
+            "all"
+        );
+        assert_eq!(
+            super::overlay_loop_mode_str(crate::logic::queue::LoopMode::One),
+            "one"
+        );
     }
 }

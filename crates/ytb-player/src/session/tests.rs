@@ -8498,3 +8498,159 @@ fn ovm_audio_04_guard_drop_releases_under_lock_and_respects_shutdown() {
     assert!(!in_flight2.load(Ordering::Acquire));
     assert_eq!(state_wakes.load(Ordering::Acquire), 0);
 }
+
+/// P3-SES-01: `set-overlay-meta` 適用時の `quality_options_rev` 不変/増加条件、
+/// M5（`wake_notify` 非発火）、`SelectQuality` の rev 照合、および
+/// `RequestCycleLoop` / `RequestCopyLink` / `RequestAddBookmark`（`can_bookmark` 制御）の配送を検証する。
+#[test]
+fn p3_ses_01_overlay_meta_rev_and_player_action_broadcast() {
+    use crate::model::{OverlayLang, OverlayLoopMode};
+    use crate::protocol::CommandRequest;
+    use crate::window::WindowInputEvent;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    let sink = Arc::new(crate::audio::NullAudioSink::new());
+    let session = Arc::new(PlayerSession::new(
+        sink,
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    ));
+    let mut rx = session.subscribe();
+    let link = session.window_link();
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_cb = Arc::clone(&wake_count);
+    link.set_wake_notify(Some(Arc::new(move || {
+        wake_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+    let state_wakes = Arc::new(AtomicUsize::new(0));
+    let state_cb = Arc::clone(&state_wakes);
+    link.set_state_wake_notify(Some(Arc::new(move || {
+        state_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    let run = |cmd: serde_json::Value| {
+        session.handle_command(
+            1,
+            CommandRequest {
+                command: cmd.as_array().unwrap().clone(),
+                request_id: Some(1),
+            },
+        )
+    };
+
+    // 1) 初回 quality_options 適用で rev が 0 -> 1 に進む（通常 wake は 0 回）
+    let opts_v1 = json!([
+        { "format": "bv*[height<=1080]+ba", "label": "1080p", "selected": true },
+        { "format": "bv*+ba/b", "label": "Best", "selected": false },
+    ]);
+    assert_eq!(
+        run(json!([
+            "set-overlay-meta",
+            {
+                "lang": "ja",
+                "quality_options": opts_v1,
+                "loop_mode": "none",
+                "can_bookmark": false,
+            }
+        ]))
+        .response
+        .error,
+        "success"
+    );
+    let snap1 = link.overlay_snapshot();
+    assert_eq!(snap1.lang, OverlayLang::Ja);
+    assert_eq!(snap1.quality_options_rev, 1);
+    assert_eq!(snap1.loop_mode, OverlayLoopMode::None);
+    assert!(!snap1.can_bookmark);
+    assert_eq!(wake_count.load(Ordering::Acquire), 0);
+    assert_eq!(state_wakes.load(Ordering::Acquire), 1);
+
+    // 2) lang / loop_mode のみ更新、または同値 quality_options 再送では rev が進まない
+    assert_eq!(
+        run(json!([
+            "set-overlay-meta",
+            { "lang": "en", "loop_mode": "all", "quality_options": opts_v1 }
+        ]))
+        .response
+        .error,
+        "success"
+    );
+    let snap2 = link.overlay_snapshot();
+    assert_eq!(snap2.lang, OverlayLang::En);
+    assert_eq!(snap2.loop_mode, OverlayLoopMode::All);
+    assert_eq!(snap2.quality_options_rev, 1);
+    assert_eq!(wake_count.load(Ordering::Acquire), 0);
+
+    // 3) 完全同値パッチは state_wake も増やさない（M5 維持）
+    let state_before_noop = state_wakes.load(Ordering::Acquire);
+    assert_eq!(
+        run(json!([
+            "set-overlay-meta",
+            { "lang": "en", "loop_mode": "all", "quality_options": opts_v1 }
+        ]))
+        .response
+        .error,
+        "success"
+    );
+    assert_eq!(state_wakes.load(Ordering::Acquire), state_before_noop);
+
+    // 4) quality_options 実変化時のみ rev が 1 -> 2 に進む
+    let opts_v2 = json!([
+        { "format": "bv*[height<=1080]+ba", "label": "1080p", "selected": false },
+        { "format": "bv*+ba/b", "label": "Best", "selected": true },
+    ]);
+    assert_eq!(
+        run(json!(["set-overlay-meta", { "quality_options": opts_v2, "can_bookmark": true }]))
+            .response
+            .error,
+        "success"
+    );
+    assert_eq!(link.overlay_snapshot().quality_options_rev, 2);
+    assert!(link.overlay_snapshot().can_bookmark);
+
+    // 5) 不正な set-overlay-meta は invalid parameter を返し状態を変えない
+    assert_eq!(
+        run(json!(["set-overlay-meta", { "quality_options": "bad" }]))
+            .response
+            .error,
+        "invalid parameter"
+    );
+    assert_eq!(link.overlay_snapshot().quality_options_rev, 2);
+
+    // 6) SelectQuality: stale rev(1) は無視、一致 rev(2) は set-quality Broadcast
+    link.push_input_event(WindowInputEvent::SelectQuality { rev: 1, index: 1 });
+    link.push_input_event(WindowInputEvent::SelectQuality { rev: 2, index: 1 });
+    link.push_input_event(WindowInputEvent::RequestCycleLoop);
+    link.push_input_event(WindowInputEvent::RequestCopyLink);
+    link.push_input_event(WindowInputEvent::RequestAddBookmark);
+    session.process_window_input_events();
+
+    let mut received = Vec::new();
+    while let Ok(SessionEvent::Broadcast(v)) = rx.try_recv() {
+        received.push(v);
+    }
+    assert_eq!(
+        received,
+        vec![
+            json!({ "event": "player-action", "action": "set-quality", "format": "bv*+ba/b" }),
+            json!({ "event": "player-action", "action": "cycle-loop" }),
+            json!({ "event": "player-action", "action": "copy-link" }),
+            json!({ "event": "player-action", "action": "add-bookmark" }),
+        ]
+    );
+
+    // 7) can_bookmark == false のときは RequestAddBookmark を送出しない
+    assert_eq!(
+        run(json!(["set-overlay-meta", { "can_bookmark": false }]))
+            .response
+            .error,
+        "success"
+    );
+    link.push_input_event(WindowInputEvent::RequestAddBookmark);
+    session.process_window_input_events();
+    assert!(rx.try_recv().is_err());
+}

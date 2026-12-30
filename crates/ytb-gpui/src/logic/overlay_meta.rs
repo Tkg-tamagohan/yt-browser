@@ -1,26 +1,32 @@
-//! `ytb-player` オーバーレイメタ情報の差分同期キャッシュ（Issue #741 Phase 2）。
+//! `ytb-player` オーバーレイメタ情報の差分同期キャッシュ（Issue #741 Phase 2 / 3）。
 //!
 //! `time-pos` などの高頻度 `PlayerState` 更新（10Hz）では IPC を発行せず、
-//! オーバーレイ表示メタ情報（Phase 2 は表示言語 `lang` のみ）が実際に変化したエッジのみ
+//! オーバーレイ表示メタ情報（表示言語 `lang`・画質候補 `quality_options`・
+//! ループ状態 `loop_mode`・ブックマーク可否 `can_bookmark`）が実際に変化したエッジのみ
 //! `set-overlay-meta` 更新差分を生成する（`M5 == 0.0` 維持）。
 //!
-//! C-07 境界維持のため、兄弟 `logic/` モジュールへ依存せず `ytb_core::mpv::OverlayMetaUpdate`
-//! のみを参照する。
+//! C-07 境界維持のため、兄弟 `logic/` モジュールへ依存せず `ytb_core::mpv` の型のみを参照する。
 
 use std::collections::HashMap;
 
-use ytb_core::mpv::OverlayMetaUpdate;
+use ytb_core::mpv::{OverlayMetaUpdate, OverlayQualityOption};
 
 /// `instance_id` ごとのオーバーレイ送信済みスナップショット。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverlayMetaSnapshot {
     pub lang: String,
+    pub quality_options: Vec<OverlayQualityOption>,
+    pub loop_mode: String,
+    pub can_bookmark: bool,
 }
 
 impl OverlayMetaSnapshot {
     fn into_update(self) -> OverlayMetaUpdate {
         OverlayMetaUpdate {
             lang: Some(self.lang),
+            quality_options: Some(self.quality_options),
+            loop_mode: Some(self.loop_mode),
+            can_bookmark: Some(self.can_bookmark),
         }
     }
 
@@ -28,6 +34,15 @@ impl OverlayMetaSnapshot {
         let mut update = OverlayMetaUpdate::default();
         if self.lang != prev.lang {
             update.lang = Some(self.lang.clone());
+        }
+        if self.quality_options != prev.quality_options {
+            update.quality_options = Some(self.quality_options.clone());
+        }
+        if self.loop_mode != prev.loop_mode {
+            update.loop_mode = Some(self.loop_mode.clone());
+        }
+        if self.can_bookmark != prev.can_bookmark {
+            update.can_bookmark = Some(self.can_bookmark);
         }
         (!update.is_empty()).then_some(update)
     }
@@ -81,89 +96,111 @@ impl OverlayMetaSyncCache {
 mod tests {
     use super::*;
 
+    fn sample_snap(
+        lang: &str,
+        quality_options: Vec<OverlayQualityOption>,
+        loop_mode: &str,
+        can_bookmark: bool,
+    ) -> OverlayMetaSnapshot {
+        OverlayMetaSnapshot {
+            lang: lang.to_string(),
+            quality_options,
+            loop_mode: loop_mode.to_string(),
+            can_bookmark,
+        }
+    }
+
     /// OVM-01: 初回送信・重複抑止・変化エッジ差分送信・remove/clear 再送を検証する。
     #[test]
     fn overlay_meta_cache_emits_initial_suppresses_duplicates_and_resends_after_clear() {
         let mut cache = OverlayMetaSyncCache::new();
+        let q1 = vec![OverlayQualityOption {
+            format: "bv*[height<=1080]+ba/b[height<=1080]".to_string(),
+            label: "1080p".to_string(),
+            selected: true,
+        }];
+        let q2 = vec![OverlayQualityOption {
+            format: "bv*+ba/b".to_string(),
+            label: "Best".to_string(),
+            selected: true,
+        }];
+        let s1 = sample_snap("ja", q1.clone(), "none", true);
         assert_eq!(
-            cache.prepare_update(
-                1,
-                OverlayMetaSnapshot {
-                    lang: "ja".to_string()
-                }
-            ),
+            cache.prepare_update(1, s1.clone()),
             Some(OverlayMetaUpdate {
-                lang: Some("ja".to_string())
+                lang: Some("ja".to_string()),
+                quality_options: Some(q1.clone()),
+                loop_mode: Some("none".to_string()),
+                can_bookmark: Some(true),
             })
         );
         // 同値更新は IPC 送信不要（M5 維持）
+        assert_eq!(cache.prepare_update(1, s1), None);
+        // 言語切替エッジで差分送信（未変化フィールドは None で省略）
         assert_eq!(
-            cache.prepare_update(
-                1,
-                OverlayMetaSnapshot {
-                    lang: "ja".to_string()
-                }
-            ),
-            None
-        );
-        // 言語切替エッジで差分送信
-        assert_eq!(
-            cache.prepare_update(
-                1,
-                OverlayMetaSnapshot {
-                    lang: "en".to_string()
-                }
-            ),
+            cache.prepare_update(1, sample_snap("en", q1.clone(), "none", true)),
             Some(OverlayMetaUpdate {
-                lang: Some("en".to_string())
+                lang: Some("en".to_string()),
+                ..OverlayMetaUpdate::default()
+            })
+        );
+        // ループモード変更エッジのみ差分送信
+        assert_eq!(
+            cache.prepare_update(1, sample_snap("en", q1.clone(), "all", true)),
+            Some(OverlayMetaUpdate {
+                loop_mode: Some("all".to_string()),
+                ..OverlayMetaUpdate::default()
+            })
+        );
+        // 画質候補変更エッジのみ差分送信
+        assert_eq!(
+            cache.prepare_update(1, sample_snap("en", q2.clone(), "all", true)),
+            Some(OverlayMetaUpdate {
+                quality_options: Some(q2.clone()),
+                ..OverlayMetaUpdate::default()
+            })
+        );
+        // ブックマーク可否変更エッジのみ差分送信
+        assert_eq!(
+            cache.prepare_update(1, sample_snap("en", q2.clone(), "all", false)),
+            Some(OverlayMetaUpdate {
+                can_bookmark: Some(false),
+                ..OverlayMetaUpdate::default()
             })
         );
         // 別インスタンスは独立管理
+        let s2 = sample_snap("en", q2.clone(), "none", true);
         assert_eq!(
-            cache.prepare_update(
-                2,
-                OverlayMetaSnapshot {
-                    lang: "en".to_string()
-                }
-            ),
+            cache.prepare_update(2, s2.clone()),
             Some(OverlayMetaUpdate {
-                lang: Some("en".to_string())
+                lang: Some("en".to_string()),
+                quality_options: Some(q2.clone()),
+                loop_mode: Some("none".to_string()),
+                can_bookmark: Some(true),
             })
         );
         // remove したインスタンスのみ再送対象へ戻る
         assert!(cache.remove(1));
         assert!(!cache.remove(999));
         assert_eq!(
-            cache.prepare_update(
-                1,
-                OverlayMetaSnapshot {
-                    lang: "en".to_string()
-                }
-            ),
+            cache.prepare_update(1, sample_snap("en", q2.clone(), "all", false)),
             Some(OverlayMetaUpdate {
-                lang: Some("en".to_string())
+                lang: Some("en".to_string()),
+                quality_options: Some(q2.clone()),
+                loop_mode: Some("all".to_string()),
+                can_bookmark: Some(false),
             })
         );
-        assert_eq!(
-            cache.prepare_update(
-                2,
-                OverlayMetaSnapshot {
-                    lang: "en".to_string()
-                }
-            ),
-            None
-        );
+        assert_eq!(cache.prepare_update(2, s2.clone()), None);
         // clear 後は全生存インスタンスが再送される
         cache.clear();
         assert_eq!(
-            cache.prepare_update(
-                2,
-                OverlayMetaSnapshot {
-                    lang: "en".to_string()
-                }
-            ),
+            cache.prepare_update(2, s2),
             Some(OverlayMetaUpdate {
-                lang: Some("en".to_string())
+                lang: Some("en".to_string()),
+                quality_options: Some(q2),
+                loop_mode: Some("none".to_string()),
+                can_bookmark: Some(true),
             })
         );
     }

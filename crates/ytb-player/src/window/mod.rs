@@ -484,6 +484,10 @@ impl PlayerWindowApp {
             audio_devices: &snap.audio_devices,
             audio_devices_rev: snap.audio_devices_rev,
             audio_devices_loading: snap.audio_devices_loading,
+            quality_options: &snap.quality_options,
+            quality_options_rev: snap.quality_options_rev,
+            loop_mode: snap.loop_mode,
+            can_bookmark: snap.can_bookmark,
             ab_loop_a: snap.ab_loop_a,
             ab_loop_b: snap.ab_loop_b,
         };

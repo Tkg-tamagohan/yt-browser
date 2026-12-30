@@ -97,6 +97,21 @@ impl ShellView {
         cx.notify();
     }
 
+    /// 指定インスタンスのタイトル付き視聴 URL をクリップボードへコピーして通知する。
+    pub(in crate::shell) fn copy_player_link(&mut self, instance_id: u32, cx: &mut Context<Self>) {
+        let Some(entry) = self.cards.get(&instance_id) else {
+            return;
+        };
+        let text =
+            crate::logic::format::link_copy_text(&entry.state.video_id, &entry.state.media_title);
+        crate::platform::write_clipboard_text(cx, text);
+        self.push_toast(
+            t(self.lang, "player.copyLink.done").to_string(),
+            ToastKind::Success,
+            cx,
+        );
+    }
+
     pub(in crate::shell) fn send_player_action(
         &mut self,
         instance_id: u32,

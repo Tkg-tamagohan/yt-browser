@@ -98,25 +98,47 @@ pub(super) fn build_set_smtc_meta_command(
     ])
 }
 
-/// `ytb-player` 向け `set-overlay-meta` IPC コマンドの差分更新ペイロード（Issue #741 Phase 2）。
+/// `set-overlay-meta` で `ytb-player` へ渡す解決済み画質プリセット 1 件（Issue #741 Phase 3）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayQualityOption {
+    pub format: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// `ytb-player` 向け `set-overlay-meta` IPC コマンドの差分更新ペイロード（Issue #741 Phase 2 / 3）。
 ///
-/// `None` のフィールドは送信対象から省略する。Phase 3 で画質候補・ループ状態・
-/// ブックマーク可否を同一構造体へ拡張する。
+/// `None` のフィールドは送信対象から省略する。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverlayMetaUpdate {
     pub lang: Option<String>,
+    pub quality_options: Option<Vec<OverlayQualityOption>>,
+    pub loop_mode: Option<String>,
+    pub can_bookmark: Option<bool>,
 }
 
 impl OverlayMetaUpdate {
     /// 全フィールドが未指定なら `true` を返す。
     pub fn is_empty(&self) -> bool {
         self.lang.is_none()
+            && self.quality_options.is_none()
+            && self.loop_mode.is_none()
+            && self.can_bookmark.is_none()
     }
 
     /// 既存スナップショットへ差分パッチを上書き反映する（`respawn` 再反映用）。
     pub(super) fn merge_from(&mut self, patch: &Self) {
         if let Some(ref lang) = patch.lang {
             self.lang = Some(lang.clone());
+        }
+        if let Some(ref options) = patch.quality_options {
+            self.quality_options = Some(options.clone());
+        }
+        if let Some(ref loop_mode) = patch.loop_mode {
+            self.loop_mode = Some(loop_mode.clone());
+        }
+        if let Some(can_bookmark) = patch.can_bookmark {
+            self.can_bookmark = Some(can_bookmark);
         }
     }
 }
@@ -132,6 +154,28 @@ pub(super) fn build_set_overlay_meta_command(
     let mut payload = serde_json::Map::new();
     if let Some(ref lang) = update.lang {
         payload.insert("lang".to_string(), json!(lang));
+    }
+    if let Some(ref options) = update.quality_options {
+        let serialized = options
+            .iter()
+            .map(|opt| {
+                json!({
+                    "format": opt.format,
+                    "label": opt.label,
+                    "selected": opt.selected,
+                })
+            })
+            .collect();
+        payload.insert(
+            "quality_options".to_string(),
+            serde_json::Value::Array(serialized),
+        );
+    }
+    if let Some(ref loop_mode) = update.loop_mode {
+        payload.insert("loop_mode".to_string(), json!(loop_mode));
+    }
+    if let Some(can_bookmark) = update.can_bookmark {
+        payload.insert("can_bookmark".to_string(), json!(can_bookmark));
     }
     Some(vec![
         json!("set-overlay-meta"),

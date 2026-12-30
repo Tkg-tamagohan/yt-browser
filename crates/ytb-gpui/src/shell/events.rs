@@ -404,6 +404,40 @@ impl ShellView {
                             self.take_screenshot(*instance_id, cx);
                         }
                     }
+                    PlayerWindowAction::SetQuality { format } => {
+                        if self.cards.contains_key(instance_id) {
+                            self.send_player_action(
+                                *instance_id,
+                                ytb_core::model::PlayerAction::Quality {
+                                    format: format.clone(),
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                    PlayerWindowAction::CycleLoop => {
+                        if self.cards.contains_key(instance_id) {
+                            self.cycle_player_loop(*instance_id, cx);
+                        }
+                    }
+                    PlayerWindowAction::CopyLink => {
+                        if self.cards.contains_key(instance_id) {
+                            self.copy_player_link(*instance_id, cx);
+                        }
+                    }
+                    PlayerWindowAction::AddBookmark => {
+                        if let Some(entry) = self.cards.get(instance_id) {
+                            let vid = entry.state.video_id.clone();
+                            if let Some(position) =
+                                crate::logic::player::resolve_bookmark_position_for_card(
+                                    Some(&entry.state),
+                                    &vid,
+                                )
+                            {
+                                self.add_bookmark(vid, position, cx);
+                            }
+                        }
+                    }
                 }
                 false
             }
@@ -444,6 +478,7 @@ impl ShellView {
                     self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
                     let trimmed = ev.value.trim();
                     self.custom_quality_format = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    self.sync_overlay_meta_for_active_cards(None, cx);
                     return true;
                 } else if ev.key == ytb_core::yt::SETTING_QUALITY_FORMAT {
                     if let Some(cf) =
@@ -451,6 +486,7 @@ impl ShellView {
                     {
                         self.custom_quality_req = self.custom_quality_req.wrapping_add(1);
                         self.custom_quality_format = Some(cf);
+                        self.sync_overlay_meta_for_active_cards(None, cx);
                         return true;
                     }
                 } else if ev.key == ytb_core::feed::SETTING_FEED_SHOW_SHORTS {

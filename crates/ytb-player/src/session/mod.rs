@@ -856,6 +856,40 @@ impl PlayerSession {
                         self.emit_events(outcome.events);
                     }
                 }
+                crate::window::WindowInputEvent::SelectQuality { rev, index } => {
+                    let target_format = {
+                        let snap = self.window_link.overlay_snapshot();
+                        if snap.quality_options_rev != rev {
+                            None
+                        } else {
+                            snap.quality_options
+                                .get(index as usize)
+                                .map(|opt| opt.format.clone())
+                        }
+                    };
+                    if let Some(format) = target_format {
+                        self.emit_events(vec![SessionEvent::Broadcast(
+                            crate::protocol::player_action_set_quality_event(&format),
+                        )]);
+                    }
+                }
+                crate::window::WindowInputEvent::RequestCycleLoop => {
+                    self.emit_events(vec![SessionEvent::Broadcast(
+                        crate::protocol::player_action_event("cycle-loop"),
+                    )]);
+                }
+                crate::window::WindowInputEvent::RequestCopyLink => {
+                    self.emit_events(vec![SessionEvent::Broadcast(
+                        crate::protocol::player_action_event("copy-link"),
+                    )]);
+                }
+                crate::window::WindowInputEvent::RequestAddBookmark => {
+                    if self.window_link.overlay_snapshot().can_bookmark {
+                        self.emit_events(vec![SessionEvent::Broadcast(
+                            crate::protocol::player_action_event("add-bookmark"),
+                        )]);
+                    }
+                }
                 crate::window::WindowInputEvent::CycleAbLoop => {
                     self.cycle_ab_loop_from_window_input();
                 }
