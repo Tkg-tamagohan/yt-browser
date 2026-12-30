@@ -3909,3 +3909,109 @@ fn ovm_wake_02_lang_change_while_overlay_hidden_updates_keys_only_when_status_ba
     );
     assert_ne!(app.cached_overlay_keys_gen, gen_en);
 }
+
+/// P2-WIN-004: ポップオーバー開口中のスナップショット更新（音声出力先の非同期列挙完了・再読み込み・減少）で
+/// `validate_open_popover_for_size` が静止カーソル下の `hovered_popover_item` を追従・解除することを検証する。
+#[test]
+fn p2_win_004_popover_snapshot_update_resyncs_hovered_item() {
+    use crate::model::OverlayAudioDevice;
+    use crate::overlay::{PopoverItemId, PopoverKind};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    link.update_overlay_snapshot(|snap| {
+        snap.duration = Some(60.0);
+        snap.is_live = false;
+    });
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "popover-hover-sync".to_string(), None);
+    let size = (640.0, 360.0);
+    app.last_scale_factor = 1.0;
+
+    // 1) VOD 歯車メニューを開き、「音声出力先」行中央に静止カーソルを置く
+    app.toggle_settings_popover(size);
+    assert_eq!(app.open_popover, Some(PopoverKind::SettingsRoot));
+    let snap0 = link.overlay_snapshot();
+    let root_layout = app
+        .current_popover_layout(size, &snap0, false)
+        .expect("SettingsRoot layout");
+    let open_audio_row = root_layout
+        .items
+        .iter()
+        .find(|row| row.id == PopoverItemId::OpenAudioDevice)
+        .expect("OpenAudioDevice row");
+    let stationary_cursor = (
+        open_audio_row.rect.x + open_audio_row.rect.width / 2.0,
+        open_audio_row.rect.y + open_audio_row.rect.height / 2.0,
+    );
+    app.last_cursor_logical = Some(stationary_cursor);
+
+    // 2) AudioDevice 遷移直後は空一覧 3 行のため、静止カーソル直下は AudioDeviceRefresh
+    app.apply_popover_item_selection(PopoverItemId::OpenAudioDevice, size);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::AudioDeviceRefresh)
+    );
+
+    // 3) 非同期列挙完了で実デバイス 2 件が追加され上方向へ拡張 -> 静止カーソル下は index 0 へ追従する
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices = vec![
+            OverlayAudioDevice {
+                name: "dev-0".to_string(),
+                description: "Speaker 0".to_string(),
+            },
+            OverlayAudioDevice {
+                name: "dev-1".to_string(),
+                description: "Headset 1".to_string(),
+            },
+        ];
+        snap.audio_devices_rev = 1;
+    });
+    app.validate_open_popover_for_size(size, 1.0, 640);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::AudioDevice { rev: 1, index: 0 })
+    );
+
+    // 4) 再読み込み完了で rev のみ更新 -> 同じ静止カーソル位置で新 rev の項目へ追従する
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_rev = 2;
+    });
+    app.validate_open_popover_for_size(size, 1.0, 640);
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::AudioDevice { rev: 2, index: 0 })
+    );
+
+    // 5) 5 行構成の最上段（BackToSettings）へカーソルを移した状態でデバイス消失により 3 行へ縮小
+    //    -> ポップオーバー上端がカーソルより下へ退くため hovered_popover_item が解除される
+    let snap5 = link.overlay_snapshot();
+    let expanded_layout = app
+        .current_popover_layout(size, &snap5, false)
+        .expect("expanded AudioDevice layout");
+    let back_row = expanded_layout
+        .items
+        .iter()
+        .find(|row| row.id == PopoverItemId::BackToSettings)
+        .expect("BackToSettings row");
+    app.last_cursor_logical = Some((
+        back_row.rect.x + back_row.rect.width / 2.0,
+        back_row.rect.y + back_row.rect.height / 2.0,
+    ));
+    app.refresh_hover_and_hide_deadline(size, 1.0, 640);
+    assert_eq!(
+        app.hovered_popover_item,
+        Some(PopoverItemId::BackToSettings)
+    );
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices.clear();
+        snap.audio_devices_rev = 3;
+    });
+    app.validate_open_popover_for_size(size, 1.0, 640);
+    assert_eq!(app.open_popover, Some(PopoverKind::AudioDevice));
+    assert_eq!(app.hovered_popover_item, None);
+    assert_eq!(app.hovered_button, None);
+    assert_eq!(app.hovered_control, None);
+}

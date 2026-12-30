@@ -801,7 +801,7 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
     let (h, vcx) = TestShellHarness::build(cx, None, None);
     let make_state = |instance_id: u32, backend: ytb_core::model::PlayerBackend| PlayerState {
         instance_id,
-        video_id: "dQw4w9WgXcQ".to_string(),
+        video_id: "tw:vod:123456789".to_string(),
         pause: false,
         position: 0.0,
         duration: 60.0,
@@ -907,5 +907,113 @@ fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut
     });
 
     vcx.run_until_parked();
+    h.shutdown(vcx);
+}
+
+/// SV-ADEV-01: `Mpv` カード不在時に `player.backend = "ytb-player"` の設定保存や
+/// インポート後再同期を実行しても、音声出力デバイスの非同期列挙を起動せず
+/// キャッシュ破棄と進行中リクエスト無効化のみ行うことを検証する。
+#[gpui::test]
+fn sv_adev_01_backend_save_and_import_without_mpv_skip_audio_refresh(cx: &mut TestAppContext) {
+    let (h, vcx) = TestShellHarness::build(cx, None, None);
+    let ytb_id = 301u32;
+    let ytb_state = PlayerState {
+        instance_id: ytb_id,
+        video_id: "tw:vod:123456789".to_string(),
+        pause: false,
+        position: 0.0,
+        duration: 60.0,
+        fps: 30.0,
+        state: PlayStatus::Playing,
+        volume: 100.0,
+        mute: false,
+        speed: 1.0,
+        media_title: "Test".to_string(),
+        format: String::new(),
+        audio_device: "auto".to_string(),
+        sub_tracks: Vec::new().into(),
+        sid: "no".to_string(),
+        is_live: false,
+        backend: ytb_core::model::PlayerBackend::YtbPlayer,
+    };
+
+    let seed_stale_audio_cache = |view: &mut ShellView| {
+        view.audio_devices = vec![ytb_core::model::AudioDevice {
+            name: "stale-dev".to_string(),
+            description: "Stale Device".to_string(),
+        }];
+        view.audio_devices_loaded = true;
+        view.audio_devices_loading = true;
+        view.audio_devices_req
+    };
+
+    // 1) 稼働中 Mpv カードがない状態で player.backend = "ytb-player" を保存
+    let req_before_save = h.view.update(vcx, |view, cx| {
+        let _ = view.upsert_player_state(ytb_state.clone(), cx);
+        assert!(view
+            .cards
+            .values()
+            .all(|e| e.state.backend == ytb_core::model::PlayerBackend::YtbPlayer));
+        view.settings.initialized = true;
+        view.settings.loading = false;
+        view.settings.saving = false;
+        view.settings.saved_snapshot.player_backend = "mpv".to_string();
+        view.settings.form.player_backend = "ytb-player".to_string();
+        let req_before = seed_stale_audio_cache(view);
+        view.settings_save(None, cx);
+        assert!(
+            view.settings.saving,
+            "player.backend の保存タスクが開始されること"
+        );
+        req_before
+    });
+    wait_until(vcx, Duration::from_secs(5), |cx| {
+        h.view.read_with(cx, |view, _| !view.settings.saving)
+    });
+    h.view.update(vcx, |view, cx| {
+        assert_eq!(view.settings.saved_snapshot.player_backend, "ytb-player");
+        assert_eq!(
+            view.db
+                .setting_get(ytb_core::mpv::SETTING_PLAYER_BACKEND)
+                .expect("player.backend read")
+                .as_deref(),
+            Some("ytb-player")
+        );
+        assert!(view.audio_devices.is_empty());
+        assert!(!view.audio_devices_loaded);
+        assert!(!view.audio_devices_loading);
+        assert_eq!(view.audio_devices_req, req_before_save.wrapping_add(1));
+        assert!(view
+            .toast_overlay
+            .read(cx)
+            .items()
+            .iter()
+            .all(|item| item.kind != crate::components::toast::ToastKind::Warn));
+    });
+
+    // 2) 過去に Mpv 取得済み (audio_devices_loaded = true) でも Mpv カード不在ならインポート後再取得しない
+    let req_before_import = h.view.update(vcx, |view, cx| {
+        let req_before = seed_stale_audio_cache(view);
+        view.settings_handle_imported(cx);
+        assert!(view.audio_devices.is_empty());
+        assert!(!view.audio_devices_loaded);
+        assert!(!view.audio_devices_loading);
+        assert_eq!(view.audio_devices_req, req_before.wrapping_add(1));
+        req_before
+    });
+    vcx.run_until_parked();
+    h.view.update(vcx, |view, cx| {
+        assert!(view.audio_devices.is_empty());
+        assert!(!view.audio_devices_loaded);
+        assert!(!view.audio_devices_loading);
+        assert_eq!(view.audio_devices_req, req_before_import.wrapping_add(1));
+        assert!(view
+            .toast_overlay
+            .read(cx)
+            .items()
+            .iter()
+            .all(|item| item.kind != crate::components::toast::ToastKind::Warn));
+    });
+
     h.shutdown(vcx);
 }

@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use winit::window::CursorIcon;
+
 use crate::model::PlaybackStatusBadge;
 use crate::overlay::{
     build_popover_item_ids, build_popover_visual_key, compute_control_bar_layout,
@@ -11,7 +13,7 @@ use crate::overlay::{
     TitleBarVisualKey,
 };
 
-use super::geometry::{sanitize_scale, OVERLAY_AUTO_HIDE_DELAY};
+use super::geometry::{cursor_icon_for_hit, sanitize_scale, OVERLAY_AUTO_HIDE_DELAY};
 use super::input::ActiveControlDrag;
 use super::link::{WindowControlFlags, WindowOverlaySnapshot};
 use super::should_hide_os_cursor;
@@ -139,7 +141,7 @@ impl super::PlayerWindowApp {
 
     /// ウィンドウ幅高の変化やトラック更新後にポップオーバーの維持可否を検証する。
     /// アンカーボタン非表示または最小表示高さ（3 行）未満になったときは自動閉鎖し、
-    /// 閉鎖後の自動非表示タイマーを再評価する。
+    /// 維持時・閉鎖時ともホバー状態・自動非表示タイマー・OS カーソル形状を再評価する。
     pub(super) fn validate_open_popover_for_size(
         &mut self,
         win_size_logical: (f64, f64),
@@ -159,8 +161,14 @@ impl super::PlayerWindowApp {
             }
             None => {
                 self.close_popover();
-                self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
             }
+        }
+        let hit = self.refresh_hover_and_hide_deadline(win_size_logical, scale, surface_width);
+        if let Some(window) = self.window.as_ref() {
+            window.set_cursor(match hit {
+                Some(h) if self.overlay_visible => cursor_icon_for_hit(h),
+                _ => CursorIcon::Default,
+            });
         }
     }
 

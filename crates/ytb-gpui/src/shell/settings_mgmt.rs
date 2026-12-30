@@ -874,7 +874,7 @@ impl ShellView {
     }
 
     /// データインポート成功後の全再同期（`src/routes/settings/+page.svelte` の `handleImported` 相当＋各管理節・他タブ同期）。
-    fn settings_handle_imported(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn settings_handle_imported(&mut self, cx: &mut Context<Self>) {
         self.settings.mgmt.import_gen.invalidate();
         self.settings_leave_target = None;
         self.settings_leave_modal_focus_state.clear();
@@ -885,19 +885,7 @@ impl ShellView {
         self.settings_load_db_size(cx);
         self.settings_load_all(cx);
         self.refresh_deps_status(cx);
-        let should_refresh_audio = self.audio_devices_loaded
-            || self
-                .cards
-                .values()
-                .any(|entry| entry.state.backend == ytb_core::model::PlayerBackend::Mpv);
-        self.audio_devices.clear();
-        self.audio_devices_loaded = false;
-        if should_refresh_audio {
-            self.refresh_audio_devices(cx);
-        } else {
-            self.audio_devices_req = self.audio_devices_req.wrapping_add(1);
-            self.audio_devices_loading = false;
-        }
+        self.reset_audio_devices_for_active_mpv(cx);
         self.refresh_display_settings_after_lag(cx);
         self.refresh_shortcuts(cx);
         self.refresh_navigate_on_play(cx);
