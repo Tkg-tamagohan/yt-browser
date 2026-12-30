@@ -970,6 +970,7 @@ fn sv_adev_01_backend_save_and_import_without_mpv_skip_audio_refresh(cx: &mut Te
     wait_until(vcx, Duration::from_secs(5), |cx| {
         h.view.read_with(cx, |view, _| !view.settings.saving)
     });
+    vcx.run_until_parked();
     h.view.update(vcx, |view, cx| {
         assert_eq!(view.settings.saved_snapshot.player_backend, "ytb-player");
         assert_eq!(

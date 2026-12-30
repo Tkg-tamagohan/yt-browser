@@ -323,28 +323,7 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                 }
             }
         }
-        let snapshot_rev = self.link.overlay_snapshot_revision();
-        if snapshot_rev != self.last_seen_overlay_snapshot_revision {
-            self.last_seen_overlay_snapshot_revision = snapshot_rev;
-            if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
-                let raw_scale = self
-                    .window
-                    .as_ref()
-                    .map(|win| sanitize_scale(win.scale_factor()))
-                    .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
-                let scale = effective_overlay_scale(raw_scale);
-                self.validate_open_popover_for_size(
-                    (f64::from(w) / scale, f64::from(h) / scale),
-                    scale,
-                    w,
-                );
-            }
-            if !hidden
-                && (self.overlay_visible || self.active_status_badge() != PlaybackStatusBadge::None)
-            {
-                self.request_overlay_repaint_if_changed();
-            }
-        }
+        self.sync_overlay_snapshot_revision(hidden);
         let mut step_pending = video.as_ref().is_some_and(|video| video.has_step_frame());
         if hidden && (playing || step_pending) {
             if let Some(video) = video.as_ref() {
@@ -500,6 +479,40 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     event_loop.set_control_flow(ControlFlow::WaitUntil(oneshot_at));
                 }
             }
+        }
+    }
+}
+
+impl PlayerWindowApp {
+    /// `about_to_wait()` から呼ばれるオーバレイスナップショット更新同期。
+    /// `validate_open_popover_for_size` の自動閉鎖で `overlay_visible` が `true -> false` へ
+    /// 遷移した場合も再描画を要求し、閉じたポップオーバーが画面へ残留するのを防ぐ。
+    pub(super) fn sync_overlay_snapshot_revision(&mut self, hidden: bool) {
+        let snapshot_rev = self.link.overlay_snapshot_revision();
+        if snapshot_rev == self.last_seen_overlay_snapshot_revision {
+            return;
+        }
+        self.last_seen_overlay_snapshot_revision = snapshot_rev;
+        let was_overlay_visible = self.overlay_visible;
+        if let Some((w, h)) = self.effective_overlay_pixel_dimensions() {
+            let raw_scale = self
+                .window
+                .as_ref()
+                .map(|win| sanitize_scale(win.scale_factor()))
+                .unwrap_or_else(|| sanitize_scale(self.last_scale_factor));
+            let scale = effective_overlay_scale(raw_scale);
+            self.validate_open_popover_for_size(
+                (f64::from(w) / scale, f64::from(h) / scale),
+                scale,
+                w,
+            );
+        }
+        if !hidden
+            && (was_overlay_visible
+                || self.overlay_visible
+                || self.active_status_badge() != PlaybackStatusBadge::None)
+        {
+            self.request_overlay_repaint_if_changed();
         }
     }
 }
