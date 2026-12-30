@@ -885,7 +885,11 @@ impl ShellView {
         self.settings_load_db_size(cx);
         self.settings_load_all(cx);
         self.refresh_deps_status(cx);
-        let should_refresh_audio = self.audio_devices_loaded || !self.cards.is_empty();
+        let should_refresh_audio = self.audio_devices_loaded
+            || self
+                .cards
+                .values()
+                .any(|entry| entry.state.backend == ytb_core::model::PlayerBackend::Mpv);
         self.audio_devices.clear();
         self.audio_devices_loaded = false;
         if should_refresh_audio {

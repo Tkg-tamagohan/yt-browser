@@ -3868,3 +3868,44 @@ fn ovm_nav_01_settings_popover_three_way_branches_and_wheel_accum_reset() {
     app.toggle_settings_popover(size);
     assert_eq!(app.open_popover, None);
 }
+
+/// OVM-WAKE-02: オーバーレイ非表示中における lang 変更は、状態バッジなしでは視覚キー世代を進めず、
+/// 状態バッジ表示中には ControlBarVisualKey.lang を更新して世代を進めることを検証する。
+#[test]
+fn ovm_wake_02_lang_change_while_overlay_hidden_updates_keys_only_when_status_badge_active() {
+    use crate::model::{OverlayLang, PlaybackStatusBadge};
+
+    let link = Arc::new(WindowPlaybackLink::new());
+    let mut app = PlayerWindowApp::new(Arc::clone(&link), "lang-badge".to_string(), None);
+    app.overlay_visible = false;
+    app.last_scale_factor = 1.0;
+
+    // 1) 状態バッジなし + オーバーレイ非表示では lang 変化でも control_bar は None で世代不変
+    app.ensure_overlay_visual_keys(640, 360);
+    let gen0 = app.cached_overlay_keys_gen;
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.lang = OverlayLang::En;
+    });
+    app.ensure_overlay_visual_keys(640, 360);
+    assert_eq!(app.cached_overlay_keys_gen, gen0);
+    assert!(app.cached_overlay_keys.control_bar.is_none());
+
+    // 2) 状態バッジ表示中（Buffering）+ オーバーレイ非表示では lang 変化をキー反映して世代を進める
+    app.displayed_status_badge = PlaybackStatusBadge::Buffering;
+    app.ensure_overlay_visual_keys(640, 360);
+    assert_eq!(
+        app.cached_overlay_keys.control_bar.as_ref().map(|k| k.lang),
+        Some(OverlayLang::En)
+    );
+    let gen_en = app.cached_overlay_keys_gen;
+
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.lang = OverlayLang::Ja;
+    });
+    app.ensure_overlay_visual_keys(640, 360);
+    assert_eq!(
+        app.cached_overlay_keys.control_bar.as_ref().map(|k| k.lang),
+        Some(OverlayLang::Ja)
+    );
+    assert_ne!(app.cached_overlay_keys_gen, gen_en);
+}

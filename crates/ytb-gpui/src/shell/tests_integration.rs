@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Notify};
@@ -790,5 +790,122 @@ fn p1_ev_02_handle_core_event_player_window_action_screenshot(cx: &mut TestAppCo
         assert_eq!(items[0].kind, crate::components::toast::ToastKind::Danger);
     });
 
+    h.shutdown(vcx);
+}
+
+/// SV-OVM-01: `YtbPlayer` カード追加時の自動 `refresh_audio_devices` 抑止、
+/// `apply_language` / `resync` 相当経路での `overlay_meta_sync` 同期（`Mpv` 非対象）、
+/// および `PlayerClosed` でのキャッシュ解放を `ShellView` 統合経路で検証する。
+#[gpui::test]
+fn sv_ovm_01_ytb_player_skips_auto_audio_refresh_and_syncs_overlay_meta(cx: &mut TestAppContext) {
+    let (h, vcx) = TestShellHarness::build(cx, None, None);
+    let make_state = |instance_id: u32, backend: ytb_core::model::PlayerBackend| PlayerState {
+        instance_id,
+        video_id: "dQw4w9WgXcQ".to_string(),
+        pause: false,
+        position: 0.0,
+        duration: 60.0,
+        fps: 30.0,
+        state: PlayStatus::Playing,
+        volume: 100.0,
+        mute: false,
+        speed: 1.0,
+        media_title: "Test".to_string(),
+        format: String::new(),
+        audio_device: "auto".to_string(),
+        sub_tracks: Vec::new().into(),
+        sid: "no".to_string(),
+        is_live: false,
+        backend,
+    };
+
+    let ytb_id = 101;
+    let mpv_id = 102;
+    h.view.update(vcx, |view, cx| {
+        let _ = view.upsert_player_state(
+            make_state(ytb_id, ytb_core::model::PlayerBackend::YtbPlayer),
+            cx,
+        );
+        // 1) YtbPlayer のみの追加では自動音声デバイス列挙が起動しない
+        assert_eq!(view.audio_devices_req, 0);
+        assert!(!view.audio_devices_loading);
+
+        // 2) 初回同期で YtbPlayer の言語（ja）がキャッシュ済みになっている
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "ja".to_string(),
+                },
+            )
+            .is_none());
+
+        // 3) apply_language(En) で YtbPlayer のみが en へ更新される（Mpv は非対象）
+        let theme = view.theme;
+        view.cards.insert(
+            mpv_id,
+            super::PlayerCardEntry {
+                state: make_state(mpv_id, ytb_core::model::PlayerBackend::Mpv),
+                seek_bar: cx.new(|cx| {
+                    crate::components::seek_bar::SeekBar::new(cx, theme, Language::Ja, false)
+                }),
+                channel: None,
+                channel_video_id: String::new(),
+                channel_req: 0,
+                subscribing: false,
+                desc_open: false,
+                desc_loading: false,
+                desc_text: None,
+                desc_parsed: None,
+                desc_error: None,
+                desc_req: 0,
+                desc_video_id: String::new(),
+                related: crate::components::related_panel::RelatedPanelState::new_with_scrollbar(
+                    cx,
+                ),
+            },
+        );
+        view.apply_language(Language::En, cx);
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "en".to_string(),
+                },
+            )
+            .is_none());
+        assert!(!view.overlay_meta_sync.remove(mpv_id));
+
+        // 4) lag 復帰相当: clear 後に状態無変化の upsert_player_state が早期復帰しても
+        //    sync_overlay_meta_for_active_cards で全生存 YtbPlayer が再同期される
+        view.overlay_meta_sync.clear();
+        let _ = view.upsert_player_state(
+            make_state(ytb_id, ytb_core::model::PlayerBackend::YtbPlayer),
+            cx,
+        );
+        view.sync_overlay_meta_for_active_cards(None, cx);
+        assert!(view
+            .overlay_meta_sync
+            .prepare_update(
+                ytb_id,
+                crate::logic::overlay_meta::OverlayMetaSnapshot {
+                    lang: "en".to_string(),
+                },
+            )
+            .is_none());
+
+        // 5) PlayerClosed でキャッシュエントリが解放される
+        let _ = view.handle_core_event(
+            &AppEvent::PlayerClosed {
+                instance_id: ytb_id,
+            },
+            cx,
+        );
+        assert!(!view.overlay_meta_sync.remove(ytb_id));
+    });
+
+    vcx.run_until_parked();
     h.shutdown(vcx);
 }

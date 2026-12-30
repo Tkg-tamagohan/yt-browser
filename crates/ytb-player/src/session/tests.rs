@@ -8088,3 +8088,108 @@ fn ovm_ab_01_cycle_ab_loop_normalization_epsilon_live_and_observers() {
     }
     assert!(saw_a && saw_b, "ab-loop-a / ab-loop-b observers must fire");
 }
+
+/// OVM-AUDIO-02: AudioEnumGuard::finish_with 後の遅延 Drop が後続の別列挙の
+/// in_flight / audio_devices_loading を上書きしないことを検証する。
+#[test]
+fn ovm_audio_02_completed_guard_drop_does_not_clobber_next_enumeration() {
+    use std::sync::atomic::Ordering;
+
+    let link = Arc::new(crate::window::WindowPlaybackLink::new());
+    let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_loading = true;
+    });
+
+    let mut guard = super::AudioEnumGuard {
+        in_flight: Arc::clone(&in_flight),
+        window_link: Arc::clone(&link),
+        completed: false,
+    };
+    guard.finish_with(vec![crate::model::OverlayAudioDevice {
+        name: "dev-1".to_string(),
+        description: "Device 1".to_string(),
+    }]);
+    assert!(!in_flight.load(Ordering::Acquire));
+    assert!(!link.overlay_snapshot().audio_devices_loading);
+    assert!(guard.completed);
+
+    // 後続の別スレッド B が同じ in_flight と loading=true を獲得した直後に A の Drop が走る状況
+    in_flight.store(true, Ordering::Release);
+    link.update_overlay_snapshot_state_changed(|snap| {
+        snap.audio_devices_loading = true;
+    });
+    drop(guard);
+    assert!(
+        in_flight.load(Ordering::Acquire),
+        "完了済みガードの Drop が後続スレッドの in_flight を解除してはならない"
+    );
+    assert!(
+        link.overlay_snapshot().audio_devices_loading,
+        "完了済みガードの Drop が後続スレッドの loading 表示を消してはならない"
+    );
+
+    // 未完了のまま Drop したガードは確実に両方解除すること
+    let uncompleted = super::AudioEnumGuard {
+        in_flight: Arc::clone(&in_flight),
+        window_link: Arc::clone(&link),
+        completed: false,
+    };
+    drop(uncompleted);
+    assert!(!in_flight.load(Ordering::Acquire));
+    assert!(!link.overlay_snapshot().audio_devices_loading);
+}
+
+/// OVM-AB-02: WindowInputEvent::CycleAbLoop 経由で非有限値（NaN / ±Inf）を拒否し、
+/// 負位置を 0.0 へクランプすることを検証する。
+#[test]
+fn ovm_ab_02_cycle_ab_loop_via_input_event_rejects_non_finite_and_clamps_negative() {
+    let _guard = FFMPEG_DECODE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_temp, session) = session_with_sar_video();
+    let link = session.window_link();
+
+    let set_fallback = |base: f64, duration: Option<f64>| {
+        let mut core = crate::sync::lock_or_recover(&session.core);
+        core.is_live = false;
+        core.duration = duration;
+        core.playback = None;
+        core.pause = true;
+        core.fallback_base = base;
+        core.fallback_started = Instant::now();
+        core.ab_loop_a = None;
+        core.ab_loop_b = None;
+        drop(core);
+        session.sync_window_overlay_snapshot();
+    };
+
+    // 非有限値（NaN / +Inf / -Inf）は process_window_input_events 経由でも拒否され no-op であること
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        set_fallback(bad, None);
+        link.push_input_event(crate::window::WindowInputEvent::CycleAbLoop);
+        session.process_window_input_events();
+        let snap = link.overlay_snapshot();
+        assert_eq!(snap.ab_loop_a, None, "bad={bad:?} must be rejected");
+        assert_eq!(snap.ab_loop_b, None, "bad={bad:?} must be rejected");
+    }
+
+    // 負の fallback_base は 0.0 へクランプされ、2 回目で正位置へ進むこと
+    set_fallback(-1.5, Some(120.0));
+    link.push_input_event(crate::window::WindowInputEvent::CycleAbLoop);
+    session.process_window_input_events();
+    let snap = link.overlay_snapshot();
+    assert_eq!(snap.ab_loop_a, Some(0.0));
+    assert_eq!(snap.ab_loop_b, None);
+
+    {
+        let mut core = crate::sync::lock_or_recover(&session.core);
+        core.fallback_base = 12.5;
+        core.fallback_started = Instant::now();
+    }
+    link.push_input_event(crate::window::WindowInputEvent::CycleAbLoop);
+    session.process_window_input_events();
+    let snap2 = link.overlay_snapshot();
+    assert_eq!(snap2.ab_loop_a, Some(0.0));
+    assert_eq!(snap2.ab_loop_b, Some(12.5));
+}

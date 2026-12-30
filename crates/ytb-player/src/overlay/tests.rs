@@ -2346,3 +2346,59 @@ fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
         }
     }
 }
+
+/// OVM-UI-02: ControlBarStaticKey が lang 切替で無効化される一方、
+/// サブメニュー遷移（Some(SettingsRoot) -> Some(Speed)）では静的層を再ラスタライズしないことを検証する。
+#[test]
+fn ovm_ui_02_control_bar_static_cache_lang_invalidation_and_popover_nav_reuse() {
+    let mut cache = ControlBarOverlayCache::new();
+    let base_key = ControlBarVisualKey {
+        surface_width: 640,
+        surface_height: 360,
+        bar_height_px: 64,
+        scale_milli: 1000,
+        lang: crate::model::OverlayLang::Ja,
+        paused: false,
+        is_live: true,
+        position_sec: 0,
+        duration_sec: None,
+        seek_fill_px: 0,
+        hover_preview_sec: None,
+        hover_x_px: None,
+        volume_percent: 100,
+        muted: false,
+        open_popover: None,
+        fullscreen: false,
+        hovered_widget: None,
+        pressed_widget: None,
+        seeking: false,
+        status_badge: crate::model::PlaybackStatusBadge::None,
+    };
+
+    cache.ensure_rendered(base_key.clone()).expect("ja live");
+    assert_eq!(cache.static_rasterize_count(), 1);
+
+    // lang 切替（ライブボタン「ライブ先頭へ」->「Jump to Live」）で静的キャッシュが無効化される
+    let en_key = ControlBarVisualKey {
+        lang: crate::model::OverlayLang::En,
+        ..base_key.clone()
+    };
+    cache.ensure_rendered(en_key.clone()).expect("en live");
+    assert_eq!(cache.static_rasterize_count(), 2);
+
+    // None -> Some(SettingsRoot) は歯車アクティブ化のため再ラスタライズする
+    let root_key = ControlBarVisualKey {
+        open_popover: Some(PopoverKind::SettingsRoot),
+        ..en_key.clone()
+    };
+    cache.ensure_rendered(root_key).expect("settings root");
+    assert_eq!(cache.static_rasterize_count(), 3);
+
+    // Some(SettingsRoot) -> Some(Speed) は見た目同一のため静的キャッシュを再利用する
+    let speed_key = ControlBarVisualKey {
+        open_popover: Some(PopoverKind::Speed),
+        ..en_key
+    };
+    cache.ensure_rendered(speed_key).expect("speed submenu");
+    assert_eq!(cache.static_rasterize_count(), 3);
+}

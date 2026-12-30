@@ -268,7 +268,7 @@ struct ControlBarStaticKey {
     volume_percent: u16,
     muted: bool,
     lang: OverlayLang,
-    open_popover: Option<PopoverKind>,
+    settings_active: bool,
     fullscreen: bool,
     hovered_static_widget: Option<ControlWidget>,
     pressed_static_widget: Option<ControlWidget>,
@@ -290,7 +290,7 @@ impl ControlBarStaticKey {
             volume_percent: key.volume_percent,
             muted: key.muted,
             lang: key.lang,
-            open_popover: key.open_popover,
+            settings_active: key.open_popover.is_some(),
             fullscreen: key.fullscreen,
             // SeekTrack のホバー・押下は動的シークバーのみに効くため静的キーから除外する
             hovered_static_widget: key

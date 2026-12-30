@@ -206,21 +206,28 @@ impl ActiveStreamFailure {
 struct AudioEnumGuard {
     in_flight: Arc<AtomicBool>,
     window_link: Arc<WindowPlaybackLink>,
+    completed: bool,
 }
 
 impl AudioEnumGuard {
     fn finish_with(&mut self, devices: Vec<crate::model::OverlayAudioDevice>) {
         if !self.window_link.is_shutdown() {
             let in_flight = &self.in_flight;
+            let completed = &mut self.completed;
             self.window_link
                 .update_overlay_snapshot_state_changed(|snap| {
                     snap.audio_devices = devices;
                     snap.audio_devices_rev = snap.audio_devices_rev.wrapping_add(1);
                     snap.audio_devices_loaded = true;
                     snap.audio_devices_loading = false;
+                    // 後続の別スレッドが `in_flight` を再取得した後に `Drop` が
+                    // そのフラグや `audio_devices_loading` を上書きしないよう、
+                    // `in_flight` 解放と同一ロック内で完了済みを記録する。
+                    *completed = true;
                     in_flight.store(false, Ordering::Release);
                 });
         } else {
+            self.completed = true;
             self.in_flight.store(false, Ordering::Release);
         }
     }
@@ -228,7 +235,10 @@ impl AudioEnumGuard {
 
 impl Drop for AudioEnumGuard {
     fn drop(&mut self) {
-        if self.in_flight.swap(false, Ordering::AcqRel) && !self.window_link.is_shutdown() {
+        if !self.completed
+            && self.in_flight.swap(false, Ordering::AcqRel)
+            && !self.window_link.is_shutdown()
+        {
             self.window_link
                 .update_overlay_snapshot_state_changed(|snap| {
                     snap.audio_devices_loading = false;
@@ -861,6 +871,7 @@ impl PlayerSession {
         let mut guard = AudioEnumGuard {
             in_flight: Arc::clone(&self.audio_enum_in_flight),
             window_link: Arc::clone(&self.window_link),
+            completed: false,
         };
         let sink = Arc::clone(&self.sink);
         if let Err(error) = std::thread::Builder::new()
@@ -891,7 +902,10 @@ impl PlayerSession {
             .as_ref()
             .map(|playback| playback.position_seconds())
             .unwrap_or_else(|| fallback_position(&core));
-        let pos = clamp_media_position(raw_pos, core.duration);
+        if !raw_pos.is_finite() {
+            return;
+        }
+        let pos = clamp_media_position(raw_pos.max(0.0), core.duration);
         let updated = match (core.ab_loop_a, core.ab_loop_b) {
             (None, _) => {
                 core.ab_loop_a = Some(pos);
