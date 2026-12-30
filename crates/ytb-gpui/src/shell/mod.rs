@@ -433,6 +433,7 @@ pub struct ShellView {
     ab_store: AbStore,
     ab_in_flight: HashSet<u32>,
     smtc_sync: crate::logic::smtc::SmtcMetaSyncCache,
+    overlay_meta_sync: crate::logic::overlay_meta::OverlayMetaSyncCache,
     player_switch_in_flight: HashSet<u32>,
 
     bookmarks: Vec<VideoBookmark>,

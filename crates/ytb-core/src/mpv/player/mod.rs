@@ -26,8 +26,8 @@ use super::terminal::TerminalTracker;
 use super::{IpcClient, DEFAULT_PIP_GEOMETRY};
 use super::{IpcEvent, PlayerBackend};
 #[cfg(test)]
-use commands::build_set_smtc_meta_command;
-pub use commands::SmtcMetaUpdate;
+use commands::{build_set_overlay_meta_command, build_set_smtc_meta_command};
+pub use commands::{OverlayMetaUpdate, SmtcMetaUpdate};
 pub(crate) use events::event_pump_boxed;
 #[cfg(test)]
 use events::{
@@ -36,7 +36,8 @@ use events::{
 };
 #[cfg(test)]
 use lifecycle::{
-    respawn_restore_properties, respawn_sid_arg, respawn_smtc_meta_update, SpawnPumpGuard,
+    respawn_overlay_meta_update, respawn_restore_properties, respawn_sid_arg,
+    respawn_smtc_meta_update, SpawnPumpGuard,
 };
 use state::{
     apply_sponsor_segments_if_current, ArmedQueue as PlayerArmedQueue,
@@ -269,6 +270,8 @@ pub(crate) struct MpvPlayer {
     ytdl_verbose_enabled: AtomicBool,
     /// `ytb-player` へ直近反映意図のある SMTC メタデータ・可否状態（`respawn` 再反映用、Issue #514）。
     last_smtc_meta: Mutex<SmtcMetaUpdate>,
+    /// `ytb-player` へ直近反映意図のあるオーバーレイメタ情報（`respawn` 再反映用、Issue #741 Phase 2）。
+    last_overlay_meta: Mutex<OverlayMetaUpdate>,
 }
 
 impl MpvPlayer {

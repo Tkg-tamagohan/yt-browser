@@ -2,7 +2,7 @@
 
 use fontdue::Font;
 
-use crate::model::PlaybackStatusBadge;
+use crate::model::{OverlayLang, PlaybackStatusBadge};
 use crate::subtitle::shared_system_font_for_overlay;
 
 use super::layout::{
@@ -11,9 +11,9 @@ use super::layout::{
     MAX_VOLUME_PERCENT,
 };
 use super::raster::{
-    draw_camera_icon, draw_circle_sdf, draw_fullscreen_icon, draw_pause_icon, draw_play_icon,
-    draw_rounded_rect_sdf, draw_subtitle_icon, draw_text_in_box, draw_volume_icon,
-    measure_text_width, TextAlign,
+    draw_camera_icon, draw_circle_sdf, draw_fullscreen_icon, draw_gear_icon, draw_pause_icon,
+    draw_play_icon, draw_rounded_rect_sdf, draw_text_in_box, draw_volume_icon, measure_text_width,
+    TextAlign,
 };
 use super::RenderedOverlay;
 
@@ -110,30 +110,41 @@ fn effective_control_bar_headroom_breakdown(key: &ControlBarVisualKey) -> (u32, 
     (badge_headroom, seek_headroom)
 }
 
-/// フォントの全グリフ収録有無を判定し、日本語ラベル欠落時は収録確認済みの英語ラベルへ切り替える。
+/// 表示言語とフォントの全グリフ収録有無に応じて状態バッジのラベルを解決する。
+/// 日本語表示時にグリフが欠落している場合のみ収録確認済みの英語ラベルへ切り替える。
 pub(super) fn resolve_status_badge_label_with(
     badge: PlaybackStatusBadge,
+    lang: OverlayLang,
     mut has_glyph: impl FnMut(char) -> bool,
 ) -> Option<&'static str> {
-    let primary = badge.label()?;
+    let primary = match lang {
+        OverlayLang::Ja => badge.label()?,
+        OverlayLang::En => badge.fallback_label()?,
+    };
     if primary
         .chars()
         .all(|ch| ch.is_whitespace() || has_glyph(ch))
     {
         return Some(primary);
     }
-    let fallback = badge.fallback_label()?;
-    fallback
-        .chars()
-        .all(|ch| ch.is_whitespace() || has_glyph(ch))
-        .then_some(fallback)
+    if lang == OverlayLang::Ja {
+        let fallback = badge.fallback_label()?;
+        if fallback
+            .chars()
+            .all(|ch| ch.is_whitespace() || has_glyph(ch))
+        {
+            return Some(fallback);
+        }
+    }
+    None
 }
 
 pub(super) fn resolve_status_badge_label(
     badge: PlaybackStatusBadge,
+    lang: OverlayLang,
     font: &Font,
 ) -> Option<&'static str> {
-    resolve_status_badge_label_with(badge, |ch| font.lookup_glyph_index(ch) != 0)
+    resolve_status_badge_label_with(badge, lang, |ch| font.lookup_glyph_index(ch) != 0)
 }
 
 /// 下部コントロールバー描画内容の一意キー（量子化済み）。
@@ -144,6 +155,7 @@ pub struct ControlBarVisualKey {
     pub surface_height: u32,
     pub bar_height_px: u32,
     pub scale_milli: u32,
+    pub lang: OverlayLang,
     pub paused: bool,
     pub is_live: bool,
     pub position_sec: u64,
@@ -153,8 +165,6 @@ pub struct ControlBarVisualKey {
     pub hover_x_px: Option<u32>,
     pub volume_percent: u16,
     pub muted: bool,
-    pub speed_centi: u16,
-    pub subtitle_active: bool,
     pub open_popover: Option<PopoverKind>,
     pub fullscreen: bool,
     pub hovered_widget: Option<ControlWidget>,
@@ -257,8 +267,7 @@ struct ControlBarStaticKey {
     has_hour: bool,
     volume_percent: u16,
     muted: bool,
-    speed_centi: u16,
-    subtitle_active: bool,
+    lang: OverlayLang,
     open_popover: Option<PopoverKind>,
     fullscreen: bool,
     hovered_static_widget: Option<ControlWidget>,
@@ -280,8 +289,7 @@ impl ControlBarStaticKey {
             has_hour,
             volume_percent: key.volume_percent,
             muted: key.muted,
-            speed_centi: key.speed_centi,
-            subtitle_active: key.subtitle_active,
+            lang: key.lang,
             open_popover: key.open_popover,
             fullscreen: key.fullscreen,
             // SeekTrack のホバー・押下は動的シークバーのみに効くため静的キーから除外する
@@ -608,12 +616,16 @@ fn rasterize_control_bar_static(
                 };
                 if let Some(font) = font {
                     let font_size = (11.0 * s).clamp(9.0, 26.0);
+                    let jump_label = match key.lang {
+                        OverlayLang::Ja => "ライブ先頭へ",
+                        OverlayLang::En => "Jump to Live",
+                    };
                     draw_text_in_box(
                         buf,
                         w,
                         h,
                         font,
-                        "ライブ先頭へ",
+                        jump_label,
                         font_size,
                         text_x,
                         ry0,
@@ -801,8 +813,8 @@ fn rasterize_control_bar_static(
                     );
                 }
             }
-            ControlWidget::SpeedButton => {
-                let active = key.open_popover == Some(PopoverKind::Speed);
+            ControlWidget::SettingsButton => {
+                let active = key.open_popover.is_some();
                 if pressed || active {
                     draw_rounded_rect_sdf(
                         buf,
@@ -828,72 +840,12 @@ fn rasterize_control_bar_static(
                         [1.0, 1.0, 1.0, 0.14],
                     );
                 }
-                if let Some(font) = font {
-                    let label = format_speed_label(key.speed_centi);
-                    let font_size = (11.0 * s).clamp(9.0, 26.0);
-                    let color = if active || hovered || pressed || key.speed_centi != 100 {
-                        [1.0, 1.0, 1.0, 0.98]
-                    } else {
-                        [236.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0, 0.92]
-                    };
-                    draw_text_in_box(
-                        buf,
-                        w,
-                        h,
-                        font,
-                        &label,
-                        font_size,
-                        rx0,
-                        ry0,
-                        rw,
-                        rh,
-                        TextAlign::Center,
-                        color,
-                    );
-                }
-            }
-            ControlWidget::SubtitleButton => {
-                let active = key.open_popover == Some(PopoverKind::Subtitle);
-                if pressed || active {
-                    draw_rounded_rect_sdf(
-                        buf,
-                        w,
-                        h,
-                        rx0,
-                        ry0,
-                        rw,
-                        rh,
-                        4.0 * s,
-                        [1.0, 1.0, 1.0, 0.24],
-                    );
-                } else if hovered {
-                    draw_rounded_rect_sdf(
-                        buf,
-                        w,
-                        h,
-                        rx0,
-                        ry0,
-                        rw,
-                        rh,
-                        4.0 * s,
-                        [1.0, 1.0, 1.0, 0.14],
-                    );
-                }
-                let icon_color = if active || hovered || pressed || key.subtitle_active {
+                let icon_color = if active || hovered || pressed {
                     [1.0, 1.0, 1.0, 0.98]
                 } else {
                     [238.0 / 255.0, 238.0 / 255.0, 244.0 / 255.0, 0.90]
                 };
-                draw_subtitle_icon(
-                    buf,
-                    w,
-                    h,
-                    rx0 + rw * 0.5,
-                    ry0 + rh * 0.5,
-                    s,
-                    key.subtitle_active,
-                    icon_color,
-                );
+                draw_gear_icon(buf, w, h, rx0 + rw * 0.5, ry0 + rh * 0.5, s, icon_color);
             }
         }
     }
@@ -932,6 +884,7 @@ fn rasterize_control_bar_static(
             bar_top,
             scale,
             key.status_badge,
+            key.lang,
             font,
             StatusBadgeSlot::StaticRow2,
             0.0,
@@ -960,6 +913,7 @@ fn draw_status_badge(
     bar_top: f64,
     scale: f64,
     badge: PlaybackStatusBadge,
+    lang: OverlayLang,
     font: Option<&Font>,
     target_slot: StatusBadgeSlot,
     base_bar_y_offset_px: f32,
@@ -996,7 +950,7 @@ fn draw_status_badge(
     draw_circle_sdf(buf, w, h, dot_cx, by + bh * 0.5, dot_r, fg);
 
     if let Some(font) = font {
-        if let Some(label) = resolve_status_badge_label(badge, font) {
+        if let Some(label) = resolve_status_badge_label(badge, lang, font) {
             let font_size = (10.5 * s).clamp(9.0, 24.0);
             let text_x = dot_cx + dot_r + (4.0 * s).max(2.0);
             let text_w = (bx + bw - pad_x * 0.7 - text_x).max(0.0);
@@ -1042,6 +996,7 @@ fn rasterize_status_badge_above_bar(
         layout.bar_rect.y,
         scale,
         key.status_badge,
+        key.lang,
         font,
         StatusBadgeSlot::AboveBar,
         badge_headroom_px as f32,
@@ -1223,6 +1178,7 @@ mod tests {
             surface_height: 100,
             bar_height_px: 64,
             scale_milli: 1000,
+            lang: OverlayLang::Ja,
             position_sec: 10,
             duration_sec: Some(120),
             seek_fill_px: 20,
@@ -1232,14 +1188,12 @@ mod tests {
             paused: false,
             muted: false,
             volume_percent: 100,
-            speed_centi: 100,
             fullscreen: false,
             status_badge: PlaybackStatusBadge::Buffering,
             hovered_widget: Some(ControlWidget::SeekTrack),
             pressed_widget: None,
             seeking: false,
             open_popover: None,
-            subtitle_active: false,
         };
         let scale = f64::from(key.scale_milli) / 1000.0;
         let logical_w = f64::from(key.surface_width) / scale;
@@ -1297,6 +1251,7 @@ mod tests {
             surface_height: 200,
             bar_height_px: 64,
             scale_milli: 1000,
+            lang: OverlayLang::Ja,
             position_sec: 0,
             duration_sec: None,
             seek_fill_px: 0,
@@ -1306,14 +1261,12 @@ mod tests {
             paused: false,
             muted: false,
             volume_percent: 100,
-            speed_centi: 100,
             fullscreen: false,
             status_badge: PlaybackStatusBadge::None,
             hovered_widget: hovered,
             pressed_widget: pressed,
             seeking: false,
             open_popover: None,
-            subtitle_active: false,
         }
     }
 

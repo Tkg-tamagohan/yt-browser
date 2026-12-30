@@ -184,6 +184,7 @@ fn parse_signed_pair(value: &str) -> Option<(i32, i32)> {
 /// 窓スレッドが `SessionCore` ロックを掴まずに下部バーを描画するための軽量スナップショット。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowOverlaySnapshot {
+    pub lang: crate::model::OverlayLang,
     pub pause: bool,
     pub duration: Option<f64>,
     pub volume: f64,
@@ -192,11 +193,19 @@ pub struct WindowOverlaySnapshot {
     pub is_live: bool,
     pub sid: SidSelection,
     pub sub_tracks: Vec<OverlaySubTrack>,
+    pub audio_device: String,
+    pub audio_devices: Vec<crate::model::OverlayAudioDevice>,
+    pub audio_devices_rev: u64,
+    pub audio_devices_loaded: bool,
+    pub audio_devices_loading: bool,
+    pub ab_loop_a: Option<f64>,
+    pub ab_loop_b: Option<f64>,
 }
 
 impl Default for WindowOverlaySnapshot {
     fn default() -> Self {
         Self {
+            lang: crate::model::OverlayLang::default(),
             pause: false,
             duration: None,
             volume: 100.0,
@@ -205,6 +214,13 @@ impl Default for WindowOverlaySnapshot {
             is_live: false,
             sid: SidSelection::No,
             sub_tracks: Vec::new(),
+            audio_device: "auto".to_string(),
+            audio_devices: Vec::new(),
+            audio_devices_rev: 0,
+            audio_devices_loaded: false,
+            audio_devices_loading: false,
+            ab_loop_a: None,
+            ab_loop_b: None,
         }
     }
 }
@@ -230,6 +246,10 @@ pub enum WindowInputEvent {
     ToggleMute,
     SetSpeed(f64),
     SetSid(SidSelection),
+    RefreshAudioDevices,
+    SelectAudioDeviceAuto,
+    SelectAudioDevice { rev: u64, index: u16 },
+    CycleAbLoop,
 }
 
 /// 親 IPC または CLI から指定される Windows SMTC 用のメタデータと有効状態。
@@ -571,7 +591,7 @@ impl WindowPlaybackLink {
     }
 
     /// 再生状態変化（キャッシュ待機・EOF 等）時に再描画を伴わずイベントループを再評価させるコールバックを登録する。
-    pub(super) fn set_state_wake_notify(&self, callback: Option<WindowWakeNotify>) {
+    pub(crate) fn set_state_wake_notify(&self, callback: Option<WindowWakeNotify>) {
         *crate::sync::lock_or_recover(&self.state_wake_notify) = callback;
     }
 
@@ -1272,27 +1292,42 @@ impl WindowPlaybackLink {
         self.overlay_snapshot_revision.load(Ordering::Acquire)
     }
 
+    fn update_overlay_snapshot_inner<F>(&self, update: F) -> bool
+    where
+        F: FnOnce(&mut WindowOverlaySnapshot),
+    {
+        let mut snap = crate::sync::lock_or_recover(&self.overlay_snapshot);
+        let before = snap.clone();
+        update(&mut snap);
+        let live_flag = snap.is_live;
+        if *snap != before {
+            self.is_live.store(live_flag, Ordering::Release);
+            self.overlay_snapshot_revision
+                .fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
     /// オーバーレイ描画用スナップショットを更新し、変化があった場合のみ世代を進めて窓を起床する。
     pub fn update_overlay_snapshot<F>(&self, update: F)
     where
         F: FnOnce(&mut WindowOverlaySnapshot),
     {
-        let changed = {
-            let mut snap = crate::sync::lock_or_recover(&self.overlay_snapshot);
-            let before = snap.clone();
-            update(&mut snap);
-            let live_flag = snap.is_live;
-            if *snap != before {
-                self.is_live.store(live_flag, Ordering::Release);
-                self.overlay_snapshot_revision
-                    .fetch_add(1, Ordering::AcqRel);
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
+        if self.update_overlay_snapshot_inner(update) {
             self.notify_wake();
+        }
+    }
+
+    /// オーバーレイ描画用スナップショットを更新し、変化があった場合のみ世代を進めて
+    /// 再描画なし起床（`WindowUserEvent::StateChanged`）を送る（M5 アイドル起床保護）。
+    pub fn update_overlay_snapshot_state_changed<F>(&self, update: F)
+    where
+        F: FnOnce(&mut WindowOverlaySnapshot),
+    {
+        if self.update_overlay_snapshot_inner(update) {
+            self.notify_window_state_change();
         }
     }
 

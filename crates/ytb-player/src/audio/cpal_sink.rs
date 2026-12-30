@@ -168,6 +168,10 @@ impl AudioSink for CpalAudioSink {
         device_name == "auto" || find_output_device(device_name).is_ok()
     }
 
+    fn list_output_devices(&self) -> Vec<(String, String)> {
+        super::enumerate_cpal_output_devices()
+    }
+
     fn start_on_device(
         &self,
         playback: Arc<PlaybackShared>,

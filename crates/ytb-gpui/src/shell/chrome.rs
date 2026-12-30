@@ -125,6 +125,7 @@ impl ShellView {
                 sb.set_lang(lang, cx);
             });
         }
+        self.sync_overlay_meta_for_active_cards(None, cx);
         cx.notify();
     }
 

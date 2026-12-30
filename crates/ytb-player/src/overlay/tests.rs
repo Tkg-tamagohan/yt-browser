@@ -385,8 +385,7 @@ fn control_bar_quantization_coordinates_and_cache_reuse() {
         hover_x_px: None,
         volume_percent: 80,
         muted: false,
-        speed_centi: 100,
-        subtitle_active: false,
+        lang: crate::model::OverlayLang::Ja,
         open_popover: None,
         fullscreen: false,
         hovered_widget: None,
@@ -434,8 +433,8 @@ fn control_bar_five_tier_responsive_degradation_and_non_overlap() {
         ControlWidget::SkipForward,
         ControlWidget::Mute,
         ControlWidget::VolumeTrack,
-        ControlWidget::SpeedButton,
-        ControlWidget::SubtitleButton,
+        ControlWidget::Screenshot,
+        ControlWidget::SettingsButton,
         ControlWidget::Fullscreen,
     ] {
         assert!(has_widget(&normal, w), "normal tier should have {w:?}");
@@ -446,8 +445,8 @@ fn control_bar_five_tier_responsive_degradation_and_non_overlap() {
     assert!(!has_widget(&normal_live, ControlWidget::SkipBack));
     assert!(!has_widget(&normal_live, ControlWidget::SkipForward));
     assert!(has_widget(&normal_live, ControlWidget::JumpToLive));
-    assert!(has_widget(&normal_live, ControlWidget::SpeedButton));
-    assert!(has_widget(&normal_live, ControlWidget::SubtitleButton));
+    assert!(has_widget(&normal_live, ControlWidget::Screenshot));
+    assert!(has_widget(&normal_live, ControlWidget::SettingsButton));
 
     // 2) 360..480 px (中幅): 前後スキップ省略、それ以外は維持
     let medium = compute_control_bar_layout((360.0, 270.0), false, true).expect("medium");
@@ -457,31 +456,31 @@ fn control_bar_five_tier_responsive_degradation_and_non_overlap() {
     assert!(!has_widget(&medium, ControlWidget::SkipBack));
     assert!(!has_widget(&medium, ControlWidget::SkipForward));
     assert!(has_widget(&medium, ControlWidget::VolumeTrack));
-    assert!(has_widget(&medium, ControlWidget::SpeedButton));
-    assert!(has_widget(&medium, ControlWidget::SubtitleButton));
+    assert!(has_widget(&medium, ControlWidget::Screenshot));
+    assert!(has_widget(&medium, ControlWidget::SettingsButton));
     assert!(has_widget(&medium, ControlWidget::Fullscreen));
 
-    // 3) 280..360 px (狭幅): 経過時刻のみ（総尺省略）、音量トラック省略、数値・速度・字幕維持
+    // 3) 280..360 px (狭幅): 経過時刻のみ（総尺省略）、音量トラック省略、数値・右側 3 ボタン維持
     let narrow = compute_control_bar_layout((280.0, 270.0), false, false).expect("narrow");
     assert!(narrow.time_rect.is_some());
     assert!(!narrow.show_duration);
     assert!(!has_widget(&narrow, ControlWidget::VolumeTrack));
     assert!(narrow.volume_label_rect.is_some());
     assert!(has_widget(&narrow, ControlWidget::Mute));
-    assert!(has_widget(&narrow, ControlWidget::SpeedButton));
-    assert!(has_widget(&narrow, ControlWidget::SubtitleButton));
+    assert!(has_widget(&narrow, ControlWidget::Screenshot));
+    assert!(has_widget(&narrow, ControlWidget::SettingsButton));
     assert!(has_widget(&narrow, ControlWidget::Fullscreen));
 
-    // 4) 200..280 px (小窓): シークのみ・再生/ミュート/フルスクリーン（速度・字幕省略）
+    // 4) 200..280 px (小窓): シークのみ・再生/ミュート + 右側 3 ボタン（92px）
     let small = compute_control_bar_layout((240.0, 200.0), false, false).expect("small");
     assert!(small.time_rect.is_none());
     assert!(small.volume_label_rect.is_none());
     assert!(has_widget(&small, ControlWidget::SeekTrack));
     assert!(has_widget(&small, ControlWidget::PlayPause));
     assert!(has_widget(&small, ControlWidget::Mute));
+    assert!(has_widget(&small, ControlWidget::Screenshot));
+    assert!(has_widget(&small, ControlWidget::SettingsButton));
     assert!(has_widget(&small, ControlWidget::Fullscreen));
-    assert!(!has_widget(&small, ControlWidget::SpeedButton));
-    assert!(!has_widget(&small, ControlWidget::SubtitleButton));
 
     let small_live = compute_control_bar_layout((240.0, 200.0), true, false).expect("small live");
     assert!(small_live.live_badge_rect.is_none());
@@ -571,13 +570,30 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
             automatic: id % 2 == 0,
         })
         .collect();
-    let sub_ids = build_popover_item_ids(PopoverKind::Subtitle, &tracks);
-    assert_eq!(sub_ids.len(), 130); // なし + 自動 + 128 件
-    assert_eq!(sub_ids[0], PopoverItemId::SubtitleNo);
-    assert_eq!(sub_ids[1], PopoverItemId::SubtitleAuto);
-    assert_eq!(sub_ids[2], PopoverItemId::SubtitleTrack(1));
+    fn make_data<'a>(sid: SidSelection, sub_tracks: &'a [OverlaySubTrack]) -> PopoverData<'a> {
+        PopoverData {
+            lang: crate::model::OverlayLang::Ja,
+            is_live: false,
+            speed_centi: 100,
+            sid,
+            sub_tracks,
+            audio_device: "auto",
+            audio_devices: &[],
+            audio_devices_rev: 0,
+            audio_devices_loading: false,
+            ab_loop_a: None,
+            ab_loop_b: None,
+        }
+    }
+    let sub_ids =
+        build_popover_item_ids(PopoverKind::Subtitle, &make_data(SidSelection::No, &tracks));
+    assert_eq!(sub_ids.len(), 131); // 戻る + なし + 自動 + 128 件
+    assert_eq!(sub_ids[0], PopoverItemId::BackToSettings);
+    assert_eq!(sub_ids[1], PopoverItemId::SubtitleNo);
+    assert_eq!(sub_ids[2], PopoverItemId::SubtitleAuto);
+    assert_eq!(sub_ids[3], PopoverItemId::SubtitleTrack(1));
 
-    // 1) 通常高 (640x400): 最大可視 8 件、max_scroll_offset = 122、Zone 1 / タイトルバー非重複
+    // 1) 通常高 (640x400): 最大可視 8 件、max_scroll_offset = 123、Zone 1 / タイトルバー非重複
     let ctrl_wide = compute_control_bar_layout((640.0, 400.0), false, false).expect("ctrl");
     let pop_top = compute_popover_layout(
         PopoverKind::Subtitle,
@@ -588,11 +604,11 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
     )
     .expect("popover top");
     assert_eq!(pop_top.visible_items, 8);
-    assert_eq!(pop_top.total_items, 130);
+    assert_eq!(pop_top.total_items, 131);
     assert_eq!(pop_top.scroll_offset, 0);
-    assert_eq!(pop_top.max_scroll_offset, 122);
+    assert_eq!(pop_top.max_scroll_offset, 123);
     assert_eq!(pop_top.items.len(), 8);
-    assert_eq!(pop_top.items[0].id, PopoverItemId::SubtitleNo);
+    assert_eq!(pop_top.items[0].id, PopoverItemId::BackToSettings);
     assert!(pop_top.rect.x >= RESIZE_SIDE_BOTTOM_LOGICAL);
     assert!(pop_top.rect.right() <= 640.0 - RESIZE_SIDE_BOTTOM_LOGICAL);
     assert!(pop_top.rect.y >= TITLE_BAR_HEIGHT_LOGICAL + POPOVER_GAP_BELOW_TITLE_LOGICAL);
@@ -601,7 +617,7 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
             < 1e-6
     );
 
-    // 2) 128 件スクロール末尾境界クランプ（offset = 9999 -> 122）
+    // 2) 128 件スクロール末尾境界クランプ（offset = 9999 -> 123）
     let pop_end = compute_popover_layout(
         PopoverKind::Subtitle,
         (640.0, 400.0),
@@ -610,7 +626,7 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
         9999,
     )
     .expect("popover end");
-    assert_eq!(pop_end.scroll_offset, 122);
+    assert_eq!(pop_end.scroll_offset, 123);
     assert_eq!(
         pop_end.items.last().map(|i| i.id),
         Some(PopoverItemId::SubtitleTrack(128))
@@ -654,13 +670,14 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
         "3 件すら収まらない極小高 (180 px) ではポップオーバー非表示・自動閉鎖になること"
     );
 
-    // 4) 狭幅 (< 280 px) でアンカーボタン非表示時は None（自動閉鎖）
-    let ctrl_small = compute_control_bar_layout((240.0, 360.0), false, false).expect("ctrl small");
+    // 4) 極狭幅 (< 116 px) で歯車アンカーボタン非表示時は None（自動閉鎖）
+    let ctrl_tiny = compute_control_bar_layout((110.0, 360.0), false, false).expect("ctrl tiny");
+    let empty_data = make_data(SidSelection::No, &[]);
     assert!(compute_popover_layout(
         PopoverKind::Speed,
-        (240.0, 360.0),
-        &ctrl_small,
-        &build_popover_item_ids(PopoverKind::Speed, &[]),
+        (110.0, 360.0),
+        &ctrl_tiny,
+        &build_popover_item_ids(PopoverKind::Speed, &empty_data),
         0
     )
     .is_none());
@@ -693,16 +710,15 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
         640,
         400,
         1.0,
-        100,
-        SidSelection::Track(1),
-        &tracks,
+        &make_data(SidSelection::Track(1), &tracks),
         None,
         None,
     )
     .expect("popover key1");
     assert_eq!(key1.items.len(), 8);
-    assert!(key1.items[2].selected);
-    assert_eq!(key1.items[3].label, "言語トラック 002 (自動)");
+    assert!(key1.items[0].leading_back);
+    assert!(key1.items[3].selected);
+    assert_eq!(key1.items[4].label, "言語トラック 002 (自動)");
 
     let mut cache = PopoverOverlayCache::new();
     let r1 = cache.ensure_rendered(key1.clone()).expect("first popover");
@@ -719,9 +735,7 @@ fn popover_narrow_height_128_subtitles_scroll_ellipsis_and_cache_reuse() {
         640,
         400,
         1.0,
-        100,
-        SidSelection::Track(128),
-        &tracks,
+        &make_data(SidSelection::Track(128), &tracks),
         Some(PopoverItemId::SubtitleTrack(128)),
         None,
     )
@@ -774,13 +788,14 @@ fn p2_ovl_003_fractional_dpi_scale_out_of_preset_speed_and_subtitle_icon_separat
         );
     }
 
-    // 3) 字幕アイコンの枠線・内部キャプション線が半幅ストロークで分離され白塊化しないこと
+    // 3) 歯車アイコンの中空リング・8 歯・歯間空隙が分離描画され白塊化しないこと
     let mut cache = ControlBarOverlayCache::new();
     let key = ControlBarVisualKey {
         surface_width: 640,
         surface_height: 360,
         bar_height_px: 64,
         scale_milli: 1000,
+        lang: crate::model::OverlayLang::Ja,
         paused: false,
         is_live: false,
         position_sec: 30,
@@ -790,8 +805,6 @@ fn p2_ovl_003_fractional_dpi_scale_out_of_preset_speed_and_subtitle_icon_separat
         hover_x_px: None,
         volume_percent: 100,
         muted: false,
-        speed_centi: 100,
-        subtitle_active: false,
         open_popover: None,
         fullscreen: false,
         hovered_widget: None,
@@ -800,43 +813,40 @@ fn p2_ovl_003_fractional_dpi_scale_out_of_preset_speed_and_subtitle_icon_separat
         status_badge: crate::model::PlaybackStatusBadge::None,
     };
     let layout = compute_control_bar_layout((640.0, 360.0), false, false).expect("layout");
-    let sub_rect = layout
-        .widget_rect(ControlWidget::SubtitleButton)
-        .expect("subtitle button");
+    let gear_rect = layout
+        .widget_rect(ControlWidget::SettingsButton)
+        .expect("settings button");
     let rendered = cache.ensure_rendered(key).expect("rendered");
-    let cx = (sub_rect.x + sub_rect.width * 0.5) as f32;
-    let cy = (sub_rect.y - layout.bar_rect.y + sub_rect.height * 0.5) as f32;
-    let x0 = cx - 7.5;
-    let y0 = cy - 5.5;
-    // draw_segment_sdf の画素中心は (x + 0.5, y + 0.5) のため floor で該当画素を選ぶ
+    let cx = (gear_rect.x + gear_rect.width * 0.5) as f32;
+    let cy = (gear_rect.y - layout.bar_rect.y + gear_rect.height * 0.5) as f32;
     let pixel_r = |px: f32, py: f32| -> u8 {
         let x = px.floor().max(0.0) as usize;
         let y = py.floor().max(0.0) as usize;
         rendered.rgba[(y * 640 + x) * 4]
     };
-    // 上枠線は明るく描画されていること
+    // 中空中心は暗い背景が残ること
     assert!(
-        pixel_r(cx, y0) > 150,
-        "字幕アイコン枠線が描画されていること: r={}",
-        pixel_r(cx, y0)
+        pixel_r(cx, cy) < 80,
+        "歯車アイコン中心が空洞であること: r={}",
+        pixel_r(cx, cy)
     );
-    // 枠内上余白（枠線と上段線の間）および下段 2 分割線の間隙は暗い背景が残ること
-    let row2_y = y0 + 11.0 * 0.68;
-    let split_gap_r = pixel_r(cx + 0.1, row2_y);
+    // 右向き歯（0 度, 半径 6.0）と上向き歯（-90 度, 半径 6.0）は明るく描画されること
     assert!(
-        split_gap_r < 80,
-        "字幕アイコン下段 2 分割線の間隙が潰れていないこと: r={split_gap_r}"
+        pixel_r(cx + 6.0, cy) > 150,
+        "歯車アイコン右歯が描画されていること: r={}",
+        pixel_r(cx + 6.0, cy)
     );
-    let row1_y = y0 + 11.0 * 0.36;
-    let left_inner_gap_r = pixel_r(x0 + 1.3, row1_y);
     assert!(
-        left_inner_gap_r < 80,
-        "字幕アイコン左枠と上段線の間隙が潰れていないこと: r={left_inner_gap_r}"
+        pixel_r(cx, cy - 6.0) > 150,
+        "歯車アイコン上歯が描画されていること: r={}",
+        pixel_r(cx, cy - 6.0)
     );
-    let top_inner_gap_r = pixel_r(cx, y0 + 2.0);
+    // 歯間（22.5 度, 半径 6.5）は暗い背景が残ること
+    let gap_a = std::f32::consts::PI / 8.0;
+    let gap_r = pixel_r(cx + 6.5 * gap_a.cos(), cy + 6.5 * gap_a.sin());
     assert!(
-        top_inner_gap_r < 80,
-        "字幕アイコン上枠と上段線の間隙が潰れていないこと: r={top_inner_gap_r}"
+        gap_r < 90,
+        "歯車アイコンの歯間空隙が潰れていないこと: r={gap_r}"
     );
 }
 
@@ -852,7 +862,20 @@ fn popover_scrollbar_strip_hit_test_separates_items_and_background() {
             automatic: false,
         })
         .collect();
-    let sub_ids = build_popover_item_ids(PopoverKind::Subtitle, &tracks);
+    let data = PopoverData {
+        lang: crate::model::OverlayLang::Ja,
+        is_live: false,
+        speed_centi: 100,
+        sid: crate::model::SidSelection::No,
+        sub_tracks: &tracks,
+        audio_device: "auto",
+        audio_devices: &[],
+        audio_devices_rev: 0,
+        audio_devices_loading: false,
+        ab_loop_a: None,
+        ab_loop_b: None,
+    };
+    let sub_ids = build_popover_item_ids(PopoverKind::Subtitle, &data);
     let pop_scroll =
         compute_popover_layout(PopoverKind::Subtitle, win, &ctrl, &sub_ids, 0).expect("pop");
     assert!(pop_scroll.total_items > pop_scroll.visible_items);
@@ -879,11 +902,11 @@ fn popover_scrollbar_strip_hit_test_separates_items_and_background() {
     // 項目領域内（左端寄り・境界直前）は PopoverItem
     assert_eq!(
         hit_test_window_with_context((pop_scroll.rect.x + 8.0, row0_mid_y), &ctx_scroll),
-        HitZone::PopoverItem(PopoverItemId::SubtitleNo)
+        HitZone::PopoverItem(PopoverItemId::BackToSettings)
     );
     assert_eq!(
         hit_test_window_with_context((boundary_x - 0.1, row0_mid_y), &ctx_scroll),
-        HitZone::PopoverItem(PopoverItemId::SubtitleNo)
+        HitZone::PopoverItem(PopoverItemId::BackToSettings)
     );
     // 境界ちょうど・スクロールバー帯中央・右端直前は PopoverBackground
     assert_eq!(
@@ -900,7 +923,7 @@ fn popover_scrollbar_strip_hit_test_separates_items_and_background() {
     );
 
     // POP-HIT-02: total_items <= visible_items（スクロールバー非表示）では popover_w 全幅が PopoverItem
-    let speed_ids = build_popover_item_ids(PopoverKind::Speed, &[]);
+    let speed_ids = build_popover_item_ids(PopoverKind::Speed, &data);
     let pop_no_scroll =
         compute_popover_layout(PopoverKind::Speed, win, &ctrl, &speed_ids, 0).expect("speed");
     assert_eq!(pop_no_scroll.total_items, pop_no_scroll.visible_items);
@@ -1120,8 +1143,7 @@ fn make_4k_control_key() -> ControlBarVisualKey {
         hover_x_px: None,
         volume_percent: 80,
         muted: false,
-        speed_centi: 125,
-        subtitle_active: true,
+        lang: crate::model::OverlayLang::Ja,
         open_popover: None,
         fullscreen: false,
         hovered_widget: None,
@@ -1327,8 +1349,7 @@ fn w2a7_control_bar_59_59_to_1_00_00_transition_rebuilds_static_and_matches_cold
             hover_x_px: None,
             volume_percent: 100,
             muted: false,
-            speed_centi: 100,
-            subtitle_active: false,
+            lang: crate::model::OverlayLang::Ja,
             open_popover: None,
             fullscreen: false,
             hovered_widget: None,
@@ -1406,8 +1427,7 @@ fn w2a7_hover_time_pill_clear_leaves_zero_afterimage() {
             hover_x_px: None,
             volume_percent: 75,
             muted: false,
-            speed_centi: 100,
-            subtitle_active: false,
+            lang: crate::model::OverlayLang::Ja,
             open_popover: None,
             fullscreen: false,
             hovered_widget: None,
@@ -1546,8 +1566,7 @@ fn pill_geom_02_static_rgba_unchanged_transparent_headroom_zero_afterimage() {
             hover_x_px: None,
             volume_percent: 80,
             muted: false,
-            speed_centi: 100,
-            subtitle_active: false,
+            lang: crate::model::OverlayLang::Ja,
             open_popover: None,
             fullscreen: false,
             hovered_widget: None,
@@ -1615,15 +1634,28 @@ fn pill_geom_02_static_rgba_unchanged_transparent_headroom_zero_afterimage() {
 
 #[test]
 fn pill_geom_03_popover_heights_270_196_180_regression() {
+    let tracks: Vec<_> = (1..=10)
+        .map(|id| crate::model::OverlaySubTrack {
+            id,
+            language: format!("Lang {id}"),
+            automatic: false,
+        })
+        .collect();
     let sub_ids = build_popover_item_ids(
         PopoverKind::Subtitle,
-        &(1..=10)
-            .map(|id| crate::model::OverlaySubTrack {
-                id,
-                language: format!("Lang {id}"),
-                automatic: false,
-            })
-            .collect::<Vec<_>>(),
+        &PopoverData {
+            lang: crate::model::OverlayLang::Ja,
+            is_live: false,
+            speed_centi: 100,
+            sid: crate::model::SidSelection::No,
+            sub_tracks: &tracks,
+            audio_device: "auto",
+            audio_devices: &[],
+            audio_devices_rev: 0,
+            audio_devices_loading: false,
+            ab_loop_a: None,
+            ab_loop_b: None,
+        },
     );
     let ctrl_270 = compute_control_bar_layout((480.0, 270.0), false, false).expect("270");
     assert_eq!(ctrl_270.bar_rect.height, 64.0);
@@ -1745,8 +1777,7 @@ fn ovl_contrast_01_white_background_wcag_aa_and_badge_colors() {
             hover_x_px: None,
             volume_percent: 100,
             muted: false,
-            speed_centi: 100,
-            subtitle_active: false,
+            lang: crate::model::OverlayLang::Ja,
             open_popover: None,
             fullscreen: false,
             hovered_widget: None,
@@ -1866,17 +1897,29 @@ fn status_badge_font_fallback_selects_english_when_cjk_missing() {
         PlaybackStatusBadge::Error,
     ] {
         assert_eq!(
-            resolve_status_badge_label_with(badge, |_| true),
+            resolve_status_badge_label_with(badge, crate::model::OverlayLang::Ja, |_| true),
             badge.label()
         );
         assert_eq!(
-            resolve_status_badge_label_with(badge, |ch| ch.is_ascii()),
+            resolve_status_badge_label_with(badge, crate::model::OverlayLang::Ja, |ch| ch
+                .is_ascii()),
             badge.fallback_label()
         );
-        assert_eq!(resolve_status_badge_label_with(badge, |_| false), None);
+        assert_eq!(
+            resolve_status_badge_label_with(badge, crate::model::OverlayLang::En, |_| true),
+            badge.fallback_label()
+        );
+        assert_eq!(
+            resolve_status_badge_label_with(badge, crate::model::OverlayLang::Ja, |_| false),
+            None
+        );
     }
     assert_eq!(
-        resolve_status_badge_label_with(PlaybackStatusBadge::None, |_| true),
+        resolve_status_badge_label_with(
+            PlaybackStatusBadge::None,
+            crate::model::OverlayLang::Ja,
+            |_| true
+        ),
         None
     );
 
@@ -1906,7 +1949,7 @@ fn status_badge_font_fallback_selects_english_when_cjk_missing() {
             PlaybackStatusBadge::Reconnecting,
             PlaybackStatusBadge::Error,
         ] {
-            let resolved = resolve_status_badge_label(badge, &font);
+            let resolved = resolve_status_badge_label(badge, crate::model::OverlayLang::Ja, &font);
             assert_eq!(
                 resolved,
                 badge.fallback_label(),
@@ -1964,8 +2007,7 @@ fn status_badge_narrow_live_170px_avoids_jump_to_live_overlap() {
         hover_x_px: None,
         volume_percent: 100,
         muted: false,
-        speed_centi: 100,
-        subtitle_active: false,
+        lang: crate::model::OverlayLang::Ja,
         open_popover: None,
         fullscreen: false,
         hovered_widget: None,
@@ -2014,8 +2056,7 @@ fn status_badge_narrow_live_170px_avoids_jump_to_live_overlap() {
         hover_x_px: Some(180),
         volume_percent: 100,
         muted: false,
-        speed_centi: 100,
-        subtitle_active: false,
+        lang: crate::model::OverlayLang::Ja,
         open_popover: None,
         fullscreen: false,
         hovered_widget: Some(ControlWidget::SeekTrack),
@@ -2046,36 +2087,12 @@ fn p1_ovl_01_screenshot_layout_badge_classification_and_camera_icon() {
         assert!(tiny.widget_rect(ControlWidget::Fullscreen).is_some());
     }
 
-    // 200px / 279px (200..280, VOD/Live): 右側 [Screenshot, Fullscreen] = 60px
-    for (w, is_live) in [(200.0, false), (200.0, true), (279.0, false), (279.0, true)] {
-        let small = compute_control_bar_layout((w, 270.0), is_live, false).expect("small");
-        let s_shot = small
-            .widget_rect(ControlWidget::Screenshot)
-            .expect("small screenshot");
-        let s_fs = small
-            .widget_rect(ControlWidget::Fullscreen)
-            .expect("small fullscreen");
-        assert_eq!((s_fs.right() - s_shot.x).round() as i32, 60);
-        assert!(small.widget_rect(ControlWidget::SpeedButton).is_none());
-        assert!(small.widget_rect(ControlWidget::SubtitleButton).is_none());
-        for (i, a) in small.widgets.iter().enumerate() {
-            assert!(a.rect.x >= RESIZE_SIDE_BOTTOM_LOGICAL);
-            assert!(a.rect.right() <= w - RESIZE_SIDE_BOTTOM_LOGICAL);
-            for b in &small.widgets[i + 1..] {
-                let overlap_x = a.rect.x < b.rect.right() && b.rect.x < a.rect.right();
-                let overlap_y = a.rect.y < b.rect.bottom() && b.rect.y < a.rect.bottom();
-                assert!(
-                    !(overlap_x && overlap_y),
-                    "w={w} is_live={is_live}: overlap between {:?} and {:?}",
-                    a.widget,
-                    b.widget
-                );
-            }
-        }
-    }
-
-    // 280/360/480px (>= 280): 右側 [Screenshot, Speed, Subtitle, Fullscreen] = 138px（左要素欠落なし）
+    // 200px / 279px / 280px / 360px / 480px (UI-B): 右側 [Screenshot, SettingsButton, Fullscreen] = 92px
     for (w, is_live) in [
+        (200.0, false),
+        (200.0, true),
+        (279.0, false),
+        (279.0, true),
         (280.0, false),
         (280.0, true),
         (360.0, false),
@@ -2087,21 +2104,20 @@ fn p1_ovl_01_screenshot_layout_badge_classification_and_camera_icon() {
         let shot = layout
             .widget_rect(ControlWidget::Screenshot)
             .expect("screenshot present");
-        let spd = layout
-            .widget_rect(ControlWidget::SpeedButton)
-            .expect("speed present");
-        let sub = layout
-            .widget_rect(ControlWidget::SubtitleButton)
-            .expect("subtitle present");
+        let gear = layout
+            .widget_rect(ControlWidget::SettingsButton)
+            .expect("settings present");
         let fs = layout
             .widget_rect(ControlWidget::Fullscreen)
             .expect("fullscreen present");
-        assert!(shot.right() < spd.x && spd.right() < sub.x && sub.right() < fs.x);
-        assert_eq!((fs.right() - shot.x).round() as i32, 138);
-        assert!(
-            layout.volume_label_rect.is_some(),
-            "w={w} is_live={is_live}: volume label must remain"
-        );
+        assert!(shot.right() < gear.x && gear.right() < fs.x);
+        assert_eq!((fs.right() - shot.x).round() as i32, 92);
+        if w >= 280.0 {
+            assert!(
+                layout.volume_label_rect.is_some(),
+                "w={w} is_live={is_live}: volume label must remain"
+            );
+        }
         if w >= 360.0 {
             assert!(layout.widget_rect(ControlWidget::VolumeTrack).is_some());
         }
@@ -2126,10 +2142,17 @@ fn p1_ovl_01_screenshot_layout_badge_classification_and_camera_icon() {
         }
     }
 
-    // 状態バッジ右側分類: W=480 は空き 68px (< 94px) のため AboveBar、W=640 は StaticRow2。
+    // 状態バッジ右側分類 (UI-B 92px): W=480 は空き 114px (>= 94px) のため StaticRow2 復帰、W=640 も StaticRow2。
     let l480 = compute_control_bar_layout((480.0, 270.0), false, true).expect("480");
     let b480 = compute_status_badge_placement(&l480).expect("badge 480");
-    assert_eq!(b480.slot, StatusBadgeSlot::AboveBar);
+    assert_eq!(b480.slot, StatusBadgeSlot::StaticRow2);
+    let shot480 = l480
+        .widget_rect(ControlWidget::Screenshot)
+        .expect("shot 480");
+    assert!(
+        b480.rect.right() <= shot480.x,
+        "StaticRow2 badge must not overlap Screenshot at 480px"
+    );
     let l640 = compute_control_bar_layout((640.0, 270.0), false, true).expect("640");
     let b640 = compute_status_badge_placement(&l640).expect("badge 640");
     assert_eq!(b640.slot, StatusBadgeSlot::StaticRow2);
@@ -2188,5 +2211,138 @@ fn p1_ovl_01_screenshot_layout_badge_classification_and_camera_icon() {
             }
         }
         assert_eq!(asym, 0, "scale={s}: camera icon should be symmetric");
+    }
+}
+
+/// OVM-UI-01: 歯車階層メニュー項目構成（VOD/Live）、JA/EN ラベル、幅定数ガード、および遷移矢印描画を検証する。
+#[test]
+fn ovm_ui_01_settings_hierarchy_ja_en_labels_width_guards_and_chevrons() {
+    use super::raster::draw_chevron_icon;
+    use crate::model::{OverlayAudioDevice, OverlayLang, OverlaySubTrack, SidSelection};
+
+    assert_eq!(POPOVER_SETTINGS_WIDTH_LOGICAL, 220.0);
+    const {
+        assert!(
+            POPOVER_SPEED_WIDTH_LOGICAL <= 148.0,
+            "狭幅 AboveBar 非交差契約のため POPOVER_SPEED_WIDTH_LOGICAL <= 148.0 必須"
+        );
+    }
+
+    let tracks = vec![OverlaySubTrack {
+        id: 3,
+        language: String::new(),
+        automatic: true,
+    }];
+    let devices = vec![OverlayAudioDevice {
+        name: "wasapi/dev1".to_string(),
+        description: "Speakers (Test)".to_string(),
+    }];
+    let make_data =
+        |lang: OverlayLang, is_live: bool, loading: bool, a: Option<f64>, b: Option<f64>| {
+            PopoverData {
+                lang,
+                is_live,
+                speed_centi: 125,
+                sid: SidSelection::Track(3),
+                sub_tracks: &tracks,
+                audio_device: "wasapi/dev1",
+                audio_devices: &devices,
+                audio_devices_rev: 9,
+                audio_devices_loading: loading,
+                ab_loop_a: a,
+                ab_loop_b: b,
+            }
+        };
+
+    let ctrl = compute_control_bar_layout((640.0, 400.0), false, false).expect("ctrl");
+
+    // VOD SettingsRoot: 4 項目（A-B 含む）、Live SettingsRoot: 3 項目（A-B 非表示）
+    let vod_data = make_data(OverlayLang::Ja, false, false, Some(12.0), None);
+    let vod_ids = build_popover_item_ids(PopoverKind::SettingsRoot, &vod_data);
+    assert_eq!(
+        vod_ids,
+        vec![
+            PopoverItemId::OpenSpeed,
+            PopoverItemId::OpenSubtitle,
+            PopoverItemId::OpenAudioDevice,
+            PopoverItemId::CycleAbLoop,
+        ]
+    );
+    let live_data = make_data(OverlayLang::En, true, false, None, None);
+    let live_ids = build_popover_item_ids(PopoverKind::SettingsRoot, &live_data);
+    assert_eq!(
+        live_ids,
+        vec![
+            PopoverItemId::OpenSpeed,
+            PopoverItemId::OpenSubtitle,
+            PopoverItemId::OpenAudioDevice,
+        ]
+    );
+
+    let vod_layout = compute_popover_layout(
+        PopoverKind::SettingsRoot,
+        (640.0, 400.0),
+        &ctrl,
+        &vod_ids,
+        0,
+    )
+    .expect("vod layout");
+    let ja_root =
+        build_popover_visual_key(&vod_layout, 640, 400, 1.0, &vod_data, None, None).expect("ja");
+    assert!(ja_root.items[0].trailing_chevron);
+    assert_eq!(ja_root.items[0].label, "再生速度 (1.25x)");
+    assert_eq!(ja_root.items[1].label, "字幕 (トラック 3 (自動))");
+    assert_eq!(ja_root.items[2].label, "音声出力先");
+    assert_eq!(ja_root.items[3].label, "A-B リピート: B 点を設定 (00:12)");
+    assert!(ja_root.items[3].selected);
+
+    let en_data = make_data(OverlayLang::En, false, false, Some(10.0), Some(25.0));
+    let en_root =
+        build_popover_visual_key(&vod_layout, 640, 400, 1.0, &en_data, None, None).expect("en");
+    assert_eq!(en_root.items[0].label, "Speed (1.25x)");
+    assert_eq!(en_root.items[1].label, "Subtitles (Track 3 (Auto))");
+    assert_eq!(en_root.items[2].label, "Audio output");
+    assert_eq!(en_root.items[3].label, "A-B Loop: Clear (00:10-00:25)");
+
+    // AudioDevice 階層: Back + Reload/Loading + Auto + 実デバイス
+    let ad_loading = make_data(OverlayLang::En, false, true, None, None);
+    let ad_ids = build_popover_item_ids(PopoverKind::AudioDevice, &ad_loading);
+    assert_eq!(
+        ad_ids,
+        vec![
+            PopoverItemId::BackToSettings,
+            PopoverItemId::AudioDeviceRefresh,
+            PopoverItemId::AudioDeviceAuto,
+            PopoverItemId::AudioDevice { rev: 9, index: 0 },
+        ]
+    );
+    let ad_layout =
+        compute_popover_layout(PopoverKind::AudioDevice, (640.0, 400.0), &ctrl, &ad_ids, 0)
+            .expect("ad layout");
+    let ad_key =
+        build_popover_visual_key(&ad_layout, 640, 400, 1.0, &ad_loading, None, None).expect("ad");
+    assert!(ad_key.items[0].leading_back);
+    assert_eq!(ad_key.items[0].label, "Back");
+    assert_eq!(ad_key.items[1].label, "Loading...");
+    assert_eq!(ad_key.items[2].label, "Auto (default)");
+    assert!(!ad_key.items[2].selected);
+    assert_eq!(ad_key.items[3].label, "Speakers (Test)");
+    assert!(ad_key.items[3].selected);
+
+    // 遷移矢印（< / >）が非ゼロかつ左右反転対称に描画されること
+    let mut left_buf = vec![0u8; 16 * 16 * 4];
+    let mut right_buf = vec![0u8; 16 * 16 * 4];
+    draw_chevron_icon(&mut left_buf, 16, 16, 8.0, 8.0, 1.0, true, [1.0; 4]);
+    draw_chevron_icon(&mut right_buf, 16, 16, 8.0, 8.0, 1.0, false, [1.0; 4]);
+    assert!(left_buf.iter().any(|&b| b > 0));
+    for y in 0..16 {
+        for x in 0..16 {
+            let a_l = left_buf[(y * 16 + x) * 4 + 3] as i32;
+            let a_r = right_buf[(y * 16 + (15 - x)) * 4 + 3] as i32;
+            assert!(
+                (a_l - a_r).abs() <= 1,
+                "chevron mirror mismatch at ({x},{y})"
+            );
+        }
     }
 }

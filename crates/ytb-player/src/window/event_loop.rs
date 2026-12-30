@@ -7,7 +7,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
 use crate::error::YtbError;
-use crate::model::due_frame_tolerance;
+use crate::model::{due_frame_tolerance, PlaybackStatusBadge};
 use crate::overlay::effective_overlay_scale;
 
 use super::geometry::{
@@ -339,7 +339,9 @@ impl ApplicationHandler<WindowUserEvent> for PlayerWindowApp {
                     w,
                 );
             }
-            if !hidden && self.overlay_visible {
+            if !hidden
+                && (self.overlay_visible || self.active_status_badge() != PlaybackStatusBadge::None)
+            {
                 self.request_overlay_repaint_if_changed();
             }
         }

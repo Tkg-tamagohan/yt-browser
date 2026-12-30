@@ -13,7 +13,7 @@ use crate::model::{PlaybackStatusBadge, TimedYuv420Frame, VideoLagLogTracker};
 use crate::overlay::{
     build_popover_item_ids, compute_control_bar_layout, compute_popover_layout_for_status_badge,
     effective_overlay_scale, ControlBarOverlayCache, ControlWidget, OverlayFrameVisualKeys,
-    PopoverItemId, PopoverKind, PopoverLayout, PopoverOverlayCache, TitleBarButton,
+    PopoverData, PopoverItemId, PopoverKind, PopoverLayout, PopoverOverlayCache, TitleBarButton,
     TitleBarOverlayCache,
 };
 #[cfg(test)]
@@ -474,7 +474,20 @@ impl PlayerWindowApp {
     ) -> Option<PopoverLayout> {
         let kind = self.open_popover?;
         let control_layout = compute_control_bar_layout(win_size_logical, snap.is_live, has_hour)?;
-        let item_ids = build_popover_item_ids(kind, &snap.sub_tracks);
+        let data = PopoverData {
+            lang: snap.lang,
+            is_live: snap.is_live,
+            speed_centi: crate::overlay::quantize_speed_centi(snap.speed),
+            sid: snap.sid,
+            sub_tracks: &snap.sub_tracks,
+            audio_device: &snap.audio_device,
+            audio_devices: &snap.audio_devices,
+            audio_devices_rev: snap.audio_devices_rev,
+            audio_devices_loading: snap.audio_devices_loading,
+            ab_loop_a: snap.ab_loop_a,
+            ab_loop_b: snap.ab_loop_b,
+        };
+        let item_ids = build_popover_item_ids(kind, &data);
         compute_popover_layout_for_status_badge(
             kind,
             win_size_logical,

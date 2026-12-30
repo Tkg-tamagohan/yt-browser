@@ -1114,77 +1114,79 @@ pub(super) fn draw_volume_icon(
     }
 }
 
+/// 設定ボタン用の歯車アイコン（中空リング + 8 歯）を SDF 線分で描画する。
+/// `draw_segment_sdf` の太さ引数は半径（half_thickness）のため `0.65 * s..=0.85 * s` 帯を守る。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_subtitle_icon(
+pub(super) fn draw_gear_icon(
     buf: &mut [u8],
     w: usize,
     h: usize,
     cx: f32,
     cy: f32,
     s: f32,
-    active: bool,
     color: [f32; 4],
 ) {
-    // 字幕カード枠（角丸矩形の輪郭）+ 内部 2 行のキャプション線
-    // draw_segment_sdf の太さ引数は半径（half_thickness）のため既存アイコンと同等の 0.65*s を使う。
-    let box_w = (15.0 * s).max(11.0);
-    let box_h = (11.0 * s).max(8.0);
-    let x0 = cx - box_w * 0.5;
-    let y0 = cy - box_h * 0.5 - if active { 1.0 * s } else { 0.0 };
-    let thick = (0.65 * s).max(0.55);
-    let x1 = x0 + box_w;
-    let y1 = y0 + box_h;
-
-    draw_segment_sdf(buf, w, h, x0, y0, x1, y0, thick, color);
-    draw_segment_sdf(buf, w, h, x1, y0, x1, y1, thick, color);
-    draw_segment_sdf(buf, w, h, x1, y1, x0, y1, thick, color);
-    draw_segment_sdf(buf, w, h, x0, y1, x0, y0, thick, color);
-
-    // 内部のキャプション表現（上段長め・下段 2 分割、枠内余白と分割間隙を確保）
-    let line_t = (0.65 * s).max(0.55);
-    let pad = 2.6 * s;
-    let row1_y = y0 + box_h * 0.36;
-    let row2_y = y0 + box_h * 0.68;
-    draw_segment_sdf(buf, w, h, x0 + pad, row1_y, x1 - pad, row1_y, line_t, color);
-    draw_segment_sdf(
-        buf,
-        w,
-        h,
-        x0 + pad,
-        row2_y,
-        cx - 1.1 * s,
-        row2_y,
-        line_t,
-        color,
-    );
-    draw_segment_sdf(
-        buf,
-        w,
-        h,
-        cx + 1.3 * s,
-        row2_y,
-        x1 - pad,
-        row2_y,
-        line_t,
-        color,
-    );
-
-    if active {
-        // 字幕有効時の下部アクセントバー（YouTube CC インジケータ相当）
-        let bar_w = (12.0 * s).max(8.0);
-        let bar_h = (2.0 * s).max(1.5);
-        draw_rounded_rect_sdf(
+    let ring_r = 4.3 * s;
+    let ring_thick = (0.75 * s).max(0.6);
+    let segs = 12;
+    for i in 0..segs {
+        let a0 = (i as f32) * std::f32::consts::TAU / (segs as f32);
+        let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+        draw_segment_sdf(
             buf,
             w,
             h,
-            cx - bar_w * 0.5,
-            y1 + 2.0 * s,
-            bar_w,
-            bar_h,
-            bar_h * 0.5,
-            [239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.98],
+            cx + ring_r * a0.cos(),
+            cy + ring_r * a0.sin(),
+            cx + ring_r * a1.cos(),
+            cy + ring_r * a1.sin(),
+            ring_thick,
+            color,
         );
     }
+    let tooth_r0 = 4.6 * s;
+    let tooth_r1 = 6.5 * s;
+    let tooth_thick = (0.8 * s).max(0.65);
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let cos = angle.cos();
+        let sin = angle.sin();
+        draw_segment_sdf(
+            buf,
+            w,
+            h,
+            cx + tooth_r0 * cos,
+            cy + tooth_r0 * sin,
+            cx + tooth_r1 * cos,
+            cy + tooth_r1 * sin,
+            tooth_thick,
+            color,
+        );
+    }
+}
+
+/// 階層メニューの遷移矢印（`<` / `>`）を描画する。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_chevron_icon(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    is_left: bool,
+    color: [f32; 4],
+) {
+    let dx = 2.4 * s;
+    let dy = 3.5 * s;
+    let thick = (0.7 * s).max(0.55);
+    let (tip_x, end_x) = if is_left {
+        (cx - dx * 0.5, cx + dx * 0.5)
+    } else {
+        (cx + dx * 0.5, cx - dx * 0.5)
+    };
+    draw_segment_sdf(buf, w, h, end_x, cy - dy, tip_x, cy, thick, color);
+    draw_segment_sdf(buf, w, h, tip_x, cy, end_x, cy + dy, thick, color);
 }
 
 #[allow(clippy::too_many_arguments)]

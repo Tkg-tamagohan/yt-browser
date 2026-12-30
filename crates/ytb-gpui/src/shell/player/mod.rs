@@ -304,6 +304,7 @@ impl ShellView {
             )
             .detach();
 
+            let is_mpv = state.backend == ytb_core::model::PlayerBackend::Mpv;
             self.cards.insert(
                 instance_id,
                 PlayerCardEntry {
@@ -324,7 +325,7 @@ impl ShellView {
                 },
             );
             need_channel_fetch = need_channel_lookup;
-            if !self.audio_devices_loaded && !self.audio_devices_loading {
+            if is_mpv && !self.audio_devices_loaded && !self.audio_devices_loading {
                 self.refresh_audio_devices(cx);
             }
             (true, true)
@@ -371,6 +372,7 @@ impl ShellView {
             self.apply_queue_effects(q_fx, cx);
         }
         self.sync_smtc_meta_for_instance(instance_id, cx);
+        self.sync_overlay_meta_for_instance(instance_id, cx);
 
         should_notify_shell_on_player_state(PlayerStateNotifyInput {
             active_tab,
@@ -381,6 +383,54 @@ impl ShellView {
             chat_panel_changed,
             queue_title_changed,
         })
+    }
+
+    /// 稼働中 `ytb-player` インスタンスの表示言語を差分キャッシュ経由で `set-overlay-meta` へ同期する。
+    pub(in crate::shell) fn sync_overlay_meta_for_instance(
+        &mut self,
+        instance_id: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.cards.get(&instance_id) else {
+            return;
+        };
+        if entry.state.backend != ytb_core::model::PlayerBackend::YtbPlayer {
+            return;
+        }
+        let snapshot = crate::logic::overlay_meta::OverlayMetaSnapshot {
+            lang: self.lang.as_str().to_string(),
+        };
+        let Some(update) = self.overlay_meta_sync.prepare_update(instance_id, snapshot) else {
+            return;
+        };
+        let players = Arc::clone(&self.players);
+        let rt = self.rt_handle.clone();
+        cx.spawn(async move |_, _| {
+            let _ = rt
+                .spawn(async move {
+                    if let Err(e) = players.set_overlay_meta(instance_id, update).await {
+                        tracing::debug!(instance_id, error = %e, "set-overlay-meta の送信をスキップ");
+                    }
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub(in crate::shell) fn sync_overlay_meta_for_active_cards(
+        &mut self,
+        excluded_instance: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<u32> = self
+            .cards
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != excluded_instance)
+            .collect();
+        for id in ids {
+            self.sync_overlay_meta_for_instance(id, cx);
+        }
     }
 
     /// 再生開始エラー（`WorkflowError`）をトースト通知する。

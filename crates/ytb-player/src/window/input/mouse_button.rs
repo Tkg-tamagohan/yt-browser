@@ -9,8 +9,7 @@ use winit::window::CursorIcon;
 use crate::overlay::{
     compute_control_bar_layout, effective_overlay_scale, hit_test_window_with_context,
     is_pos_in_window, quantize_duration_sec, quantize_position_sec, seek_ratio_at_x,
-    volume_percent_at_x, ControlWidget, HitTestContext, HitZone, PopoverKind, TitleBarButton,
-    SEEK_SKIP_SECONDS,
+    volume_percent_at_x, ControlWidget, HitTestContext, HitZone, TitleBarButton, SEEK_SKIP_SECONDS,
 };
 
 #[cfg(not(windows))]
@@ -232,8 +231,7 @@ impl PlayerWindowApp {
                             | ControlWidget::Fullscreen
                             | ControlWidget::SkipBack
                             | ControlWidget::SkipForward
-                            | ControlWidget::SpeedButton
-                            | ControlWidget::SubtitleButton => {
+                            | ControlWidget::SettingsButton => {
                                 self.pressed_control = Some(widget);
                                 #[cfg(windows)]
                                 if let Some(hwnd) = win32_hwnd(&window) {
@@ -442,7 +440,7 @@ impl PlayerWindowApp {
                 if let Some(pressed_item) = self.pressed_popover_item.take() {
                     self.release_button_capture();
                     if hit == Some(HitZone::PopoverItem(pressed_item)) {
-                        self.apply_popover_item_selection(pressed_item);
+                        self.apply_popover_item_selection(pressed_item, win_size_logical);
                     }
                     let post_hit =
                         self.refresh_hover_and_hide_deadline(win_size_logical, scale, inner.width);
@@ -506,11 +504,8 @@ impl PlayerWindowApp {
                             ControlWidget::JumpToLive => {
                                 self.link.push_input_event(WindowInputEvent::JumpToLive);
                             }
-                            ControlWidget::SpeedButton => {
-                                self.toggle_popover(PopoverKind::Speed, win_size_logical);
-                            }
-                            ControlWidget::SubtitleButton => {
-                                self.toggle_popover(PopoverKind::Subtitle, win_size_logical);
+                            ControlWidget::SettingsButton => {
+                                self.toggle_settings_popover(win_size_logical);
                             }
                             ControlWidget::Screenshot => {
                                 self.link
