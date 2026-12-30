@@ -8193,3 +8193,209 @@ fn ovm_ab_02_cycle_ab_loop_via_input_event_rejects_non_finite_and_clamps_negativ
     assert_eq!(snap2.ab_loop_a, Some(0.0));
     assert_eq!(snap2.ab_loop_b, Some(12.5));
 }
+
+/// OVM-AUDIO-03: 列挙スレッドの正常完了・パニック巻き戻しの双方で AudioSink の Drop が
+/// AudioEnumGuard の解放・完了通知より先に完了すること、および停止済みセッションでは
+/// 列挙スレッドを起動しないことを検証する。
+#[test]
+fn ovm_audio_03_enum_thread_drops_sink_before_guard_and_respects_shutdown() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    struct DropOrderSink {
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        state: OnceLock<(Arc<AtomicBool>, Arc<crate::window::WindowPlaybackLink>)>,
+        saw_active_on_drop: Arc<(AtomicBool, AtomicBool)>,
+        calls: Arc<AtomicUsize>,
+        panic_on_list: bool,
+    }
+
+    impl crate::audio::AudioSink for DropOrderSink {
+        fn spec(&self) -> crate::model::AudioSpec {
+            crate::model::AudioSpec::null_default()
+        }
+
+        fn start(
+            &self,
+            _playback: Arc<crate::audio::PlaybackShared>,
+            _on_eof: Box<dyn Fn(u64) + Send>,
+        ) -> Result<crate::audio::AudioSinkHandle, crate::error::YtbError> {
+            Err(crate::error::YtbError::InvalidInput("stub".to_string()))
+        }
+
+        fn list_output_devices(&self) -> Vec<(String, String)> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            {
+                let (lock, cv) = &*self.entered;
+                let mut entered = crate::sync::lock_or_recover(lock);
+                *entered = true;
+                cv.notify_all();
+            }
+            {
+                let (lock, cv) = &*self.release;
+                let mut released = crate::sync::lock_or_recover(lock);
+                while !*released {
+                    let (next, res) =
+                        crate::sync::wait_timeout_or_recover(cv, released, Duration::from_secs(5));
+                    released = next;
+                    assert!(!res.timed_out(), "timed out waiting for release signal");
+                }
+            }
+            if self.panic_on_list {
+                panic!("injected drop order panic");
+            }
+            vec![("dev-1".to_string(), "Device 1".to_string())]
+        }
+    }
+
+    impl Drop for DropOrderSink {
+        fn drop(&mut self) {
+            if let Some((in_flight, link)) = self.state.get() {
+                self.saw_active_on_drop
+                    .0
+                    .store(in_flight.load(Ordering::Acquire), Ordering::Release);
+                self.saw_active_on_drop.1.store(
+                    link.overlay_snapshot().audio_devices_loading,
+                    Ordering::Release,
+                );
+                crate::sync::lock_or_recover(&self.events).push("sink_dropped");
+            }
+        }
+    }
+
+    for panic_on_list in [false, true] {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let saw_active_on_drop = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(DropOrderSink {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            events: Arc::clone(&events),
+            state: OnceLock::new(),
+            saw_active_on_drop: Arc::clone(&saw_active_on_drop),
+            calls: Arc::clone(&calls),
+            panic_on_list,
+        });
+        let session = PlayerSession::new(
+            Arc::clone(&sink) as Arc<dyn crate::audio::AudioSink>,
+            true,
+            100.0,
+            1.0,
+            "auto".to_string(),
+        );
+        let in_flight = Arc::clone(&session.audio_enum_in_flight);
+        let link = session.window_link();
+        let _ = sink.state.set((Arc::clone(&in_flight), Arc::clone(&link)));
+
+        let state_done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let state_cb = Arc::clone(&state_done);
+        let events_cb = Arc::clone(&events);
+        let in_flight_cb = Arc::clone(&in_flight);
+        link.set_state_wake_notify(Some(Arc::new(move || {
+            if !in_flight_cb.load(Ordering::Acquire) {
+                crate::sync::lock_or_recover(&events_cb).push("guard_released");
+            }
+            let (lock, cv) = &*state_cb;
+            let mut g = crate::sync::lock_or_recover(lock);
+            *g += 1;
+            cv.notify_all();
+        })));
+
+        link.push_input_event(crate::window::WindowInputEvent::RefreshAudioDevices);
+        session.process_window_input_events();
+
+        {
+            let (lock, cv) = &*entered;
+            let mut g = crate::sync::lock_or_recover(lock);
+            while !*g {
+                let (next, res) =
+                    crate::sync::wait_timeout_or_recover(cv, g, Duration::from_secs(5));
+                g = next;
+                assert!(!res.timed_out(), "timed out waiting for enum thread entry");
+            }
+        }
+
+        // 列挙スレッドが唯一の Arc<dyn AudioSink> 所有者になるよう呼び出し側参照を解放する。
+        drop(sink);
+        drop(session);
+
+        {
+            let (lock, cv) = &*release;
+            let mut g = crate::sync::lock_or_recover(lock);
+            *g = true;
+            cv.notify_all();
+        }
+
+        {
+            let (lock, cv) = &*state_done;
+            let mut g = crate::sync::lock_or_recover(lock);
+            while *g < 2 {
+                let (next, res) =
+                    crate::sync::wait_timeout_or_recover(cv, g, Duration::from_secs(5));
+                g = next;
+                assert!(
+                    !res.timed_out(),
+                    "timed out waiting for guard completion (panic_on_list={panic_on_list})"
+                );
+            }
+        }
+
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(!link.overlay_snapshot().audio_devices_loading);
+        assert!(
+            saw_active_on_drop.0.load(Ordering::Acquire),
+            "sink drop must occur before in_flight is cleared (panic_on_list={panic_on_list})"
+        );
+        assert!(
+            saw_active_on_drop.1.load(Ordering::Acquire),
+            "sink drop must occur before audio_devices_loading is cleared (panic_on_list={panic_on_list})"
+        );
+        assert_eq!(
+            *crate::sync::lock_or_recover(&events),
+            vec!["sink_dropped", "guard_released"],
+            "panic_on_list={panic_on_list}"
+        );
+        assert_eq!(
+            link.overlay_snapshot().audio_devices_loaded,
+            !panic_on_list,
+            "panic_on_list={panic_on_list}"
+        );
+    }
+
+    // 停止済みセッションでは loading 更新・スレッド起動・列挙呼び出しを行わない。
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::new(DropOrderSink {
+        entered: Arc::new((Mutex::new(false), Condvar::new())),
+        release: Arc::new((Mutex::new(true), Condvar::new())),
+        events: Arc::new(Mutex::new(Vec::new())),
+        state: OnceLock::new(),
+        saw_active_on_drop: Arc::new((AtomicBool::new(false), AtomicBool::new(false))),
+        calls: Arc::clone(&calls),
+        panic_on_list: false,
+    });
+    let session = PlayerSession::new(
+        Arc::clone(&sink) as Arc<dyn crate::audio::AudioSink>,
+        true,
+        100.0,
+        1.0,
+        "auto".to_string(),
+    );
+    let link = session.window_link();
+    let state_wakes = Arc::new(AtomicUsize::new(0));
+    let state_wakes_cb = Arc::clone(&state_wakes);
+    link.set_state_wake_notify(Some(Arc::new(move || {
+        state_wakes_cb.fetch_add(1, Ordering::AcqRel);
+    })));
+    session.request_shutdown();
+    link.push_input_event(crate::window::WindowInputEvent::RefreshAudioDevices);
+    session.process_window_input_events();
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+    assert!(!session.audio_enum_in_flight.load(Ordering::Acquire));
+    assert!(!link.overlay_snapshot().audio_devices_loading);
+    assert_eq!(state_wakes.load(Ordering::Acquire), 0);
+}

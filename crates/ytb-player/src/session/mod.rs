@@ -864,19 +864,28 @@ impl PlayerSession {
         {
             return;
         }
-        self.window_link
-            .update_overlay_snapshot_state_changed(|snap| {
-                snap.audio_devices_loading = true;
-            });
-        let mut guard = AudioEnumGuard {
+        let guard = AudioEnumGuard {
             in_flight: Arc::clone(&self.audio_enum_in_flight),
             window_link: Arc::clone(&self.window_link),
             completed: false,
         };
+        // CAS 成功直後に停止フラグを再確認し、停止競合時の loading 更新と後発スレッド起動を防ぐ。
+        // 早期 return 時は guard の Drop が in_flight のみを解除する。
+        if self.window_link.is_shutdown() {
+            return;
+        }
+        self.window_link
+            .update_overlay_snapshot_state_changed(|snap| {
+                snap.audio_devices_loading = true;
+            });
         let sink = Arc::clone(&self.sink);
         if let Err(error) = std::thread::Builder::new()
             .name("ytb-audio-enum".to_string())
             .spawn(move || {
+                // 正常完了・パニック巻き戻しのいずれでも所有資源（sink）が
+                // 通知ガード（guard）より先に解放される順序を保証する。
+                let mut guard = guard;
+                let sink = sink;
                 let devices = sink
                     .list_output_devices()
                     .into_iter()
@@ -885,6 +894,7 @@ impl PlayerSession {
                         description,
                     })
                     .collect();
+                drop(sink);
                 guard.finish_with(devices);
             })
         {
