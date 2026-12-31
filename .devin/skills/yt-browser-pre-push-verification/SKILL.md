@@ -17,7 +17,7 @@ description: yt-browser で push・PR 作成・CI 赤対応・自己レビュー
 - `rustfmt`（`run_rustfmt`）: `cargo fmt --all --check`
 - `rust`（`run_rust`・Ubuntu）: `cargo clippy -p ytb-core --all-targets --locked -- -D warnings`、`cargo test -p ytb-core --locked`
 - `windows`（`run_windows`）: `cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings`、`cargo test -p ytb-core -p ytb-gpui --locked`（`run_windows_gpui`）、`scripts\test_windows_signing_ci.ps1`（`run_windows_signing`）、および Windows 厳格警告 `python -W error -m unittest discover -s scripts -p "test_*.py" -v`（`run_windows` 時常時実行）
-- `player`（`run_player`）: `cargo clippy -p ytb-player --locked --all-targets -- -D warnings` および `cargo test -p ytb-player --locked <引数>`（PR 時は `ci_changes.py --player-test-args` のサブセット、統合ゲート時は全件。ローカル実行時は `scripts/ci_changes.py` が `FFMPEG_DIR` 等を自動注入）
+- `player`（`run_player`）: `cargo clippy -p ytb-player --locked --all-targets -- -D warnings` および `cargo test -p ytb-player --locked <引数>`（PR 時は `ci_changes.py --player-test-args` のサブセット、統合ゲート時は `--all-targets`。ローカル実行時は `scripts/ci_changes.py` が `FFMPEG_DIR` 等を自動注入）
 
 ### 標準のローカル検証手順（`scripts/ci_changes.py`）
 
@@ -47,7 +47,7 @@ cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings; if (
 cargo test -p ytb-core -p ytb-gpui --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # ytb-player を変更した場合のみ個別実行する（FFMPEG_DIR や LIBCLANG_PATH 等の設定が必要）
 # cargo clippy -p ytb-player --locked --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-# cargo test -p ytb-player --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# cargo test -p ytb-player --locked --all-targets; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 node --test extension/shared.test.js; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python -W error -m py_compile (Get-ChildItem -Recurse scripts\*.py).FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
