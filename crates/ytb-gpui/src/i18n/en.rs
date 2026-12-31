@@ -669,7 +669,7 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.player.backend", "Playback backend"),
     (
         "settings.player.backend.desc",
-        "Takes effect on the next playback (saving immediately refreshes dependency status and audio devices)",
+        "Takes effect on the next playback (saving immediately refreshes dependency status; audio devices are re-enumerated only when an mpv card is active)",
     ),
     ("settings.player.backend.mpv", "mpv (external)"),
     ("settings.player.backend.ytbPlayer", "ytb-player (default)"),
@@ -1061,7 +1061,7 @@ pub(super) const EN_MESSAGES: &[(&str, &str)] = &[
     ("settings.ops.importFailed", "Import failed: {message}"),
     (
         "settings.ops.protectedNote",
-        "Local protected settings (youtube.api_key, ytdlp.po_token, ytdlp.path, deno.path, mpv.extra_args, setup.deps_shown) are excluded from export and preserved on import.",
+        "Local protected settings (12 keys: ytdlp.po_token, ytdlp.path, deno.path, mpv.extra_args, setup.deps_shown, youtube.api_key, twitch.client_id, twitch.access_token, twitch.refresh_token, twitch.token_expires_at, twitch.user_id, twitch.user_login) are excluded from export and preserved on import.",
     ),
     ("settings.ops.dbSize", "Database size"),
     ("settings.ops.dbSize.desc", "Total of DB and WAL files"),

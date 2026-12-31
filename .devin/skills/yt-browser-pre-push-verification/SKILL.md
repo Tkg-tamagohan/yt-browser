@@ -16,8 +16,8 @@ description: yt-browser で push・PR 作成・CI 赤対応・自己レビュー
   `extension/*.js` の個別 `node --check`、および `node --test extension/shared.test.js`
 - `rustfmt`（`run_rustfmt`）: `cargo fmt --all --check`
 - `rust`（`run_rust`・Ubuntu）: `cargo clippy -p ytb-core --all-targets --locked -- -D warnings`、`cargo test -p ytb-core --locked`
-- `windows`（`run_windows`）: `cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（`run_windows_gpui`）、`scripts\test_windows_signing_ci.ps1`（`run_windows_signing`）、および Windows 厳格警告 `python -W error -m unittest`（`run_windows` 時常時実行）
-- `player`（`run_player`）: `ytb-player` の clippy とテスト（ローカル実行時は `scripts/ci_changes.py` が `FFMPEG_DIR` 等を自動注入）
+- `windows`（`run_windows`）: `cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings`、`cargo test -p ytb-core -p ytb-gpui --locked`（`run_windows_gpui`）、`scripts\test_windows_signing_ci.ps1`（`run_windows_signing`）、および Windows 厳格警告 `python -W error -m unittest discover -s scripts -p "test_*.py" -v`（`run_windows` 時常時実行）
+- `player`（`run_player`）: `cargo clippy -p ytb-player --locked --all-targets -- -D warnings` および `cargo test -p ytb-player --locked <引数>`（PR 時は `ci_changes.py --player-test-args` のサブセット、統合ゲート時は全件。ローカル実行時は `scripts/ci_changes.py` が `FFMPEG_DIR` 等を自動注入）
 
 ### 標準のローカル検証手順（`scripts/ci_changes.py`）
 
@@ -35,14 +35,19 @@ python scripts/ci_changes.py --local-base origin/main --full --run
 
 ### 個別切り分け用の手動実行手順（PowerShell 5.1 向け）
 
+- 通常は `scripts/ci_changes.py --local-base origin/main --run` を推奨する（`.github/workflows/ci.yml` と同じく `-p ytb-core -p ytb-gpui` と `-p ytb-player` を分離して判定と実行を行い、`FFMPEG_DIR` 等も自動注入する）。
 - PowerShell 5.1 は外部コマンド引数中のワイルドカードを展開しないため、`py_compile` は `python -W error -m py_compile (Get-ChildItem -Recurse scripts\*.py).FullName` として展開済みパスを渡す。
 - `scripts\test_windows_signing_ci.ps1` は Windows SDK（`C:\Program Files (x86)\Windows Kits\10\bin` 配下の `*\x64\signtool.exe`）を要求し、見つからない環境では失敗する。
+- 負荷やビルドロックの競合および計測揺れを避けるため、同一ホスト上で `scripts/ci_changes.py --run`、`cargo build`、`cargo test`、ベンチマークを同時並列で起動しない。
 
 ```powershell
 $env:PYTHONUTF8="1"; $env:PYTHONIOENCODING="utf-8"
 cargo fmt --all --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo clippy --workspace --all-targets --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo test --workspace --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo clippy -p ytb-core -p ytb-gpui --all-targets --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test -p ytb-core -p ytb-gpui --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# ytb-player を変更した場合のみ個別実行する（FFMPEG_DIR や LIBCLANG_PATH 等の設定が必要）
+# cargo clippy -p ytb-player --locked --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# cargo test -p ytb-player --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'scripts\test_windows_signing_ci.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 node --test extension/shared.test.js; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 python -W error -m py_compile (Get-ChildItem -Recurse scripts\*.py).FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
