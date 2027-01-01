@@ -654,7 +654,7 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.player.backend", "再生バックエンド"),
     (
         "settings.player.backend.desc",
-        "変更は次回再生から反映（保存時に依存検出と音声出力デバイス一覧を即時更新します）",
+        "変更は次回再生から反映（保存時に依存検出を即時更新し、音声出力デバイス一覧は稼働中の mpv カードがある場合のみ再列挙します）",
     ),
     ("settings.player.backend.mpv", "mpv（外部）"),
     ("settings.player.backend.ytbPlayer", "ytb-player（既定）"),
@@ -989,7 +989,7 @@ pub(super) const JA_MESSAGES: &[(&str, &str)] = &[
     ("settings.ops.importFailed", "インポートに失敗: {message}"),
     (
         "settings.ops.protectedNote",
-        "ローカル保護設定（youtube.api_key / ytdlp.po_token / ytdlp.path / deno.path / mpv.extra_args / setup.deps_shown）はエクスポートから除外され、インポート時も現在の値を保持します。",
+        "ローカル保護設定 12 キー（ytdlp.po_token / ytdlp.path / deno.path / mpv.extra_args / setup.deps_shown / youtube.api_key / twitch.client_id / twitch.access_token / twitch.refresh_token / twitch.token_expires_at / twitch.user_id / twitch.user_login）はエクスポートから除外され、インポート時も現在の値を保持します。",
     ),
     ("settings.ops.dbSize", "データベースサイズ"),
     ("settings.ops.dbSize.desc", "DB 本体 + WAL の合計"),
